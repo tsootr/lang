@@ -1,0 +1,264 @@
+//! Splits a command line into the values of options.
+
+/// What the arguments gave. The derived code reads the values from it.
+pub struct Parsed {
+    /// The program, and the commands that were given, outermost first.
+    levels: List<Spec>,
+    /// The number of each command among those of the level above.
+    commands: List<Int>,
+    given: List<Given>,
+}
+
+/// A value for the option `name` of command number `at`.
+struct Given {
+    at: Int,
+    name: Str,
+    value: Str,
+    /// Where it comes from: `--port`, `-p`, `<email>` or `PORT`.
+    source: Str,
+}
+
+impl Parsed {
+    fn new(own top: Spec) -> Parsed => Parsed { levels: [top], commands: [], given: [] };
+
+    /// The number of the command below command number `at`.
+    pub fn command(self, at: Int) -> Int fails CliError {
+        self.commands.get(at) ?? fail .Missing(name: "<command>")
+    }
+
+    /// Whether the flag is set; `none` when it isn't given.
+    pub fn flag(self, at: Int, name: Str) -> Option<Bool> fails CliError {
+        try self.one(
+            at,
+            name,
+            fn(s) => match s {
+                "true" | "1" => ok(true),
+                "false" | "0" => ok(false),
+                _ => err("expected true or false"),
+            },
+        )
+    }
+
+    /// The value of an option. The last one counts.
+    pub fn one<T>(self, at: Int, name: Str, read: fn(Str) -> Result<T, Str>) -> Option<T>
+        fails CliError
+    {
+        (try self.many(at, name, read)).pop()
+    }
+
+    /// The values of an option that can be repeated.
+    pub fn many<T>(self, at: Int, name: Str, read: fn(Str) -> Result<T, Str>) -> List<T>
+        fails CliError
+    {
+        mut out: List<T> = [];
+        for g in self.given {
+            if g.at != at || g.name != name { continue; }
+            match read(g.value) {
+                ok(v) => out.push(v),
+                err(reason) => fail .Invalid(
+                    name: g.source.copy(),
+                    value: g.value.copy(),
+                    reason: reason,
+                ),
+            }
+        }
+        out
+    }
+
+    /// Reads the arguments.
+    fn arguments(mut self, args: List<Str>) -> () fails CliError {
+        mut i = 0;
+        // After `--`, every argument is given by position.
+        mut only_places = false;
+        mut places = 0;
+        while i < args.len() {
+            val a = args[i].copy();
+            i += 1;
+            if !only_places && a == "--" {
+                only_places = true;
+            } else if only_places || a == "-" || !a.starts_with("-") || self.is_number(a) {
+                if !only_places && try self.enter(a) {
+                    places = 0;
+                } else {
+                    try self.place(places, a);
+                    places += 1;
+                }
+            } else {
+                val next = args.get(i).filter(fn(n) => !looks_like_option(n) || self.is_number(n));
+                val used = if a.starts_with("--") {
+                    try self.long(a, next)
+                } else {
+                    try self.short(a, next)
+                };
+                if used { i += 1; }
+            }
+        }
+    }
+
+    /// Whether `a` is a negative number, and not options in short form.
+    fn is_number(self, a: Str) -> Bool {
+        if (a.parse<Float>() catch { _ => return false }).is_nan() { return false; }
+        val digit = a.chars().nth(1);
+        a.starts_with("-")
+            && !self.levels.any(
+                fn(l) => l.options.any(fn(o) => o.short.is_some() && o.short == digit),
+            )
+    }
+
+    /// Goes to the command `name`; false when no command is expected.
+    fn enter(mut self, name: Str) -> Bool fails CliError {
+        val last = self.levels[self.levels.len() - 1].copy();
+        if last.commands.is_empty() { return false; }
+        val names = last.commands.map(fn(c) => c.name.copy());
+        val i = names.index_of(name)
+            ?? {
+                val seen = last.commands.filter(fn(c) => !c.hidden).map(fn(c) => c.name.copy());
+                val hint = match closest(name, seen) {
+                    some(n) => "; did you mean {n:?}?",
+                    none => "",
+                };
+                fail .UnknownCommand(name: name.copy(), hint: hint)
+            };
+        self.commands.push(i);
+        self.levels.push(last.commands[i].spec.copy());
+        true
+    }
+
+    /// An argument given by position, after `count` others.
+    fn place(mut self, count: Int, value: Str) -> () fails CliError {
+        val places = self.levels[self.levels.len() - 1].places();
+        val o = places.get(count.min(places.len() - 1)) ?? fail .Unexpected(value: value.copy());
+        if count >= places.len() && o.kind != .Places { fail .Unexpected(value: value.copy()); }
+        self.give(self.levels.len() - 1, o, value, o.shown());
+    }
+
+    fn give(mut self, at: Int, o: Opt, value: Str, source: Str) -> () {
+        self.given.push(Given {
+            at,
+            name: o.name.copy(),
+            value: value.copy(),
+            source: source.copy(),
+        });
+    }
+
+    /// The option that is `wanted`, with its level: the innermost one.
+    fn find(self, wanted: fn(Opt) -> Bool) -> Option<(Int, Opt)> {
+        mut found: Option<(Int, Opt)> = none;
+        for (at, l) in self.levels.enumerate() {
+            for o in l.options { if !o.is_place() && wanted(o) { found = some((at, o.copy())); } }
+        }
+        found
+    }
+
+    /// Reads `--name`, `--name=value` or `--name` with the `next` argument;
+    /// whether it used that one.
+    fn long(mut self, text: Str, next: Option<Str>) -> Bool fails CliError {
+        val (name, value) = match text.slice(2..text.len()).split_once("=") {
+            some((n, v)) => (n, some(v)),
+            none => (text.slice(2..text.len()), none),
+        };
+        val source = "--{name}";
+        if self.find(fn(o) => o.name == name) is some((at, o)) {
+            if o.kind == .Flag {
+                self.give(at, o, value ?? "true", source);
+                return false;
+            }
+            val v = value ?? next ?? fail .NoValue(name: source);
+            self.give(at, o, v, source);
+            return value.is_none();
+        }
+        if value.is_none()
+            && name.strip_prefix("no-") is some(off)
+            && self.find(fn(o) => o.kind == .Flag && o.name == off) is some((at, o)) {
+            self.give(at, o, "false", source);
+            return false;
+        }
+        if name == "help" { fail .Help(text: help_text(self.levels)); }
+        if name == "version" {
+            for l in self.levels {
+                if l.version is some(v) { fail .Version(text: "{l.name} {v}"); }
+            }
+        }
+        mut known = ["help"];
+        for l in self.levels { for o in l.visible() { known.push(o.name.copy()); } }
+        val hint = match closest(name, known) {
+            some(n) => "; did you mean --{n}?",
+            none => "",
+        };
+        fail .UnknownOption(name: source, hint: hint)
+    }
+
+    /// Reads `-p 80`, `-p80`, or several flags: `-vq`.
+    fn short(mut self, text: Str, next: Option<Str>) -> Bool fails CliError {
+        val all = text.chars().to_list();
+        for i in 1..all.len() {
+            val c = all[i];
+            val source = "-{c}";
+            val (at, o) = self.find(fn(o) => o.short == some(c))
+                ?? {
+                    if c == 'h' { fail .Help(text: help_text(self.levels)); }
+                    fail .UnknownOption(name: source, hint: "")
+                };
+            if o.kind == .Flag {
+                self.give(at, o, "true", source);
+                continue;
+            }
+            val rest = Str.from_chars(all.slice(i + 1..all.len()));
+            if !rest.is_empty() {
+                self.give(at, o, rest.strip_prefix("=") ?? rest, source);
+                return false;
+            }
+            self.give(at, o, next ?? fail .NoValue(name: source), source);
+            return true;
+        }
+        false
+    }
+
+    /// Gives the options that are missing the values of their environment
+    /// variables.
+    fn environment(mut self) -> () with Env {
+        for (at, l) in self.levels.copy().enumerate() {
+            for o in l.options {
+                val name = o.env ?? continue;
+                if self.given.any(fn(g) => g.at == at && g.name == o.name) { continue; }
+                if env.var(name) is some(v) { self.give(at, o, v, name); }
+            }
+        }
+    }
+}
+
+/// Whether an argument can't be the value of the option before it.
+fn looks_like_option(a: Str) -> Bool => a.starts_with("-") && a != "-";
+
+/// The candidate that a typing mistake turned into `word`, if one is close.
+fn closest(word: Str, candidates: List<Str>) -> Option<Str> {
+    val limit = (word.chars().count() / 3).max(1);
+    mut best: Option<(Int, Str)> = none;
+    for c in candidates {
+        val d = distance(word, c);
+        if d <= limit && best.map_or(true, fn(b) => d < b.0) { best = some((d, c.copy())); }
+    }
+    best.map(fn(b) => b.1.copy())
+}
+
+/// The number of characters to insert, delete, replace or swap with their
+/// neighbour to turn `a` into `b`.
+fn distance(a: Str, b: Str) -> Int {
+    val (xs, ys) = (a.chars().to_list(), b.chars().to_list());
+    mut before: List<Int> = [];
+    mut last = (0..=ys.len()).to_list();
+    for i in 1..=xs.len() {
+        mut row = [i];
+        for j in 1..=ys.len() {
+            val cost = if xs[i - 1] == ys[j - 1] { 0 } else { 1 };
+            mut best = (last[j] + 1).min(row[j - 1] + 1).min(last[j - 1] + cost);
+            if i > 1 && j > 1 && xs[i - 1] == ys[j - 2] && xs[i - 2] == ys[j - 1] {
+                best = best.min(before[j - 2] + 1);
+            }
+            row.push(best);
+        }
+        before = last;
+        last = row;
+    }
+    last[ys.len()]
+}

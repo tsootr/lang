@@ -1,0 +1,495 @@
+//! Generated values for property tests (`https://github.com/tsootr/std-docs/blob/main/testing.md`).
+
+/// Where a generator gets its choices. Each one is a number from 0 to a
+/// limit, and 0 stands for the simplest choice.
+///
+/// The choices are recorded. A failing input is made smaller by building it
+/// again from changed choices, so no type needs code for that.
+pub struct Source {
+    /// The state of the random numbers.
+    state: Int,
+    /// Gives these choices, and then only 0, instead of random ones.
+    again: Option<List<Int>>,
+    /// The choices made so far.
+    made: List<Int>,
+    /// How many values are being built inside each other.
+    depth: Int,
+    /// No value passed a `filter`.
+    refused: Bool,
+}
+
+/// After this many choices a source gives only 0, so that every value ends.
+val MOST = 4000;
+
+impl Source {
+    /// A source of random choices, the same ones for the same seed.
+    fn random(seed: Int) -> Source => Source {
+        state: seed,
+        again: none,
+        made: [],
+        depth: 0,
+        refused: false,
+    };
+
+    /// A source that repeats `choices`.
+    fn repeating(own choices: List<Int>) -> Source => Source {
+        state: 0,
+        again: some(choices),
+        made: [],
+        depth: 0,
+        refused: false,
+    };
+
+    /// A random number, which isn't recorded.
+    fn next(mut self) -> Int {
+        // SplitMix64.
+        self.state = self.state.wrapping_add(-7046029254386353131);
+        mut z = self.state;
+        z = (z ^ ((z >> 30) & 17179869183)).wrapping_mul(-4658895280553007687);
+        z = (z ^ ((z >> 27) & 137438953471)).wrapping_mul(-7723592293110705685);
+        z ^ ((z >> 31) & 8589934591)
+    }
+
+    /// A random number from 0 to `max`, which isn't recorded.
+    fn below(mut self, max: Int) -> Int {
+        val n = self.next() & Int.MAX;
+        if max == Int.MAX { n } else { n % (max + 1) }
+    }
+
+    /// A choice from 0 to `max`: `wish`, unless choices are being repeated.
+    fn choice(mut self, max: Int, wish: fn(mut Source) -> Int) -> Int {
+        val at = self.made.len();
+        val n = if at >= MOST {
+            0
+        } else if &self.again is some(mut all) {
+            if at < all.len() { all[at].min(max) } else { 0 }
+        } else {
+            wish(&self)
+        };
+        self.made.push(n);
+        n
+    }
+
+    /// A number from 0 to `max`. Small numbers and both ends come more often
+    /// than the others.
+    pub fn up_to(mut self, max: Int) -> Int => self.choice(
+        max,
+        fn(mut s) => match s.below(15) {
+            0 => 0,
+            1 => max,
+            2..=8 => ((s.next() & Int.MAX) >> s.below(62)).min(max),
+            _ => s.below(max),
+        },
+    );
+
+    /// One of the numbers from 0 to `n - 1`, all equally often.
+    pub fn one_of(mut self, n: Int) -> Int => self.choice(n - 1, fn(mut s) => s.below(n - 1));
+
+    /// A number from `-max - 1` to `max`.
+    fn signed(mut self, max: Int) -> Int {
+        val n = self.up_to(max);
+        if self.one_of(2) == 0 { n } else { -1 - n }
+    }
+
+    /// 64 bits.
+    fn word(mut self) -> UInt {
+        val n = UInt(self.up_to(Int.MAX));
+        if self.one_of(2) == 0 { n } else { n + 9223372036854775808 }
+    }
+
+    /// Whether a number of 128 bits needs more than 64.
+    fn is_long(mut self) -> Bool => self.one_of(3) == 2;
+
+    /// A finite number: an integer up to `digits`, divided or multiplied by a
+    /// power of 2, which is at most `2^scale`.
+    fn float(mut self, digits: Int, scale: Int) -> Float {
+        val n = Float(self.signed(digits));
+        match self.one_of(5) {
+            0 | 1 => n,
+            2 | 3 => n / 2.0.pow(Float(self.up_to(20))),
+            _ => {
+                val by = 2.0.pow(Float(self.up_to(scale)));
+                if self.one_of(2) == 0 { n / by } else { n * by }
+            }
+        }
+    }
+
+    /// A printable ASCII character. The simplest one is `a`.
+    fn printable(mut self) -> Char => Char.from_int(32 + (self.one_of(95) + 65) % 95) ?? 'a';
+
+    /// The number of a variant of an enum, from 0 to `all - 1`. Deep inside
+    /// other values, it is one of the first `simplest`, so that a value that
+    /// holds others of its type ends.
+    pub fn variant(mut self, simplest: Int, all: Int) -> Int => self.one_of(
+        if self.depth > 6 { simplest } else { all },
+    );
+
+    /// A value of `g`.
+    pub fn draw<T>(mut self, g: Gen<T>) -> T {
+        self.depth += 1;
+        if self.depth > 100 {
+            panic("a generated value never ends: its type always holds another value of the type");
+        }
+        val x = (g.make)(&self);
+        self.depth -= 1;
+        x
+    }
+
+    /// Any value of the type `T`.
+    pub fn any<T: Arbitrary>(mut self) -> T => self.draw(T.arbitrary());
+
+    /// Between `least` and `most` values of `g`. Deeper inside other values,
+    /// the lists get shorter.
+    pub(pkg) fn list_of<T>(mut self, g: Gen<T>, least: Int, most: Int) -> List<T> {
+        val usual = 40 >> (2 * self.depth - 2).clamp(0, 62);
+        // The longest one is worth a try, unless it takes too long.
+        val longest = self.depth == 1 && most - least <= 500 && self.below(14) == 0;
+        val wish = if longest { most } else { least + self.below((most - least).min(usual)) };
+        mut out: List<T> = [];
+        while out.len() < most {
+            val more = out.len() < wish;
+            // Whether another one follows is a choice of its own, so that an
+            // item can be left out together with it.
+            if out.len() >= least && self.choice(1, fn(_) => if more { 1 } else { 0 }) == 0 {
+                break;
+            }
+            out.push(self.draw(g));
+        }
+        out
+    }
+}
+
+/// Makes values of the type `T` for property tests.
+pub struct Gen<T> { make: fn(mut Source) -> T }
+
+impl<T> Gen<T> {
+    /// A generator that builds its values with `make`.
+    pub fn new(own make: fn(mut Source) -> T) -> Gen<T> => Gen { make };
+
+    /// `n` values, to see what the generator gives. They are the same ones for
+    /// the same seed.
+    pub fn samples(self, n: Int, seed: Int = 0) -> List<T> {
+        mut out: List<T> = [];
+        for i in 0..n {
+            mut s = Source.random(seed + i);
+            out.push(s.draw(self));
+        }
+        out
+    }
+
+    /// Gives `f(x)` for each value `x`.
+    pub fn map<U>(own self, own f: fn(T) -> U) -> Gen<U> => Gen.new(
+        // Not with `draw`: the value isn't inside another one.
+        fn(mut s) => f((self.make)(&s)),
+    );
+
+    /// Gives only the values for which `f` holds.
+    pub fn filter(own self, own f: fn(T) -> Bool) -> Gen<T> => Gen.new(fn(mut s) {
+        for _ in 0..100 {
+            val x = (self.make)(&s);
+            if f(x) { return x; }
+        }
+        s.refused = true;
+        panic("no value for the `filter` of a generator in 100 tries")
+    });
+}
+
+/// Types whose values can be generated: `for (x: T) in any`.
+pub trait Arbitrary {
+    fn arbitrary() -> Gen<Self>;
+}
+
+impl Arbitrary for Int {
+    fn arbitrary() -> Gen<Int> => Gen.new(fn(mut s) => s.signed(Int.MAX));
+}
+
+impl Arbitrary for Int8 {
+    fn arbitrary() -> Gen<Int8> => Gen.new(fn(mut s) => Int8(s.signed(127)));
+}
+
+impl Arbitrary for Int16 {
+    fn arbitrary() -> Gen<Int16> => Gen.new(fn(mut s) => Int16(s.signed(32767)));
+}
+
+impl Arbitrary for Int32 {
+    fn arbitrary() -> Gen<Int32> => Gen.new(fn(mut s) => Int32(s.signed(2147483647)));
+}
+
+impl Arbitrary for Int128 {
+    fn arbitrary() -> Gen<Int128> => Gen.new(fn(mut s) {
+        val low = Int128(s.word());
+        val high = if s.is_long() { Int128(s.up_to(Int.MAX)) } else { 0 };
+        val n = high * 18446744073709551616 + low;
+        if s.one_of(2) == 0 { n } else { -1 - n }
+    });
+}
+
+impl Arbitrary for UInt {
+    fn arbitrary() -> Gen<UInt> => Gen.new(fn(mut s) => s.word());
+}
+
+impl Arbitrary for UInt8 {
+    fn arbitrary() -> Gen<UInt8> => Gen.new(fn(mut s) => UInt8(s.up_to(255)));
+}
+
+impl Arbitrary for UInt16 {
+    fn arbitrary() -> Gen<UInt16> => Gen.new(fn(mut s) => UInt16(s.up_to(65535)));
+}
+
+impl Arbitrary for UInt32 {
+    fn arbitrary() -> Gen<UInt32> => Gen.new(fn(mut s) => UInt32(s.up_to(4294967295)));
+}
+
+impl Arbitrary for UInt128 {
+    fn arbitrary() -> Gen<UInt128> => Gen.new(fn(mut s) {
+        val low = UInt128(s.word());
+        val high = if s.is_long() { UInt128(s.word()) } else { 0 };
+        high * 18446744073709551616 + low
+    });
+}
+
+/// Finite numbers only: `NAN` isn't equal to itself, and few formats can hold
+/// an infinity.
+impl Arbitrary for Float {
+    fn arbitrary() -> Gen<Float> => Gen.new(fn(mut s) => s.float(9007199254740992, 900));
+}
+
+impl Arbitrary for Float32 {
+    fn arbitrary() -> Gen<Float32> => Gen.new(fn(mut s) => Float32(s.float(16777216, 100)));
+}
+
+impl Arbitrary for Bool {
+    fn arbitrary() -> Gen<Bool> => Gen.new(fn(mut s) => s.one_of(2) == 1);
+}
+
+/// Characters that programs often treat wrongly: quotes and escapes, spaces of
+/// several kinds, letters whose upper case is longer, marks that join the
+/// letter before them, and characters of 2 to 4 bytes.
+val TRICKY = "\"'`\\{{}}\n\r\t\u{0}\u{a0}\u{200b}\u{feff}éßİıǅñΩж漢\u{301}\u{200d}🙂👩";
+
+impl Arbitrary for Char {
+    fn arbitrary() -> Gen<Char> => Gen.new(
+        fn(mut s) => match s.one_of(10) {
+            0..=6 => s.printable(),
+            7 | 8 => {
+                val all = TRICKY.chars().to_list();
+                all[s.one_of(all.len())]
+            }
+            // Any code point: there is no character from 0xd800 to 0xdfff.
+            _ => {
+                val n = s.one_of(0x110000 - 0x800);
+                Char.from_int(if n < 0xd800 { n } else { n + 0x800 }) ?? 'a'
+            }
+        },
+    );
+}
+
+impl Arbitrary for Str {
+    fn arbitrary() -> Gen<Str> => Gen.new(
+        fn(mut s) => Str.from_chars(s.list_of(Char.arbitrary(), least: 0, most: Int.MAX)),
+    );
+}
+
+impl Arbitrary for Bytes {
+    fn arbitrary() -> Gen<Bytes> => Gen.new(
+        fn(mut s) => Bytes.from(s.list_of(UInt8.arbitrary(), least: 0, most: Int.MAX)),
+    );
+}
+
+impl Arbitrary for Duration {
+    fn arbitrary() -> Gen<Duration> => Gen.new(fn(mut s) => 1ns * s.any<Int>());
+}
+
+impl<T: Arbitrary> Arbitrary for List<T> {
+    fn arbitrary() -> Gen<List<T>> => Gen.new(
+        fn(mut s) => s.list_of(T.arbitrary(), least: 0, most: Int.MAX),
+    );
+}
+
+impl<T: Arbitrary + Hash> Arbitrary for Set<T> {
+    fn arbitrary() -> Gen<Set<T>> => Gen.new(
+        fn(mut s) => Set.of(s.list_of(T.arbitrary(), least: 0, most: Int.MAX)),
+    );
+}
+
+impl<K: Arbitrary + Hash, V: Arbitrary> Arbitrary for Map<K, V> {
+    fn arbitrary() -> Gen<Map<K, V>> => Gen.new(fn(mut s) {
+        mut out: Map<K, V> = [:];
+        val entry = Gen.new(fn(mut e) => (e.any<K>(), e.any<V>()));
+        for (key, value) in own s.list_of(entry, least: 0, most: Int.MAX) { out[key] = value; }
+        out
+    });
+}
+
+impl<T: Arbitrary> Arbitrary for Option<T> {
+    fn arbitrary() -> Gen<Option<T>> => Gen.new(
+        fn(mut s) => if s.up_to(4) == 0 { none } else { some(s.any()) },
+    );
+}
+
+impl<T: Arbitrary, E: Arbitrary> Arbitrary for Result<T, E> {
+    fn arbitrary() -> Gen<Result<T, E>> => Gen.new(
+        fn(mut s) => if s.one_of(2) == 0 { ok(s.any()) } else { err(s.any()) },
+    );
+}
+
+impl<T: Arbitrary> Arbitrary for Box<T> {
+    fn arbitrary() -> Gen<Box<T>> => Gen.new(fn(mut s) => Box.new(s.any()));
+}
+
+impl<T: Arbitrary> Arbitrary for Rc<T> {
+    fn arbitrary() -> Gen<Rc<T>> => Gen.new(fn(mut s) => Rc.new(s.any()));
+}
+
+impl<T: Arbitrary> Arbitrary for Arc<T> {
+    fn arbitrary() -> Gen<Arc<T>> => Gen.new(fn(mut s) => Arc.new(s.any()));
+}
+
+impl<T: Arbitrary, comptime N: Int> Arbitrary for [T; N] {
+    fn arbitrary() -> Gen<[T; N]> => Gen.new(
+        fn(mut s) => array_of(List.from_fn(N, fn(_) => s.any())),
+    );
+}
+
+/// The items of `items`, of which there are `N`.
+@builtin
+fn array_of<T, comptime N: Int>(own items: List<T>) -> [T; N];
+
+impl Arbitrary for () {
+    fn arbitrary() -> Gen<()> => Gen.new(fn(_) => ());
+}
+
+impl<A: Arbitrary, B: Arbitrary> Arbitrary for (A, B) {
+    fn arbitrary() -> Gen<(A, B)> => Gen.new(fn(mut s) => (s.any(), s.any()));
+}
+
+impl<A: Arbitrary, B: Arbitrary, C: Arbitrary> Arbitrary for (A, B, C) {
+    fn arbitrary() -> Gen<(A, B, C)> => Gen.new(fn(mut s) => (s.any(), s.any(), s.any()));
+}
+
+impl<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary> Arbitrary for (A, B, C, D) {
+    fn arbitrary() -> Gen<(A, B, C, D)> => Gen.new(
+        fn(mut s) => (s.any(), s.any(), s.any(), s.any()),
+    );
+}
+
+impl<A: Arbitrary, B: Arbitrary, C: Arbitrary, D: Arbitrary, E: Arbitrary> Arbitrary for (
+    A,
+    B,
+    C,
+    D,
+    E,
+) {
+    fn arbitrary() -> Gen<(A, B, C, D, E)> => Gen.new(
+        fn(mut s) => (s.any(), s.any(), s.any(), s.any(), s.any()),
+    );
+}
+
+impl<
+    A: Arbitrary,
+    B: Arbitrary,
+    C: Arbitrary,
+    D: Arbitrary,
+    E: Arbitrary,
+    F: Arbitrary,
+> Arbitrary for (A, B, C, D, E, F) {
+    fn arbitrary() -> Gen<(A, B, C, D, E, F)> => Gen.new(
+        fn(mut s) => (s.any(), s.any(), s.any(), s.any(), s.any(), s.any()),
+    );
+}
+
+impl<
+    A: Arbitrary,
+    B: Arbitrary,
+    C: Arbitrary,
+    D: Arbitrary,
+    E: Arbitrary,
+    F: Arbitrary,
+    G: Arbitrary,
+> Arbitrary for (A, B, C, D, E, F, G) {
+    fn arbitrary() -> Gen<(A, B, C, D, E, F, G)> => Gen.new(
+        fn(mut s) => (s.any(), s.any(), s.any(), s.any(), s.any(), s.any(), s.any()),
+    );
+}
+
+impl<
+    A: Arbitrary,
+    B: Arbitrary,
+    C: Arbitrary,
+    D: Arbitrary,
+    E: Arbitrary,
+    F: Arbitrary,
+    G: Arbitrary,
+    H: Arbitrary,
+> Arbitrary for (A, B, C, D, E, F, G, H) {
+    fn arbitrary() -> Gen<(A, B, C, D, E, F, G, H)> => Gen.new(
+        fn(mut s) => (s.any(), s.any(), s.any(), s.any(), s.any(), s.any(), s.any(), s.any()),
+    );
+}
+
+/// `Arbitrary` for a struct or an enum whose parts have it.
+pub derive Arbitrary(ty: Type) -> Impl {
+    val made = if ty.kind() == .Struct { any_struct(ty) } else { any_variant(ty) };
+    quote {
+        impl Arbitrary for {ty} {
+            fn arbitrary() -> Gen<Self> => Gen.new(fn(mut s) => {made});
+        }
+    }
+}
+
+comptime fn any_struct(ty: Type) -> Code {
+    if ty.fields().any(fn(f) => holds(f, ty)) {
+        panic("a value of `{ty}` never ends: it always holds another one");
+    }
+    built(quote { Self }, ty.fields(), is_struct: true)
+}
+
+comptime fn any_variant(ty: Type) -> Code {
+    val all = ty.variants().sorted_by_key(fn(v) => how_deep(v, ty));
+    if all.is_empty() { panic("`{ty}` has no variants, so it has no values"); }
+    if all.all(fn(v) => v.fields.any(fn(f) => holds(f, ty))) {
+        panic("a value of `{ty}` never ends: every variant holds another one");
+    }
+    // Deep inside other values only the simplest variants are used.
+    val simplest = all.count(fn(v) => how_deep(v, ty) == how_deep(all[0], ty));
+    val arms = all.enumerate().map(fn((i, v)) {
+        val name = quote { Self.{ident(v.name)} };
+        val value = if v.fields.is_empty() {
+            name
+        } else {
+            built(name, v.fields, is_struct: false)
+        };
+        if i == all.len() - 1 { quote { _ => {value}, } } else { quote { {i} => {value}, } }
+    });
+    quote { match s.variant({simplest}, {all.len()}) { {arms} } }
+}
+
+/// How much a value of the variant `v` of `ty` can hold: 0 for nothing, 1 for
+/// numbers and texts, 2 for other types, and 3 for another value of `ty`.
+comptime fn how_deep(v: Variant, ty: Type) -> Int => if v.fields.is_empty() {
+    0
+} else if v.fields.all(fn(f) => f.ty.kind() == .Primitive || "{f.ty}" == "Str") {
+    1
+} else if v.fields.any(fn(f) => ty.name() in "{f.ty}") {
+    3
+} else {
+    2
+};
+
+/// Whether every value of the field holds a value of `ty`.
+comptime fn holds(f: Field, ty: Type) -> Bool => "{f.ty}"
+    in ["{ty}", "Box<{ty}>", "Rc<{ty}>", "Arc<{ty}>"];
+
+/// The code of a value with any `fields`, after its name.
+comptime fn built(name: Code, fields: List<Field>, is_struct: Bool) -> Code {
+    // A field without a name has its number as its name.
+    val named = !fields.any(fn(f) => f.name == "0");
+    val parts = fields.map(
+        fn(f) => if named { quote { {ident(f.name)}: s.any(), } } else { quote { s.any(), } },
+    );
+    if is_struct && (named || fields.is_empty()) {
+        quote { {name} { {parts} } }
+    } else {
+        quote { {name}({parts}) }
+    }
+}

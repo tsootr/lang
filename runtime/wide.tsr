@@ -1,0 +1,330 @@
+//! Integers of 128 bits, as two halves of 64 bits. `signed` says whether
+//! the bits are those of an `Int128` or of a `UInt128`.
+
+import std/sys.{bits_of};
+
+/// The bits of an `Int128` or a `UInt128`.
+@derive(Plain, Eq)
+pub struct Wide { pub low: UInt, pub high: UInt }
+
+/// The highest bit of a half.
+val TOP: UInt = 9223372036854775808;
+
+/// The smallest `Int`, which is `-TOP`.
+val LEAST: Int = -9223372036854775807 - 1;
+
+/// Safety: `T` is `Int128` or `UInt128`.
+@system
+pub fn wide_of<T>(x: T) -> Wide => bits_of(x);
+
+/// Safety: `T` has the layout of `U`, with a number of 128 bits for `Wide`.
+@system
+pub fn number<U, T>(x: U) -> T => bits_of(x);
+
+fn word(n: UInt) -> Wide => Wide { low: n, high: 0 };
+
+fn name(signed: Bool) -> Str => if signed { "Int128" } else { "UInt128" };
+
+/// A duration times a number of more than 63 bits, or divided by it.
+pub fn scale_wide(d: Int, n: Wide, signed: Bool, times: Bool) -> Int {
+    if n.high == 0 && n.low < TOP { return scale_int(d, Int(n.low), times); }
+    // 2^63 is the only one with a result that isn't 0 and fits.
+    val edge = n.high == 0 && n.low == TOP;
+    if below_zero(n, signed) {
+        val plus = size_of_wide(n, true);
+        if plus.high == 0 && plus.low <= TOP {
+            return scale_int(d, if plus.low == TOP { LEAST } else { -Int(plus.low) }, times);
+        }
+        return if times && d != 0 { out_of_range() } else { 0 };
+    }
+    if times {
+        if d == 0 { return 0; }
+        if edge && d == -1 { return LEAST; }
+        return out_of_range();
+    }
+    if edge && d == LEAST { -1 } else { 0 }
+}
+
+fn below_zero(x: Wide, signed: Bool) -> Bool => signed && x.high >= TOP;
+
+pub fn wide_same(a: Wide, b: Wide) -> Bool => a.low == b.low && a.high == b.high;
+
+pub fn wide_less(a: Wide, b: Wide, signed: Bool) -> Bool {
+    if below_zero(a, signed) != below_zero(b, signed) { return below_zero(a, signed); }
+    if a.high == b.high { a.low < b.low } else { a.high < b.high }
+}
+
+/// The sum, wrapping around.
+pub fn wide_sum(a: Wide, b: Wide) -> Wide {
+    val low = a.low.wrapping_add(b.low);
+    val carry: UInt = if low < a.low { 1 } else { 0 };
+    Wide { low, high: a.high.wrapping_add(b.high).wrapping_add(carry) }
+}
+
+/// The difference, wrapping around.
+pub fn wide_difference(a: Wide, b: Wide) -> Wide {
+    val borrow: UInt = if a.low < b.low { 1 } else { 0 };
+    Wide { low: a.low.wrapping_sub(b.low), high: a.high.wrapping_sub(b.high).wrapping_sub(borrow) }
+}
+
+/// The product of two halves, which always fits.
+fn product_of(a: UInt, b: UInt) -> Wide {
+    val mask: UInt = 4294967295;
+    val (a0, a1, b0, b1) = (a & mask, a >> 32, b & mask, b >> 32);
+    val (p, q, r) = (a0 * b0, a0 * b1, a1 * b0);
+    val middle = (p >> 32) + (q & mask) + (r & mask);
+    Wide {
+        low: (p & mask) + (middle << 32),
+        high: a1 * b1 + (q >> 32) + (r >> 32) + (middle >> 32),
+    }
+}
+
+/// The product, wrapping around.
+pub fn wide_product(a: Wide, b: Wide) -> Wide {
+    val p = product_of(a.low, b.low);
+    val cross = a.low.wrapping_mul(b.high).wrapping_add(a.high.wrapping_mul(b.low));
+    Wide { low: p.low, high: p.high.wrapping_add(cross) }
+}
+
+/// `x` without its sign, as an unsigned number.
+fn size_of_wide(x: Wide, signed: Bool) -> Wide {
+    if below_zero(x, signed) { wide_difference(word(0), x) } else { x }
+}
+
+/// The number with the size `x`, and below 0 if `minus` is true.
+fn with_sign(x: Wide, minus: Bool, signed: Bool) -> Option<Wide> {
+    if !signed { return some(x); }
+    val out = if minus { wide_difference(word(0), x) } else { x };
+    // 0 has no sign, and the smallest number is its own opposite.
+    if below_zero(out, true) == minus || wide_same(x, word(0)) { some(out) } else { none }
+}
+
+pub fn try_sum(a: Wide, b: Wide, signed: Bool) -> Option<Wide> {
+    val out = wide_sum(a, b);
+    val wrong = if signed {
+        below_zero(a, true) == below_zero(b, true) && below_zero(a, true) != below_zero(out, true)
+    } else {
+        wide_less(out, a, signed: false)
+    };
+    if wrong { none } else { some(out) }
+}
+
+pub fn try_difference(a: Wide, b: Wide, signed: Bool) -> Option<Wide> {
+    val out = wide_difference(a, b);
+    val wrong = if signed {
+        below_zero(a, true) != below_zero(b, true) && below_zero(a, true) != below_zero(out, true)
+    } else {
+        wide_less(a, b, signed: false)
+    };
+    if wrong { none } else { some(out) }
+}
+
+pub fn try_product(a: Wide, b: Wide, signed: Bool) -> Option<Wide> {
+    val (x, y) = (size_of_wide(a, signed), size_of_wide(b, signed));
+    if x.high != 0 && y.high != 0 { return none; }
+    // One of the two is 0.
+    val cross = try_sum(product_of(x.low, y.high), product_of(x.high, y.low), signed: false)
+        ?? return none;
+    if cross.high != 0 { return none; }
+    val whole = try_sum(product_of(x.low, y.low), Wide { low: 0, high: cross.low }, signed: false);
+    with_sign(whole ?? return none, below_zero(a, signed) != below_zero(b, signed), signed)
+}
+
+/// The quotient and the remainder of unsigned numbers. `b` isn't 0.
+fn parts(a: Wide, b: Wide) -> (Wide, Wide) {
+    if a.high == 0 && b.high == 0 { return (word(a.low / b.low), word(a.low % b.low)); }
+    // The upper half is divided at once, and the lower one bit by bit.
+    mut (high, rest) = if b.high == 0 {
+        (a.high / b.low, word(a.high % b.low))
+    } else {
+        (0, word(a.high))
+    };
+    mut low: UInt = 0;
+    for i in 0..64 {
+        val lost = rest.high >= TOP;
+        rest = wide_sum(wide_sum(rest, rest), word((a.low >> (63 - i)) & 1));
+        low = low << 1;
+        if lost || !wide_less(rest, b, signed: false) {
+            rest = wide_difference(rest, b);
+            low += 1;
+        }
+    }
+    (Wide { low, high }, rest)
+}
+
+/// The quotient towards 0, or the remainder, which has the sign of `a`.
+fn divided(a: Wide, b: Wide, signed: Bool, sign: Str) -> Wide {
+    if wide_same(b, word(0)) { start_panic("division by zero"); }
+    val (x, y) = (size_of_wide(a, signed), size_of_wide(b, signed));
+    val (quotient, rest) = parts(x, y);
+    val minus = below_zero(a, signed);
+    // The remainder is refused where the quotient doesn't fit.
+    val whole = with_sign(quotient, minus != below_zero(b, signed), signed)
+        ?? no_result(sign, name(signed));
+    if sign == "/" { whole } else { with_sign(rest, minus, signed) ?? rest }
+}
+
+pub fn wide_add(a: Wide, b: Wide, signed: Bool) -> Wide {
+    try_sum(a, b, signed) ?? no_result("+", name(signed))
+}
+
+pub fn wide_sub(a: Wide, b: Wide, signed: Bool) -> Wide {
+    try_difference(a, b, signed) ?? no_result("-", name(signed))
+}
+
+pub fn wide_mul(a: Wide, b: Wide, signed: Bool) -> Wide {
+    try_product(a, b, signed) ?? no_result("*", name(signed))
+}
+
+pub fn wide_div(a: Wide, b: Wide, signed: Bool) -> Wide => divided(a, b, signed, "/");
+
+pub fn wide_rem(a: Wide, b: Wide, signed: Bool) -> Wide => divided(a, b, signed, "%");
+
+/// The number after `x`, or before it. There is one.
+pub fn wide_next(x: Wide, up: Bool) -> Wide {
+    if up { wide_sum(x, word(1)) } else { wide_difference(x, word(1)) }
+}
+
+fn check_shift(n: Int, signed: Bool) -> () {
+    if n < 0 || n >= 128 { start_panic("a shift by {n} bits of an `{name(signed)}`"); }
+}
+
+pub fn wide_shl(x: Wide, n: Int, signed: Bool) -> Wide {
+    check_shift(n, signed);
+    if n == 0 { return x; }
+    if n >= 64 { return Wide { low: 0, high: x.low << (n - 64) }; }
+    Wide { low: x.low << n, high: (x.high << n) | (x.low >> (64 - n)) }
+}
+
+pub fn wide_shr(x: Wide, n: Int, signed: Bool) -> Wide {
+    check_shift(n, signed);
+    if n == 0 { return x; }
+    // What comes in from above.
+    val fill = if below_zero(x, signed) { UInt.MAX } else { 0 };
+    val upper = Wide { low: x.high, high: fill };
+    if n >= 64 { return if n == 64 { upper } else { wide_shr(upper, n - 64, signed) }; }
+    Wide { low: (x.low >> n) | (x.high << (64 - n)), high: (x.high >> n) | (fill << (64 - n)) }
+}
+
+pub fn wide_rotate(x: Wide, left: Int) -> Wide {
+    // Also right for an amount below 0.
+    val n = left.rem_euclid(128);
+    if n == 0 { return x; }
+    val (a, b) = (wide_shl(x, n, signed: false), wide_shr(x, 128 - n, signed: false));
+    Wide { low: a.low | b.low, high: a.high | b.high }
+}
+
+pub fn wide_ones(x: Wide) -> Int => ones(x.low) + ones(x.high);
+
+pub fn wide_zeros_above(x: Wide) -> Int {
+    if x.high == 0 { 64 + zeros_above(x.low, 64) } else { zeros_above(x.high, 64) }
+}
+
+pub fn wide_zeros_below(x: Wide) -> Int {
+    if x.low == 0 { 64 + zeros_below(x.high, 64) } else { zeros_below(x.low, 64) }
+}
+
+/// The digits in a base. `part` is the largest power of the base that a half
+/// holds, and the digits of a number below it have `width` places.
+fn digits_in(x: Wide, base: UInt, part: UInt, width: Int) -> Str {
+    if x.high == 0 && x.low < part { return in_base(x.low, base); }
+    val (above, rest) = parts(x, word(part));
+    val last = in_base(rest.low, base);
+    "{digits_in(above, base, part, width)}{"0".repeat(width - last.len())}{last}"
+}
+
+pub fn show_wide(x: Wide, signed: Bool) -> Str {
+    val digits = digits_in(
+        size_of_wide(x, signed),
+        base: 10,
+        part: 10000000000000000000,
+        width: 19,
+    );
+    if below_zero(x, signed) { "-{digits}" } else { digits }
+}
+
+/// The bits of `x` in the base 2, 8 or 16.
+pub fn wide_in_base(x: Wide, base: UInt) -> Str => match base {
+    16 => digits_in(x, base: 16, part: 1152921504606846976, width: 15),
+    8 => digits_in(x, base: 8, part: TOP, width: 21),
+    _ => digits_in(x, base: 2, part: TOP, width: 63),
+};
+
+/// Reads decimal digits, like `read_digits`.
+@system
+pub fn read_wide(s: Str, signed: Bool) -> Wide fails ParseIntError {
+    match read_digits(s, signed) {
+        .Empty => fail ParseIntError.Empty,
+        .Wrong(at, c) => fail ParseIntError.BadDigit(at, c),
+        _ => {}
+    }
+    val t = text_of(s);
+    val minus = byte_at(t, 0) == 45;
+    mut out = word(0);
+    for i in 0..t.len {
+        val b = byte_at(t, i);
+        if b == 45 || b == 43 { continue; }
+        val more = try_product(out, word(10), signed: false) ?? fail ParseIntError.Overflow;
+        out = try_sum(more, word(UInt(b - 48)), signed: false) ?? fail ParseIntError.Overflow;
+    }
+    with_sign(out, minus, signed) ?? fail ParseIntError.Overflow
+}
+
+fn unfit(shown: Str, to: Str) -> Never => start_panic("{shown} doesn't fit `{to}`");
+
+/// The same number as the other type of 128 bits.
+pub fn wide_flip(x: Wide, signed: Bool, to: Str) -> Wide {
+    if x.high >= TOP { unfit(show_wide(x, signed), to); }
+    x
+}
+
+/// The same number in a smaller type that goes from `min` to `max`.
+pub fn narrow_wide(x: Wide, signed: Bool, min: Int, max: UInt, to: Str) -> UInt {
+    val minus = below_zero(x, signed);
+    val least = size_of_wide(x, signed);
+    // `-min` for a type with a sign, and 0 for others.
+    val limit = if !minus { max } else if min < 0 { max + 1 } else { 0 };
+    if least.high != 0 || least.low > limit { unfit(show_wide(x, signed), to); }
+    x.low
+}
+
+/// The nearest `Float`; the even one of two that are equally near.
+pub fn wide_to_float(x: Wide, signed: Bool) -> Float {
+    val size = size_of_wide(x, signed);
+    // 63 bits have more than a `Float` keeps, and one that says whether
+    // something was cut off.
+    val cut = (65 - wide_zeros_above(size)).max(0);
+    val kept = wide_shr(size, cut, signed: false);
+    val exact = wide_same(wide_shl(kept, cut, signed: false), size);
+    mut out = Float(Int(if exact { kept.low } else { kept.low | 1 }));
+    for _ in 0..cut { out *= 2.0; }
+    if below_zero(x, signed) { -out } else { out }
+}
+
+/// The number towards 0, for the types `UInt`, `Int128` and `UInt128`.
+pub fn float_to_wide(x: Float, single: Bool, to: Str) -> Wide {
+    val signed = to == "Int128";
+    // 2 to the power of 64, 127 or 128, which doesn't fit.
+    val end = if to == "UInt" {
+        18446744073709551616.0
+    } else if signed {
+        170141183460469231731687303715884105728.0
+    } else {
+        340282366920938463463374607431768211456.0
+    };
+    val low_enough = if signed { x >= -end } else { x > -1.0 };
+    if !(low_enough && x < end) { bad_float(x, single, " doesn't fit `{to}`"); }
+    mut left = if x < 0.0 { -x } else { x };
+    mut twice = 0;
+    while left >= 9223372036854775808.0 {
+        left = left / 2.0;
+        twice += 1;
+    }
+    val size = wide_shl(word(UInt(Int(left))), twice, signed: false);
+    if x < 0.0 { wide_difference(word(0), size) } else { size }
+}
+
+/// Panics about a float that doesn't fit.
+pub fn bad_float(x: Float, single: Bool, after: Str) -> Never => start_panic(
+    "{show_float(x, single)}{after}",
+);

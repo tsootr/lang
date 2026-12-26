@@ -1,0 +1,426 @@
+//! Channels of compiled programs (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, channels).
+
+import std/sys.{atomic_load, copy_bytes, PtrMut, size_of, static_of};
+
+/// The numbers of a channel, by their position: how many values it holds,
+/// how many `Sender`s there are, whether the `Receiver` is there, how many
+/// iterators, and whether it is closed.
+val CAPACITY: Int = 0;
+val SENDERS: Int = 1;
+val RECEIVERS: Int = 2;
+val ITERATORS: Int = 3;
+val CLOSED: Int = 4;
+/// How many values were taken from the start of the list since it was moved.
+/// The list starts behind them.
+val TAKEN: Int = 5;
+/// The address of the list.
+val ITEMS: Int = 6;
+/// The tasks that wait for a value, and those that wait for room.
+val RECEIVING: Int = 7;
+val SENDING: Int = 9;
+/// How many values and how much room `select`s have promised to tasks, and
+/// how many senders go on because a receiver waits for them.
+val PROMISED_ITEMS: Int = 11;
+val PROMISED_ROOM: Int = 12;
+val HANDING: Int = 13;
+val CHANNEL_SIZE: Int = 128;
+
+/// What can be done with a channel now.
+val NOT_NOW: Int = 0;
+val POSSIBLE: Int = 1;
+val GONE: Int = 2;
+
+@system
+pub fn new_channel(items: UInt, capacity: Int) -> Int {
+    val c = zeros(CHANNEL_SIZE);
+    set(c, CAPACITY, UInt(capacity));
+    set(c, SENDERS, 1);
+    set(c, RECEIVERS, 1);
+    set(c, ITEMS, items);
+    Int(c)
+}
+
+@system
+fn list_of(c: UInt) -> PtrMut<Items> => PtrMut.at(get(c, ITEMS));
+
+/// Whether a task waits in a list.
+@system
+fn is_awaited(c: UInt, list: Int) -> Bool => get(c, list) != 0;
+
+/// How many values nobody was promised. This function and the next ones need
+/// the lock for tasks.
+@system
+fn unpromised(c: UInt) -> Int => list_of(c).read().len - Int(get(c, PROMISED_ITEMS));
+
+/// Whether nothing can be sent any more.
+@system
+fn is_gone(c: UInt) -> Bool => get(c, CLOSED) != 0 || get(c, RECEIVERS) == 0;
+
+@system
+fn can_send(c: UInt) -> Int {
+    if is_gone(c) { return GONE; }
+    val len = list_of(c).read().len + Int(get(c, PROMISED_ROOM));
+    val capacity = Int(get(c, CAPACITY));
+    val room = if capacity == 0 { len == 0 && is_awaited(c, RECEIVING) } else { len < capacity };
+    if room { POSSIBLE } else { NOT_NOW }
+}
+
+@system
+fn can_receive(c: UInt) -> Bool => unpromised(c) > 0 || get(c, CLOSED) != 0;
+
+/// Moves the values back to the start of the memory of the list.
+@system
+fn move_back<T>(c: UInt) -> () {
+    val taken = Int(get(c, TAKEN));
+    if taken == 0 { return; }
+    val l = list_of(c).read();
+    val start = item_at<T>(l, -taken).addr();
+    copy_bytes(start, l.data, l.len * size_of<T>());
+    set(c, TAKEN, 0);
+    list_of(c).write(Items { data: start, len: l.len, room: l.room + taken });
+}
+
+@system
+fn put<T>(c: UInt, own x: T) -> () {
+    mut l = list_of(c).read();
+    if l.len == l.room {
+        val taken = Int(get(c, TAKEN));
+        // Each value is moved a bounded number of times.
+        val many = taken > l.len;
+        move_back<T>(c);
+        l = list_of(c).read();
+        if !many { grow<T>(&l, 1); }
+    }
+    item_at<T>(l, l.len).write(x);
+    l.len += 1;
+    list_of(c).write(l);
+    wake(c + UInt(RECEIVING * 8));
+}
+
+@system
+fn take_first<T>(c: UInt) -> T {
+    val l = list_of(c).read();
+    val x = item_at<T>(l, 0).read();
+    set(c, TAKEN, get(c, TAKEN) + 1);
+    list_of(c).write(Items { data: item_at<T>(l, 1).addr(), len: l.len - 1, room: l.room - 1 });
+    wake(c + UInt(SENDING * 8));
+    x
+}
+
+/// With no capacity, a `send` goes on once somebody receives.
+@system
+fn hand_over(c: UInt) -> () {
+    if get(c, CAPACITY) != 0 { return; }
+    mut p = get(c, SENDING);
+    while p != 0 {
+        val t = get(p, WHO);
+        set(t, HANDS, c);
+        add(slot_of(c, HANDING), 1);
+        rouse(t);
+        p = get(c, SENDING);
+    }
+}
+
+/// The task had its chance to hand over a value.
+@system
+fn end_hand(t: UInt) -> () {
+    val c = get(t, HANDS);
+    if c == 0 { return; }
+    set(t, HANDS, 0);
+    add(slot_of(c, HANDING), -1);
+}
+
+/// Lets the tasks that wait to hand over a value do so. The current one goes
+/// on after the tasks that can run.
+@system
+fn take_over(c: UInt, what: UInt) -> () {
+    val me = current();
+    val handing = slot_of(c, HANDING).addr();
+    // Whatever wakes this task leaves it where it is among those that can run.
+    set(me, TURN, 1);
+    wait_in(c + UInt(RECEIVING * 8));
+    mark_waiting(what);
+    hand_over(c);
+    loop {
+        line_up(me);
+        run_next();
+        if get(c, HANDING) == 0 || can_receive(c) || must_stop(0) != 0 { break; }
+        // Another worker is busy with them, and needs the lock for that.
+        wait_in(c + UInt(RECEIVING * 8));
+        mark_waiting(what);
+        unlock_tasks();
+        mut n = 0;
+        while n < TRIES && atomic_load<UInt>(handing) != 0 { n += 1; }
+        lock_tasks();
+    }
+    set(me, TURN, 0);
+}
+
+@system
+fn is_offered(c: UInt) -> Bool => get(c, CAPACITY) == 0 && is_awaited(c, SENDING);
+
+/// Promises the current task that it can do the operation `arm`, which
+/// another task could make impossible before that.
+@system
+fn promise(arm: Int) -> () {
+    val c = channel_of(arm);
+    val me = current();
+    if !sends(arm) || get(me, HANDS) != c { end_hand(me); }
+    if if sends(arm) { is_gone(c) } else { unpromised(c) <= 0 } { return; }
+    set(me, PROMISE, UInt(arm));
+    add(slot_of(c, if sends(arm) { PROMISED_ROOM } else { PROMISED_ITEMS }), 1);
+}
+
+/// Whether the current task was promised `arm`. Then the promise ends.
+@system
+fn was_promised(arm: Int) -> Bool {
+    val at = slot_of(current(), PROMISE);
+    if at.read() != UInt(arm) { return false; }
+    at.write(0);
+    val n = if sends(arm) { PROMISED_ROOM } else { PROMISED_ITEMS };
+    add(slot_of(channel_of(arm), n), -1);
+    end_hand(current());
+    true
+}
+
+/// Ends a promise that the current task didn't use, because a value was
+/// destroyed in between and that panicked.
+@system
+fn end_promise() -> () {
+    val arm = Int(get(current(), PROMISE));
+    if arm == 0 { return; }
+    _ = was_promised(arm);
+    wake(channel_of(arm) + UInt((if sends(arm) { SENDING } else { RECEIVING }) * 8));
+}
+
+/// `send`: false when the channel is closed.
+@system
+pub fn send_to<T>(c: UInt, own x: T) -> Bool {
+    lock_tasks();
+    mut can = POSSIBLE;
+    if was_promised(Int(c) * 2 + 1) {
+        if is_gone(c) { can = GONE; }
+    } else {
+        stop_locked();
+        can = can_send(c);
+    }
+    while can == NOT_NOW {
+        wait_in(c + UInt(SENDING * 8));
+        wait(IN_SEND);
+        end_hand(current());
+        stop_locked();
+        can = can_send(c);
+    }
+    if can == POSSIBLE { put<T>(c, x); }
+    unlock_tasks();
+    can == POSSIBLE
+}
+
+/// Puts back a value that the current task has taken out, so there is room.
+/// Unlike `send_to`, this is no place where the task can be stopped: then the
+/// value would be lost.
+@system
+pub fn give_back<T>(c: UInt, own x: T) -> () {
+    lock_tasks();
+    put<T>(c, x);
+    unlock_tasks();
+}
+
+/// `try_send`: 0, or 1 when the channel is full, or 2 when it is closed.
+@system
+pub fn send_now<T>(c: UInt, own x: T) -> Int {
+    lock_tasks();
+    stop_locked();
+    val can = can_send(c);
+    if can == POSSIBLE { put<T>(c, x); }
+    unlock_tasks();
+    match can {
+        1 => 0,
+        0 => 1,
+        _ => 2,
+    }
+}
+
+/// `recv`: `none` when the channel is closed and empty.
+@system
+pub fn receive<T>(c: UInt) -> Option<T> {
+    lock_tasks();
+    if !was_promised(Int(c) * 2) {
+        stop_locked();
+        while !can_receive(c) {
+            wait_in(c + UInt(RECEIVING * 8));
+            mark_waiting(IN_RECV);
+            hand_over(c);
+            run_next();
+            stop_locked();
+        }
+    }
+    received<T>(c)
+}
+
+/// The first value that nobody was promised. Gives the lock back.
+@system
+fn received<T>(c: UInt) -> Option<T> {
+    val out = if unpromised(c) <= 0 { none } else { some(take_first<T>(c)) };
+    unlock_tasks();
+    out
+}
+
+/// `try_recv`.
+@system
+pub fn receive_now<T>(c: UInt) -> Option<T> {
+    lock_tasks();
+    stop_locked();
+    if !can_receive(c) && is_offered(c) {
+        take_over(c, IN_RECV);
+        stop_locked();
+    }
+    received<T>(c)
+}
+
+/// Another `Sender`, or another iterator.
+@system
+pub fn join_channel(c: UInt, iterator: Bool) -> () {
+    val n = if iterator { ITERATORS } else { SENDERS };
+    lock_tasks();
+    add(slot_of(c, n), 1);
+    unlock_tasks();
+}
+
+/// One end of a channel less: 0 for a `Sender`, 1 for the `Receiver`, 2 for
+/// an iterator, and 3 for none, when the channel is closed.
+@system
+pub fn leave_channel<T>(c: UInt, end: Int) -> () {
+    lock_tasks();
+    if end < 3 { add(slot_of(c, SENDERS + end), -1); }
+    val senders = get(c, SENDERS);
+    val receivers = get(c, RECEIVERS);
+    if end == 3 || senders == 0 { set(c, CLOSED, 1); }
+    if get(c, CLOSED) != 0 || receivers == 0 {
+        wake(c + UInt(RECEIVING * 8));
+        wake(c + UInt(SENDING * 8));
+    }
+    if senders + receivers + get(c, ITERATORS) == 0 {
+        // The list is destroyed next.
+        move_back<T>(c);
+        free(c, CHANNEL_SIZE);
+    }
+    unlock_tasks();
+}
+
+// ---- `select` -----------------------------------------------------------------
+
+/// The state of the random numbers that choose an arm. They are the same in
+/// every run.
+@system
+struct Chance { state: UInt }
+
+/// A number below `n`.
+@system
+fn pick(n: Int) -> Int {
+    // SplitMix64.
+    val at: PtrMut<Chance> = PtrMut.at(static_of<Chance>());
+    val state = at.read().state.wrapping_add(11400714819323198485);
+    at.write(Chance { state });
+    mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929);
+    z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931);
+    Int((z ^ (z >> 31)) % UInt(n))
+}
+
+/// The channel of an arm, which has twice its address, and one more for a
+/// `send`.
+fn channel_of(arm: Int) -> UInt => UInt(arm / 2);
+
+fn sends(arm: Int) -> Bool => arm % 2 == 1;
+
+/// Whether an arm can go on, or with `offers` after a turn of a task that
+/// waits to hand over a value.
+@system
+fn is_ready(arm: Int, offers: Bool) -> Bool {
+    val c = channel_of(arm);
+    if sends(arm) { return can_send(c) != NOT_NOW; }
+    can_receive(c) || offers && is_offered(c)
+}
+
+/// Which arm of a `select` can go on; see `select_wait` of the prelude.
+@system
+pub fn select_arm(arms: List<Int>, timers: List<Duration>, poll: Bool, line: Int) -> Int {
+    lock_tasks();
+    val until = timers.map(fn(d) => time_after(d, line));
+    end_promise();
+    stop_locked();
+    mut offers = true;
+    mut out = -2;
+    while out == -2 {
+        mut ready = 0;
+        for (i, arm) in arms.enumerate() {
+            if out < 0 && was_handed_over(arm) { out = i; }
+            if is_ready(arm, offers) { ready += 1; }
+        }
+        if out >= 0 {
+            promise(arms[out]);
+            break;
+        }
+        val now = if until.is_empty() { 0 } else { time_on(line) };
+        for t in until { if t <= now { ready += 1; } }
+        if ready > 0 {
+            val n = chosen(arms, until, now, offers, pick(ready));
+            if n >= arms.len() {
+                out = n;
+            } else if is_ready(arms[n], false) {
+                promise(arms[n]);
+                out = n;
+            } else {
+                // The value still has to be handed over.
+                offers = false;
+                end_hand(current());
+                take_over(channel_of(arms[n]), IN_SELECT);
+                stop_locked();
+            }
+        } else if poll {
+            out = -1;
+        } else {
+            end_hand(current());
+            for arm in arms {
+                val list = if sends(arm) { SENDING } else { RECEIVING };
+                wait_in(channel_of(arm) + UInt(list * 8));
+            }
+            mark_waiting(IN_SELECT);
+            if !until.is_empty() { set_timer(until.min() ?? 0, line); }
+            for arm in arms { if !sends(arm) { hand_over(channel_of(arm)); } }
+            run_next();
+            stop_locked();
+        }
+    }
+    if out < 0 || out >= arms.len() { end_hand(current()); }
+    unlock_tasks();
+    out
+}
+
+/// Whether a value is in a channel without room: its sender has gone on
+/// already.
+@system
+fn was_handed_over(arm: Int) -> Bool {
+    val c = channel_of(arm);
+    !sends(arm) && get(c, CAPACITY) == 0 && unpromised(c) > 0
+}
+
+/// The arm number `n` of those that can go on.
+@system
+fn chosen(arms: List<Int>, until: List<Int>, now: Int, offers: Bool, n: Int) -> Int {
+    mut left = n;
+    for (i, arm) in arms.enumerate() {
+        if is_ready(arm, offers) {
+            if left == 0 { return i; }
+            left -= 1;
+        }
+    }
+    for (i, t) in until.enumerate() {
+        if t <= now {
+            if left == 0 { return arms.len() + i; }
+            left -= 1;
+        }
+    }
+    -1
+}

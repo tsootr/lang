@@ -1,0 +1,226 @@
+//! The network of the computer.
+
+import std/io.{io_error, IoError};
+import std/runtime.{
+    accept_at,
+    close_socket,
+    connect_to,
+    datagrams_at,
+    end_side,
+    error_text,
+    Failed,
+    listen_at,
+    Place,
+    place_of,
+    receive_datagram,
+    receive_some,
+    send_at_once,
+    send_datagram,
+    send_some,
+    text_of,
+};
+
+/// The network of the computer.
+pub struct SystemNet;
+
+impl Net for SystemNet {
+    fn listen(self, addr: Str) -> TcpListener fails NetError {
+        val at = try place_for(addr);
+        val socket = SystemSocket.listen(at) catch {
+            e => SystemSocket.listen(try v4_instead(addr, at, e)) catch {
+                other => fail about(addr, other),
+            },
+        };
+        TcpListener.over(socket)
+    }
+
+    fn connect(self, addr: Str) -> TcpStream fails NetError {
+        val (host, port) = host_and_port(addr) ?? fail .BadAddr(addr: addr.copy());
+        if host.is_empty() { fail .BadAddr(addr: addr.copy()); }
+        mut last: Option<NetError> = none;
+        for ip in try resolve(host) {
+            val at = SocketAddr.new(ip, port).place();
+            val socket = SystemSocket.connect(at) catch {
+                e => {
+                    last = some(about(addr, e));
+                    continue;
+                }
+            };
+            return TcpStream.over(socket);
+        }
+        fail last ?? .DnsFailed(host: host);
+    }
+
+    fn bind_udp(self, addr: Str) -> UdpSocket fails NetError {
+        val at = try place_for(addr);
+        val socket = SystemSocket.datagrams(at) catch {
+            e => SystemSocket.datagrams(try v4_instead(addr, at, e)) catch {
+                other => fail about(addr, other),
+            },
+        };
+        UdpSocket.over(socket)
+    }
+
+    fn lookup(self, host: Str) -> List<IpAddr> fails NetError => try resolve(host);
+}
+
+/// Every address of the computer, for IPv4 alone if `v6` is false.
+fn every(v6: Bool, port: Int) -> Place => Place { v6, high: 0, low: 0, port };
+
+/// Where to listen for `addr`.
+fn place_for(addr: Str) -> Place fails NetError {
+    val (host, port) = host_and_port(addr) ?? fail .BadAddr(addr: addr.copy());
+    if host.is_empty() { return every(true, port); }
+    val all = try resolve(host);
+    SocketAddr.new(all[0], port).place()
+}
+
+/// Where to listen instead, when `at` failed because the computer has only
+/// IPv4.
+fn v4_instead(addr: Str, at: Place, e: Failed) -> Place fails NetError {
+    if !addr.starts_with(":") || e.number != 97 && e.number != 99 { fail about(addr, e); }
+    every(false, at.port)
+}
+
+/// The error of the system about `addr`.
+fn about(addr: Str, e: Failed) -> NetError => match e.number {
+    111 => .Refused(addr: addr.copy()),
+    98 => .AddrInUse(addr: addr.copy()),
+    n => failed(n),
+};
+
+fn failed(number: Int) -> NetError => match number {
+    104 => .Reset,
+    12 | 23 | 24 | 105 => .Exhausted(detail: error_text(number)),
+    n => .Other(detail: error_text(n)),
+};
+
+/// A socket, by a number that the runtime gives.
+struct SystemSocket { number: UInt }
+
+impl SystemSocket {
+    @builtin
+    @system
+    fn listen(p: Place) -> SystemSocket fails Failed => SystemSocket { number: try listen_at(p) };
+
+    @builtin
+    @system
+    fn connect(p: Place) -> SystemSocket fails Failed => SystemSocket { number: try connect_to(p) };
+
+    @builtin
+    @system
+    fn datagrams(p: Place) -> SystemSocket fails Failed {
+        SystemSocket { number: try datagrams_at(p) }
+    }
+
+    /// The next connection.
+    @builtin
+    @system
+    fn next(self) -> SystemSocket fails Failed {
+        SystemSocket { number: (try accept_at(self.number)).0 }
+    }
+
+    @builtin
+    @system
+    fn receive(self, max: Int) -> Bytes fails Failed => try receive_some(self.number, max);
+
+    /// Sends the first bytes of `data`, and says how many.
+    @builtin
+    @system
+    fn send(self, data: Bytes) -> Int fails Failed => try send_some(self.number, text_of(data));
+
+    @builtin
+    @system
+    fn send_one(self, data: Bytes, p: Place) -> () fails Failed {
+        try send_datagram(self.number, text_of(data), p);
+    }
+
+    @builtin
+    @system
+    fn receive_one(self) -> (Bytes, Place) fails Failed => try receive_datagram(self.number);
+
+    /// The place of this end, or of the other one.
+    @builtin
+    @system
+    fn place(self, there: Bool) -> Place fails Failed => try place_of(self.number, there);
+
+    @builtin
+    @system
+    fn end(self, sends: Bool) -> () {
+        end_side(self.number, sends);
+    }
+
+    @builtin
+    @system
+    fn at_once(self, on: Bool) -> () {
+        send_at_once(self.number, on);
+    }
+
+    @builtin
+    @system
+    fn close(self) -> () {
+        close_socket(self.number);
+    }
+
+    /// The address of one end. An end that is gone has none.
+    fn addr(self, there: Bool) -> SocketAddr {
+        SocketAddr.at(self.place(there) catch { _ => every(false, 0) })
+    }
+}
+
+impl Drop for SystemSocket {
+    fn drop(mut self) -> () {
+        self.close();
+    }
+}
+
+impl ListenerHandle for SystemSocket {
+    fn accept(self) -> TcpStream fails NetError {
+        TcpStream.over(self.next() catch { e => fail failed(e.number) })
+    }
+
+    fn local_addr(self) -> SocketAddr => self.addr(false);
+}
+
+impl StreamHandle for SystemSocket {
+    fn read(self, max: Int) -> Bytes fails IoError {
+        self.receive(max) catch { e => fail io_error(e.number) }
+    }
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        mut left = data;
+        while !left.is_empty() {
+            val n = self.send(left) catch { e => fail io_error(e.number) };
+            left = left.slice(n..left.len());
+        }
+    }
+
+    fn shutdown(self) -> () {
+        self.end(true);
+    }
+
+    fn stop_reading(self) -> () {
+        self.end(false);
+    }
+
+    fn local_addr(self) -> SocketAddr => self.addr(false);
+
+    fn peer_addr(self) -> SocketAddr => self.addr(true);
+
+    fn set_nodelay(self, on: Bool) -> () {
+        self.at_once(on);
+    }
+}
+
+impl UdpHandle for SystemSocket {
+    fn send_to(self, data: Bytes, to: SocketAddr) -> () fails NetError {
+        self.send_one(data, to.place()) catch { e => fail failed(e.number) }
+    }
+
+    fn recv_from(self) -> (Bytes, SocketAddr) fails NetError {
+        val (data, from) = self.receive_one() catch { e => fail failed(e.number) };
+        (data, SocketAddr.at(from))
+    }
+
+    fn local_addr(self) -> SocketAddr => self.addr(false);
+}

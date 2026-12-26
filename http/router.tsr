@@ -1,0 +1,300 @@
+//! Routes and middleware (`https://github.com/tsootr/std-docs/blob/main/http.md`).
+
+/// Which handler answers which request.
+pub struct Router {
+    routes: List<Route>,
+    /// The outermost one first.
+    layers: List<Layer>,
+    fallback: Option<Route>,
+    /// What the `type` of a problem begins with.
+    problem_base: Option<Str>,
+}
+
+struct Route { method: Method, parts: List<Part>, run: fn(Request) -> Response }
+
+struct Layer { run: Middleware }
+
+/// A segment of a pattern.
+@derive(Eq, Copy, Debug)
+enum Part {
+    Word(Str),
+    /// `:name`, one segment.
+    One(Str),
+    /// `*name`, all that is left.
+    Rest(Str),
+}
+
+/// Runs before and after the handlers of a router. It gets the request and
+/// what comes next.
+pub type Middleware = fn(Request, Next) -> Response;
+
+/// The next middleware, or the handler.
+pub struct Next { then: fn(Request) -> Response }
+
+impl Next {
+    pub fn run(self, req: Request) -> Response => (self.then)(req);
+}
+
+fn parts_of(pattern: Str) -> List<Part> {
+    assert(pattern.starts_with("/"), "the pattern {pattern:?} of a route starts with `/`");
+    val words = pattern.slice(1..pattern.len()).split("/");
+    mut names: List<Str> = [];
+    mut out: List<Part> = [];
+    for (i, w) in words.enumerate() {
+        val name = w.slice(w.len().min(1)..w.len());
+        if !w.starts_with(":") && !w.starts_with("*") {
+            out.push(.Word(w.copy()));
+            continue;
+        }
+        assert(!name.is_empty(), "a part of the pattern {pattern:?} has no name");
+        assert(!(name in names), "two parts of the pattern {pattern:?} are called {name}");
+        names.push(name.copy());
+        if w.starts_with(":") {
+            out.push(.One(name));
+        } else {
+            assert(i + 1 == words.len(), "`{w}` is the last part of the pattern {pattern:?}");
+            out.push(.Rest(name));
+        }
+    }
+    out
+}
+
+/// How special a part is: a word before a segment before the rest.
+fn rank(p: Part) -> Int => match p {
+    .Word(_) => 0,
+    .One(_) => 1,
+    .Rest(_) => 2,
+};
+
+/// Whether two patterns match the same paths.
+fn same_paths(a: List<Part>, b: List<Part>) -> Bool {
+    a.len() == b.len()
+        && a.zip(b).all(fn((x, y)) => if x is .Word(_) { x == y } else { rank(x) == rank(y) })
+}
+
+/// Whether `a` is more special than `b`, for a path that matches both.
+fn is_before(a: List<Part>, b: List<Part>) -> Bool {
+    for (x, y) in a.zip(b) { if rank(x) != rank(y) { return rank(x) < rank(y); } }
+    a.len() > b.len()
+}
+
+/// What the pattern captures of a path whose segments these are.
+fn matched(parts: List<Part>, path: List<Str>) -> Option<List<(Str, Str)>> {
+    mut out: List<(Str, Str)> = [];
+    for (i, p) in parts.enumerate() {
+        match p {
+            .Word(w) => { if path.get(i) != some(w) { return none; } }
+            .One(name) => {
+                val s = path.get(i) ?? return none;
+                if s.is_empty() { return none; }
+                out.push((name.copy(), s.copy()));
+            }
+            .Rest(name) => {
+                if i > path.len() { return none; }
+                out.push((name.copy(), path.slice(i..path.len()).join("/")));
+                return some(out);
+            }
+        }
+    }
+    if parts.len() == path.len() { some(out) } else { none }
+}
+
+impl Router {
+    /// Without any route.
+    pub fn new() -> Router => Router { routes: [], layers: [], fallback: none, problem_base: none };
+
+    /// A route for `method`. Panics when another one matches the same paths.
+    pub fn route<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        method: Method,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.with_route(
+            Route { method, parts: parts_of(path), run: fn(req) => h.answer(req) },
+            path,
+        )
+    }
+
+    fn with_route(own self, own r: Route, path: Str) -> Router {
+        val twice = self.routes.any(fn(o) => o.method == r.method && same_paths(o.parts, r.parts));
+        assert(!twice, "two routes for {r.method} match the same paths as {path:?}");
+        mut out = self;
+        out.routes.push(r);
+        out
+    }
+
+    pub fn get<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Get, path, h)
+    }
+
+    pub fn head<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Head, path, h)
+    }
+
+    pub fn post<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Post, path, h)
+    }
+
+    pub fn put<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Put, path, h)
+    }
+
+    pub fn patch<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Patch, path, h)
+    }
+
+    pub fn delete<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Delete, path, h)
+    }
+
+    pub fn options<Args = (Request,), H: Handler<Args> + Send>(
+        own self,
+        path: Str,
+        own h: H,
+    ) -> Router {
+        self.route(.Options, path, h)
+    }
+
+    /// The routes that `f` adds, under `prefix`. The middleware that it adds
+    /// is only for them.
+    pub fn group(own self, prefix: Str, f: fn(own Router) -> Router) -> Router {
+        val before = parts_of(prefix);
+        assert(!before.any(fn(p) => p is .Rest(_)), "{prefix:?} can't be the start of other paths");
+        val inner = f(Router.new());
+        assert(inner.fallback.is_none(), "only the whole router has a fallback");
+        assert(inner.problem_base.is_none(), "only the whole router has a base URI for problems");
+        val layers = Arc.new(inner.layers);
+        mut out = self;
+        mut left = inner.routes;
+        left.reverse();
+        while left.pop() is some(r) {
+            val shared = Arc.new(r);
+            mut parts = before.copy();
+            // `/api` and `/` are `/api`.
+            if shared.parts != [Part.Word("")] { parts.extend(shared.parts.copy()); }
+            val method = shared.method;
+            out = out.with_route(
+                Route { method, parts, run: fn(req) => through(layers, 0, req, shared) },
+                prefix,
+            );
+        }
+        out
+    }
+
+    /// Adds middleware to every route of this router, and to the answers for
+    /// paths without a route. The first one added is the first one to run.
+    pub fn use(own self, own m: Middleware) -> Router {
+        mut out = self;
+        out.layers.push(Layer { run: m });
+        out
+    }
+
+    /// The start of the `type` of every problem that has a code, such as
+    /// `https://example.com/errors/`. The code follows it.
+    pub fn problem_base(own self, uri: Str) -> Router {
+        Router { problem_base: some(uri.copy()), ..self }
+    }
+
+    /// Answers the requests without a route.
+    pub fn fallback<Args = (Request,), H: Handler<Args> + Send>(own self, own h: H) -> Router {
+        mut out = self;
+        out.fallback = some(Route { method: .Get, parts: [], run: fn(req) => h.answer(req) });
+        out
+    }
+}
+
+/// Runs the middleware from the one with the number `n` on, and then `r`.
+fn through(layers: Arc<List<Layer>>, n: Int, req: Request, r: Arc<Route>) -> Response {
+    if n == layers.len() { return (r.run)(req); }
+    val next = Next { then: fn(q) => through(layers, n + 1, q, r) };
+    (layers[n].run)(req, next)
+}
+
+/// A router that is ready to answer.
+struct Service { layers: Arc<List<Layer>>, all: Arc<Route>, problem_base: Option<Str> }
+
+impl Service {
+    fn new(own r: Router) -> Service {
+        val (routes, fallback) = (r.routes, r.fallback);
+        Service {
+            problem_base: r.problem_base,
+            layers: Arc.new(r.layers),
+            all: Arc.new(Route {
+                method: .Get,
+                parts: [],
+                run: fn(req) => find_and_run(routes, fallback, req),
+            }),
+        }
+    }
+
+    fn answer(self, req: Request) -> Response => through(self.layers, 0, req, self.all);
+
+    /// Adds to a problem what the error didn't know. An answer that the log
+    /// explains gets the id of the request, to find it there.
+    fn complete(self, req: Request, own r: Response) -> Response {
+        mut out = r;
+        if out.problem is some(d) {
+            val id = if out.report.is_some() { some(id_of(req)) } else { none };
+            val all = Details { request_id: id, ..d.copy() };
+            out.body = .Whole(all.to_json(out.status.code(), self.problem_base).to_bytes());
+            out.problem = some(all);
+        }
+        out
+    }
+}
+
+fn find_and_run(routes: List<Route>, fallback: Option<Route>, req: Request) -> Response {
+    val path = req.path();
+    val segments = path.slice(path.len().min(1)..path.len()).split("/").map(
+        fn(s) => decoded(s, false) ?? s.copy(),
+    );
+    mut best: Option<(Int, List<(Str, Str)>)> = none;
+    mut allowed: List<Method> = [];
+    val asked = req.method();
+    mut i = -1;
+    for r in routes {
+        i += 1;
+        val params = matched(r.parts, segments) ?? continue;
+        if !(r.method in allowed) { allowed.push(r.method); }
+        // `HEAD` is a `GET` without the body, unless it has its own route.
+        val stands_in = asked == .Head && r.method == .Get;
+        if r.method != asked && !stands_in { continue; }
+        val better = match &best {
+            none => true,
+            some((b, _)) => is_before(r.parts, routes[b].parts)
+                || same_paths(r.parts, routes[b].parts) && !stands_in,
+        };
+        if better { best = some((i, params)); }
+    }
+    if best is some((n, params)) { return (routes[n].run)(req.with_params(params)); }
+    if fallback is some(f) { return (f.run)(req); }
+    if allowed.is_empty() { return Response.problem(.NotFound, "Not Found"); }
+    if Method.Get in allowed && !(Method.Head in allowed) { allowed.push(.Head); }
+    val names = allowed.map(fn(m) => "{m}").join(", ");
+    Response.problem(.MethodNotAllowed, "Method Not Allowed").header("Allow", names)
+}

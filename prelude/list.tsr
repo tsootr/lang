@@ -1,0 +1,747 @@
+//! `List<T>`: a growable array (`https://github.com/tsootr/std-docs/blob/main/list.md`).
+
+import std/runtime.{
+    check_index,
+    close_at,
+    free_items,
+    grow,
+    item_at,
+    Items,
+    items_with,
+    open_at,
+    swap_items,
+    Taken,
+};
+import std/sys.{bits_of, copy_bytes, forget, read_at, set_bits, size_of, write_at};
+
+/// A growable array. Literal: `[a, b]`.
+@builtin
+pub struct List<T>;
+
+impl<T> List<T> {
+    /// An empty list.
+    @builtin
+    @system
+    pub fn new() -> List<T> => bits_of(items_with<T>(0));
+
+    /// An empty list with room for `n` items.
+    @builtin
+    @system
+    pub fn with_capacity(n: Int) -> List<T> => bits_of(items_with<T>(n));
+
+    /// `len` copies of `value`.
+    pub fn filled(value: T, len: Int) -> List<T>
+        where T: Copy
+    {
+        List.from_fn(len, fn(_) => value.copy())
+    }
+
+    /// `len` default values.
+    pub fn with_len(len: Int) -> List<T>
+        where T: Default
+    {
+        List.from_fn(len, fn(_) => T.default())
+    }
+
+    /// The values of an iterator.
+    pub fn of<I: Iterator<Item = T>>(own it: I) -> List<T> => it.collect();
+
+    /// The results of `f` for 0 to `len - 1`.
+    pub fn from_fn<E>(len: Int, f: fn(Int) -> T fails E) -> List<T> fails E {
+        mut out: List<T> = List.with_capacity(len);
+        for i in 0..len { out.push(try f(i)); }
+        out
+    }
+
+    /// The number of items.
+    @builtin
+    @system
+    pub fn len(self) -> Int => items_of(self).len;
+
+    /// Whether there are no items.
+    pub fn is_empty(self) -> Bool => self.len() == 0;
+
+    /// The item at `i`, or `none` if out of bounds.
+    pub fn get(self, i: Int) -> Option<T>
+        where T: Copy
+    {
+        if i >= 0 && i < self.len() { some(self[i].copy()) } else { none }
+    }
+
+    /// The items of the range, as an owned list. Panics when the range is
+    /// out of bounds.
+    pub fn slice(self, r: Range<Int>) -> List<T>
+        where T: Copy
+    {
+        val end = r.end_before();
+        if r.start < 0 || r.start > end || end > self.len() {
+            panic("range {r} is out of bounds for length {self.len()}");
+        }
+        List.from_fn(end - r.start, fn(i) => self[r.start + i].copy())
+    }
+
+    /// The first item.
+    pub fn first(self) -> Option<T>
+        where T: Copy
+    {
+        self.get(0)
+    }
+
+    /// The last item.
+    pub fn last(self) -> Option<T>
+        where T: Copy
+    {
+        self.get(self.len() - 1)
+    }
+
+    /// Whether an item equals `x`; used by `x in xs`.
+    pub fn contains(self, x: T) -> Bool
+        where T: Eq
+    {
+        self.index_of(x).is_some()
+    }
+
+    /// The index of the first item equal to `x`.
+    pub fn index_of(self, x: T) -> Option<Int>
+        where T: Eq
+    {
+        self.position(fn(y) => y == x)
+    }
+
+    /// The first item matching `f`.
+    pub fn find<E>(self, f: fn(T) -> Bool fails E) -> Option<T>
+        fails E
+        where T: Copy
+    {
+        val i = try self.position(f) ?? return none;
+        self.get(i)
+    }
+
+    /// The index of the first item matching `f`.
+    pub fn position<E>(self, f: fn(T) -> Bool fails E) -> Option<Int> fails E {
+        for i in 0..self.len() { if try f(self[i]) { return some(i); } }
+        none
+    }
+
+    /// The index of `x` in a sorted list, or where it would go.
+    pub fn binary_search(self, x: T) -> Result<Int, Int>
+        where T: Ord
+    {
+        mut lo = 0;
+        mut hi = self.len();
+        while lo < hi {
+            val mid = lo + (hi - lo) / 2;
+            match self[mid].cmp(x) {
+                .Equal => return ok(mid),
+                .Less => { lo = mid + 1; }
+                .Greater => { hi = mid; }
+            }
+        }
+        err(lo)
+    }
+
+    /// Adds `x` at the end.
+    @builtin
+    @system
+    pub fn push(mut self, own x: T) -> () {
+        mut l = items_of(self);
+        grow<T>(&l, 1);
+        item_at<T>(l, l.len).write(x);
+        l.len += 1;
+        set_bits(&self, l);
+    }
+
+    /// Removes the last item.
+    @builtin
+    @system
+    pub fn pop(mut self) -> Option<T> {
+        mut l = items_of(self);
+        if l.len == 0 { return none; }
+        l.len -= 1;
+        set_bits(&self, l);
+        some(item_at<T>(l, l.len).read())
+    }
+
+    /// Inserts `x` at index `at`; panics if `at > len()`.
+    @builtin
+    @system
+    pub fn insert(mut self, own x: T, at: Int) -> () {
+        mut l = items_of(self);
+        if at != l.len { check_index(at, l.len); }
+        open_at<T>(&l, at).write(x);
+        set_bits(&self, l);
+    }
+
+    /// Removes and returns the item at `at`; panics if out of bounds.
+    @builtin
+    @system
+    pub fn remove(mut self, at: Int) -> T {
+        mut l = items_of(self);
+        check_index(at, l.len);
+        val x = close_at<T>(&l, at);
+        set_bits(&self, l);
+        x
+    }
+
+    /// Removes and returns the item at `at`, whose place the last item
+    /// takes.
+    pub fn swap_remove(mut self, at: Int) -> T {
+        val last = self.len() - 1;
+        self.swap(at, last);
+        self.remove(last)
+    }
+
+    /// Appends every item of `other`.
+    pub fn extend(mut self, own other: List<T>) -> () {
+        for x in own other { self.push(x); }
+    }
+
+    /// Keeps the items for which `f` is true.
+    pub fn retain<E>(mut self, f: fn(T) -> Bool fails E) -> () fails E {
+        // Nothing leaves the list before `f` has seen every item.
+        mut keep = (try self.map(f)).into_items();
+        for x in own self.split_off(0) { if keep.next() ?? true { self.push(x); } }
+    }
+
+    /// Removes every item.
+    pub fn clear(mut self) -> () {
+        discard(self.split_off(0));
+    }
+
+    /// Removes the items from `len` on.
+    pub fn truncate(mut self, len: Int) -> () {
+        discard(self.split_off(len));
+    }
+
+    /// Sorts the items; equal items keep their order.
+    pub fn sort(mut self) -> ()
+        where T: Ord
+    {
+        self.sort_by(fn(a, b) => a.cmp(b));
+    }
+
+    /// Sorts the items by `f`.
+    pub fn sort_by<E>(mut self, f: fn(T, T) -> Ordering fails E) -> () fails E {
+        val order = try merged_order(self.len(), fn(a, b) => try f(self[a], self[b]));
+        self.arrange(order);
+    }
+
+    /// Sorts the items by the key `f` gives.
+    pub fn sort_by_key<K: Ord, E>(mut self, f: fn(T) -> K fails E) -> () fails E {
+        val keys = try self.map(f);
+        val order = merged_order(self.len(), fn(a, b) => keys[a].cmp(keys[b]));
+        self.arrange(order);
+    }
+
+    /// Reverses the order of the items.
+    @builtin
+    @system
+    pub fn reverse(mut self) -> () {
+        mut i = 0;
+        mut j = self.len() - 1;
+        while i < j {
+            self.swap(i, j);
+            i += 1;
+            j -= 1;
+        }
+    }
+
+    /// Removes the items that equal the one before them.
+    pub fn dedup(mut self) -> ()
+        where T: Eq
+    {
+        for x in own self.split_off(0) {
+            val n = self.len();
+            if n == 0 || self[n - 1] != x { self.push(x); }
+        }
+    }
+
+    /// Exchanges two items; panics if either index is out of bounds.
+    @builtin
+    @system
+    pub fn swap(mut self, i: Int, j: Int) -> () {
+        mut l = items_of(self);
+        check_index(i, l.len);
+        check_index(j, l.len);
+        grow<T>(&l, if l.room == 0 { 1 } else { 0 });
+        swap_items<T>(l, i, j);
+        set_bits(&self, l);
+    }
+
+    /// A list of `f` applied to each item.
+    pub fn map<U, E>(self, f: fn(T) -> U fails E) -> List<U> fails E {
+        mut out: List<U> = List.with_capacity(self.len());
+        for x in self { out.push(try f(x)); }
+        out
+    }
+
+    /// The items for which `f` is true, in order.
+    pub fn filter<E>(self, f: fn(T) -> Bool fails E) -> List<T>
+        fails E
+        where T: Copy
+    {
+        mut out: List<T> = [];
+        for x in self { if try f(x) { out.push(x.copy()); } }
+        out
+    }
+
+    /// The `some` results of `f`.
+    pub fn filter_map<U, E>(self, f: fn(T) -> Option<U> fails E) -> List<U> fails E {
+        mut out: List<U> = [];
+        for x in self { if try f(x) is some(y) { out.push(y); } }
+        out
+    }
+
+    /// The lists returned by `f`, joined into one.
+    pub fn flat_map<U, E>(self, f: fn(T) -> List<U> fails E) -> List<U> fails E {
+        mut out: List<U> = [];
+        for x in self { out.extend(try f(x)); }
+        out
+    }
+
+    /// Each item with its index, from 0.
+    pub fn enumerate(self) -> List<(Int, T)>
+        where T: Copy
+    {
+        List.from_fn(self.len(), fn(i) => (i, self[i].copy()))
+    }
+
+    /// Pairs of items; stops at the shorter list.
+    pub fn zip<U>(self, other: List<U>) -> List<(T, U)>
+        where T: Copy, U: Copy
+    {
+        List.from_fn(self.len().min(other.len()), fn(i) => (self[i].copy(), other[i].copy()))
+    }
+
+    /// Runs of `n` items; the last one may be shorter.
+    pub fn chunks(self, n: Int) -> List<List<T>>
+        where T: Copy
+    {
+        assert(n > 0, "a chunk needs at least one item");
+        List.from_fn(
+            self.len().div_ceil(n),
+            fn(i) => self.slice(i * n..self.len().min((i + 1) * n)),
+        )
+    }
+
+    /// Overlapping runs of `n` items.
+    pub fn windows(self, n: Int) -> List<List<T>>
+        where T: Copy
+    {
+        assert(n > 0, "a window needs at least one item");
+        List.from_fn((self.len() - n + 1).max(0), fn(i) => self.slice(i..i + n))
+    }
+
+    /// A sorted copy.
+    pub fn sorted(self) -> List<T>
+        where T: Ord + Copy
+    {
+        mut out = self.copied();
+        out.sort();
+        out
+    }
+
+    /// A copy sorted by the key `f` gives.
+    pub fn sorted_by_key<K: Ord, E>(self, f: fn(T) -> K fails E) -> List<T>
+        fails E
+        where T: Copy
+    {
+        mut out = self.copied();
+        try out.sort_by_key(f);
+        out
+    }
+
+    /// A copy in reverse order.
+    pub fn reversed(self) -> List<T>
+        where T: Copy
+    {
+        mut out = self.copied();
+        out.reverse();
+        out
+    }
+
+    /// The items without repetitions, in order of first appearance.
+    pub fn unique(self) -> List<T>
+        where T: Hash + Copy
+    {
+        self.to_set().to_list()
+    }
+
+    /// The items matching `f`, and the rest.
+    pub fn partition<E>(self, f: fn(T) -> Bool fails E) -> (List<T>, List<T>)
+        fails E
+        where T: Copy
+    {
+        mut yes: List<T> = [];
+        mut no: List<T> = [];
+        for x in self { if try f(x) { yes.push(x.copy()); } else { no.push(x.copy()); } }
+        (yes, no)
+    }
+
+    /// The items grouped by the key `f` gives.
+    pub fn group_by<K: Hash, E>(self, f: fn(T) -> K fails E) -> Map<K, List<T>>
+        fails E
+        where T: Copy
+    {
+        mut out: Map<K, List<T>> = Map.new();
+        for x in self {
+            val key = try f(x);
+            match out.find(key) {
+                some(i) => out.values[i].push(x.copy()),
+                none => { _ = out.insert(key, [x.copy()]); }
+            }
+        }
+        out
+    }
+
+    /// A set of the items.
+    pub fn to_set(self) -> Set<T>
+        where T: Hash + Copy
+    {
+        mut out: Set<T> = Set.new();
+        for x in self { _ = out.insert(x.copy()); }
+        out
+    }
+
+    /// The items shown and separated by `sep`.
+    pub fn join(self, sep: Str) -> Str
+        where T: Show
+    {
+        mut out = "";
+        for i in 0..self.len() {
+            if i > 0 { out.push_str(sep); }
+            out.push_str(self[i].show());
+        }
+        out
+    }
+
+    /// The sum of the items; the default value for an empty list.
+    pub fn sum(self) -> T
+        where T: Add<Output = T> + Default
+    {
+        mut total = T.default();
+        for x in self { total = total + x; }
+        total
+    }
+
+    /// The sum of what `f` gives for each item.
+    pub fn sum_by<N: Add<Output = N> + Default, E>(self, f: fn(T) -> N fails E) -> N fails E => (
+        try self.map(f)
+    ).sum();
+
+    /// Whether some item matches `f`.
+    pub fn any<E>(self, f: fn(T) -> Bool fails E) -> Bool fails E => (
+        try self.position(f)
+    ).is_some();
+
+    /// Whether every item matches `f`.
+    pub fn all<E>(self, f: fn(T) -> Bool fails E) -> Bool fails E => !try self.any(
+        fn(x) => !try f(x),
+    );
+
+    /// How many items match `f`.
+    pub fn count<E>(self, f: fn(T) -> Bool fails E) -> Int fails E {
+        mut n = 0;
+        for x in self { if try f(x) { n += 1; } }
+        n
+    }
+
+    /// The smallest item; the first one on a tie.
+    pub fn min(self) -> Option<T>
+        where T: Ord + Copy
+    {
+        self.best(fn(a, b) => a.cmp(b) == .Less)
+    }
+
+    /// The largest item; the first one on a tie.
+    pub fn max(self) -> Option<T>
+        where T: Ord + Copy
+    {
+        self.best(fn(a, b) => a.cmp(b) == .Greater)
+    }
+
+    /// The item with the smallest key; the first one on a tie.
+    pub fn min_by_key<K: Ord, E>(self, f: fn(T) -> K fails E) -> Option<T>
+        fails E
+        where T: Copy
+    {
+        try self.best(fn(a, b) => try f(a).cmp(try f(b)) == .Less)
+    }
+
+    /// The item with the largest key; the first one on a tie.
+    pub fn max_by_key<K: Ord, E>(self, f: fn(T) -> K fails E) -> Option<T>
+        fails E
+        where T: Copy
+    {
+        try self.best(fn(a, b) => try f(a).cmp(try f(b)) == .Greater)
+    }
+
+    /// The first item that `better` prefers to every one before it.
+    fn best<E>(self, better: fn(T, T) -> Bool fails E) -> Option<T>
+        fails E
+        where T: Copy
+    {
+        mut at = 0;
+        for i in 0..self.len() { if try better(self[i], self[at]) { at = i; } }
+        self.get(at)
+    }
+
+    /// Combines the items from left to right, starting from `init`.
+    pub fn fold<A, E>(self, own init: A, f: fn(own A, T) -> A fails E) -> A fails E {
+        mut out = init;
+        for x in self { out = try f(out, x); }
+        out
+    }
+
+    /// The items one by one, as copies.
+    pub fn iter(self) -> Iter<T>
+        where T: Copy
+    {
+        Iter { items: self.copied().into_items() }
+    }
+
+    fn copied(self) -> List<T>
+        where T: Copy
+    {
+        self.map(fn(x) => x.copy())
+    }
+
+    /// The items, to take one by one.
+    @builtin
+    @system
+    fn into_items(own self) -> OwnItems<T> {
+        val l = items_of(self);
+        forget(self);
+        bits_of(Taken { items: l, next: 0 })
+    }
+
+    /// Moves the items from `at` on into a new list.
+    @builtin
+    @system
+    fn split_off(mut self, at: Int) -> List<T> {
+        mut l = items_of(self);
+        val start = at.max(0).min(l.len);
+        mut out = items_with<T>(l.len - start);
+        out.len = l.len - start;
+        if out.len > 0 {
+            copy_bytes(out.data, item_at<T>(l, start).addr(), out.len * size_of<T>());
+        }
+        l.len = start;
+        set_bits(&self, l);
+        bits_of(out)
+    }
+
+    /// Puts the item number `order[i]` at place `i`, for each `i`.
+    @builtin
+    @system
+    fn arrange(mut self, order: List<Int>) -> () {
+        val l = items_of(self);
+        mut out = items_with<T>(l.len);
+        for i in order {
+            item_at<T>(out, out.len).write(item_at<T>(l, i).read());
+            out.len += 1;
+        }
+        // Every item has moved.
+        val _old: List<T> = bits_of(Items { data: l.data, len: 0, room: l.room });
+        set_bits(&self, out);
+    }
+}
+
+impl<K, V> List<(K, V)> {
+    /// A map of the pairs; a later pair replaces an earlier one with the
+    /// same key.
+    pub fn to_map(self) -> Map<K, V>
+        where K: Hash + Copy, V: Copy
+    {
+        mut out: Map<K, V> = Map.new();
+        for (k, v) in self { _ = out.insert(k.copy(), v.copy()); }
+        out
+    }
+}
+
+/// The numbers from 0 to `n - 1` in the order that `f` gives, by merging
+/// sorted runs.
+fn merged_order<E>(n: Int, f: fn(Int, Int) -> Ordering fails E) -> List<Int> fails E {
+    mut order = List.from_fn(n, fn(i) => i);
+    mut width = 1;
+    while width < n {
+        mut next: List<Int> = List.with_capacity(n);
+        mut lo = 0;
+        while lo < n {
+            val mid = n.min(lo + width);
+            val hi = n.min(lo + 2 * width);
+            mut i = lo;
+            mut j = mid;
+            while i < mid || j < hi {
+                if j >= hi || (i < mid && try f(order[i], order[j]) != .Greater) {
+                    next.push(order[i]);
+                    i += 1;
+                } else {
+                    next.push(order[j]);
+                    j += 1;
+                }
+            }
+            lo = hi;
+        }
+        order = next;
+        width *= 2;
+    }
+    order
+}
+
+/// The items of a collection that a loop `for x in own xs` takes apart. The
+/// items it hasn't given yet are destroyed with it.
+@builtin
+struct OwnItems<T>;
+
+impl<T> Iterator for OwnItems<T> {
+    type Item = T;
+    @builtin
+    @system
+    fn next(mut self) -> Option<T> {
+        mut t: Taken = bits_of(self);
+        if t.next == t.items.len { return none; }
+        t.next += 1;
+        set_bits(&self, t);
+        some(item_at<T>(t.items, t.next - 1).read())
+    }
+}
+
+impl<T> Eq for List<T> where T: Eq {
+    fn eq(self, other: Self) -> Bool {
+        if self.len() != other.len() { return false; }
+        for i in 0..self.len() { if self[i] != other[i] { return false; } }
+        true
+    }
+}
+
+impl<T> Ord for List<T> where T: Ord {
+    fn cmp(self, other: Self) -> Ordering {
+        for i in 0..self.len().min(other.len()) {
+            val o = self[i].cmp(other[i]);
+            if o != .Equal { return o; }
+        }
+        self.len().cmp(other.len())
+    }
+}
+
+impl<T> Hash for List<T> where T: Hash {
+    fn hash(self, mut h: Hasher) -> () {
+        self.len().hash(&h);
+        for x in self { x.hash(&h); }
+    }
+}
+
+impl<T> Debug for List<T> where T: Debug {
+    fn debug(self) -> Str => "[{self.map(fn(x) => x.debug()).join(", ")}]";
+}
+
+impl<T> Copy for List<T> where T: Copy {
+    fn copy(self) -> Self => self.copied();
+}
+
+impl<T> Show for List<T> where T: Show {
+    fn show(self) -> Str => "[{self.join(", ")}]";
+}
+
+impl<T> Default for List<T> {
+    fn default() -> Self => List.new();
+}
+
+impl<T> Iterable for List<T> where T: Copy {
+    type Iter = Iter<T>;
+    fn iter(self) -> Iter<T> => Iter { items: self.copied().into_items() };
+}
+
+/// `xs[i]`: the item at index `i`; out of bounds is a panic.
+impl<T> Index<Int> for List<T> {
+    type Output = T;
+    @builtin
+    @system
+    fn index(self, key: Int) -> T {
+        // Only generic code gets here, for items that are copied.
+        val l = items_of(self);
+        check_index(key, l.len);
+        item_at<T>(l, key).read()
+    }
+}
+
+/// `x in xs`.
+impl<T> Contains<T> for List<T> where T: Eq {
+    fn contains(self, x: T) -> Bool => self.index_of(x).is_some();
+}
+
+impl<T, comptime N: Int> Contains<T> for [T; N] where T: Eq {
+    /// Used by `x in xs`.
+    fn contains(self, x: T) -> Bool => self.index_of(x).is_some();
+}
+
+/// `[value; N]`, where the value isn't copied implicitly.
+fn filled_array<T: Copy, comptime N: Int>(value: T) -> [T; N] => list_array(List.filled(value, N));
+
+// The core traits of arrays. The compiler calls these functions for the
+// methods of `[T; N]` (`sir::glue`).
+
+fn array_eq<T: Eq, comptime N: Int>(a: [T; N], b: [T; N]) -> Bool {
+    for i in 0..N { if a[i] != b[i] { return false; } }
+    true
+}
+
+fn array_cmp<T: Ord, comptime N: Int>(a: [T; N], b: [T; N]) -> Ordering {
+    for i in 0..N {
+        val o = a[i].cmp(b[i]);
+        if o != .Equal { return o; }
+    }
+    .Equal
+}
+
+fn array_hash<T: Hash, comptime N: Int>(a: [T; N], mut h: Hasher) -> () {
+    for i in 0..N { a[i].hash(&h); }
+}
+
+fn array_copy<T: Copy, comptime N: Int>(a: [T; N]) -> [T; N] => list_array(List.from_fn(
+    N,
+    fn(i) => a[i].copy(),
+));
+
+fn array_default<T: Default, comptime N: Int>() -> [T; N] => list_array(List.from_fn(
+    N,
+    fn(_) => T.default(),
+));
+
+fn array_show<T: Show, comptime N: Int>(a: [T; N]) -> Str => "[{a.join(", ")}]";
+
+fn array_debug<T: Debug, comptime N: Int>(a: [T; N]) -> Str {
+    mut out = "[";
+    for i in 0..N {
+        if i > 0 { out.push_str(", "); }
+        out.push_str(a[i].debug());
+    }
+    out.push_str("]");
+    out
+}
+
+/// The items of `items`, of which there are `N`.
+@builtin
+@system
+fn list_array<T, comptime N: Int>(own items: List<T>) -> [T; N] {
+    val l = items_of(items);
+    val out: [T; N] = read_at(l.data);
+    free_items<T>(l);
+    forget(items);
+    out
+}
+
+/// The items of an array, to take one by one.
+@builtin
+@system
+fn array_items<T, comptime N: Int>(own items: [T; N]) -> OwnItems<T> {
+    mut l = items_with<T>(N);
+    write_at(l.data, items);
+    l.len = N;
+    bits_of(Taken { items: l, next: 0 })
+}
+
+/// Safety: the result isn't used after `xs`.
+@system
+fn items_of<T>(xs: List<T>) -> Items => bits_of(xs);

@@ -1,0 +1,112 @@
+//! `Mutex` and `Atomic`: sharing between tasks (`https://github.com/tsootr/std-docs/blob/main/sync.md`). The
+//! rest of the module comes in phase 5.
+
+import std/sys.{atomic_compare_swap, atomic_load, bits_of};
+
+/// Exclusive access across tasks: one task at a time runs its closure.
+///
+/// The value is in a channel with room for one. Who takes it out has the
+/// lock.
+pub struct Mutex<T> { give: Sender<T>, take: Receiver<T> }
+
+impl<T> Mutex<T> {
+    /// A mutex that protects `x`.
+    pub fn new(own x: T) -> Mutex<T> {
+        val (give, take) = channel<T>(capacity: 1);
+        give.send(x) catch {};
+        Mutex { give, take }
+    }
+
+    /// Waits for the lock, runs `f` and gives the lock back, also when `f`
+    /// fails or panics.
+    pub fn lock<R, E>(self, f: fn(mut T) -> R fails E) -> R fails E {
+        mut x = self.take.recv() ?? panic("the mutex has lost its value");
+        defer self.give.put_back(x);
+        try f(&x)
+    }
+
+    /// Like `lock`, but `none` when another task has the lock.
+    pub fn try_lock<R, E>(self, f: fn(mut T) -> R fails E) -> Option<R> fails E {
+        guard self.take.try_recv() is some(value) else { return none; }
+        mut x = value;
+        defer self.give.put_back(x);
+        some(try f(&x))
+    }
+
+    /// Takes the value out.
+    pub fn into_inner(own self) -> T => self.take.recv() ?? panic("the mutex has lost its value");
+}
+
+/// What an `Atomic` can hold: the integer types and `Bool`.
+pub trait AtomicValue: Plain + Eq + Send {}
+
+impl AtomicValue for Int {}
+impl AtomicValue for Int8 {}
+impl AtomicValue for Int16 {}
+impl AtomicValue for Int32 {}
+impl AtomicValue for Int128 {}
+impl AtomicValue for UInt {}
+impl AtomicValue for Byte {}
+impl AtomicValue for UInt16 {}
+impl AtomicValue for UInt32 {}
+impl AtomicValue for UInt128 {}
+impl AtomicValue for Bool {}
+
+/// A number or a flag that several tasks change. Every operation is one
+/// step: no other task sees a state in between.
+pub struct Atomic<T: AtomicValue> { value: Arc<T> }
+
+impl<T: AtomicValue> Atomic<T> {
+    /// An atomic that holds `x`.
+    pub fn new(x: T) -> Atomic<T> => Atomic { value: Arc.new(x) };
+
+    /// The value.
+    @builtin
+    @system
+    pub fn load(self) -> T => atomic_load<T>(bits_of(self.value));
+
+    /// Replaces the value.
+    pub fn store(self, x: T) -> () {
+        _ = self.swap(x);
+    }
+
+    /// Stores `x` and returns the previous value.
+    @builtin
+    @system
+    pub fn swap(self, x: T) -> T {
+        mut old = self.load();
+        while self.compare_swap(old, x) is err(now) { old = now; }
+        old
+    }
+
+    /// Stores `new` if the value is `expected`, and returns `ok` with the
+    /// previous value. Otherwise returns `err` with the actual one.
+    @builtin
+    @system
+    pub fn compare_swap(self, expected: T, new: T) -> Result<T, T> {
+        val old = atomic_compare_swap<T>(bits_of(self.value), expected, new);
+        if old == expected { ok(old) } else { err(old) }
+    }
+}
+
+impl<T: AtomicValue + Add + Sub> Atomic<T> {
+    /// Adds `n` and returns the previous value. Panics on overflow, like
+    /// `+`.
+    @builtin
+    @system
+    pub fn add(self, n: T) -> T {
+        mut old = self.load();
+        while self.compare_swap(old, bits_of(old + n)) is err(now) { old = now; }
+        old
+    }
+
+    /// Subtracts `n` and returns the previous value. Panics on overflow,
+    /// like `-`.
+    @builtin
+    @system
+    pub fn sub(self, n: T) -> T {
+        mut old = self.load();
+        while self.compare_swap(old, bits_of(old - n)) is err(now) { old = now; }
+        old
+    }
+}

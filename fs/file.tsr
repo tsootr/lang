@@ -1,0 +1,148 @@
+//! `File` and `OpenOptions` (`https://github.com/tsootr/std-docs/blob/main/fs.md`, `File`).
+
+import std/io.{first, IoError, next_until, Read, Reader, without_ending, Write, Writer};
+
+/// How to open a file.
+@open
+@derive(Plain, Eq, Debug)
+pub struct OpenOptions {
+    reads: Bool = false,
+    writes: Bool = false,
+    /// Writes go to the end.
+    appends: Bool = false,
+    /// Creates the file if it is missing.
+    creates: Bool = false,
+    /// Creates the file, which must be missing.
+    creates_new: Bool = false,
+    /// Removes what the file holds.
+    truncates: Bool = false,
+}
+
+impl OpenOptions {
+    /// Nothing is allowed yet.
+    pub fn new() -> OpenOptions => OpenOptions {};
+
+    /// The file can be read.
+    pub fn read(own self) -> OpenOptions => OpenOptions { reads: true, ..self };
+
+    /// The file can be written.
+    pub fn write(own self) -> OpenOptions => OpenOptions { writes: true, ..self };
+
+    /// The file can be written, at its end.
+    pub fn append(own self) -> OpenOptions => OpenOptions { appends: true, ..self };
+
+    /// The file is created if it is missing.
+    pub fn create(own self) -> OpenOptions => OpenOptions { creates: true, ..self };
+
+    /// The file is created; `AlreadyExists` if it is there.
+    pub fn create_new(own self) -> OpenOptions => OpenOptions { creates_new: true, ..self };
+
+    /// What the file holds is removed.
+    pub fn truncate(own self) -> OpenOptions => OpenOptions { truncates: true, ..self };
+
+    /// `Other` when the options contradict each other: for the
+    /// implementations of `Fs`.
+    pub fn check(self, p: Path) -> () fails FsError {
+        val changes = self.writes || self.appends;
+        val detail = if !(self.reads || changes) {
+            "nothing to do with the file: neither read nor write"
+        } else if (self.creates || self.creates_new || self.truncates) && !changes {
+            "only a file that is written can be created or truncated"
+        } else if self.appends && self.truncates {
+            "a file can't be truncated and appended to"
+        } else {
+            return;
+        };
+        fail .Other(path: p.copy(), detail: detail);
+    }
+
+    /// Opens the file `p`.
+    pub fn open(self, p: Path) -> File fails FsError with Fs => try Fs.open(p, self);
+}
+
+/// An open file of one file system. An implementation of `Fs` has its own,
+/// which it gives to `File.over`.
+pub trait FileHandle: Send {
+    /// Up to `max` of the next bytes; none at the end.
+    fn read(self, max: Int) -> Bytes fails IoError;
+
+    /// Writes all of `data`.
+    fn write(self, data: Bytes) -> () fails IoError;
+
+    /// Makes sure that what was written survives a crash.
+    fn sync(self) -> () fails FsError;
+
+    /// Size, kind and times.
+    fn metadata(self) -> Metadata fails FsError;
+}
+
+/// An open file, closed when it is dropped.
+pub struct File {
+    open: Opened,
+    /// Bytes that `read_line` read beyond the line.
+    waiting: Bytes,
+}
+
+/// The bytes of an open file.
+struct Opened { handle: FileHandle }
+
+impl Read for Opened {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val data = try self.handle.read(max);
+        buf.write(data);
+        data.len()
+    }
+}
+
+impl File {
+    /// Opens a file to read it.
+    pub fn open(p: Path) -> File fails FsError with Fs => try OpenOptions.new().read().open(p);
+
+    /// Creates or empties a file to write it.
+    pub fn create(p: Path) -> File fails FsError with Fs {
+        try OpenOptions.new().write().create().truncate().open(p)
+    }
+
+    /// The file behind `h`.
+    pub fn over<H: FileHandle>(own h: H) -> File => File {
+        open: Opened { handle: h },
+        waiting: b"",
+    };
+
+    /// The next line without its line ending, or `none` at the end.
+    pub fn read_line(mut self) -> Option<Str> fails IoError, Utf8Error {
+        val line = try next_until(&self.waiting, b'\n', &self.open) ?? return none;
+        some(try without_ending(line))
+    }
+
+    /// The rest of the file as a buffered stream.
+    pub fn reader(own self) -> Reader => Reader.new(self);
+
+    /// A buffered stream that writes to the file.
+    pub fn writer(own self) -> Writer<File> => Writer.new(self);
+
+    /// Makes sure that what was written survives a crash.
+    pub fn sync(mut self) -> () fails FsError {
+        try self.open.handle.sync();
+    }
+
+    /// Size, kind and times.
+    pub fn metadata(self) -> Metadata fails FsError => try self.open.handle.metadata();
+}
+
+impl Read for File {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        if self.waiting.is_empty() { return try self.open.read(&buf, max); }
+        val n = max.min(self.waiting.len());
+        buf.write(first(&self.waiting, n));
+        n
+    }
+}
+
+impl Write for File {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        try self.open.handle.write(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}

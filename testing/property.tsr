@@ -1,0 +1,182 @@
+//! Runs property tests (`https://github.com/tsootr/reference/blob/main/testing.md`, property tests), and
+//! makes the inputs that fail smaller.
+
+import std/runtime.{ask_runner};
+
+/// The number that the inputs of the current test follow from.
+@builtin
+@system
+fn property_seed() -> Int => ask_runner("property_seed", []);
+
+/// For how many inputs the current test runs.
+@builtin
+@system
+fn property_cases() -> Int => ask_runner("property_cases", []);
+
+/// What happened to the last input: 0 when it was left out, 2 when it failed
+/// in the same way as the first one that did, and 1 otherwise.
+@builtin
+@system
+fn case_ended() -> Int => ask_runner("case_ended", []);
+
+/// The next input is the one to report. The input with this number was the
+/// first to fail, and `steps` smaller ones were found after it.
+@builtin
+@system
+fn property_reports(number: Int, steps: Int) -> () {
+    _ = ask_runner("property_reports", ["{number}", "{steps}"]);
+}
+
+/// The test fails, because it tests too little.
+@builtin
+@system
+fn property_gives_up(used: Int, left_out: Int) -> () {
+    _ = ask_runner("property_gives_up", ["{used}", "{left_out}"]);
+}
+
+/// What happened to an input.
+@derive(Eq)
+enum Ended { LeftOut, Held, Failed }
+
+/// Runs `run` for the inputs that `g` gives, until one fails.
+fn property<T>(own g: Gen<T>, run: fn(T) -> ()) -> () {
+    val (seed, cases) = (property_seed(), property_cases());
+    mut (used, left_out) = (0, 0);
+    while used < cases {
+        val number = used + left_out;
+        mut s = if number == 0 {
+            Source.repeating([])
+        } else {
+            Source.random(seed.wrapping_add(number))
+        };
+        match try_input(g, &s, run) {
+            .LeftOut => {
+                left_out += 1;
+                if left_out > 10 * cases { return property_gives_up(used, left_out); }
+            }
+            .Held => used += 1,
+            .Failed => {
+                mut best = Best { choices: s.made, steps: 0, tries: 0 };
+                make_smaller(g, run, &best);
+                property_reports(used + 1, best.steps);
+                mut last = Source.repeating(best.choices);
+                _ = try_input(g, &last, run);
+                return;
+            }
+        }
+    }
+}
+
+/// Builds an input from the choices of `s`, and runs the test for it.
+fn try_input<T>(g: Gen<T>, mut s: Source, run: fn(T) -> ()) -> Ended {
+    match isolate(fn() => s.draw(g)) {
+        ok(x) => run(x),
+        err(_) if s.refused => return .LeftOut,
+        err(p) => {
+            val at = "{p.backtrace}".lines().first() ?? "";
+            panic("a generator panicked: {p.message}\n  {at.trim()}")
+        }
+    }
+    match case_ended() {
+        0 => .LeftOut,
+        1 => .Held,
+        _ => .Failed,
+    }
+}
+
+/// The smallest input found so far that fails, as the choices that build it.
+struct Best { choices: List<Int>, steps: Int, tries: Int }
+
+/// How many inputs are tried in order to find a smaller one.
+val MOST_TRIES = 1000;
+
+/// Looks for a smaller input that fails, by changing the choices of the best
+/// one, until nothing that is tried here helps.
+fn make_smaller<T>(g: Gen<T>, run: fn(T) -> (), mut best: Best) -> () {
+    loop {
+        val before = best.steps;
+        remove_parts(g, run, &best);
+        mut at = 0;
+        while at < best.choices.len() {
+            lower(g, run, &best, [at]);
+            at += 1;
+        }
+        // Equal parts may have to stay equal: all of them, or two.
+        for n in best.choices.unique() { lower(g, run, &best, places_of(best.choices, n)); }
+        at = 0;
+        while at < best.choices.len() {
+            for other in at + 1..(at + 20).min(best.choices.len()) {
+                if best.choices.get(at) == best.choices.get(other) {
+                    lower(g, run, &best, [at, other]);
+                }
+            }
+            at += 1;
+        }
+        if best.steps == before || best.tries >= MOST_TRIES { return; }
+    }
+}
+
+/// Tries `choices` when they are simpler than the best ones: fewer, or as many
+/// with a lower one at the first difference. Whether the input failed.
+fn improves<T>(g: Gen<T>, run: fn(T) -> (), mut best: Best, own choices: List<Int>) -> Bool {
+    if best.tries >= MOST_TRIES || !is_simpler(choices, best.choices) { return false; }
+    best.tries += 1;
+    mut s = Source.repeating(choices);
+    // A generator may ask for more choices than it was given.
+    if try_input(g, &s, run) != .Failed || !is_simpler(s.made, best.choices) { return false; }
+    best.choices = s.made;
+    best.steps += 1;
+    true
+}
+
+fn is_simpler(a: List<Int>, b: List<Int>) -> Bool => a.len() < b.len()
+    || (a.len() == b.len() && a < b);
+
+/// Leaves out some choices next to each other, such as those of an item of a
+/// list, the last ones first.
+fn remove_parts<T>(g: Gen<T>, run: fn(T) -> (), mut best: Best) -> () {
+    for size in [64, 32, 16, 8, 7, 6, 5, 4, 3, 2, 1] {
+        mut at = best.choices.len() - size;
+        while at >= 0 {
+            mut fewer = best.choices.slice(0..at);
+            fewer.extend(best.choices.slice(at + size..best.choices.len()));
+            if improves(g, run, &best, fewer) {
+                at = at.min(best.choices.len() - size);
+            } else {
+                at -= if size > 8 { size } else { 1 };
+            }
+        }
+    }
+}
+
+fn places_of(choices: List<Int>, n: Int) -> List<Int> => choices
+    .enumerate()
+    .filter(fn((_, c)) => c == n)
+    .map(fn((i, _)) => i);
+
+/// Looks for the lowest number that can take the place of the choices at
+/// `places`, which are equal.
+fn lower<T>(g: Gen<T>, run: fn(T) -> (), mut best: Best, places: List<Int>) -> () {
+    // 0 first: it is the lowest, and often enough.
+    if improves(g, run, &best, replaced(best.choices, places, 0)) { return; }
+    // `low` doesn't fail, and `high` does.
+    mut (low, high) = (0, best.choices.get(places[0]) ?? 0);
+    while high - low > 1 {
+        val n = low + (high - low) / 2;
+        if improves(g, run, &best, replaced(best.choices, places, n)) {
+            high = n;
+        } else if n + 1 < high && improves(g, run, &best, replaced(best.choices, places, n + 1)) {
+            // Only odd numbers may fail, or only even ones.
+            high = n + 1;
+        } else {
+            low = n;
+        }
+    }
+}
+
+/// `choices` with `n` at `places`.
+fn replaced(choices: List<Int>, places: List<Int>, n: Int) -> List<Int> {
+    mut out = choices.copy();
+    for i in places { if i < out.len() { out[i] = n; } }
+    out
+}

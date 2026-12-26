@@ -1,0 +1,148 @@
+//! Tasks and what they return (`https://github.com/tsootr/std-docs/blob/main/task.md`).
+
+import std/runtime.{
+    cancel_task,
+    caught,
+    check_panicked,
+    cleanups,
+    ends_in,
+    first_of,
+    has_ended,
+    Held,
+    join_task,
+    sleep_for,
+    stop_here,
+    unboxed,
+};
+import std/sys.{bits_of, catching};
+
+/// What `spawn` gives: a running task whose result is a `T`, or a failure
+/// `E`. It is used only inside the scope of the task.
+@builtin
+pub struct Task<T, E>;
+
+impl<T, E> Task<T, E> {
+    /// Waits for the task, and gives its result.
+    @builtin
+    @system
+    pub fn join(own self) -> T fails E {
+        val (at, failed) = join_task(bits_of(self));
+        if failed { fail unboxed<E>(Held { at }) }
+        unboxed<T>(Held { at })
+    }
+
+    /// Asks the task to stop at its next suspension point.
+    @builtin
+    @system
+    pub fn cancel(own self) -> () {
+        cancel_task(bits_of(self));
+    }
+
+    /// Whether the task has ended.
+    @builtin
+    @system
+    pub fn is_done(self) -> Bool => has_ended(bits_of(self));
+
+    /// Waits for the task, but not longer than `d` on the clock `line`. Whether it has ended.
+    @builtin
+    @system
+    fn ends_within(self, d: Duration, line: Int) -> Bool => ends_in(bits_of(self), d, line);
+
+    /// What `timeout(d) { … }` gives, for the task that runs its block.
+    fn within(own self, d: Duration) -> T fails E, TimedOut with Clock {
+        if !self.ends_within(d, clock_line()) {
+            self.cancel();
+            fail TimedOut { after: d }
+        }
+        try self.join()
+    }
+}
+
+/// The block of a `timeout` didn't end in time.
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "deadline of {after} exceeded" }
+pub struct TimedOut { pub after: Duration }
+
+/// Lets the task wait for `d`. The other tasks go on.
+pub fn sleep(d: Duration) -> () with Clock {
+    sleep_on(d, clock_line());
+}
+
+@builtin
+@system
+fn sleep_on(d: Duration, line: Int) -> () {
+    sleep_for(d, line);
+}
+
+/// Stops the task here if it was cancelled. For long computations.
+@builtin
+@system
+pub fn check_cancel() -> () {
+    stop_here();
+}
+
+/// A scope, named with `scope as s`, so that other functions can start tasks
+/// in it: `s.spawn work()`.
+@builtin
+@derive(Plain, Copy)
+pub struct Spawner;
+
+impl Spawner {
+    /// For `race`: waits until a task of the scope succeeds, or all have
+    /// failed, and cancels the others. Gives the number of the first one
+    /// that succeeded, or else of the first one that failed.
+    @builtin
+    @system
+    fn first(self) -> Int => first_of(bits_of(self));
+}
+
+/// Runs `f`. A panic in it stops there and becomes an `err`; its errors go
+/// on to the caller.
+@builtin
+@system
+pub fn isolate<T, E>(f: fn() -> T fails E) -> Result<T, TaskPanicked> fails E {
+    val before = cleanups();
+    match catching(f) {
+        some(ok(x)) => ok(x),
+        some(err(e)) => fail e,
+        none => {
+            // No `isolate` stops a cancellation.
+            check_panicked();
+            val (message, trace) = caught(before);
+            err(TaskPanicked { message: message, backtrace: Backtrace { text: trace } })
+        }
+    }
+}
+
+/// What is left of a task that panicked.
+@derive(Debug, Copy)
+pub struct TaskPanicked {
+    /// The text of the panic.
+    pub message: Str,
+    /// Where it happened.
+    pub backtrace: Backtrace,
+}
+
+impl Show for TaskPanicked {
+    fn show(self) -> Str => "the task panicked: {self.message}";
+}
+
+impl Error for TaskPanicked {
+    fn code(self) -> Str => "task_panicked";
+}
+
+/// The functions that were active, the innermost first.
+pub struct Backtrace { text: Str }
+
+/// One line for each function.
+impl Show for Backtrace {
+    fn show(self) -> Str => self.text.copy();
+}
+
+impl Debug for Backtrace {
+    fn debug(self) -> Str => self.text.debug();
+}
+
+impl Copy for Backtrace {
+    fn copy(self) -> Self => Backtrace { text: self.text.copy() };
+}

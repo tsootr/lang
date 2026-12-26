@@ -1,0 +1,219 @@
+//! Channels (`https://github.com/tsootr/std-docs/blob/main/task.md`, channels).
+
+import std/runtime.{
+    give_back,
+    join_channel,
+    leave_channel,
+    new_channel,
+    receive,
+    receive_now,
+    select_arm,
+    send_now,
+    send_to,
+};
+import std/sys.{bits_of};
+
+/// The channel is closed.
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "the channel is closed" }
+pub struct Closed {}
+
+/// The channel holds as many values as it can.
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "the channel is full" }
+pub struct Full {}
+
+/// What both ends of a channel have. The scheduler knows the state of the
+/// channel by its number.
+struct Queue<T> { items: Arc<List<T>>, id: Int }
+
+/// The number of a new channel, whose values are in `items`.
+@builtin
+@system
+fn open_queue<T>(items: Arc<List<T>>, capacity: Int) -> Int {
+    new_channel(bits_of(items), capacity)
+}
+
+/// For `select`: waits until one of the operations or timers is ready, and
+/// gives its number; the timers come after the operations. `arms` has twice
+/// the number of a channel, and one more for a `send`. With `poll`, it
+/// doesn't wait, and gives -1 when nothing is ready. The timers follow the
+/// clock `line`.
+@builtin
+@system
+fn select_wait(arms: List<Int>, timers: List<Duration>, poll: Bool, line: Int) -> Int {
+    select_arm(arms, timers, poll, line)
+}
+
+impl<T> Queue<T> {
+    fn handle(self) -> Queue<T> => Queue { items: self.items, id: self.id };
+
+    /// Adds `x`, waiting for room. False when the channel is closed.
+    @builtin
+    @system
+    fn push(self, own x: T) -> Bool => send_to(UInt(self.id), x);
+
+    /// Adds `x`, which was taken out before. A task isn't stopped here.
+    @builtin
+    @system
+    fn put_back(self, own x: T) -> () {
+        give_back(UInt(self.id), x);
+    }
+
+    /// Adds `x` if there is room. 0 when it did, 1 when the channel is full,
+    /// 2 when it is closed.
+    @builtin
+    @system
+    fn push_now(self, own x: T) -> Int => send_now(UInt(self.id), x);
+
+    /// The next value, waiting for it. `none` when the channel is closed and
+    /// empty.
+    @builtin
+    @system
+    fn pull(self) -> Option<T> => receive(UInt(self.id));
+
+    /// The next value, if there is one.
+    @builtin
+    @system
+    fn pull_now(self) -> Option<T> => receive_now(UInt(self.id));
+
+    /// Another `Sender`.
+    @builtin
+    @system
+    fn add_sender(self) -> () {
+        join_channel(UInt(self.id), false);
+    }
+
+    /// A `Sender` is gone. The last one closes the channel.
+    @builtin
+    @system
+    fn remove_sender(self) -> () {
+        leave_channel<T>(UInt(self.id), 0);
+    }
+
+    /// The `Receiver` is gone.
+    @builtin
+    @system
+    fn remove_receiver(self) -> () {
+        leave_channel<T>(UInt(self.id), 1);
+    }
+
+    /// An iterator over the values, which can outlive both ends.
+    @builtin
+    @system
+    fn add_iterator(self) -> () {
+        join_channel(UInt(self.id), true);
+    }
+
+    /// An iterator is gone.
+    @builtin
+    @system
+    fn remove_iterator(self) -> () {
+        leave_channel<T>(UInt(self.id), 2);
+    }
+
+    /// No more values are sent.
+    @builtin
+    @system
+    fn close(self) -> () {
+        leave_channel<T>(UInt(self.id), 3);
+    }
+}
+
+/// A channel for values of type `T`, which holds up to `capacity` of them.
+/// With 0, each `send` waits for a `recv`.
+pub fn channel<T>(capacity: Int) -> (Sender<T>, Receiver<T>) {
+    assert(capacity >= 0, "the capacity of a channel can't be negative");
+    val items = Arc.new(List<T>.new());
+    val queue = Queue { id: open_queue(items, capacity), items: items };
+    (Sender { queue: queue.handle() }, Receiver { queue: queue })
+}
+
+/// The end of a channel that values go into.
+pub struct Sender<T> { queue: Queue<T> }
+
+impl<T> Sender<T> {
+    /// Sends `x`. Waits while the channel is full.
+    pub fn send(self, own x: T) -> () fails Closed {
+        if !self.queue.push(x) { fail Closed {} }
+    }
+
+    /// Puts back `x`, which was taken out before. The task isn't stopped here.
+    pub(pkg) fn put_back(self, own x: T) -> () {
+        self.queue.put_back(x);
+    }
+
+    /// Sends `x` if that is possible without waiting.
+    pub fn try_send(self, own x: T) -> () fails Closed, Full {
+        match self.queue.push_now(x) {
+            0 => {}
+            1 => fail Full {},
+            _ => fail Closed {},
+        }
+    }
+
+    /// Closes the channel. The values in it can still be received.
+    pub fn close(self) -> () {
+        self.queue.close();
+    }
+
+    fn arm(self) -> Int => 2 * self.queue.id + 1;
+}
+
+impl<T> Copy for Sender<T> {
+    fn copy(self) -> Self {
+        self.queue.add_sender();
+        Sender { queue: self.queue.handle() }
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(mut self) -> () {
+        self.queue.remove_sender();
+    }
+}
+
+/// The end of a channel that values come out of.
+pub struct Receiver<T> { queue: Queue<T> }
+
+impl<T> Receiver<T> {
+    /// The next value. Waits for one, and gives `none` when the channel is
+    /// closed and empty.
+    pub fn recv(self) -> Option<T> => self.queue.pull();
+
+    /// The next value, if there is one already.
+    pub fn try_recv(self) -> Option<T> => self.queue.pull_now();
+
+    /// The number of values that wait in the channel.
+    pub fn len(self) -> Int => self.queue.items.len();
+
+    fn arm(self) -> Int => 2 * self.queue.id;
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(mut self) -> () {
+        self.queue.remove_receiver();
+    }
+}
+
+/// The values that come out of a channel.
+struct ReceiverIter<T> { queue: Queue<T> }
+
+impl<T> Iterator for ReceiverIter<T> {
+    type Item = T;
+    fn next(mut self) -> Option<T> => self.queue.pull();
+}
+
+impl<T> Drop for ReceiverIter<T> {
+    fn drop(mut self) -> () {
+        self.queue.remove_iterator();
+    }
+}
+
+impl<T> Iterable for Receiver<T> {
+    type Iter = ReceiverIter<T>;
+    fn iter(self) -> ReceiverIter<T> {
+        self.queue.add_iterator();
+        ReceiverIter { queue: self.queue.handle() }
+    }
+}

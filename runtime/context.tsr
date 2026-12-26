@@ -1,0 +1,145 @@
+//! The implementations of capabilities that `using` provides
+//! (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, capabilities).
+
+import std/sys.{atomic_add, atomic_load, copy_bytes, read_at, write_at};
+
+/// An implementation: the address of the value, the address of the table of
+/// its type, and how many keep it. The value is on the heap, unless it is
+/// borrowed.
+@system
+@derive(Plain)
+struct Provided { value: UInt, table: UInt, keepers: Int }
+
+/// The implementation of the capability with a number, and the address of
+/// the next link.
+@system
+@derive(Plain)
+struct Link { cap: UInt, by: UInt, next: UInt }
+
+/// The size of both, in the blocks of the allocator.
+val SIZE: Int = 32;
+
+/// The implementation of the capability `cap`, or 0 for the one of the
+/// system.
+///
+/// Safety: `link` is 0 or the address of a link.
+@system
+pub fn find_provided(link: UInt, cap: UInt) -> UInt {
+    mut at = link;
+    while at != 0 {
+        val l = read_at<Link>(at);
+        if l.cap == cap { return l.by; }
+        at = l.next;
+    }
+    0
+}
+
+/// A new implementation with one keeper.
+@system
+pub fn new_provided(value: UInt, table: UInt) -> UInt {
+    val at = allocate(SIZE);
+    write_at<Provided>(at, Provided { value, table, keepers: 1 });
+    at
+}
+
+/// Where the number of keepers is.
+///
+/// Safety: `by` isn't 0.
+fn keepers_at(by: UInt) -> UInt => by + 16;
+
+/// Counts one more keeper of `by`, which can be 0.
+@system
+pub fn keep_provided(by: UInt) -> () {
+    if by != 0 { _ = atomic_add<Int>(keepers_at(by), 1); }
+}
+
+/// Counts one keeper less. Says whether it was the last one.
+@system
+pub fn let_go(by: UInt) -> Bool => atomic_add<Int>(keepers_at(by), -1) == 1;
+
+@system
+pub fn free_provided(by: UInt) -> () {
+    free(by, SIZE);
+}
+
+/// A new link, before `next`, that keeps the implementation of `cap` found
+/// from `link` on. Without one, it is `next`.
+@system
+pub fn keep_link(link: UInt, cap: UInt, next: UInt) -> UInt {
+    val by = find_provided(link, cap);
+    if by == 0 { return next; }
+    keep_provided(by);
+    val at = allocate(SIZE);
+    write_at<Link>(at, Link { cap, by, next });
+    at
+}
+
+@system
+pub fn free_link(link: UInt) -> () {
+    free(link, SIZE);
+}
+
+/// Called when a variable ends. `state` has the address of the implementation
+/// that it became, or 0, and then the address of its value. Says whether the
+/// value is still there to be destroyed, at `home`; otherwise its keepers
+/// have it now.
+@system
+pub fn leave_provided(state: UInt, home: UInt, size: Int) -> Bool {
+    val by = read_at<UInt>(state);
+    if by == 0 { return true; }
+    val p = read_at<Provided>(by);
+    if atomic_load<Int>(keepers_at(by)) == 1 {
+        come_home(state, home, size);
+        return true;
+    }
+    write_at<UInt>(state, 0);
+    write_at<UInt>(state + 8, home);
+    if let_go(by) {
+        // The others let go just now, and left the value to the variable or
+        // to its implementation.
+        copy_bytes(home, p.value, size);
+        free(p.value, size);
+        free_provided(by);
+        return true;
+    }
+    false
+}
+
+/// Ends the implementation that a variable became, and puts its value where
+/// it was before.
+@system
+fn come_home(state: UInt, home: UInt, size: Int) -> () {
+    val by = read_at<UInt>(state);
+    val at = read_at<UInt>(state + 8);
+    copy_bytes(home, at, size);
+    free(at, size);
+    free_provided(by);
+    write_at<UInt>(state, 0);
+    write_at<UInt>(state + 8, home);
+}
+
+/// Called before the value of a variable is moved, with the same arguments.
+@system
+pub fn check_moved(state: UInt, home: UInt, size: Int) -> () {
+    val by = read_at<UInt>(state);
+    if by == 0 { return; }
+    if atomic_load<Int>(keepers_at(by)) > 1 {
+        start_panic(
+            "a value is moved while something keeps it as the implementation of a capability",
+        );
+    }
+    come_home(state, home, size);
+}
+
+/// Called at the end of a `using` block whose value belongs to another
+/// function.
+@system
+pub fn end_borrowed(by: UInt) -> () {
+    if atomic_load<Int>(keepers_at(by)) > 1 {
+        val why = "a borrowed value is still kept as the implementation of a capability after its `using` block";
+        // Cleaning up would destroy a value that another task may be using.
+        if has_other_tasks() { end_at_once(why); }
+        start_panic(why);
+    }
+    free_provided(by);
+}

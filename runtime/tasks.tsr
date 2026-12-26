@@ -1,0 +1,683 @@
+//! Tasks of compiled programs (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, tasks). A task
+//! runs until it waits. Then its worker goes on with the task that has been
+//! ready the longest, as in the interpreter.
+
+import std/sys.{catching, PtrMut, read_at, stack_limit, syscall, write_at};
+
+/// The numbers that belong to a task, by their position. The stack comes
+/// first, as `switch_stack` leaves it: the address of a frame.
+val PAUSED: Int = 0;
+/// The next one in the list of the tasks that can run.
+val NEXT: Int = 1;
+/// The limit of its stack, and where the memory of the stack starts.
+val LIMIT: Int = 2;
+val MEMORY: Int = 3;
+/// Its newest panic, while another task runs.
+val PANIC: Int = 4;
+/// The scope that it belongs to; `main` has none.
+val SCOPE: Int = 5;
+/// The innermost scope that it opened.
+val OPEN: Int = 6;
+/// `READY`, `WAITING` or `DONE`, and what it waits for.
+val STATE: Int = 7;
+val WHAT: Int = 8;
+/// Its places in lists of waiting tasks.
+val PLACES: Int = 9;
+/// 1 when it was cancelled, and 2 when it has stopped because of that, or when
+/// its body has ended.
+val CANCELLED: Int = 10;
+/// Whether its errors go to a `join`.
+val JOINED: Int = 11;
+/// What came out: `NOTHING`, `VALUE`, `ERROR`, or `UNCLAIMED` for an error
+/// that belongs to the scope. Then the address, the function that destroys
+/// what is there, and the number of the type of an error.
+val KIND: Int = 12;
+val RESULT: Int = 13;
+val END: Int = 14;
+val TYPE: Int = 16;
+/// The function that it runs.
+val BODY: Int = 17;
+/// The tasks that wait for its end: the first and the last place.
+val JOINING: Int = 19;
+/// The next task of its scope, and the next one that ended.
+val SIBLING: Int = 21;
+val ENDED: Int = 22;
+/// All tasks that haven't ended, in the order they started.
+val YOUNGER: Int = 23;
+val OLDER: Int = 24;
+/// The time it waits for, how many waited for one before, and its place
+/// among them.
+val UNTIL: Int = 25;
+val WAITED: Int = 26;
+val TIMER: Int = 27;
+/// Whether it waits only until the others had a turn: it is among those that
+/// can run already.
+val TURN: Int = 28;
+/// The operation that a `select` chose, and the channel whose receiver waits
+/// for it to hand over a value.
+val PROMISE: Int = 29;
+val HANDS: Int = 30;
+/// The fake clock whose time `UNTIL` is, or 0 for the one of the system.
+val LINE: Int = 31;
+/// How many `drop`s and `defer` actions it runs, while another task runs.
+val CLEANS: Int = 32;
+val TASK_SIZE: Int = 264;
+
+val READY: UInt = 0;
+val WAITING: UInt = 1;
+val DONE: UInt = 2;
+
+val NOTHING: UInt = 0;
+val VALUE: UInt = 1;
+val ERROR: UInt = 2;
+val UNCLAIMED: UInt = 3;
+
+/// The numbers that belong to a scope: the frame of the function with its
+/// block, and the task that runs it.
+val FRAME: Int = 0;
+val OWNER: Int = 1;
+/// Its tasks: the first and the last, the first and the last that ended,
+/// and how many haven't.
+val FIRST: Int = 2;
+val LAST: Int = 3;
+val FIRST_ENDED: Int = 4;
+val LAST_ENDED: Int = 5;
+val RUNNING: Int = 6;
+/// The task with the error that the scope fails with, or the panic.
+val FAILURE: Int = 7;
+val FAILED: Int = 8;
+/// Whether its tasks were cancelled, and whether its block stopped because
+/// one of them failed.
+val ALL_CANCELLED: Int = 9;
+val STOPPED: Int = 10;
+/// The scope around it, of the same task.
+val OUTER: Int = 11;
+/// Who waits for the end of all its tasks, and of any of them.
+val ALL_ENDED: Int = 12;
+val ANY_ENDED: Int = 14;
+/// How many `drop`s and `defer` actions its task ran when it was opened.
+val OPENED_IN: Int = 16;
+val SCOPE_SIZE: Int = 136;
+
+/// A place in a list of waiting tasks: its neighbours, the task, the list,
+/// and the next place of the same task.
+val AFTER: Int = 0;
+val BEFORE: Int = 1;
+val WHO: Int = 2;
+val LIST: Int = 3;
+val OTHER: Int = 4;
+val PLACE_SIZE: Int = 64;
+
+/// The memory of a stack. The system provides a page when it is first used.
+val STACK_SIZE: Int = 1048576;
+
+/// The room below the limit, for functions without a check.
+val STACK_REST: UInt = 131072;
+
+/// How many stacks wait to be used again.
+val MOST_STACKS: Int = 64;
+
+/// The number at the position `n` of a task, a scope or a place.
+@system
+fn slot_of(at: UInt, n: Int) -> PtrMut<UInt> => PtrMut.at(at + UInt(n * 8));
+
+/// The number itself, without the calls that an address takes.
+@system
+fn get(at: UInt, n: Int) -> UInt => read_at<UInt>(at + UInt(n * 8));
+
+@system
+fn set(at: UInt, n: Int, x: UInt) -> () {
+    write_at<UInt>(at + UInt(n * 8), x);
+}
+
+/// Memory for the numbers of a task, a scope or a place, all 0.
+@system
+fn zeros(size: Int) -> UInt {
+    val at = allocate(size);
+    for n in 0..size / 8 { set(at, n, 0); }
+    at
+}
+
+/// Whether a task runs besides this one.
+@system
+fn has_other_tasks() -> Bool => of_all(OLDEST) != of_all(YOUNGEST);
+
+/// The task that runs. The first one is `main`.
+@system
+fn current() -> UInt {
+    val w = worker();
+    val now = get(w, RUNS);
+    if now != 0 { return now; }
+    val me = zeros(TASK_SIZE);
+    set(me, LIMIT, number_at(stack_limit()).read());
+    set(w, RUNS, me);
+    set_of_all(OLDEST, me);
+    set_of_all(YOUNGEST, me);
+    set_of_all(BUSY, 1);
+    add_worker(w);
+    me
+}
+
+// ---- Waiting ------------------------------------------------------------------
+
+/// Waits in the lists that the task is in, until something wakes it. This
+/// function and the next ones need the lock.
+@system
+fn wait(what: UInt) -> () {
+    mark_waiting(what);
+    run_next();
+}
+
+@system
+fn mark_waiting(what: UInt) -> () {
+    val me = current();
+    set(me, STATE, WAITING);
+    set(me, WHAT, what);
+}
+
+/// Adds the current task to a list of waiting ones.
+@system
+fn wait_in(list: UInt) -> () {
+    val me = current();
+    val p = zeros(PLACE_SIZE);
+    val last = get(list, 1);
+    set(p, BEFORE, last);
+    set(p, WHO, me);
+    set(p, LIST, list);
+    set(p, OTHER, get(me, PLACES));
+    set(me, PLACES, p);
+    if last == 0 { set(list, 0, p); } else { set(last, AFTER, p); }
+    set(list, 1, p);
+}
+
+/// Lets a task go on, if it waits.
+@system
+fn rouse(t: UInt) -> () {
+    if get(t, STATE) != WAITING { return; }
+    set(t, STATE, READY);
+    mut p = get(t, PLACES);
+    set(t, PLACES, 0);
+    while p != 0 {
+        val (list, before) = (get(p, LIST), get(p, BEFORE));
+        val (after, other) = (get(p, AFTER), get(p, OTHER));
+        if before == 0 { set(list, 0, after); } else { set(before, AFTER, after); }
+        if after == 0 { set(list, 1, before); } else { set(after, BEFORE, before); }
+        free(p, PLACE_SIZE);
+        p = other;
+    }
+    end_timer(t);
+    if get(t, TURN) == 0 { line_up(t); }
+}
+
+/// Lets the tasks of a list go on.
+@system
+fn wake(list: UInt) -> () {
+    mut p = get(list, 0);
+    while p != 0 {
+        rouse(get(p, WHO));
+        p = get(list, 0);
+    }
+}
+
+/// The places where a task waits, for the report of a deadlock.
+val IN_JOIN: UInt = 0;
+val IN_SCOPE: UInt = 1;
+val IN_RACE: UInt = 2;
+val IN_SLEEP: UInt = 3;
+val IN_TIMEOUT: UInt = 4;
+val IN_SEND: UInt = 5;
+val IN_RECV: UInt = 6;
+val IN_SELECT: UInt = 7;
+val IN_CALL: UInt = 8;
+val IN_SOCKET: UInt = 9;
+
+fn shown(what: UInt) -> Str => match what {
+    0 => "waits in `join` for a task",
+    1 => "waits for the tasks of its scope",
+    2 => "waits for a `race`",
+    3 => "waits in `sleep`",
+    4 => "waits for a `timeout`",
+    5 => "waits in `send` for room in a channel",
+    6 => "waits in `recv` for a value",
+    7 => "waits in `select`",
+    9 => "waits for the network",
+    _ => "waits for the system",
+};
+
+/// No task can run, now or later.
+@system
+fn report_deadlock() -> Never {
+    mut out = text_with(0);
+    add_str(&out, "error: deadlock: every task waits for another one\n");
+    mut t = of_all(OLDEST);
+    while t != 0 {
+        add_str(&out, "  ");
+        add_line(&out, get(t, PAUSED));
+        add_str(&out, ": {shown(get(t, WHAT))}\n");
+        t = get(t, YOUNGER);
+    }
+    write_end(out);
+    end_process(1)
+}
+
+// ---- Stacks ---------------------------------------------------------------------
+
+@system
+fn new_stack() -> UInt {
+    lock_tasks();
+    val at = of_all(STACKS);
+    if at != 0 {
+        set_of_all(STACKS, number_at(at).read());
+        add(shared_by_all(UNUSED), -1);
+    }
+    unlock_tasks();
+    if at != 0 { at } else { stack_pages(STACK_SIZE) }
+}
+
+/// Takes care of the stack of a task that has ended, now that the worker uses
+/// another one. Needs the lock.
+@system
+fn keep_stack() -> () {
+    val left = slot_of(worker(), LEFT);
+    val at = left.read();
+    if at == 0 { return; }
+    left.write(0);
+    if of_all(UNUSED) >= UInt(MOST_STACKS) {
+        _ = syscall(11, [at, UInt(STACK_SIZE)]);
+        return;
+    }
+    number_at(at).write(of_all(STACKS));
+    set_of_all(STACKS, at);
+    add(shared_by_all(UNUSED), 1);
+}
+
+// ---- Tasks ----------------------------------------------------------------------
+
+/// Starts a task in a scope. `body` is the address of its function, and
+/// `run` that of the code of `run_task` for it. `kind` is the number of the
+/// type of its errors.
+@system
+pub fn start_task(of: UInt, joined: Bool, body: UInt, run: UInt, kind: UInt) -> UInt {
+    _ = current();
+    start_workers();
+    val t = zeros(TASK_SIZE);
+    val memory = new_stack();
+    val top = memory + UInt(STACK_SIZE);
+    // As if `run` had been called by nobody, with a frame that is no frame.
+    number_at(top - 8).write(0);
+    number_at(top - 16).write(run);
+    number_at(top - 24).write(0);
+    set(t, PAUSED, top - 24);
+    set(t, MEMORY, memory);
+    set(t, LIMIT, memory + STACK_REST);
+    set(t, SCOPE, of);
+    set(t, JOINED, if joined { 1 } else { 0 });
+    set(t, TYPE, kind);
+    set(t, BODY, number_at(body).read());
+    set(t, BODY + 1, number_at(body + 8).read());
+    lock_tasks();
+    val before = of_all(YOUNGEST);
+    set(t, OLDER, before);
+    set(before, YOUNGER, t);
+    set_of_all(YOUNGEST, t);
+    add_to_scope(of, t, FIRST, SIBLING);
+    add(slot_of(of, RUNNING), 1);
+    line_up(t);
+    // Its scope may have failed already.
+    set(t, CANCELLED, get(of, ALL_CANCELLED));
+    unlock_tasks();
+    t
+}
+
+/// Adds `t` to the list that starts at the position `list` of a scope. Needs
+/// the lock.
+@system
+fn add_to_scope(of: UInt, t: UInt, list: Int, next: Int) -> () {
+    val last = get(of, list + 1);
+    if last == 0 { set(of, list, t); } else { set(last, next, t); }
+    set(of, list + 1, t);
+}
+
+/// The first function on the stack of a task. Starts with the lock.
+@system
+pub fn run_task<T, E>() -> Never {
+    keep_stack();
+    unlock_tasks();
+    val me = current();
+    val of = get(me, SCOPE);
+    if catching(fn() => run_body<T, E>(me)) is none {
+        val p = newest().read();
+        newest().write(0);
+        if panic_at(p).read().why == PANICKED { fail_scope(of, FAILED, p); } else { end_panic(p); }
+    } else if get(me, KIND) == UNCLAIMED {
+        // Only now: what the task kept is destroyed before its scope fails.
+        fail_scope(of, FAILURE, me);
+    }
+    end_task(me, of)
+}
+
+@system
+fn run_body<T, E>(me: UInt) -> () {
+    val body = read_at<fn() -> T fails E>(me + UInt(BODY * 8));
+    match catching(body) {
+        some(ok(x)) => keep_result<T>(me, VALUE, x),
+        some(err(e)) => keep_result<E>(me, if get(me, JOINED) == 1 { ERROR } else { UNCLAIMED }, e),
+        none => go_on(),
+    }
+    // `body` is destroyed after this, with the implementations it kept.
+    never_stop(me);
+}
+
+/// The body of a task has ended, so nothing can stop it any more: what is
+/// left is to clean up.
+@system
+fn never_stop(me: UInt) -> () {
+    lock_tasks();
+    set(me, CANCELLED, 2);
+    unlock_tasks();
+}
+
+@system
+fn keep_result<T>(me: UInt, kind: UInt, own x: T) -> () {
+    set(me, KIND, kind);
+    set(me, RESULT, boxed(x));
+    val end: fn(UInt) -> () = fn(at) => end_box<T>(Held { at: at });
+    write_at<fn(UInt) -> ()>(me + UInt(END * 8), end);
+}
+
+/// Destroys what came out of a task, if it is still there.
+@system
+fn end_result(t: UInt) -> () {
+    if get(t, KIND) == NOTHING { return; }
+    set(t, KIND, NOTHING);
+    val end = read_at<fn(UInt) -> ()>(t + UInt(END * 8));
+    end(get(t, RESULT));
+}
+
+@system
+fn end_task(me: UInt, of: UInt) -> Never {
+    lock_tasks();
+    end_promise();
+    set(me, STATE, DONE);
+    val (older, younger) = (get(me, OLDER), get(me, YOUNGER));
+    set(older, YOUNGER, younger);
+    if younger != 0 { set(younger, OLDER, older); }
+    if younger == 0 { set_of_all(YOUNGEST, older); }
+    set(worker(), LEFT, get(me, MEMORY));
+    add_to_scope(of, me, FIRST_ENDED, ENDED);
+    val running = get(of, RUNNING) - 1;
+    set(of, RUNNING, running);
+    wake(me + UInt(JOINING * 8));
+    wake(of + UInt(ANY_ENDED * 8));
+    if running == 0 { wake(of + UInt(ALL_ENDED * 8)); }
+    run_next();
+    stop("error: a task went on after its end\n")
+}
+
+@system
+pub fn has_ended(t: UInt) -> Bool => get(t, STATE) == DONE;
+
+/// Waits for the end of a task, and takes its result: the address, and
+/// whether it is an error.
+@system
+pub fn join_task(t: UInt) -> (UInt, Bool) {
+    lock_tasks();
+    stop_locked();
+    while !has_ended(t) {
+        wait_in(t + UInt(JOINING * 8));
+        wait(IN_JOIN);
+        stop_locked();
+    }
+    unlock_tasks();
+    val kind = get(t, KIND);
+    // Only code that cleans up gets here.
+    if kind == NOTHING { start_panic("the task was cancelled, so it has no result"); }
+    set(t, KIND, NOTHING);
+    (get(t, RESULT), kind != VALUE)
+}
+
+@system
+pub fn cancel_task(t: UInt) -> () {
+    lock_tasks();
+    cancel(t);
+    unlock_tasks();
+}
+
+/// Needs the lock.
+@system
+fn cancel(t: UInt) -> () {
+    if has_ended(t) || get(t, CANCELLED) != 0 { return; }
+    set(t, CANCELLED, 1);
+    rouse(t);
+}
+
+/// The number of the task that wins a `race`. The others are cancelled.
+@system
+pub fn first_of(of: UInt) -> Int {
+    lock_tasks();
+    stop_locked();
+    mut won = succeeded(of);
+    while won == 0 && get(of, RUNNING) > 0 {
+        wait_in(of + UInt(ANY_ENDED * 8));
+        wait(IN_RACE);
+        stop_locked();
+        won = succeeded(of);
+    }
+    if won == 0 { won = get(of, FIRST_ENDED); }
+    mut n = 0;
+    mut found = 0;
+    mut t = get(of, FIRST);
+    while t != 0 {
+        cancel(t);
+        if t == won { found = n; }
+        n += 1;
+        t = get(t, SIBLING);
+    }
+    unlock_tasks();
+    found
+}
+
+/// The first task that ended with a value, or 0.
+@system
+fn succeeded(of: UInt) -> UInt {
+    mut t = get(of, FIRST_ENDED);
+    while t != 0 && get(t, KIND) != VALUE { t = get(t, ENDED); }
+    t
+}
+
+// ---- Scopes -----------------------------------------------------------------------
+
+/// Opens a scope in the function whose frame is at `frame`.
+@system
+pub fn open_scope(frame: UInt) -> UInt {
+    val me = current();
+    val s = zeros(SCOPE_SIZE);
+    set(s, FRAME, frame);
+    set(s, OWNER, me);
+    set(s, OUTER, get(me, OPEN));
+    set(s, OPENED_IN, cleanups());
+    set(me, OPEN, s);
+    s
+}
+
+/// Needs the lock.
+@system
+fn cancel_scope(s: UInt) -> () {
+    if get(s, ALL_CANCELLED) != 0 { return; }
+    set(s, ALL_CANCELLED, 1);
+    mut t = get(s, FIRST);
+    while t != 0 {
+        cancel(t);
+        t = get(t, SIBLING);
+    }
+}
+
+/// The first failure of a scope stops its other tasks and its block. `how`
+/// is `FAILURE` with a task that has an error, or `FAILED` with a panic.
+@system
+fn fail_scope(s: UInt, how: Int, what: UInt) -> () {
+    lock_tasks();
+    if get(s, FAILURE) != 0 || get(s, FAILED) != 0 || get(s, STOPPED) != 0 {
+        // An error stays with its task until the end of the scope.
+        unlock_tasks();
+        if how == FAILED { end_panic(what); }
+        return;
+    }
+    set(s, how, what);
+    cancel_scope(s);
+    rouse(get(s, OWNER));
+    unlock_tasks();
+}
+
+/// Waits for all tasks of a scope. With `cancel`, it cancels them and drops
+/// their failures. The result is 0, or 1 when the function goes on at the
+/// end of a scope around this one, or 2 and the number of the type of an
+/// error, whose address is written to `out`.
+@system
+pub fn end_scope(s: UInt, cancel: Bool, out: UInt) -> UInt {
+    mut leaving = false;
+    mut around = get(s, OUTER);
+    while around != 0 {
+        if get(around, STOPPED) != 0 && get(around, FRAME) == get(s, FRAME) { leaving = true; }
+        around = get(around, OUTER);
+    }
+    lock_tasks();
+    while get(s, RUNNING) > 0 {
+        if cancel || leaving || must_stop(s) != 0 { cancel_scope(s); }
+        wait_in(s + UInt(ALL_ENDED * 8));
+        wait(IN_SCOPE);
+    }
+    // No other task knows the scope from here on.
+    unlock_tasks();
+    // What nobody asked for is destroyed first.
+    val failure = get(s, FAILURE);
+    mut t = get(s, FIRST_ENDED);
+    while t != 0 {
+        if t != failure && get(t, KIND) == UNCLAIMED { end_result(t); }
+        t = get(t, ENDED);
+    }
+    t = get(s, FIRST);
+    while t != 0 {
+        if t != failure { end_result(t); }
+        t = get(t, SIBLING);
+    }
+    if failure != 0 && (cancel || must_stop(s) != 0) {
+        set(s, FAILURE, 0);
+        end_result(failure);
+    }
+    val why = if cancel { 0 } else { must_stop(s) };
+    val (error, panicked) = (get(s, FAILURE), get(s, FAILED));
+    mut result = if leaving { 1 } else { 0 };
+    if error != 0 {
+        result = 2 + get(error, TYPE);
+        number_at(out).write(get(error, RESULT));
+    }
+    free_scope(s);
+    if cancel {
+        if panicked != 0 { end_panic(panicked); }
+        return 0;
+    }
+    if panicked != 0 { panic_again(panicked); }
+    if why != 0 && error == 0 { stop_task(why); }
+    result
+}
+
+/// Gives back the memory of a scope and of its tasks.
+@system
+fn free_scope(s: UInt) -> () {
+    mut t = get(s, FIRST);
+    while t != 0 {
+        val next = get(t, SIBLING);
+        free(t, TASK_SIZE);
+        t = next;
+    }
+    val me = get(s, OWNER);
+    mut at = me + UInt(OPEN * 8);
+    while number_at(at).read() != s { at = number_at(at).read() + UInt(OUTER * 8); }
+    number_at(at).write(get(s, OUTER));
+    free(s, SCOPE_SIZE);
+}
+
+// ---- Stopping ----------------------------------------------------------------------
+
+/// Whether the current task has to stop here: 0, `STOPS` when it was
+/// cancelled, or the scope whose block it runs and that has failed. `but` is
+/// a scope that doesn't count.
+@system
+fn must_stop(but: UInt) -> UInt {
+    val me = current();
+    val p = newest().read();
+    // Code that cleans up isn't stopped: it waits as usual. But a scope that
+    // it opened can stop its own block.
+    if get(me, CANCELLED) == 1 && p == 0 && cleanups() == 0 { return STOPS; }
+    mut s = get(me, OPEN);
+    while s != 0 {
+        val failed = get(s, FAILED) != 0;
+        if (failed || get(s, FAILURE) != 0) && get(s, STOPPED) == 0 && s != but {
+            val frame = get(s, FRAME);
+            // A stack grows towards smaller addresses.
+            val unwinds = p != 0 && panic_at(p).read().frame <= frame;
+            val cleans_up = unwinds || cleanups() != get(s, OPENED_IN);
+            return if !cleans_up && (failed || is_guarded(frame)) { s } else { 0 };
+        }
+        s = get(s, OUTER);
+    }
+    0
+}
+
+/// A point where a task may be stopped.
+@system
+pub fn stop_here() -> () {
+    if get(worker(), RUNS) == 0 { return; }
+    val why = must_stop(0);
+    if why != 0 { stop_task(why); }
+}
+
+/// The same for a function that has the lock, and still has it afterwards.
+@system
+fn stop_locked() -> () {
+    val why = must_stop(0);
+    if why == 0 { return; }
+    end_hand(current());
+    unlock_tasks();
+    stop_task(why);
+}
+
+@system
+fn stop_task(why: UInt) -> Never {
+    if why == STOPS {
+        set(current(), CANCELLED, 2);
+        unwind_for("the task was cancelled", why)
+    } else {
+        set(why, STOPPED, 1);
+        unwind_for("another task of the scope failed", why)
+    }
+}
+
+/// The panic that a task of the scope `s` ended with, or 0. It goes on where
+/// the block of the scope stops.
+@system
+pub fn panic_of(s: UInt) -> UInt {
+    val p = get(s, FAILED);
+    set(s, FAILED, 0);
+    p
+}
+
+/// The frame of the function with the block of the scope.
+@system
+pub fn frame_of(s: UInt) -> UInt => get(s, FRAME);
+
+/// Called where a guarded call lands. Says whether the block of a scope of
+/// this function stopped; then the function goes on, and otherwise it cleans
+/// up.
+@system
+pub fn stopped_here(frame: UInt) -> Bool {
+    val p = newest().read();
+    val now = panic_at(p).read();
+    if now.why <= STOPS { return false; }
+    if get(now.why, FRAME) != frame { return false; }
+    newest().write(now.before);
+    set_cleanups(get(now.why, OPENED_IN));
+    end_panic(p);
+    true
+}

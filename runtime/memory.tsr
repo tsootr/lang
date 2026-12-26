@@ -1,0 +1,173 @@
+//! The memory of a compiled program (`https://github.com/tsootr/reference/blob/main/runtime.md`,
+//! allocator).
+
+import std/sys.{local_of, PtrMut, static_of, syscall};
+
+/// The size of the smallest block.
+val SMALLEST: Int = 16;
+
+/// Blocks from this size on get pages of their own.
+val LARGE: Int = 1048576;
+
+/// How much memory is asked for at once.
+val CHUNK: Int = 4194304;
+
+val PAGE: Int = 4096;
+
+/// The unused part of the current chunk, and three numbers for each size.
+/// Each thread has its own, so nothing here is locked.
+@system
+struct Heap { next: UInt, end: UInt, sizes: [UInt; 60] }
+
+/// The numbers for a size, by their position: the first free block, how many
+/// follow in this list, and the first one of a full list. A free block starts
+/// with the address of the next one.
+val BLOCKS: Int = 0;
+val COUNT: Int = 1;
+val FULL: Int = 2;
+
+/// Full lists that a thread didn't need, for all threads: the lock, and the
+/// first list for each size. The second number of the first block in a list
+/// is the address of the next list.
+@system
+struct Pool { lock: UInt, lists: [UInt; 20] }
+
+/// The most blocks in a list, and the most bytes in one with several blocks.
+val MOST: Int = 256;
+val MOST_BYTES: Int = 65536;
+
+/// Safety: `at` is the address of a number.
+@system
+pub fn number_at(at: UInt) -> PtrMut<UInt> => PtrMut.at(at);
+
+/// The number of the smallest size with room for `size` bytes.
+fn class_of(size: Int) -> Int {
+    mut room = SMALLEST;
+    mut class = 0;
+    while room < size {
+        room *= 2;
+        class += 1;
+    }
+    class
+}
+
+/// Memory for `size` bytes, a multiple of 16.
+///
+/// Safety: the caller gives it back with `free`, and the same size.
+@system
+pub fn allocate(size: Int) -> UInt {
+    if size > LARGE { return pages(whole_pages(size)); }
+    val class = class_of(size);
+    val room = SMALLEST << class;
+    val heap = number_at(local_of<Heap>());
+    val list = heap.offset(2 + 3 * class);
+    mut first = list.read();
+    if first == 0 {
+        first = full_list(list, class);
+        if first != 0 { list.offset(COUNT).write(UInt(blocks_in(class))); }
+    }
+    if first != 0 {
+        list.write(number_at(first).read());
+        val count = list.offset(COUNT);
+        count.write(count.read() - 1);
+        return first;
+    }
+    val next = heap;
+    val end = next.offset(1);
+    if end.read() - next.read() < UInt(room) {
+        // The rest of the old chunk stays unused.
+        next.write(pages(CHUNK));
+        end.write(next.read() + UInt(CHUNK));
+    }
+    val at = next.read();
+    next.write(at + UInt(room));
+    at
+}
+
+/// Safety: `at` came from `allocate(size)`, and nothing uses it any more.
+@system
+pub fn free(at: UInt, size: Int) -> () {
+    if size > LARGE {
+        _ = syscall(11, [at, UInt(whole_pages(size))]);
+        return;
+    }
+    val class = class_of(size);
+    val list = number_at(local_of<Heap>()).offset(2 + 3 * class);
+    val count = list.offset(COUNT);
+    number_at(at).write(list.read());
+    list.write(at);
+    count.write(count.read() + 1);
+    if count.read() < UInt(blocks_in(class)) { return; }
+    // The list is full.
+    val full = list.offset(FULL);
+    if full.read() != 0 { give_list(full.read(), class); }
+    full.write(at);
+    list.write(0);
+    count.write(0);
+}
+
+/// How many blocks a full list has.
+fn blocks_in(class: Int) -> Int {
+    if class <= 4 { return MOST; }
+    // Without a call that could let another task run.
+    val n = MOST_BYTES >> (class + 4);
+    if n == 0 { 1 } else { n }
+}
+
+/// A full list of this thread or of all threads, or 0.
+@system
+fn full_list(list: PtrMut<UInt>, class: Int) -> UInt {
+    val full = list.offset(FULL);
+    val mine = full.read();
+    if mine != 0 {
+        full.write(0);
+        return mine;
+    }
+    val pool = static_of<Pool>();
+    val of_all = number_at(pool).offset(1 + class);
+    if of_all.read() == 0 { return 0; }
+    lock(pool);
+    val first = of_all.read();
+    if first != 0 { of_all.write(number_at(first + 8).read()); }
+    unlock(pool);
+    first
+}
+
+/// Gives a full list to all threads.
+@system
+fn give_list(first: UInt, class: Int) -> () {
+    val pool = static_of<Pool>();
+    val of_all = number_at(pool).offset(1 + class);
+    lock(pool);
+    number_at(first + 8).write(of_all.read());
+    of_all.write(first);
+    unlock(pool);
+}
+
+fn whole_pages(size: Int) -> Int => (size + PAGE - 1) / PAGE * PAGE;
+
+/// New pages from the system. Without any left, the program ends.
+@system
+fn pages(size: Int) -> UInt {
+    // Readable and writable, private, and not from a file.
+    val at = syscall(9, [0, UInt(size), 3, 34, 18446744073709551615, 0]);
+    if at < 0 { stop("error: out of memory\n"); }
+    UInt(at)
+}
+
+/// New pages that only take up memory once they are used.
+@system
+pub fn stack_pages(size: Int) -> UInt {
+    val at = syscall(9, [0, UInt(size), 3, 16418, 18446744073709551615, 0]);
+    if at < 0 { stop("error: out of memory\n"); }
+    UInt(at)
+}
+
+/// Writes `why` and ends the program at once, with exit code 134.
+@system
+pub fn stop(why: Str) -> Never {
+    val t = text_of(why);
+    _ = syscall(1, [2, t.data, UInt(t.len)]);
+    _ = syscall(231, [134]);
+    stop(why)
+}

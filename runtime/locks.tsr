@@ -1,0 +1,55 @@
+//! Locks between threads (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, tasks). Only the
+//! runtime uses them, for a few steps at a time: a task that waits for long
+//! lets another one run instead.
+
+import std/sys.{atomic_compare_swap, atomic_load, atomic_swap, syscall};
+
+/// The states of a lock: nobody has it, somebody does, and somebody does
+/// while others may sleep until it is free.
+val FREE: UInt = 0;
+val TAKEN_ONCE: UInt = 1;
+val AWAITED: UInt = 2;
+
+/// How often a thread looks at a lock before it sleeps.
+val LOOKS: Int = 1000;
+
+/// Takes the lock whose number is at `at`. The current task keeps its turn
+/// until `unlock`, because the functions of the runtime are never
+/// interrupted.
+///
+/// Safety: this thread doesn't have the lock.
+@system
+fn lock(at: UInt) -> () {
+    if atomic_compare_swap(at, FREE, TAKEN_ONCE) == FREE { return; }
+    mut n = 0;
+    while n < LOOKS {
+        if atomic_load<UInt>(at) == FREE && atomic_compare_swap(at, FREE, TAKEN_ONCE) == FREE {
+            return;
+        }
+        n += 1;
+    }
+    while atomic_swap(at, AWAITED) != FREE { sleep_while(at, AWAITED, time: 0); }
+}
+
+/// Takes the lock if nobody has it, and says whether it did.
+@system
+fn try_lock(at: UInt) -> Bool => atomic_compare_swap(at, FREE, TAKEN_ONCE) == FREE;
+
+@system
+fn unlock(at: UInt) -> () {
+    if atomic_swap(at, FREE) == AWAITED { wake_threads(at, 1); }
+}
+
+/// Lets the thread sleep while the number at `at` is `state`, until
+/// `wake_threads`. It can wake up without a reason too. `time` is the address
+/// of the longest time, or 0.
+@system
+fn sleep_while(at: UInt, state: UInt, time: UInt) -> () {
+    _ = syscall(202, [at, 128, state, time, 0, 0]);
+}
+
+/// Wakes at most `n` threads that sleep at `at`.
+@system
+fn wake_threads(at: UInt, n: UInt) -> () {
+    _ = syscall(202, [at, 129, n, 0, 0, 0]);
+}

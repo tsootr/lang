@@ -1,0 +1,217 @@
+//! What the standard capabilities ask of the kernel.
+
+import std/sys.{bits_of, call_c, has_c, PtrMut, stack_limit, static_of, syscall};
+
+/// Writes all of `t` to the descriptor `to`. The result is 0, or the number
+/// of the error.
+///
+/// Safety: `t` belongs to a value that lives until the call ends.
+@system
+pub fn write_all(to: UInt, t: Text) -> Int {
+    mut done = 0;
+    while done < t.len {
+        val n = syscall(1, [to, t.data + UInt(done), UInt(t.len - done)]);
+        if n >= 0 { done += n; } else if n != -4 { return -n; }
+    }
+    0
+}
+
+/// Writes the error that `main` returned.
+@system
+pub fn write_report(own text: Str) -> () {
+    write_end(text_of(text));
+}
+
+/// What the system leaves on the stack for the program: the number of the
+/// arguments, their addresses, 0, the addresses of the variables, and 0.
+@system
+struct Start { at: UInt }
+
+/// The memory that the first thread has for itself.
+@system
+struct Locals { room: [UInt; 512] }
+
+/// Makes the memory at `at` that of this thread. The register `gs` has the
+/// address, and the second number is the address too.
+@system
+fn use_locals(at: UInt) -> () {
+    number_at(at + 8).write(at);
+    if syscall(158, [4097, at]) < 0 { stop("error: the system has no memory for threads\n"); }
+}
+
+/// Remembers where the arguments are. `frame` is that of the first function:
+/// it starts with the address of no other frame, and the address of the code
+/// that called it. `at_end` is a function that the C library calls when the
+/// program ends, so that every library can clean up.
+@system
+pub fn start_program(frame: UInt, at_end: UInt) -> () {
+    use_locals(static_of<Locals>());
+    if has_c() { start_c(at_end); }
+    number_at(static_of<Start>()).write(frame + 16);
+    val sizes = static_of<[UInt; 2]>();
+    val asked = syscall(97, [3, sizes]);
+    val size = if asked < 0 { STACK } else { number_at(sizes).read().min(LARGEST_STACK) };
+    number_at(stack_limit()).write(frame - size / 4 * 3);
+}
+
+/// The size of a stack when the system doesn't say it.
+val STACK: UInt = 8388608;
+
+/// No more than this is used when the system allows any size.
+val LARGEST_STACK: UInt = 67108864;
+
+/// The bytes at `at` up to the first 0.
+///
+/// Safety: there is a 0.
+@system
+fn bytes_until_zero(at: UInt) -> Bytes {
+    mut t = text_with(0);
+    append(&t, at, length_until_zero(at));
+    made(t)
+}
+
+/// Safety: as for `bytes_until_zero`.
+@system
+fn length_until_zero(at: UInt) -> Int {
+    val from: PtrMut<Byte> = PtrMut.at(at);
+    mut len = 0;
+    while from.offset(len).read() != 0 { len += 1; }
+    len
+}
+
+/// The argument `n`, where 0 is the program name; `none` after the last one.
+@system
+pub fn argument(n: Int) -> Option<Str> {
+    val start = number_at(number_at(static_of<Start>()).read());
+    if n >= Int(start.read()) { return none; }
+    some(Str.from_utf8_lossy(bytes_until_zero(start.offset(1 + n).read())))
+}
+
+/// `name=value` for the variable `n`; `none` after the last one.
+@system
+pub fn variable(n: Int) -> Option<Bytes> {
+    val start = number_at(number_at(static_of<Start>()).read());
+    val at = start.offset(2 + Int(start.read()) + n).read();
+    if at == 0 { none } else { some(bytes_until_zero(at)) }
+}
+
+/// The value of the variable `name`; `none` when it isn't set or isn't text.
+pub fn variable_named(name: Str) -> Option<Str> {
+    val wanted = Bytes.from("{name}=");
+    // No variable has such a name.
+    if name.is_empty() || name.contains("=") { return none; }
+    mut n = 0;
+    while variable(n) is some(v) {
+        n += 1;
+        if v.starts_with(wanted) {
+            val value = Str.from_utf8(v.slice(wanted.len()..v.len())) catch { _ => return none };
+            return some(value);
+        }
+    }
+    none
+}
+
+/// The arguments without the program name.
+pub fn arguments() -> List<Str> {
+    mut out: List<Str> = [];
+    while argument(out.len() + 1) is some(a) { out.push(a); }
+    out
+}
+
+/// The directory of the process.
+@system
+pub fn current_dir() -> Str {
+    // The longest path that the call gives.
+    mut t = text_with(4096);
+    // The length includes the 0 at the end.
+    val n = syscall(79, [t.data, 4096]);
+    t.len = if n > 0 { n - 1 } else { 0 };
+    val dir: Bytes = made(t);
+    if n > 0 { Str.from_utf8_lossy(dir) } else { "." }
+}
+
+/// Ends the process at once. The system keeps the lowest 8 bits of `code`.
+@system
+pub fn end_process(code: Int) -> Never {
+    // It also writes what C keeps for its files.
+    if has_c() { _ = call_c(0, [bits_of<Int, UInt>(code)]); }
+    _ = syscall(231, [bits_of<Int, UInt>(code)]);
+    end_process(code)
+}
+
+@system
+pub fn is_terminal(file: Int) -> Bool {
+    // The settings of a terminal, which nothing else has.
+    val at = allocate(64);
+    defer free(at, 64);
+    syscall(16, [UInt(file), 21505, at]) == 0
+}
+
+/// The columns and rows of the terminal that `file` is.
+@system
+pub fn size_of_terminal(file: Int) -> (Int, Int) {
+    val at = allocate(16);
+    defer free(at, 16);
+    val known = syscall(16, [UInt(file), 21523, at]) == 0;
+    val size: PtrMut<UInt16> = PtrMut.at(at);
+    val (rows, columns) = (Int(size.read()), Int(size.offset(1).read()));
+    // Some terminals, such as a serial line, don't know their size.
+    if known && rows > 0 && columns > 0 { (columns, rows) } else { (80, 24) }
+}
+
+/// The text for the number of an error.
+pub fn error_text(n: Int) -> Str => match n {
+    // `Failed` of a path.
+    -1 => "file name contained an unexpected NUL byte",
+    1 => "operation not permitted",
+    2 => "no such file or directory",
+    3 => "no such process",
+    4 => "interrupted system call",
+    5 => "input/output error",
+    6 => "no such device or address",
+    7 => "argument list too long",
+    8 => "exec format error",
+    9 => "bad file descriptor",
+    11 => "resource temporarily unavailable",
+    12 => "cannot allocate memory",
+    13 => "permission denied",
+    14 => "bad address",
+    16 => "device or resource busy",
+    17 => "file exists",
+    18 => "invalid cross-device link",
+    19 => "no such device",
+    20 => "not a directory",
+    21 => "is a directory",
+    22 => "invalid argument",
+    23 => "too many open files in system",
+    24 => "too many open files",
+    25 => "inappropriate ioctl for device",
+    26 => "text file busy",
+    27 => "file too large",
+    28 => "no space left on device",
+    29 => "illegal seek",
+    30 => "read-only file system",
+    31 => "too many links",
+    32 => "broken pipe",
+    36 => "file name too long",
+    38 => "function not implemented",
+    39 => "directory not empty",
+    40 => "too many levels of symbolic links",
+    61 => "no data available",
+    75 => "value too large for defined data type",
+    95 => "operation not supported",
+    97 => "address family not supported by protocol",
+    98 => "address already in use",
+    99 => "cannot assign requested address",
+    100 => "network is down",
+    101 => "network is unreachable",
+    103 => "software caused connection abort",
+    104 => "connection reset by peer",
+    107 => "transport endpoint is not connected",
+    110 => "connection timed out",
+    111 => "connection refused",
+    113 => "no route to host",
+    116 => "stale file handle",
+    122 => "disk quota exceeded",
+    _ => "system error {n}",
+};

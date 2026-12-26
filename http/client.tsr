@@ -1,0 +1,554 @@
+//! The client (`https://github.com/tsootr/std-docs/blob/main/http.md`, HTTP client).
+
+import std/data.{Data};
+import std/io.{IoError, Reader};
+import std/json;
+import std/net.{NetError, TcpStream};
+import std/sync.{Mutex};
+
+/// Why a request got no answer, or not the one that was wanted.
+@derive(Error, Debug)
+pub enum Error {
+    @{ msg: "request to {url} failed: {cause}", source: cause }
+    Connect(url: Str, cause: NetError),
+
+    @{ msg: "{url} answered {status}" }
+    Status(url: Str, status: Status, body: Str),
+
+    @{ msg: "request to {url} timed out" }
+    Timeout(url: Str),
+
+    @{ msg: "invalid response from {url}: {reason}" }
+    Decode(url: Str, reason: Str),
+}
+
+/// The most connections to one server that wait for the next request.
+val MOST_IDLE: Int = 8;
+
+/// How long a connection waits for the next request. Many servers close one
+/// after a minute.
+val IDLE_TIME: Duration = 30s;
+
+/// The most of an error page that `error_for_status` reads.
+val MOST_PAGE: Int = 65536;
+
+/// Sends requests. It keeps the connections open that can take another one,
+/// so a program that sends many requests uses one client for them. A copy is
+/// the same client.
+pub struct Client { shared: Arc<Common> }
+
+/// What the requests of a client have in common.
+struct Common { options: Options, idle: Mutex<Map<Str, List<Arc<Idle>>>> }
+
+@derive(Copy)
+struct Options {
+    timeout: Duration,
+    max_redirects: Int,
+    max_body: Int,
+    user_agent: Str,
+    base_url: Option<Str>,
+}
+
+/// A connection without a request.
+struct Idle { conn: TcpStream, source: Arc<Source>, since: Instant }
+
+impl Copy for Client {
+    fn copy(self) -> Self => Client { shared: self.shared };
+}
+
+impl Client {
+    /// With a limit of 30 seconds for each request, and up to 10 redirects.
+    pub fn default() -> Client => Client.builder().build();
+
+    /// Another choice of these.
+    pub fn builder() -> ClientBuilder {
+        ClientBuilder {
+            options: Options {
+                timeout: 30s,
+                max_redirects: 10,
+                max_body: 100_000_000,
+                user_agent: "tsootr",
+                base_url: none,
+            },
+        }
+    }
+
+    pub fn get(self, url: Str) -> RequestBuilder => self.request(.Get, url);
+
+    pub fn head(self, url: Str) -> RequestBuilder => self.request(.Head, url);
+
+    pub fn post(self, url: Str) -> RequestBuilder => self.request(.Post, url);
+
+    pub fn put(self, url: Str) -> RequestBuilder => self.request(.Put, url);
+
+    pub fn patch(self, url: Str) -> RequestBuilder => self.request(.Patch, url);
+
+    pub fn delete(self, url: Str) -> RequestBuilder => self.request(.Delete, url);
+
+    /// A request with any method.
+    pub fn request(self, method: Method, url: Str) -> RequestBuilder {
+        val base = self.shared.options.base_url;
+        val whole = match base {
+            some(b) if !url.contains("://") => "{b}{url}",
+            _ => url.copy(),
+        };
+        RequestBuilder {
+            client: self.copy(),
+            method,
+            url: whole,
+            query: "",
+            headers: Headers.new(),
+            body: none,
+            limit: self.shared.options.timeout,
+            tries: 1,
+        }
+    }
+}
+
+/// `Client.default().get(url)`: a client for one request.
+pub fn get(url: Str) -> RequestBuilder => Client.default().get(url);
+
+/// `Client.default().post(url)`: a client for one request.
+pub fn post(url: Str) -> RequestBuilder => Client.default().post(url);
+
+/// The options of a client.
+pub struct ClientBuilder { options: Options }
+
+impl ClientBuilder {
+    /// How long a request can take, instead of 30 seconds.
+    pub fn timeout(own self, d: Duration) -> ClientBuilder {
+        ClientBuilder { options: Options { timeout: d, ..self.options } }
+    }
+
+    /// How many redirects are followed, instead of 10. With 0, the redirect is
+    /// the response.
+    pub fn max_redirects(own self, n: Int) -> ClientBuilder {
+        ClientBuilder { options: Options { max_redirects: n, ..self.options } }
+    }
+
+    /// The largest body that `bytes`, `text` and `json` read, instead of 100 MB.
+    pub fn max_body(own self, bytes: Int) -> ClientBuilder {
+        ClientBuilder { options: Options { max_body: bytes, ..self.options } }
+    }
+
+    /// What the client calls itself, instead of `tsootr`.
+    pub fn user_agent(own self, name: Str) -> ClientBuilder {
+        ClientBuilder { options: Options { user_agent: name.copy(), ..self.options } }
+    }
+
+    /// Goes before each address without `://`.
+    pub fn base_url(own self, url: Str) -> ClientBuilder {
+        val base = some((url.strip_suffix("/") ?? url).copy());
+        ClientBuilder { options: Options { base_url: base, ..self.options } }
+    }
+
+    pub fn build(own self) -> Client {
+        Client { shared: Arc.new(Common { options: self.options, idle: Mutex.new([:]) }) }
+    }
+}
+
+/// A request that wasn't sent yet.
+pub struct RequestBuilder {
+    client: Client,
+    method: Method,
+    url: Str,
+    query: Str,
+    headers: Headers,
+    body: Option<Bytes>,
+    limit: Duration,
+    tries: Int,
+}
+
+impl RequestBuilder {
+    /// Adds a header. Panics when a line break or another control character is
+    /// in it.
+    pub fn header(own self, name: Str, value: Str) -> RequestBuilder {
+        mut out = self;
+        out.headers.add(name, value);
+        out
+    }
+
+    /// Adds pairs to the part after `?`.
+    pub fn query(own self, pairs: Map<Str, Str>) -> RequestBuilder {
+        mut out = self;
+        if pairs.is_empty() { return out; }
+        val more = encoded_pairs(pairs);
+        out.query = if out.query.is_empty() { more } else { "{out.query}&{more}" };
+        out
+    }
+
+    /// `body` as JSON.
+    pub fn json<T: Data>(own self, body: T) -> RequestBuilder {
+        self.with_body(json.encode_bytes(body), "application/json")
+    }
+
+    /// `body` as a browser sends a form.
+    pub fn form(own self, body: Map<Str, Str>) -> RequestBuilder {
+        self.with_body(encoded_pairs(body).to_bytes(), "application/x-www-form-urlencoded")
+    }
+
+    /// `b` as it is.
+    pub fn body(own self, b: Bytes) -> RequestBuilder {
+        mut out = self;
+        out.body = some(b);
+        out
+    }
+
+    fn with_body(own self, b: Bytes, kind: Str) -> RequestBuilder {
+        mut out = self;
+        if !out.headers.contains("Content-Type") { out.headers.add("Content-Type", kind); }
+        out.body = some(b);
+        out
+    }
+
+    /// Proves with a token who asks.
+    pub fn bearer(own self, token: Str) -> RequestBuilder {
+        mut out = self;
+        out.headers.set("Authorization", "Bearer {token}");
+        out
+    }
+
+    /// How long this request can take, with its redirects, its repetitions and
+    /// the body of the response.
+    pub fn timeout(own self, d: Duration) -> RequestBuilder {
+        mut out = self;
+        out.limit = d;
+        out
+    }
+
+    /// Tries it up to `times` times more when the connection fails, or the
+    /// answer is 502, 503 or 504.
+    pub fn retry(own self, times: Int) -> RequestBuilder {
+        mut out = self;
+        out.tries = times + 1;
+        out
+    }
+
+    /// Sends the request, and waits for the status and the headers.
+    pub fn send(own self) -> ClientResponse fails Error with Net, Clock {
+        val until = Instant.now() + self.limit;
+        val name = self.url.copy();
+        timeout(self.limit) { try self.insist(until) } catch {
+            TimedOut => fail Error.Timeout(url: name),
+            e @ Error => fail e,
+        }
+    }
+
+    /// Sends it as often as `retry` allows.
+    fn insist(self, until: Instant) -> ClientResponse fails Error with Net, Clock {
+        mut wait = 100ms;
+        mut left = self.tries;
+        loop {
+            left -= 1;
+            val out = self.travel(until) catch {
+                e @ .Connect(..) if left > 0 => {
+                    discard(e);
+                    none
+                }
+                e => fail e,
+            };
+            if out is some(r) && (left <= 0 || !(r.status.code() in [502, 503, 504])) { return r; }
+            sleep(wait);
+            wait = (wait * 2).min(10s);
+        }
+    }
+
+    /// Sends it, and goes where redirects lead.
+    fn travel(self, until: Instant) -> Option<ClientResponse> fails Error with Net, Clock {
+        val options = self.client.shared.options.copy();
+        val shown = without_password(self.url);
+        val first = Target.parse(self.url)
+            ?? fail .Connect(url: shown, cause: .BadAddr(addr: shown.copy()));
+        mut to = if self.query.is_empty() {
+            first
+        } else {
+            val sign = if first.path.contains("?") { "&" } else { "?" };
+            Target { path: "{first.path}{sign}{self.query}", ..first }
+        };
+        mut method = self.method;
+        mut headers = self.headers.copy();
+        mut body = self.body.copy();
+        mut left = options.max_redirects;
+        loop {
+            val r = try self.client.shared.exchange(to, method, headers, body, until, self.client);
+            val status = r.status.code();
+            guard status in [301, 302, 303, 307, 308]
+                && options.max_redirects > 0
+                && r.header("Location") is some(link) else { return some(r); }
+            if left == 0 {
+                fail .Decode(url: self.url, reason: "more than {options.max_redirects} redirects");
+            }
+            left -= 1;
+            val next = to.follow(link)
+                ?? fail .Decode(url: to.to_url(), reason: "a redirect to {link:?}");
+            if status == 303 && method != .Head || status < 303 && method == .Post {
+                method = .Get;
+                body = none;
+                headers.all.retain(fn(h) => !h.0.to_lower().starts_with("content-"));
+            }
+            // They were meant for the first server only.
+            if !next.is_same_site(to) {
+                headers.all.retain(fn(h) => !(h.0.to_lower() in ["authorization", "cookie"]));
+            }
+            r.end();
+            to = next;
+        }
+    }
+}
+
+impl Common {
+    /// Sends one request and reads the head of the response.
+    fn exchange(
+        self,
+        to: Target,
+        method: Method,
+        headers: Headers,
+        body: Option<Bytes>,
+        until: Instant,
+        client: Client,
+    ) -> ClientResponse
+        fails Error
+        with  Net, Clock
+    {
+        val message = self.message(to, method, headers, body);
+        // A server can close such a connection at any time. Whether it has
+        // read the request then isn't known, so only one that can be repeated
+        // is sent there.
+        if !(method in [Method.Post, .Patch]) && self.waiting(to) is some(c) {
+            val again = ask(c.conn, c.source, message) catch { _ => none };
+            if again is some(h) {
+                return try self.response(to, method, h, c.conn.shared(), c.source, until, client);
+            }
+        }
+        val url = to.to_url();
+        val lost = fn(detail: Str) => Error.Connect(
+            url: url.copy(),
+            cause: NetError.Other(detail: detail.copy()),
+        );
+        val conn = TcpStream.connect(to.addr) catch { e => fail .Connect(url, cause: e) };
+        if to.secure && !conn.is_secure() { fail lost("`https` isn't supported yet"); }
+        val source = Arc.new(Source.new(some(conn.shared()), b""));
+        val head = ask(conn, source, message) catch {
+            e @ Broken => fail .Decode(url, reason: e.why),
+            e @ IoError => fail lost("{e}"),
+        };
+        val whole = head ?? fail lost("the server closed the connection");
+        try self.response(to, method, whole, conn, source, until, client)
+    }
+
+    /// The bytes of a request.
+    fn message(self, to: Target, method: Method, headers: Headers, body: Option<Bytes>) -> Bytes {
+        mut out = BytesBuilder.with_capacity(512);
+        out.write("{method} {to.path} HTTP/1.1\r\n".to_bytes());
+        if !headers.contains("Host") { out.write("Host: {to.host}\r\n".to_bytes()); }
+        if !headers.contains("User-Agent") {
+            out.write("User-Agent: {self.options.user_agent}\r\n".to_bytes());
+        }
+        for (name, value) in headers.all {
+            // The client knows these better.
+            if name.to_lower() in ["connection", "content-length", "transfer-encoding"] {
+                continue;
+            }
+            out.write("{name}: {value}\r\n".to_bytes());
+        }
+        if body.is_some() || method in [Method.Post, .Put, .Patch] {
+            val size = match body {
+                some(b) => b.len(),
+                none => 0,
+            };
+            out.write("Content-Length: {size}\r\n".to_bytes());
+        }
+        out.write(b"\r\n");
+        if body is some(b) { out.write(b); }
+        out.finish()
+    }
+
+    /// The response of a head.
+    fn response(
+        self,
+        to: Target,
+        method: Method,
+        head: Bytes,
+        own conn: TcpStream,
+        own source: Arc<Source>,
+        until: Instant,
+        client: Client,
+    ) -> ClientResponse
+        fails Error
+    {
+        val url = to.to_url();
+        val wrong = fn(e: Broken) => Error.Decode(url: url.copy(), reason: e.why.copy());
+        val h = read_head(head) catch { e => fail wrong(e) };
+        val (code, old) = read_status(h.first) catch { e => fail wrong(e) };
+        val left = body_of_response(h.headers, code, old, method == .Head) catch {
+            e => fail wrong(e),
+        };
+        source.expect_body(left, self.options.max_body, asks: false);
+        val words = (h.headers.get("Connection") ?? "")
+            .to_lower()
+            .split(",")
+            .map(fn(w) => w.trim());
+        val stays = left != .Rest && !("close" in words) && (!old || "keep-alive" in words);
+        ClientResponse {
+            url,
+            status: known_status(code),
+            headers: h.headers,
+            conn,
+            source,
+            until,
+            client: client.copy(),
+            site: "{to.secure} {to.addr}",
+            stays,
+        }
+    }
+
+    /// A connection to the same server that waits for a request.
+    fn waiting(self, to: Target) -> Option<Arc<Idle>> with Clock {
+        val now = Instant.now();
+        self.idle.lock(fn(mut all) {
+            mut conns = all.remove("{to.secure} {to.addr}") ?? return none;
+            mut found = none;
+            while conns.pop() is some(c) {
+                if now - c.since < IDLE_TIME {
+                    found = some(c);
+                    break;
+                }
+            }
+            if !conns.is_empty() { discard(all.insert("{to.secure} {to.addr}", conns)); }
+            found
+        })
+    }
+
+    fn keep(self, site: Str, c: Arc<Idle>) -> () {
+        self.idle.lock(fn(mut all) {
+            mut conns = all.remove(site) ?? [];
+            if conns.len() < MOST_IDLE { conns.push(c); }
+            discard(all.insert(site.copy(), conns));
+        });
+    }
+}
+
+/// Sends a message, and gives the head of the answer; `none` when the
+/// connection ends before it.
+fn ask(conn: TcpStream, source: Source, message: Bytes) -> Option<Bytes> fails Broken, IoError {
+    try conn.send(message);
+    loop {
+        val head = (try source.next_head()) ?? return none;
+        // `100 Continue` and the like: the answer is still to come.
+        if !head.starts_with(b"HTTP/1.1 1") { return some(head); }
+    }
+}
+
+/// An address for an error message, which may end up in a log.
+fn without_password(url: Str) -> Str {
+    val at = url.rfind("@") ?? return url.copy();
+    val (scheme, _) = url.split_once("://") ?? ("", "");
+    "{scheme}://…{url.slice(at..url.len())}"
+}
+
+/// The number in the first line of a response, and whether it is HTTP/1.0.
+fn read_status(line: Str) -> (Int, Bool) fails Broken {
+    val old = line.starts_with("HTTP/1.0 ");
+    if !old && !line.starts_with("HTTP/1.1 ") { fail broken("a wrong version of HTTP"); }
+    val rest = line.slice(9..line.len());
+    val (digits, _) = rest.split_once(" ") ?? (rest, "");
+    val code = number_of(digits, 10) ?? fail broken("a status that isn't a number");
+    if digits.len() != 3 || code < 200 || code > 599 { fail broken("the status {code}"); }
+    (code, old)
+}
+
+/// A status that nobody registered counts as the first of its kind.
+fn known_status(code: Int) -> Status {
+    Status.from_int(code) ?? Status.from_int(code / 100 * 100) ?? unreachable()
+}
+
+/// The answer to a request. Its body is read once.
+pub struct ClientResponse {
+    url: Str,
+    status: Status,
+    headers: Headers,
+    conn: TcpStream,
+    source: Arc<Source>,
+    until: Instant,
+    client: Client,
+    site: Str,
+    stays: Bool,
+}
+
+impl ClientResponse {
+    pub fn status(self) -> Status => self.status;
+
+    /// The first header with this name.
+    pub fn header(self, name: Str) -> Option<Str> => self.headers.get(name);
+
+    /// Every header.
+    pub fn headers(self) -> Headers => self.headers.copy();
+
+    /// The address that gave the answer, after all redirects.
+    pub fn url(self) -> Str => self.url;
+
+    /// Fails with the start of the body when the status is 400 or more.
+    pub fn error_for_status(self) -> () fails Error with Clock {
+        if self.status.code() < 400 { return; }
+        val body = self.read(MOST_PAGE, true) catch {
+            e @ .Timeout(..) => fail e,
+            _ => b"",
+        };
+        fail .Status(url: self.url, status: self.status, body: Str.from_utf8_lossy(body));
+    }
+
+    /// The whole body.
+    pub fn bytes(own self) -> Bytes fails Error with Clock {
+        val out = try self.read(self.client.shared.options.max_body, false);
+        self.end();
+        out
+    }
+
+    /// The whole body as text.
+    pub fn text(own self) -> Str fails Error with Clock {
+        val url = self.url.copy();
+        Str.from_utf8(try self.bytes()) catch { e => fail .Decode(url, reason: "{e}") }
+    }
+
+    /// The value that the body describes, in JSON.
+    pub fn json<T: Data>(own self) -> T fails Error with Clock {
+        val url = self.url.copy();
+        json.decode_bytes<T>(try self.bytes()) catch { e => fail .Decode(url, reason: "{e}") }
+    }
+
+    /// The body as a stream, without a limit for its size or its time.
+    pub fn reader(own self) -> Reader {
+        self.source.allow(NO_LIMIT);
+        Reader.new(BodyReader { source: self.source })
+    }
+
+    /// Up to `max` bytes of the body. More than that is an error, or left
+    /// unread if `cuts` is true.
+    fn read(self, max: Int, cuts: Bool) -> Bytes fails Error with Clock {
+        val left = self.until - Instant.now();
+        timeout(left.max(0s)) {
+            mut out = BytesBuilder.new();
+            loop {
+                val want = if cuts { PIECE.min(max - out.len()) } else { PIECE };
+                val piece = try self.source.read_body(want);
+                if piece.is_empty() { break; }
+                out.write(piece);
+            }
+            out.finish()
+        } catch {
+            TimedOut => fail Error.Timeout(url: self.url),
+            e @ BodyError => fail Error.Decode(url: self.url, reason: "{e}"),
+        }
+    }
+
+    /// Gives the connection back when nothing of the body is left.
+    fn end(own self) -> () with Clock {
+        if !self.stays || !self.source.is_empty() { return; }
+        val conn = self.conn.shared();
+        val c = Arc.new(Idle { conn, source: self.source, since: Instant.now() });
+        self.client.shared.keep(self.site, c);
+    }
+}
+
+/// More than any body has.
+val NO_LIMIT: Int = 1_000_000_000_000_000_000;

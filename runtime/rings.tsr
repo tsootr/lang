@@ -1,0 +1,237 @@
+//! Calls for files that the kernel does by itself
+//! (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, rings), instead of the helpers of
+//! `calls.tsr`. The numbers are those of `io_uring`.
+
+import std/sys.{atomic_load, atomic_store, syscall};
+
+/// The numbers of a ring, by their position: its lock and its file, the
+/// addresses of the end of the orders and of both ends of the results, how
+/// many places both queues have (minus 1), and where they are.
+val RING_LOCK: Int = 0;
+val RING_FILE: Int = 1;
+val ORDERS_END: Int = 2;
+val ORDERS_START: Int = 3;
+val ORDERS_MASK: Int = 4;
+val ORDERS: Int = 5;
+val RESULTS_START: Int = 6;
+val RESULTS_END: Int = 7;
+val RESULTS_MASK: Int = 8;
+val RESULTS: Int = 9;
+/// The address of a number that says whether results didn't fit.
+val RING_FLAGS: Int = 10;
+val RING_SIZE: Int = 128;
+
+/// How many orders and results have a place. The kernel keeps further results
+/// until there is room.
+val MOST_ORDERS: UInt = 64;
+val MOST_RESULTS: UInt = 1024;
+
+/// A worker that can't have a ring.
+val NO_RING: UInt = 1;
+
+/// The newest order that is needed: to create a directory (Linux 5.15).
+val NEWEST_ORDER: UInt = 37;
+
+/// The directory of the process, for the kernel.
+val HERE: UInt = 4294967196;
+
+/// Whether the program uses rings. For one worker the helpers are faster: they
+/// do a part of the work at the same time.
+@system
+fn wants_rings() -> Bool => match variable_named("TSOOTR_IO") {
+    some("uring") => true,
+    some("epoll") => false,
+    _ => of_all(MOST_WORKERS) >= 2,
+};
+
+/// The ring of this worker, or `NO_RING`.
+@system
+fn ring_here() -> UInt {
+    val w = worker();
+    if get(w, RING) == 0 { set(w, RING, new_ring()); }
+    get(w, RING)
+}
+
+@system
+fn new_ring() -> UInt {
+    val at = zeros(256);
+    defer free(at, 256);
+    // The number of results is what we say (8).
+    set(at, 0, MOST_ORDERS + MOST_RESULTS * 4294967296);
+    set(at, 1, 8);
+    val file = syscall(425, [MOST_ORDERS, at]);
+    if file < 0 { return NO_RING; }
+    val f = UInt(file);
+    val (orders, results) = (at + 40, at + 80);
+    val (many, places) = (short_at(at), short_at(at + 4));
+    val size = (short_at(orders + 24) + many * 4).max(short_at(results + 20) + places * 16);
+    // Both queues are in one piece (1), and no result is lost (2).
+    val fits = short_at(at + 20) % 4 == 3 && knows_orders(f);
+    val queues = if fits { syscall(9, [0, size, 3, 32769, f, 0]) } else { -1 };
+    val list = if fits { syscall(9, [0, many * 64, 3, 32769, f, 268435456]) } else { -1 };
+    if queues < 0 || list < 0 {
+        close_file(file);
+        return NO_RING;
+    }
+    val start = UInt(queues);
+    val r = zeros(RING_SIZE);
+    set(r, RING_FILE, f);
+    set(r, ORDERS_START, start + short_at(orders));
+    set(r, ORDERS_END, start + short_at(orders + 4));
+    set(r, ORDERS_MASK, many - 1);
+    set(r, ORDERS, UInt(list));
+    set(r, RING_FLAGS, start + short_at(orders + 16));
+    set(r, RESULTS_START, start + short_at(results));
+    set(r, RESULTS_END, start + short_at(results + 4));
+    set(r, RESULTS_MASK, places - 1);
+    set(r, RESULTS, start + short_at(results + 20));
+    // The place `n` of the queue is always the order `n`.
+    val places_of = start + short_at(orders + 24);
+    for n in 0..Int(many) { write_short(places_of + UInt(n * 4), UInt(n)); }
+    lock_tasks();
+    if of_reports(REPORTER).read() == 0 { start_reports(); }
+    // As long as there are results. The 1 says that it is a ring.
+    report_about(f, what: 1, s: r + 1);
+    unlock_tasks();
+    r
+}
+
+/// Whether the kernel has all orders that are used here.
+@system
+fn knows_orders(file: UInt) -> Bool {
+    val at = zeros(2048);
+    defer free(at, 2048);
+    syscall(427, [file, 8, at, 200]) == 0 && get(at, 0) % 256 >= NEWEST_ORDER
+}
+
+@system
+fn write_short(at: UInt, n: UInt) -> () {
+    atomic_store<UInt32>(at, UInt32(n));
+}
+
+/// Lets the kernel do the call `c`, and waits for it.
+@system
+fn let_ring(c: UInt) -> () {
+    if !is_order(c) {
+        let_help(c);
+        return;
+    }
+    val r = ring_here();
+    if r == NO_RING {
+        let_help(c);
+        return;
+    }
+    set(c, CALLER, current());
+    set(c, PROGRESS, BEGUN);
+    order(r, c, ends: false);
+    lock_tasks();
+    add(shared_by_all(CALLS), 1);
+    // It may be done already.
+    take_results(r);
+    while get(c, PROGRESS) != OVER {
+        if get(c, WAY) == WHEN_READY && get(c, TOLD) == 0 && must_stop(0) != 0 {
+            set(c, TOLD, 1);
+            unlock_tasks();
+            order(r, c, ends: true);
+            lock_tasks();
+            take_results(r);
+        } else {
+            add(shared_by_all(ON_SOCKETS), 1);
+            wait(IN_CALL);
+            add(shared_by_all(ON_SOCKETS), -1);
+        }
+    }
+    unlock_tasks();
+    // The kernel's word for an order that was ended.
+    if slot_of(c, OUTCOME).read() == UInt.MAX - 124 { set(c, OUTCOME, UInt.MAX - 3); }
+}
+
+/// Whether the kernel can do this call without a thread of the program.
+@system
+fn is_order(c: UInt) -> Bool {
+    val way = get(c, WAY);
+    // The other ways need the lock of a stream, or the stack for C.
+    way == AT_ONCE && get(c, CALL_NUMBER) != 217 || way == WHEN_READY && get(c, NEEDS) > 2
+}
+
+/// Writes the order for `c` to the ring, or the one to end it, and tells the
+/// kernel.
+@system
+fn order(r: UInt, c: UInt, ends: Bool) -> () {
+    lock(r);
+    val end = short_at(get(r, ORDERS_END));
+    // The kernel has taken all others, because each one is told at once.
+    val at = get(r, ORDERS) + (end & get(r, ORDERS_MASK)) * 64;
+    for n in 0..8 { set(at, n, 0); }
+    if ends {
+        write_order(at, [14, 0, 0, c, 0, 0]);
+    } else {
+        write_order(at, order_for(c));
+        set(at, 4, c);
+    }
+    write_short(get(r, ORDERS_END), (end + 1) % 4294967296);
+    loop {
+        val n = syscall(426, [get(r, RING_FILE), 1, 0, 0, 0, 0]);
+        if n > 0 { break; }
+        // Too many results wait to be taken.
+        if n == -16 || n == -11 {
+            lock_tasks();
+            take_results(r);
+            unlock_tasks();
+        } else if n != INTERRUPTED {
+            stop("error: the system refuses an order\n");
+        }
+    }
+    unlock(r);
+}
+
+/// The kind of an order, the file, the place in it, the address, the length,
+/// and further wishes.
+@system
+fn write_order(at: UInt, o: [UInt; 6]) -> () {
+    set(at, 0, o[0] + o[1] % 4294967296 * 4294967296);
+    set(at, 1, o[2]);
+    set(at, 2, o[3]);
+    set(at, 3, o[4] + o[5] * 4294967296);
+}
+
+/// The call `c` as an order.
+@system
+fn order_for(c: UInt) -> [UInt; 6] {
+    val (a, b, d) = (get(c, NEEDS), get(c, NEEDS + 1), get(c, NEEDS + 2));
+    val (e, f) = (get(c, NEEDS + 3), get(c, NEEDS + 4));
+    match get(c, CALL_NUMBER) {
+        // From where the last call ended.
+        0 => [22, a, UInt.MAX, b, d, 0],
+        1 => [23, a, UInt.MAX, b, d, 0],
+        2 => [18, HERE, 0, a, d, b],
+        74 => [3, a, 0, 0, 0, 0],
+        82 => [35, HERE, b, a, HERE, 0],
+        83 => [37, HERE, 0, a, b, 0],
+        84 => [36, HERE, 0, a, 0, 512],
+        87 => [36, HERE, 0, a, 0, 0],
+        332 => [21, a, f, b, e, d],
+        _ => stop("error: an order that nobody knows\n"),
+    }
+}
+
+/// Lets the tasks go on whose results are there. Needs the lock for tasks.
+@system
+fn take_results(r: UInt) -> () {
+    loop {
+        mut start = short_at(get(r, RESULTS_START));
+        val end = UInt(atomic_load<UInt32>(get(r, RESULTS_END)));
+        while start != end {
+            val at = get(r, RESULTS) + (start & get(r, RESULTS_MASK)) * 16;
+            val c = get(at, 0);
+            val n = Int(short_at(at + 8));
+            // The result of an order to end another one says nothing.
+            if c != 0 { finish(c, if n >= 2147483648 { n - 4294967296 } else { n }); }
+            start = (start + 1) % 4294967296;
+            write_short(get(r, RESULTS_START), start);
+        }
+        // Results that had no place (2) come with this call.
+        if short_at(get(r, RING_FLAGS)) & 2 == 0 { return; }
+        _ = syscall(426, [get(r, RING_FILE), 0, 0, 1, 0, 0]);
+    }
+}

@@ -1,0 +1,223 @@
+//! `@derive(Cli)` (`https://github.com/tsootr/std-docs/blob/main/cli.md`, how the command line maps to types).
+
+import std/data.{recased};
+
+/// What `@cli(…)` says about a type, a variant or a field.
+@derive(Copy)
+pub struct CliAttrs {
+    pub positional: Bool = false,
+    pub short: Option<Char> = none,
+    pub flag: Option<Str> = none,
+    pub env: Option<Str> = none,
+    pub hidden: Bool = false,
+    pub flatten: Bool = false,
+    pub version: Option<Str> = none,
+    pub name: Option<Str> = none,
+}
+
+/// A field, with what `@cli(…)` says about it.
+@derive(Copy)
+struct Part { field: Field, how: CliAttrs }
+
+/// A command: a variant with its fields.
+@derive(Copy)
+struct Case { variant: Variant, how: CliAttrs, parts: List<Part> }
+
+/// `Cli` for a struct of options, or an enum of commands.
+pub derive Cli(ty: Type) -> Impl attrs { cli: CliAttrs = CliAttrs {} } {
+    val how = ty.attr("cli");
+    if how.positional
+        || how.short.is_some()
+        || how.flag.is_some()
+        || how.env.is_some()
+        || how.hidden
+        || how.flatten {
+        panic("on a type, `@cli` takes only version and name");
+    }
+    val parts = ty.fields().map(fn(f) => Part { field: f.copy(), how: f.attr("cli") });
+    val cases = ty.variants().map(
+        fn(v) => Case {
+            variant: v.copy(),
+            how: v.attr("cli"),
+            parts: v.fields.map(fn(f) => Part { field: f.copy(), how: f.attr("cli") }),
+        },
+    );
+    val fill = if ty.kind() == .Enum { commands(cases) } else { options(parts) };
+    val read = if ty.kind() == .Enum {
+        chosen(cases)
+    } else {
+        made(quote { Self }, parts, quote { __at }, is_struct: true)
+    };
+    val name = how.name ?? ty.package();
+    quote {
+        impl Cli for {ty} {
+            fn spec() -> Spec {
+                mut __spec = Spec {
+                    name: {name},
+                    named: {how.name.is_some()},
+                    about: {ty.doc()},
+                    version: {how.version},
+                };
+                {fill}
+                __spec
+            }
+            fn read(__p: Parsed, __at: Int) -> Self fails CliError { {read} }
+        }
+    }
+}
+
+/// The type whose options a field holds: a flattened field, or the only one
+/// of a command, without a name.
+comptime fn holds_options(p: Part) -> Bool => p.how.flatten || p.field.name == "0";
+
+/// The code that adds the options of `parts` to `__spec`.
+comptime fn options(parts: List<Part>) -> List<Code> => parts.map(fn(p) {
+    val f = p.field.copy();
+    if p.how.version.is_some() || p.how.name.is_some() {
+        panic("the field `{f.name}`: `@cli` takes version and name only on a type");
+    }
+    if holds_options(p) { return quote { __spec.flatten(spec_of<{f.ty}>()); }; }
+    if p.how.positional && (p.how.short.is_some() || p.how.flag.is_some()) {
+        panic("the field `{f.name}` is given by position, so it has no `--` or `-` name");
+    }
+    val kind = f.ty.name();
+    if p.how.positional && kind == "Bool" {
+        panic("the field `{f.name}` is a flag: it has no position");
+    }
+    val how = if kind == "Bool" {
+        quote { Kind.Flag }
+    } else if kind == "List" {
+        if p.how.positional { quote { Kind.Places } } else { quote { Kind.Many } }
+    } else {
+        if p.how.positional { quote { Kind.Place } } else { quote { Kind.One } }
+    };
+    val required = !f.has_default && kind != "Bool" && kind != "Option";
+    val default = if !f.has_default || kind == "List" || kind == "Option" {
+        quote { none }
+    } else {
+        quote { some({shown(f)}) }
+    };
+    quote {
+        __spec.add(Opt {
+            name: {name_of(p)},
+            kind: {how},
+            short: {p.how.short},
+            env: {p.how.env},
+            about: {f.doc()},
+            hidden: {p.how.hidden},
+            required: {required},
+            default: {default},
+        });
+    }
+});
+
+/// The long name of an option.
+comptime fn name_of(p: Part) -> Str => p.how.flag ?? recased(p.field.name, some("kebab-case"));
+
+/// The names of the values of an enum without data; empty for other types.
+comptime fn choices(ty: Type) -> List<(Str, Code)> {
+    val all = ty.variants();
+    if all.any(fn(v) => !v.fields.is_empty()) { return []; }
+    all.map(fn(v) => (recased(v.name, some("kebab-case")), quote { {ty}.{ident(v.name)} }))
+}
+
+/// The default value of a field as text.
+comptime fn shown(f: Field) -> Code {
+    val all = choices(f.ty);
+    if all.is_empty() { return quote { text_of<{f.ty}>({f.default()}) }; }
+    val arms = all.map(fn(c) => quote { {c.1} => {c.0}, });
+    quote { match {f.default()} { {arms} } }
+}
+
+/// The function that reads a value of the type `ty`.
+comptime fn reader(ty: Type) -> Code {
+    val all = choices(ty);
+    if all.is_empty() { return quote { fn(s) => value_of<{ty}>(s) }; }
+    val arms = all.map(fn(c) => quote { {c.0} => ok({c.1}), });
+    val expected = "expected {all.map(fn(c) => c.0.copy()).join(" or ")}";
+    quote { fn(s) => match s { {arms} _ => err({expected}) } }
+}
+
+/// The code that reads the fields, and makes the value `name` of them.
+comptime fn made(own name: Code, parts: List<Part>, own at: Code, is_struct: Bool) -> Code {
+    val values = parts.map(fn(p) {
+        val f = p.field.copy();
+        if holds_options(p) { return quote { try read_of<{f.ty}>(__p, {at}) }; }
+        val long = name_of(p);
+        val kind = f.ty.name();
+        val shown = if p.how.positional { "<{long}>" } else { "--{long}" };
+        val absent = if f.has_default {
+            f.default()
+        } else {
+            quote { fail .Missing(name: {shown}) }
+        };
+        if kind == "Bool" {
+            val off = if f.has_default { f.default() } else { quote { false } };
+            quote { (try __p.flag({at}, {long})) ?? {off} }
+        } else if kind == "Option" {
+            val read = quote { try __p.one({at}, {long}, {reader(f.ty.args()[0])}) };
+            if !f.has_default { return read; }
+            quote { match {read} { some(v) => some(v), none => {f.default()} } }
+        } else if kind == "List" {
+            quote {
+                {
+                    val __all = try __p.many({at}, {long}, {reader(f.ty.args()[0])});
+                    if __all.is_empty() { {absent} } else { __all }
+                }
+            }
+        } else {
+            quote { (try __p.one({at}, {long}, {reader(f.ty)})) ?? {absent} }
+        }
+    });
+    if parts.is_empty() { return if is_struct { quote { {name} {} } } else { name }; }
+    if parts[0].field.name == "0" { return quote { {name}({values[0]}) }; }
+    val fields = parts.enumerate().map(fn(p) => quote { {ident(p.1.field.name)}: {values[p.0]}, });
+    if is_struct { quote { {name} { {fields} } } } else { quote { {name}({fields}) } }
+}
+
+/// The code that adds the commands to `__spec`.
+comptime fn commands(cases: List<Case>) -> List<Code> => cases.map(fn(c) {
+    val v = c.variant.copy();
+    if v.fields.len() > 1 && v.fields[0].name == "0" {
+        panic("the command `{v.name}` has several fields without names");
+    }
+    val about = v.doc();
+    val own_about = if about.is_empty() { quote {} } else { quote { __spec.about = {about}; } };
+    quote {
+        __spec.commands.push(Sub {
+            name: {command_name(c)},
+            hidden: {c.how.hidden},
+            spec: {
+                mut __spec = Spec { name: {command_name(c)} };
+                {options(c.parts)}
+                {own_about}
+                __spec
+            },
+        });
+    }
+});
+
+comptime fn command_name(c: Case) -> Str => c.how.name
+    ?? recased(c.variant.name, some("kebab-case"));
+
+/// The code that reads the command that was given.
+comptime fn chosen(cases: List<Case>) -> Code {
+    val arms = cases.enumerate().map(fn(c) {
+        val name = quote { Self.{ident(c.1.variant.name)} };
+        quote { {c.0} => {made(name, c.1.parts, quote { __at + 1 }, is_struct: false)}, }
+    });
+    quote { match try __p.command(__at) { {arms} _ => unreachable() } }
+}
+
+fn spec_of<T: Cli>() -> Spec => T.spec();
+
+fn read_of<T: Cli>(p: Parsed, at: Int) -> T fails CliError => try T.read(p, at);
+
+fn text_of<T: Show>(x: T) -> Str => "{x}";
+
+/// Reads a value as its type does.
+fn value_of<T: Parse>(s: Str) -> Result<T, Str>
+    where T.Error: Show
+{
+    ok(T.parse(s) catch { e => return err("{e}") })
+}

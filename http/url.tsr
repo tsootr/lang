@@ -1,0 +1,148 @@
+//! Addresses of requests, such as `https://example.com:8080/items?page=2`.
+
+/// The parts of an address that a client needs.
+@derive(Copy, Eq, Debug)
+struct Target {
+    secure: Bool,
+    /// The host in lower case, with the port when it isn't the usual one.
+    host: Str,
+    /// Where to connect: the host and the port.
+    addr: Str,
+    /// The path and the query.
+    path: Str,
+}
+
+impl Target {
+    /// `none` when it isn't the address of a page.
+    fn parse(url: Str) -> Option<Target> {
+        val (scheme, rest) = url.split_once("://") ?? return none;
+        val secure = match scheme.to_lower() {
+            "http" => false,
+            "https" => true,
+            _ => return none,
+        };
+        // What follows `#` is for the reader of the page only.
+        val (all, _) = rest.split_once("#") ?? (rest, "");
+        val end = all.bytes().position(fn(b) => b == b'/' || b == b'?') ?? all.len();
+        val host = all.slice(0..end).to_lower();
+        // A name and a password before `@` would end up in logs.
+        if host.is_empty() || !are_all(host.to_bytes(), is_host_byte) { return none; }
+        val after = all.slice(end..all.len());
+        val path = written(if after.starts_with("/") { after } else { "/{after}" }) ?? return none;
+        val usual = if secure { "443" } else { "80" };
+        val inside = host.rfind("]") ?? 0;
+        val (name, port) = match host.slice(inside..host.len()).rfind(":") {
+            some(at) => (host.slice(0..inside + at), host.slice(inside + at + 1..host.len())),
+            none => (host, usual),
+        };
+        if name.is_empty() { return none; }
+        val number = number_of(port, 10) ?? return none;
+        if number > 65535 { return none; }
+        val shown = if port == usual { name.copy() } else { "{name}:{number}" };
+        some(Target { secure, host: shown, addr: "{name}:{number}", path })
+    }
+
+    /// The whole address again.
+    fn to_url(self) -> Str {
+        "{if self.secure { "https" } else { "http" }}://{self.host}{self.path}"
+    }
+
+    /// Whether both have the same scheme, host and port.
+    fn is_same_site(self, other: Target) -> Bool {
+        self.secure == other.secure && self.addr == other.addr
+    }
+
+    /// Where a link `to` on this page leads.
+    fn follow(self, to: Str) -> Option<Target> {
+        val scheme = if self.secure { "https" } else { "http" };
+        if to.starts_with("//") { return Target.parse("{scheme}:{to}"); }
+        val (before, _) = to.split_once("://") ?? ("", "");
+        if !before.is_empty() && before.bytes().all(is_scheme_byte) { return Target.parse(to); }
+        val (here, _) = self.path.split_once("?") ?? (self.path, "");
+        val site = "{scheme}://{self.host}";
+        if to.starts_with("/") { return Target.parse("{site}{without_dots(to)}"); }
+        if to.starts_with("?") { return Target.parse("{site}{here}{to}"); }
+        if to.is_empty() || to.starts_with("#") { return some(self.copy()); }
+        val folder = here.slice(0..(here.rfind("/") ?? 0) + 1);
+        Target.parse("{site}{without_dots("{folder}{to}")}")
+    }
+}
+
+fn is_host_byte(b: Byte) -> Bool => match b {
+    b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b':' | b'[' | b']' => true,
+    _ => false,
+};
+
+fn is_scheme_byte(b: Byte) -> Bool => match b {
+    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'+' | b'-' | b'.' => true,
+    _ => false,
+};
+
+/// A path without `.` and `..` between its slashes.
+fn without_dots(target: Str) -> Str {
+    val (path, query) = target.split_once("?") ?? (target, "");
+    mut out: List<Str> = [];
+    val parts = path.split("/");
+    for (i, part) in parts.iter().enumerate() {
+        val last = i == parts.len() - 1;
+        if part == ".." {
+            if out.len() > 1 { discard(out.pop()); }
+            if last { out.push(""); }
+        } else if part == "." {
+            if last { out.push(""); }
+        } else {
+            out.push(part.copy());
+        }
+    }
+    val clean = out.join("/");
+    if target.contains("?") { "{clean}?{query}" } else { clean }
+}
+
+/// A path as it goes over the network: with `%20` for a space, and so on for
+/// every byte that can't be in one. `none` when it has control characters.
+fn written(path: Str) -> Option<Str> {
+    val bytes = path.to_bytes();
+    if !are_all(bytes, fn(b) => b >= 32 && b != 127) { return none; }
+    if are_all(bytes, is_path_byte) { return some(path.copy()); }
+    some(encoded_by(path, is_path_byte))
+}
+
+fn is_path_byte(b: Byte) -> Bool {
+    match b {
+        b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}' => false,
+        _ => b > 32 && b < 127,
+    }
+}
+
+/// `text` as the name or the value of a pair in a query or a form.
+fn encoded_part(text: Str) -> Str => encoded_by(
+    text,
+    fn(b) => match b {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => true,
+        _ => false,
+    },
+);
+
+fn encoded_by(text: Str, stays: fn(Byte) -> Bool) -> Str {
+    val digits = b"0123456789ABCDEF";
+    mut out = BytesBuilder.with_capacity(text.len() + 16);
+    for b in text.bytes() {
+        if stays(b) {
+            out.write_byte(b);
+        } else {
+            out.write_byte(b'%');
+            out.write_byte(digits[Int(b) / 16]);
+            out.write_byte(digits[Int(b) % 16]);
+        }
+    }
+    Str.from_utf8(out.finish()) catch { _ => unreachable() }
+}
+
+/// `a=1&b=2`.
+fn encoded_pairs(pairs: Map<Str, Str>) -> Str {
+    val parts: List<Str> = pairs
+        .iter()
+        .map(fn((k, v)) => "{encoded_part(k)}={encoded_part(v)}")
+        .collect();
+    parts.join("&")
+}
