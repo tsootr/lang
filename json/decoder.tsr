@@ -30,7 +30,7 @@ impl JsonDecoder {
     fn invalid(self, reason: Str) -> DecodeError => syntax(self.text, self.at, reason);
 
     /// The next byte; 0 at the end.
-    fn peek(self) -> Byte => self.data.get(self.at) ?? 0;
+    fn peek(self) -> Byte => if self.at < self.data.len() { self.data[self.at] } else { 0 };
 
     /// What is next, for an error.
     fn seen(self) -> Str {
@@ -123,7 +123,8 @@ impl JsonDecoder {
         mut out = StrBuilder.new();
         mut from = self.at;
         loop {
-            val b = self.data.get(self.at) ?? fail self.invalid("a string without end");
+            if self.at >= self.data.len() { fail self.invalid("a string without end"); }
+            val b = self.data[self.at];
             if b != mark && b != b'\\' {
                 if b < 32 && (b == b'\n' || !self.json5) {
                     fail self.invalid("a control character in a string: write {escape_of(b)}");
@@ -204,58 +205,80 @@ impl JsonDecoder {
     /// Reads digits, at least one; whether the first is a 0.
     fn digits(mut self) -> () fails DecodeError {
         val from = self.at;
-        while digit(self.peek(), 10).is_some() { self.at += 1; }
+        while is_digit(self.peek()) { self.at += 1; }
         if self.at == from { fail self.invalid("expected a digit, found {self.seen()}"); }
     }
 
-    /// Reads a number and gives it as Tsootr writes it.
-    fn digits_of_number(mut self) -> Str fails DecodeError {
+    /// Reads the digits before a point.
+    fn whole(mut self) -> () fails DecodeError {
+        val from = self.at;
+        try self.digits();
+        if self.data[from] == b'0' && self.at > from + 1 {
+            self.at = from;
+            fail self.invalid("a number that starts with 0");
+        }
+    }
+
+    /// Reads what can follow an `e`: the sign and the digits.
+    fn exponent(mut self) -> () fails DecodeError {
+        self.at += 1;
+        if self.peek() == b'+' || self.peek() == b'-' { self.at += 1; }
+        try self.digits();
+    }
+
+    /// Reads a number of JSON, which Tsootr writes in the same way.
+    fn plain_number(mut self) -> Str fails DecodeError {
+        val from = self.at;
+        if self.peek() == b'-' { self.at += 1; }
+        try self.whole();
+        if self.peek() == b'.' {
+            self.at += 1;
+            try self.digits();
+        }
+        if self.peek() == b'e' || self.peek() == b'E' { try self.exponent(); }
+        self.text.slice(from..self.at)
+    }
+
+    /// Reads a number of JSON5 and gives it as Tsootr writes it.
+    fn json5_number(mut self) -> Str fails DecodeError {
         val sign = if self.peek() == b'-' { "-" } else { "" };
-        if self.peek() == b'-' || (self.json5 && self.peek() == b'+') { self.at += 1; }
-        if self.json5 {
-            if self.word("Infinity") { return "{sign}inf"; }
-            if self.word("NaN") { return "nan"; }
-            val next = self.data.get(self.at + 1);
-            if self.peek() == b'0' && (next == some(b'x') || next == some(b'X')) {
-                self.at += 2;
-                mut out: Int128 = 0;
-                val first = self.at;
-                while digit(self.peek(), 16) is some(d) {
-                    out = out * 16 + Int128(d);
-                    self.at += 1;
-                    if self.at - first > 16 { fail self.invalid("a number with too many digits"); }
-                }
-                if self.at == first { fail self.invalid("expected a hexadecimal digit"); }
-                return "{sign}{out}";
+        if self.peek() == b'-' || self.peek() == b'+' { self.at += 1; }
+        if self.word("Infinity") { return "{sign}inf"; }
+        if self.word("NaN") { return "nan"; }
+        val next = self.data.get(self.at + 1);
+        if self.peek() == b'0' && (next == some(b'x') || next == some(b'X')) {
+            self.at += 2;
+            mut out: Int128 = 0;
+            val first = self.at;
+            while digit(self.peek(), 16) is some(d) {
+                out = out * 16 + Int128(d);
+                self.at += 1;
+                if self.at - first > 16 { fail self.invalid("a number with too many digits"); }
             }
+            if self.at == first { fail self.invalid("expected a hexadecimal digit"); }
+            return "{sign}{out}";
         }
         val from = self.at;
-        val short = self.json5 && self.peek() == b'.';
-        if !short {
-            try self.digits();
-            if self.data[from] == b'0' && self.at > from + 1 {
-                self.at = from;
-                fail self.invalid("a number that starts with 0");
-            }
-        }
+        val short = self.peek() == b'.';
+        if !short { try self.whole(); }
         mut text = sign + (if short { "0" } else { self.text.slice(from..self.at) });
         if self.peek() == b'.' {
             self.at += 1;
             val part = self.at;
-            // JSON5 has `5.` too.
-            if short || !self.json5 || digit(self.peek(), 10).is_some() { try self.digits(); }
+            // `5.` is a number too.
+            if short || is_digit(self.peek()) { try self.digits(); }
             text += "." + (if self.at == part { "0" } else { self.text.slice(part..self.at) });
         }
         if self.peek() == b'e' || self.peek() == b'E' {
             val exp = self.at;
-            self.at += 1;
-            if self.peek() == b'+' || self.peek() == b'-' { self.at += 1; }
-            try self.digits();
+            try self.exponent();
             text += self.text.slice(exp..self.at);
         }
         text
     }
 }
+
+fn is_digit(b: Byte) -> Bool => b >= b'0' && b <= b'9';
 
 /// The value of a digit in base 10 or 16.
 fn digit(b: Byte, base: Int) -> Option<Int> {
@@ -300,7 +323,7 @@ impl Decoder for JsonDecoder {
             b'-' => return "number",
             _ => {}
         }
-        if digit(b, 10).is_some() { return "number"; }
+        if is_digit(b) { return "number"; }
         val at = self.at;
         for (word, kind) in [("true", "boolean"), ("false", "boolean"), ("null", "null")] {
             if self.word(word) {
@@ -324,7 +347,7 @@ impl Decoder for JsonDecoder {
 
     fn number(mut self, expected: Str) -> Str fails DecodeError {
         try self.need("number", expected);
-        val text = try self.digits_of_number();
+        val text = if self.json5 { try self.json5_number() } else { try self.plain_number() };
         if is_name(self.peek()) || self.peek() == b'.' {
             fail self.invalid("a number followed by {self.seen()}");
         }
