@@ -1,16 +1,38 @@
 //! `Map<K, V>`: an insertion-ordered hash map (`https://github.com/tsootr/std-docs/blob/main/map.md`).
 //!
-//! The entries are in two lists, in insertion order. `table` finds the
-//! place of a key: from the hash on, the next places hold entry numbers
-//! until one is empty (-1). Its length is a power of two.
+//! The entries are in lists, in insertion order. Each has a number, which grows
+//! from entry to entry and stays the same when an earlier one is removed.
+//! `table` finds the number of a key: from the hash on, the next places hold
+//! numbers until one is empty. Its length is a power of two.
 
 /// An insertion-ordered hash map. Literal: `[k: v]`, empty `[:]`.
 @builtin
-pub struct Map<K, V> { keys: List<K>, values: List<V>, hashes: List<Int>, table: List<Int> }
+pub struct Map<K, V> {
+    keys: List<K>,
+    values: List<V>,
+    hashes: List<Int>,
+    numbers: List<Int>,
+    /// The number of the next entry.
+    next: Int,
+    table: List<Int>,
+}
+
+/// A place of the table that ends the search.
+val EMPTY: Int = -1;
+
+/// A place of the table whose entry was removed. The search goes on.
+val REMOVED: Int = -2;
 
 impl<K, V> Map<K, V> where K: Hash {
     /// An empty map.
-    pub fn new() -> Map<K, V> => Map { keys: [], values: [], hashes: [], table: [] };
+    pub fn new() -> Map<K, V> => Map {
+        keys: [],
+        values: [],
+        hashes: [],
+        numbers: [],
+        next: 0,
+        table: [],
+    };
 
     /// A map of the pairs of a list. A repeated key gets the last value.
     pub fn of(own pairs: List<(K, V)>) -> Map<K, V> {
@@ -25,6 +47,8 @@ impl<K, V> Map<K, V> where K: Hash {
             keys: List.with_capacity(n),
             values: List.with_capacity(n),
             hashes: List.with_capacity(n),
+            numbers: List.with_capacity(n),
+            next: 0,
             table: [],
         }
     }
@@ -65,7 +89,9 @@ impl<K, V> Map<K, V> where K: Hash {
         self.keys.push(k);
         self.values.push(v);
         self.hashes.push(hash);
-        if self.keys.len() * 2 > self.table.len() {
+        self.numbers.push(self.next);
+        self.next += 1;
+        if self.next * 2 > self.table.len() {
             self.fill_table();
         } else {
             self.enter(self.keys.len() - 1);
@@ -102,24 +128,21 @@ impl<K, V> Map<K, V> where K: Hash {
 
     /// Removes `k` and returns its value.
     pub fn remove(mut self, k: K) -> Option<V> {
-        val i = self.find(k) ?? return none;
+        val at = self.search(k) ?? return none;
+        val i = self.place_of(self.table[at]);
+        self.table[at] = REMOVED;
         discard(self.keys.remove(i));
         discard(self.hashes.remove(i));
-        val v = self.values.remove(i);
-        self.fill_table();
-        some(v)
+        discard(self.numbers.remove(i));
+        some(self.values.remove(i))
     }
 
     /// Keeps the entries for which `f` is true.
     pub fn retain<E>(mut self, f: fn(K, V) -> Bool fails E) -> () fails E {
         val keep = try List.from_fn(self.len(), fn(i) => try f(self.keys[i], self.values[i]));
-        for i in (0..keep.len()).rev() {
-            if !keep[i] {
-                discard(self.keys.remove(i));
-                discard(self.values.remove(i));
-                discard(self.hashes.remove(i));
-            }
-        }
+        retain_at(&self.keys, keep);
+        retain_at(&self.values, keep);
+        retain_at(&self.hashes, keep);
         self.fill_table();
     }
 
@@ -142,6 +165,8 @@ impl<K, V> Map<K, V> where K: Hash {
             keys: self.keys.copy(),
             values: try self.values.map(f),
             hashes: self.hashes.copy(),
+            numbers: self.numbers.copy(),
+            next: self.next,
             table: self.table.copy(),
         }
     }
@@ -177,37 +202,60 @@ impl<K, V> Map<K, V> where K: Hash {
         out
     }
 
-    /// The number of the entry with key `k`.
-    fn find(self, k: K) -> Option<Int> {
+    /// The place of the entry with key `k` in the lists.
+    fn find(self, k: K) -> Option<Int> => match self.search(k) {
+        some(at) => some(self.place_of(self.table[at])),
+        none => none,
+    };
+
+    /// The place of `k` in the table.
+    fn search(self, k: K) -> Option<Int> {
         val size = self.table.len();
         if size == 0 { return none; }
         val hash = hash_int(k);
         mut at = hash.rem_euclid(size);
-        while self.table[at] >= 0 {
-            val i = self.table[at];
-            if self.hashes[i] == hash && self.keys[i] == k { return some(i); }
+        while self.table[at] != EMPTY {
+            if self.table[at] != REMOVED {
+                val i = self.place_of(self.table[at]);
+                if self.hashes[i] == hash && self.keys[i] == k { return some(at); }
+            }
             at = (at + 1) % size;
         }
         none
     }
 
-    /// The entry number that `find` gave, or -1. A matched `m[k]` is the
-    /// value with this number.
+    /// The place in the lists of the entry with this number. It is the number
+    /// itself, less those of the entries before it that were removed.
+    fn place_of(self, number: Int) -> Int {
+        val removed = self.next - self.numbers.len();
+        mut low = (number - removed).max(0);
+        mut high = number.min(self.numbers.len() - 1);
+        while low < high {
+            val middle = (low + high) / 2;
+            if self.numbers[middle] < number { low = middle + 1; } else { high = middle; }
+        }
+        low
+    }
+
+    /// The place that `find` gave, or -1. A matched `m[k]` is the value at
+    /// this place.
     fn number(found: Option<Int>) -> Int => found ?? -1;
 
-    /// Puts the entry number `i` in the table.
+    /// Puts the entry at place `i` in the table.
     fn enter(mut self, i: Int) -> () {
         val size = self.table.len();
         mut at = self.hashes[i].rem_euclid(size);
         while self.table[at] >= 0 { at = (at + 1) % size; }
-        self.table[at] = i;
+        self.table[at] = self.numbers[i];
     }
 
-    /// Makes the table again, with room for more entries.
+    /// Makes the table again, with new numbers and room for more entries.
     fn fill_table(mut self) -> () {
         mut size = 8;
         while size < self.len() * 4 { size *= 2; }
-        self.table = List.filled(-1, size);
+        self.table = List.filled(EMPTY, size);
+        self.next = self.len();
+        self.numbers = List.from_fn(self.next, fn(i) => i);
         for i in 0..self.len() { self.enter(i); }
     }
 }
@@ -283,6 +331,15 @@ impl<K, V> Map<K, V> {
     }
 }
 
+/// Keeps the items whose place has `true` in `keep`.
+fn retain_at<T>(mut items: List<T>, keep: List<Bool>) -> () {
+    mut i = -1;
+    items.retain(fn(_) {
+        i += 1;
+        keep[i]
+    });
+}
+
 /// The hash of a key as a map uses it.
 fn hash_int<K: Hash>(k: K) -> Int {
     mut h = Hasher.fixed();
@@ -312,6 +369,8 @@ impl<K, V> Copy for Map<K, V> where K: Copy, V: Copy {
             keys: self.keys.copy(),
             values: self.values.copy(),
             hashes: self.hashes.copy(),
+            numbers: self.numbers.copy(),
+            next: self.next,
             table: self.table.copy(),
         }
     }
