@@ -1,0 +1,93 @@
+# Cryptographic building blocks: `std/crypto/raw`
+
+The primitives that [crypto](crypto.md), [tls](tls.md) and cryptography packages are built from: block ciphers, carry-less multiplication, hash compression functions and elliptic-curve field arithmetic. Applications should not use this module: [crypto](crypto.md) offers one safe, complete choice per task, while these functions do one step each and are easy to combine wrongly (reusing a nonce, skipping an authentication check). The `raw-crypto` lint warns when this module is imported outside a library package.
+
+```tsootr
+import std/crypto/raw.{aes, clmul, sha, field};
+```
+
+Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#constant-time-code).
+
+## Why this module exists
+
+Some cryptographic algorithms are slow or hard to make safe in ordinary code:
+
+- **AES** looks up tables indexed by secret bytes. Which memory a program reads can be observed through the processor's caches, so table-based AES leaks the key. Processors have instructions that compute an AES round in constant time and much faster.
+- **GCM** (used by TLS 1.3's most common cipher suite) and some checksums multiply polynomials over bits, *carry-less multiplication*, which processors offer as one instruction and which takes dozens of ordinary operations otherwise.
+- **SHA-1 and SHA-2** have dedicated instructions on recent processors, several times faster than the portable code.
+
+Tsootr code can't issue a specific processor instruction ([simd](simd.md#what-libraries-build-on-it)). This module gives each of these instructions a name. On a processor without the instruction, the compiler uses a portable version written in Tsootr that is **constant-time**, never a table indexed by secret values, so the choice of processor never changes what an attacker can measure, only the speed. The functions are implemented by the compiler ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#types-the-compiler-implements)), and the portable versions are tested against the instructions with `tsootr test --cpu=all` ([simd](simd.md#testing)).
+
+## AES
+
+| Signature | Description |
+|---|---|
+| `aes.expand_key_128(key: [Byte; 16]) -> aes.Key128` | the round keys of AES-128; also `expand_key_256` |
+| `aes.encrypt_block(k: aes.Key128, block: [Byte; 16]) -> [Byte; 16]` | one block; also for `Key256` |
+| `aes.encrypt_blocks8(k: aes.Key128, blocks: [[Byte; 16]; 8]) -> [[Byte; 16]; 8]` | eight independent blocks at once, which the instructions process in parallel: counter mode |
+| `aes.decrypt_block(k: aes.Key128, block: [Byte; 16]) -> [Byte; 16]` | the inverse of `encrypt_block`; also for `Key256` |
+| `aes.round(state: U8x16, round_key: U8x16) -> U8x16`, `aes.last_round` | a single encryption round, for algorithms built on the AES round (AEGIS) |
+
+Key types are `@secret` ([crypto](crypto.md#constant-time-operations)), so the `secret-branch` lint applies to them.
+
+```tsootr
+import std/encoding.{hex};
+
+// The test vector of the AES standard (FIPS-197, appendix C.1)
+val key: [Byte; 16] = (try hex.decode("000102030405060708090a0b0c0d0e0f")).array(0);
+val plain: [Byte; 16] = (try hex.decode("00112233445566778899aabbccddeeff")).array(0);
+val k = aes.expand_key_128(key);
+val cipher = aes.encrypt_block(k, plain);
+println(hex.encode(Bytes.from(cipher.to_list())));
+println(aes.decrypt_block(k, cipher) == plain);
+// Output:
+// 69c4e0d86a7b0430d8cdb78070b4c55a
+// true
+```
+
+## Carry-less multiplication
+
+| Signature | Description |
+|---|---|
+| `clmul.mul(a: UInt64, b: UInt64) -> UInt128` | the carry-less product of two 64-bit values |
+| `clmul.mul_x2(a: U64x2, b: U64x2) -> (UInt128, UInt128)` | two products at once |
+| `clmul.ghash_mul(x: [Byte; 16], h: [Byte; 16]) -> [Byte; 16]` | the multiplication in the field of GCM's authentication, including its reduction |
+| `clmul.crc32c_step(crc: UInt32, x: UInt64) -> UInt32` | eight bytes of CRC-32C, with the processor's CRC instruction where there is one |
+
+The CRC functions of [hash](hash.md) use `clmul.mul` to process 64 bytes per step, and `crc32c` uses `crc32c_step`.
+
+## Hash compression functions
+
+| Signature | Description |
+|---|---|
+| `sha.sha256_compress(mut state: [UInt32; 8], block: [Byte; 64]) -> ()` | one 64-byte block of SHA-256 |
+| `sha.sha512_compress(mut state: [UInt64; 8], block: [Byte; 128]) -> ()` | the same for SHA-512: one 128-byte block into the state |
+| `sha.sha1_compress(mut state: [UInt32; 5], block: [Byte; 64]) -> ()` | for legacy protocols only; SHA-1 is broken for signatures |
+
+Padding, lengths and the incremental API are in [crypto](crypto.md#hashing), written in Tsootr on top of these.
+
+## Field arithmetic for elliptic curves
+
+Key exchange and signatures in TLS (X25519, P-256, Ed25519) compute with integers of 255 or 256 bits modulo a prime. They are written in ordinary Tsootr with `UInt64` limbs and `mul_wide` ([math](math.md#integers)), and constant-time selections ([crypto](crypto.md#constant-time-operations)); no special instruction is needed. This module exposes the shared pieces so that packages implementing other curves reuse code that has already been reviewed:
+
+| Signature | Description |
+|---|---|
+| `field.add_carry(a: UInt64, b: UInt64, carry: UInt64) -> (UInt64, UInt64)` | sum and carry out; also `sub_borrow` |
+| `field.mul_add(a: UInt64, b: UInt64, c: UInt64, d: UInt64) -> (UInt64, UInt64)` | `a × b + c + d` as two 64-bit halves, which never overflows |
+| `field.P25519`, `field.P256` | the field types of the two curves, with `add`, `sub`, `mul`, `square`, `invert` and `ct_select`, all constant-time |
+
+## Testing
+
+Each function has the published test vectors of its standard as tests in the standard library. A package built on this module should also compare its output with the vectors of the protocol it implements, and use a property test against a slow reference version ([18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#proving-a-library-correct-and-fast)).
+
+## See also
+
+- [crypto](crypto.md), the module applications use.
+- [simd](simd.md) for the other portable processor operations.
+- [18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#constant-time-code) for constant-time code.
+
+## Design rationale
+
+- **Instructions behind named functions.** The language has no inline assembly ([simd](simd.md#design-rationale)). The few instructions that cryptography can't do without become functions with a defined result on every processor, so code that uses them stays portable and testable on any machine.
+- **Constant-time fallbacks only.** A fast but table-based fallback would make security depend on which processor runs the program. Every fallback is slower but leaks nothing; most server processors have the instructions anyway.
+- **Kept away from applications.** These are the parts that are dangerous when combined wrongly. Applications use [crypto](crypto.md), where every function is a complete, safe operation.
