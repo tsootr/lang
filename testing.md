@@ -69,7 +69,7 @@ Each standard capability has a fake. Provide them with `using`; a test that reac
 |---|---|---|
 | `FakeClock` | `Clock` | `FakeClock.at(rfc3339: Str)`, `FakeClock.epoch()`, `fn advance(self, d: Duration) -> ()`, `fn set(self, t: Time) -> ()`; `sleep` returns once the clock reaches the deadline, instantly when every task is waiting ([below](#fake-time)). A copy is the same clock |
 | `FakeNet` | `Net` | `respond(route, responses)`, `serve(addr, handler)`, `fail(host, error)`, `requests()` ([net](net.md#testing)) |
-| `MemFs` | `Fs` | `MemFs.new()`, `MemFs.with_files(files: Map<Str, Str>)`, `fn read_only(own self) -> MemFs`, `fn files(self) -> Map<Path, Bytes>`; a copy is the same file system |
+| `MemFs` | `Fs` | `MemFs.new()`, `MemFs.with_files<T: FileData>(files: Map<Str, T>)`, with every file as a `Str` or every file as `Bytes`, `fn read_only(own self) -> MemFs`, `fn files(self) -> Map<Path, Bytes>`; a copy is the same file system |
 | `MapEnv` | `Env` | `MapEnv.new(vars: Map<Str, Str> = [:], args: List<Str> = [])` |
 | `SeededRand` | `Rand` | `SeededRand.new(seed: Int)`: the same sequence on every run. A copy goes on with the same sequence |
 | `CaptureLog` (*planned*) | `Log`, `Sink` | `records()`, `contains(level, text)`; also usable as a sink of a real `Logger` ([log](log.md#testing)) |
