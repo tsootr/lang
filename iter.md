@@ -25,7 +25,7 @@ Guide: [07 — Iteration and iterators](https://github.com/tsootr/book/blob/main
 |---|---|
 | `Iterator` | trait: `type Item; fn next(mut self) -> Option<Self.Item>` |
 | `Iterable` | trait: `type Iter: Iterator; fn iter(self) -> Self.Iter`; what `for x in value` uses |
-| `Iter<T>` | the iterator type returned by the std collections (`List`, `Map`, `Set`, `Str.chars()`, …) |
+| `Iter<T>` | the iterator type returned by the std collections (`List`, `Map`, `Set`, …) |
 | `Range<T>` | `a..b` (excludes `b`) and `a..=b` (includes `b`) are iterators over integers and `Char`. The fields `start`, `end` and `inclusive` can be read |
 
 ## Adapters (lazy, return a new iterator)

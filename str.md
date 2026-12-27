@@ -131,10 +131,12 @@ println("ab".repeat(3));
 
 | Signature | Description |
 |---|---|
-| `fn chars(self) -> Iter<Char>` | Unicode scalar values |
-| `fn char_indices(self) -> Iter<(Int, Char)>` | with their byte offsets |
-| `fn bytes(self) -> Iter<Byte>` | the UTF-8 bytes |
+| `fn chars(self) -> Chars` | Unicode scalar values |
+| `fn char_indices(self) -> CharIndices` | with their byte offsets |
+| `fn bytes(self) -> ByteIter` | the UTF-8 bytes |
 | `fn graphemes(self) -> Iter<Str>` | user-perceived characters ([unicode](unicode.md)) |
+
+`Chars`, `CharIndices` and `ByteIter` are iterators that share the text and allocate nothing. The text can change while one of them goes through it: the iterator still sees the old one.
 
 ```tsootr
 for (at, c) in "aé!".char_indices() { print("{at}:{c} "); }
@@ -246,7 +248,7 @@ print(report);
 | `fn slice(self, r: Range<Int>) -> Bytes` | panics if out of bounds |
 | `b[i]`, `fn get(self, i: Int) -> Option<Byte>` | the byte at `i`: `b[i]` panics if out of bounds, `get` gives `none` |
 | `fn to_list(self) -> List<Byte>` | a list of the bytes (a copy) |
-| `fn iter(self) -> Iter<Byte>` | the bytes, in order |
+| `fn iter(self) -> ByteIter` | the bytes, in order; allocates nothing |
 | `fn starts_with(self, prefix: Bytes) -> Bool` | whether the bytes begin with `prefix` |
 | `fn find(self, part: Bytes) -> Option<Int>` | where `part` first occurs |
 | `fn to_hex(self) -> Str` | see also [encoding](encoding.md) |
@@ -254,7 +256,7 @@ print(report);
 | `fn try_u32_le(self, at: Int) -> Option<UInt32>` | `none` instead of a panic; for every method in the row above |
 | `fn array(self, at: Int) -> [Byte; N]` | copies `N` bytes into a fixed-size array; `N` comes from the expected type: `val nonce: [Byte; 12] = b.array(0);`. Panics if out of bounds |
 | `fn chunks_exact(self, n: Int) -> ChunksExact` | iterates over slices of exactly `n` bytes; `fn remainder(self) -> Bytes` on the iterator gives the last, shorter part. Reads inside a chunk need no bounds check ([18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#bounds-checks)) |
-| `fn windows(self, n: Int) -> Iter<Bytes>` | overlapping slices of `n` bytes |
+| `fn windows(self, n: Int) -> Windows` | an iterator over the overlapping slices of `n` bytes |
 | `BytesBuilder.new() -> BytesBuilder`, `BytesBuilder.with_capacity(n: Int) -> BytesBuilder` | an empty builder; one with room for `n` bytes. `fn len(self) -> Int` is the number of bytes written so far |
 | `fn write(mut self, b: Bytes) -> ()`, `fn write_byte(mut self, b: Byte) -> ()` | appends bytes; appends one byte |
 | `fn put_u16_le(mut self, x: UInt16) -> ()`, `put_u32_le`, `put_u64_le` | appends a number in little-endian order; also `_be`, `put_i32_le`…, `put_f64_le`… |
