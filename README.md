@@ -15,7 +15,7 @@ The compiler is being built. It checks, runs and formats programs, and builds th
 | [tests](https://github.com/tsootr/tests) | a test for each rule of the reference |
 | [editors](https://github.com/tsootr/editors) | support for editors |
 | [ages](https://github.com/tsootr/ages) | a game engine, which comes later |
-| tsootr | this page, and later the compiler written in Tsootr |
+| lang | this page, and later the compiler written in Tsootr |
 
 To build the compiler and check a program, with Rust installed:
 
