@@ -284,12 +284,13 @@ pub fn align_of<T>() -> Int;
 pub fn offset_of<T>(field: Str) -> Int;
 
 /// The address of memory that exists once in the process, with room for one
-/// `T`. Every byte is 0 at the start.
+/// `T`. Every byte is 0 at the start. The address is a multiple of `align`, a
+/// power of two up to 4096, and of the alignment of `T`.
 ///
 /// Safety: a `T` whose bytes are all 0 is valid.
 @builtin
 @system
-pub fn static_of<T>() -> UInt;
+pub fn static_of<T>(comptime align: Int = 1) -> UInt;
 
 /// The size of the memory that each thread has for itself.
 pub val LOCALS: Int = 4096;
@@ -466,6 +467,110 @@ pub fn call_c<comptime K: Int>(comptime f: Int, args: [UInt; K]) -> UInt;
 @builtin
 @system
 pub fn call_here(f: UInt, a: UInt, b: UInt) -> UInt;
+
+// ---- Programs without an operating system ----
+
+struct StartValue { n: UInt }
+
+/// The number that the loader left for a program without an operating system:
+/// what the first argument of a C function would be.
+pub fn start_value() -> UInt {
+    // Safety: any bytes are right for a number.
+    @system { read_at<UInt>(static_of<StartValue>()) }
+}
+
+pub(pkg) fn set_start_value(n: UInt) -> () {
+    // Safety: the runtime does this before anything reads it.
+    @system { write_at<UInt>(static_of<StartValue>(), n); }
+}
+
+/// What a program without an operating system shows when it ends with a panic
+/// or a fatal error.
+pub struct PanicReport { at: UInt }
+
+/// The most bytes in a line of a report.
+val LINE_SIZE: Int = 256;
+
+/// The bytes of a text that is part of the program, or stays until its end.
+struct Words { data: UInt, len: Int, owner: UInt }
+
+/// Safety: there is UTF-8 of `len` bytes at `data`, which stays as it is.
+@system
+fn line_at(data: UInt, len: Int) -> Str {
+    // Safety: the caller answers for the bytes. No owner has to free them.
+    @system {
+        mut n = len.min(LINE_SIZE);
+        // Not in the middle of a character.
+        while n < len && n > 0 && read_at<Byte>(data + UInt(n)) / 64 == 2 { n -= 1; }
+        bits_of<Words, Str>(Words { data, len: n, owner: 0 })
+    }
+}
+
+impl PanicReport {
+    /// Safety: `at` is the address of a complete report of the runtime
+    /// (`std/runtime/bare.tsr`).
+    @system
+    pub(pkg) fn of(at: UInt) -> PanicReport => PanicReport { at };
+
+    /// Whether the program ended at once: after a second panic, or because the
+    /// stack or the memory is used up. Then nothing was cleaned up.
+    pub fn is_fatal(self) -> Bool {
+        // Safety: a report starts with this number.
+        @system { read_at<UInt>(self.at) != 0 }
+    }
+
+    /// Calls `f` with each line: the message, then the calls that led there.
+    /// A line has at most 256 bytes, and no end of a line.
+    pub fn lines(self, f: fn(Str) -> ()) -> () {
+        // Safety: a report has the number of its parts, and for each one its
+        // kind, its address and its size: a text, or the addresses of lines
+        // that start with their size.
+        @system {
+            val report: PtrMut<UInt> = PtrMut.at(self.at);
+            for i in 0..Int(report.offset(1).read()) {
+                val part = report.offset(2 + i * 3);
+                val (at, n) = (part.offset(1).read(), Int(part.offset(2).read()));
+                if part.read() == 1 {
+                    for j in 0..n {
+                        val line = read_at<UInt>(at + UInt(j * 8));
+                        f(line_at(line + 8, read_at<Int>(line)));
+                    }
+                    continue;
+                }
+                mut start = 0;
+                for j in 0..=n {
+                    if j == n || read_at<Byte>(at + UInt(j)) == 10 {
+                        f(line_at(at + UInt(start), j - start));
+                        start = j + 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Calls the function of the program with `@supplies(pages)`.
+///
+/// Safety: the size is a multiple of 4096, and above 0.
+@builtin
+@system
+pub(pkg) fn more_pages(size: Int) -> Option<PtrMut<Byte>>;
+
+/// Calls the function of the program with `@supplies(panic)`.
+@builtin
+pub(pkg) fn show_panic(report: PanicReport) -> Never;
+
+/// Turns interrupts off and stops the processor for ever.
+@builtin
+pub(pkg) fn halt() -> Never;
+
+/// The lowest address of the first stack of the program.
+@builtin
+pub(pkg) fn first_stack() -> UInt;
+
+/// The start of the 2 GiB with the program: 0, or the highest ones.
+@builtin
+pub(pkg) fn code_start() -> UInt;
 
 /// A system call of Linux. A negative result is an error number.
 ///

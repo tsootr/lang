@@ -1,0 +1,748 @@
+//! Programs without an operating system
+//! (`https://github.com/tsootr/reference/blob/main/system-layer.md`, programs without an
+//! operating system). In such a program, `bare_x` takes the place of the
+//! function `x` of the other files (`crates/mono/src/bare.rs`).
+//!
+//! One processor runs the program, so nothing here is locked. A panic and its
+//! report never allocate: they use memory that is kept for them.
+
+import std/sys.{
+    bits_of,
+    catching,
+    code_start,
+    copy_bytes,
+    first_stack,
+    halt,
+    land_at,
+    more_pages,
+    PanicReport,
+    PtrMut,
+    read_at,
+    set_start_value,
+    show_panic,
+    stack_limit,
+    static_of,
+    switch_stack,
+    this_frame,
+};
+
+// ---- The start --------------------------------------------------------------------
+
+/// The part of a stack below its limit. The functions of the runtime use it
+/// without a check.
+val REST: UInt = 8192;
+
+/// Below this address of the stack, values that can contain others without a
+/// limit are destroyed with a list on the heap (`std/runtime/steps.tsr`): in
+/// the lower half of a stack, and in at most so many bytes.
+val MOST_LOW: UInt = 262144;
+
+/// How far that address is above the limit, for each stack of the program.
+fn low_part() -> PtrMut<UInt> => number_at(stack_limit() + 8);
+
+/// With this distance, such a list is never used: it is below every address
+/// that the stack can have.
+val NEVER_LOW: UInt = 18446744073709486080;
+
+/// Called first. `value` is what the loader left for the program.
+pub fn bare_start_program(frame: UInt, value: UInt) -> () {
+    _ = frame;
+    val limit = first_stack() + REST;
+    // Safety: nothing else changes the limits yet.
+    @system {
+        number_at(stack_limit()).write(limit);
+        low_part().write(((this_frame() - limit) / 2).min(MOST_LOW));
+    }
+    set_start_value(value);
+}
+
+// ---- Panics -----------------------------------------------------------------------
+
+/// The numbers of a panic that hasn't ended, by their position: the three of
+/// its message, the frame of the function whose cleanup block runs, the panic
+/// that it interrupts or 0, how many lines its backtrace has, and the address
+/// of each line. There is room for a message with numbers, and for the first
+/// line of the report.
+val FRAME_OF: Int = 3;
+val PANIC_BEFORE: Int = 4;
+val COUNT_OF_LINES: Int = 5;
+val LINES: Int = 6;
+val ROOM: Int = 106;
+val HEADLINE: Int = 234;
+val NUMBERS: Int = 266;
+
+/// The bytes for a message with numbers, and for the first line.
+val ROOM_SIZE: Int = 1024;
+val HEADLINE_SIZE: Int = 256;
+
+/// How many panics can wait for the end of a cleanup, one for the other.
+val MOST_PANICS: Int = 8;
+
+/// The newest panic, how many there are, and whether the program reports one
+/// already.
+struct Panics { newest: UInt, count: Int, reports: Bool }
+
+/// One more than can wait: the one that ends the program.
+struct PanicRoom { all: [UInt; 2394] }
+
+fn panics() -> PtrMut<Panics> {
+    // Safety: zeros say that there is no panic.
+    @system { PtrMut.at(static_of<Panics>()) }
+}
+
+/// The memory for the next panic. When the program reports one already,
+/// nothing more can be done.
+///
+/// Safety: it is filled before anything else can panic.
+@system
+fn new_panic() -> PtrMut<UInt> {
+    // Safety: the panics end in the opposite order, so this one is free.
+    @system {
+        val all = panics().read();
+        if all.count > MOST_PANICS { halt(); }
+        val at = number_at(static_of<PanicRoom>()).offset(all.count * NUMBERS);
+        panics().write(Panics { newest: at.addr(), count: all.count + 1, reports: all.reports });
+        at.offset(PANIC_BEFORE).write(all.newest);
+        at.offset(FRAME_OF).write(0);
+        at
+    }
+}
+
+/// The message of a panic.
+///
+/// Safety: `p` is a panic that hasn't ended.
+@system
+fn message_of(p: PtrMut<UInt>) -> Text {
+    // Safety: the caller answers for `p`.
+    @system { p.cast<Text>().read() }
+}
+
+/// An empty message in the memory of a panic.
+fn room_in(p: PtrMut<UInt>) -> Text => Text { data: p.offset(ROOM).addr(), len: 0, owner: 0 };
+
+/// Adds bytes to a text in memory for `room` bytes. What doesn't fit is left
+/// out, without cutting a character.
+///
+/// Safety: `t` has that memory, and there are `n` bytes at `from`.
+@system
+fn put_bytes(mut t: Text, from: UInt, n: Int, room: Int) -> () {
+    // Safety: the caller answers for both.
+    @system {
+        mut fits = n.min(room - t.len);
+        if fits < n { while fits > 0 && read_at<Byte>(from + UInt(fits)) / 64 == 2 { fits -= 1; } }
+        copy_bytes(t.data + UInt(t.len), from, fits);
+        t.len += fits;
+    }
+}
+
+/// Safety: `t` has memory for `ROOM_SIZE` bytes.
+@system
+fn put_text(mut t: Text, s: Str) -> () {
+    // Safety: the bytes of `s` stay until the call ends.
+    @system {
+        val from = text_of(s);
+        put_bytes(&t, from.data, from.len, ROOM_SIZE);
+    }
+}
+
+/// Adds a number in decimal.
+///
+/// Safety: as for `put_text`.
+@system
+fn put_number(mut t: Text, n: UInt) -> () {
+    mut size = 1;
+    mut left = n / 10;
+    while left != 0 {
+        size += 1;
+        left /= 10;
+    }
+    if size > ROOM_SIZE - t.len { return; }
+    left = n;
+    // Safety: the caller answers for the memory, and the digits fit.
+    @system {
+        for i in 1..=size {
+            PtrMut.at(t.data + UInt(t.len + size - i)).write(Byte(48 + left % 10));
+            left /= 10;
+        }
+    }
+    t.len += size;
+}
+
+/// Safety: as for `put_text`.
+@system
+fn put_int(mut t: Text, n: Int) -> () {
+    // Safety: any bytes are right for a number.
+    @system {
+        if n < 0 { put_text(&t, "-"); }
+        val bits = bits_of<Int, UInt>(n);
+        put_number(&t, if n < 0 { UInt(0).wrapping_sub(bits) } else { bits });
+    }
+}
+
+/// Begins a panic whose message is in the memory of `p`.
+///
+/// Safety: `p` came from `new_panic`, `message` is valid, and `start` is the
+/// frame of an active function.
+@system
+fn begin_panic(p: PtrMut<UInt>, message: Text, start: UInt) -> Never {
+    // Safety: the caller answers for all of it.
+    @system {
+        p.cast<Text>().write(message);
+        trace_to(p.offset(COUNT_OF_LINES), start, TRACED);
+        check_order(p, start);
+        go_from(start)
+    }
+}
+
+pub fn bare_start_panic(message: Str) -> Never {
+    // Safety: the message gets one more owner, and the frame is that of an
+    // active function.
+    @system { begin_panic(new_panic(), share_text(text_of(message)), this_frame()) }
+}
+
+pub fn bare_panic_int(before: Str, n: Int, after: Str) -> Never {
+    // Safety: the message is in the memory of the new panic.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, before);
+        put_int(&t, n);
+        put_text(&t, after);
+        begin_panic(p, t, this_frame())
+    }
+}
+
+pub fn bare_panic_uint(before: Str, n: UInt, after: Str) -> Never {
+    // Safety: as for `bare_panic_int`.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, before);
+        put_number(&t, n);
+        put_text(&t, after);
+        begin_panic(p, t, this_frame())
+    }
+}
+
+pub fn bare_panic_ints(before: Str, a: Int, between: Str, b: Int, after: Str) -> Never {
+    // Safety: as for `bare_panic_int`.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, before);
+        put_int(&t, a);
+        put_text(&t, between);
+        put_int(&t, b);
+        put_text(&t, after);
+        begin_panic(p, t, this_frame())
+    }
+}
+
+pub fn bare_panic_uints(before: Str, a: UInt, between: Str, b: UInt, after: Str) -> Never {
+    // Safety: as for `bare_panic_int`.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, before);
+        put_number(&t, a);
+        put_text(&t, between);
+        put_number(&t, b);
+        put_text(&t, after);
+        begin_panic(p, t, this_frame())
+    }
+}
+
+pub fn bare_no_result(op: Str, of: Str) -> Never {
+    // Safety: as for `bare_panic_int`.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, "overflow: the result of `");
+        put_text(&t, op);
+        put_text(&t, "` doesn't fit `");
+        put_text(&t, of);
+        put_text(&t, "`");
+        begin_panic(p, t, this_frame())
+    }
+}
+
+pub fn bare_bad_range(start: Int, end: Int, inclusive: Bool, len: Int) -> Never {
+    // Safety: as for `bare_panic_int`.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, "range ");
+        put_int(&t, start);
+        put_text(&t, if inclusive { "..=" } else { ".." });
+        put_int(&t, end);
+        put_text(&t, " is out of bounds for length ");
+        put_int(&t, len);
+        begin_panic(p, t, this_frame())
+    }
+}
+
+/// As `broken_contract`, whose parameters it has.
+pub fn bare_broken_contract(text: Str, here: Str, blame: Int) -> Never {
+    // Safety: as for `bare_panic_int`. The frame of an active function starts
+    // with that of its caller.
+    @system {
+        val p = new_panic();
+        mut t = room_in(p);
+        put_text(&t, "contract violated: ");
+        put_text(&t, text);
+        if blame == 0 {
+            val at = place_before(read_at<UInt>(this_frame()));
+            if at.len > 0 {
+                put_text(&t, "\n  caller:   ");
+                put_bytes(&t, at.data, at.len, ROOM_SIZE);
+                put_text(&t, "  <- blamed");
+            }
+        }
+        put_text(
+            &t,
+            match blame {
+                0 => "\n  callee:   ",
+                1 => "\n  function: ",
+                _ => "\n  type:     ",
+            },
+        );
+        put_text(&t, here);
+        if blame != 0 { put_text(&t, "  <- blamed"); }
+        begin_panic(p, t, this_frame())
+    }
+}
+
+/// The entry in the table of calls for the frame at `at`, or 0.
+///
+/// Safety: `at` is the frame of an active function.
+@system
+fn bare_site(at: UInt) -> UInt {
+    // Safety: the caller answers for `at`. The table has the distances from the
+    // start of the 2 GiB with the program.
+    @system { site_of(read_at<UInt>(at + 8).wrapping_sub(code_start())) }
+}
+
+/// The address of the line of a call, or 0. It has its length and then the
+/// text, which starts with two spaces.
+///
+/// Safety: `site` came from `bare_site`.
+@system
+fn bare_line(site: UInt) -> UInt {
+    if site == 0 { return 0; }
+    // Safety: the caller answers for `site`, which isn't 0.
+    val line = @system { line_of(site) };
+    if line == 0 { 0 } else { code_start().wrapping_add(line) }
+}
+
+/// As `calling_place`, without copying the text.
+///
+/// Safety: `start` is the frame of an active function.
+@system
+fn place_before(start: UInt) -> Text {
+    // Safety: the frames lead to each other, and the last one to 0. The line
+    // is `  at main.tsr:2:5 in …`.
+    @system {
+        mut at = start;
+        while at != 0 {
+            val site = bare_site(at);
+            at = read_at<UInt>(at);
+            if at == 0 { continue; }
+            val line = bare_line(site);
+            if line == 0 { continue; }
+            val size = read_at<Int>(line) & Int.MAX;
+            val text = line + 8;
+            mut end = size;
+            mut i = size - 5;
+            while i > 5 {
+                // The last ` in ` before a `\``.
+                if read_at<UInt32>(text + UInt(i)) == 544106784
+                    && read_at<Byte>(text + UInt(i + 4)) == 96 {
+                    end = i;
+                    break;
+                }
+                i -= 1;
+            }
+            return Text { data: text + 5, len: end - 5, owner: 0 };
+        }
+        Text { data: 0, len: 0, owner: 0 }
+    }
+}
+
+/// Writes the number of lines in a backtrace to `to`, and the address of each
+/// one behind it, for at most `most` lines. The number counts all of them.
+///
+/// Safety: there is room for the numbers, and `start` is the frame of an active
+/// function.
+@system
+fn trace_to(to: PtrMut<UInt>, start: UInt, most: Int) -> () {
+    // Safety: the frames lead to each other, and the last one to 0.
+    @system {
+        mut n = 0;
+        mut at = start;
+        while at != 0 {
+            val site = bare_site(at);
+            at = read_at<UInt>(at);
+            if at == 0 { continue; }
+            val line = bare_line(site);
+            if line == 0 || is_hidden(line) { continue; }
+            n += 1;
+            if n <= most { to.offset(n).write(line); }
+        }
+        to.write(UInt(n));
+    }
+}
+
+/// Ends the program if the panic `p` would go through a function that cleans up
+/// because of the one before.
+///
+/// Safety: `p` is the newest panic, and `start` is the frame of an active
+/// function.
+@system
+fn check_order(p: PtrMut<UInt>, start: UInt) -> () {
+    // Safety: as for `trace_to`.
+    @system {
+        val before = p.offset(PANIC_BEFORE).read();
+        if before == 0 { return; }
+        val frame = number_at(before).offset(FRAME_OF).read();
+        if panics().read().count > MOST_PANICS { end_program(number_at(before), p.addr()); }
+        mut at = start;
+        loop {
+            val site = bare_site(at);
+            at = read_at<UInt>(at);
+            if at == frame { end_program(number_at(before), p.addr()); }
+            if at == 0 || site != 0 && short_at(site + 8) >= MARK { return; }
+        }
+    }
+}
+
+/// Goes from the function whose frame is at `start` to the innermost caller
+/// with a cleanup block, or reports the panic.
+///
+/// Safety: there is a panic, and `start` is the frame of an active function.
+@system
+fn go_from(start: UInt) -> Never {
+    // Safety: a cleanup block belongs to the function whose frame was found,
+    // and the functions below it have cleaned up already.
+    @system {
+        val p = number_at(panics().read().newest);
+        val before = p.offset(PANIC_BEFORE).read();
+        val busy = if before == 0 { 0 } else { number_at(before).offset(FRAME_OF).read() };
+        mut at = start;
+        loop {
+            val site = bare_site(at);
+            at = read_at<UInt>(at);
+            if at == 0 { end_program(p, 0); }
+            if at == busy { end_program(number_at(before), p.addr()); }
+            val to = if site == 0 { 0 } else { short_at(site + 4) % MARK };
+            if to != 0 {
+                p.offset(FRAME_OF).write(at);
+                land_at(at, code_start().wrapping_add(to));
+            }
+        }
+    }
+}
+
+/// At the end of a cleanup block.
+///
+/// Safety: as for `go_on`.
+@system
+pub fn bare_go_on() -> Never {
+    // Safety: the caller answers for the panic, and the frame is that of an
+    // active function.
+    @system { go_from(this_frame()) }
+}
+
+/// Nothing stops a task here, so every panic is a real one.
+///
+/// Safety: none is needed. It has the form of `check_panicked`.
+@system
+pub fn bare_check_panicked() -> () {}
+
+/// As `caught`: the message and the backtrace of the newest panic, which ends
+/// here. Its memory is used again, so the texts are copies.
+///
+/// Safety: as for `caught`.
+@system
+pub fn bare_caught(before: UInt) -> (Str, Str) {
+    // Safety: the caller answers for the panic.
+    @system {
+        set_cleanups(before);
+        val all = panics().read();
+        val p = number_at(all.newest);
+        mut message = message_of(p);
+        if message.data == room_in(p).data {
+            mut copy = text_with(message.len);
+            append(&copy, message.data, message.len);
+            message = copy;
+        }
+        mut trace = empty_text();
+        val count = Int(p.offset(COUNT_OF_LINES).read());
+        for i in 0..count.min(TRACED) {
+            val line = p.offset(LINES + i).read();
+            if i > 0 { add_str(&trace, "\n"); }
+            append(&trace, line + 10, read_at<Int>(line) - 2);
+        }
+        if count > TRACED { add_str(&trace, "\n… and more"); }
+        panics().write(Panics {
+            newest: p.offset(PANIC_BEFORE).read(),
+            count: all.count - 1,
+            reports: all.reports,
+        });
+        (made(message), made(trace))
+    }
+}
+
+// ---- The end ----------------------------------------------------------------------
+
+/// The report for the function of the program: whether the program ended at
+/// once, how many parts there are, and each part (`PanicReport` of `std/sys`).
+/// Then a stack overflow's own lines.
+struct Report { all: [UInt; 64] }
+
+/// Where the lines of the stack are in it, and a text with a number.
+val OVERFLOW: Int = 29;
+val MORE_LINES: Int = 50;
+
+/// The stack for the report of a fatal error.
+struct LastStack { all: [Byte; 16384] }
+
+val LAST_STACK_SIZE: UInt = 16384;
+
+/// Adds a part to the report: a text of `n` bytes at `at`, or `n` addresses of
+/// lines.
+///
+/// Safety: what is at `at` stays until the end of the program.
+@system
+fn add_part(at: UInt, n: Int, lines: Bool) -> () {
+    // Safety: there are at most nine parts.
+    @system {
+        val report = number_at(static_of<Report>());
+        val count = report.offset(1).read();
+        val part = report.offset(2 + Int(count) * 3);
+        part.write(if lines { 1 } else { 0 });
+        part.offset(1).write(at);
+        part.offset(2).write(UInt(n));
+        report.offset(1).write(count + 1);
+    }
+}
+
+/// Adds a constant text.
+fn add_words(s: Str) -> () {
+    // Safety: a constant text is part of the program.
+    @system {
+        val t = text_of(s);
+        add_part(t.data, t.len, lines: false);
+    }
+}
+
+/// Adds the message and the lines of a panic.
+///
+/// Safety: `p` is a panic whose memory isn't used again.
+@system
+fn add_panic(p: PtrMut<UInt>) -> () {
+    // Safety: the caller answers for `p`. Its message is never destroyed.
+    @system {
+        val message = message_of(p);
+        mut first = 0;
+        while first < message.len && read_at<Byte>(message.data + UInt(first)) != 10 { first += 1; }
+        mut headline = Text { data: p.offset(HEADLINE).addr(), len: 0, owner: 0 };
+        val title = text_of("panic: ");
+        put_bytes(&headline, title.data, title.len, HEADLINE_SIZE);
+        put_bytes(&headline, message.data, first, HEADLINE_SIZE);
+        add_part(headline.data, headline.len, lines: false);
+        if first < message.len {
+            add_part(message.data + UInt(first + 1), message.len - first - 1, lines: false);
+        }
+        val count = Int(p.offset(COUNT_OF_LINES).read());
+        if count > 0 { add_part(p.offset(LINES).addr(), count.min(TRACED), lines: true); }
+        if count > TRACED { add_words("  … and more"); }
+    }
+}
+
+/// Reports the panic `p`, and the one at `second` that happened while `p`
+/// was cleaning up, if it isn't 0.
+///
+/// Safety: both are panics.
+@system
+fn end_program(p: PtrMut<UInt>, second: UInt) -> Never {
+    // Safety: the caller answers for both.
+    @system {
+        begin_report();
+        add_panic(p);
+        if second == 0 { show_report(); }
+        add_panic(number_at(second));
+        add_words("error: a panic while another panic was cleaning up");
+        end_at_once_bare()
+    }
+}
+
+/// From here on, nothing else is reported.
+fn begin_report() -> () {
+    // Safety: the memory of the panics stays as it is, and a new one comes
+    // behind them.
+    @system {
+        val all = panics().read();
+        if all.reports { halt(); }
+        panics().write(Panics { newest: 0, count: all.count, reports: true });
+    }
+}
+
+/// Goes to the last stack for the report of a fatal error.
+fn end_at_once_bare() -> Never {
+    // Safety: nothing comes back to this stack, and nothing used the other one
+    // before. Its first frame is that of a function which never returns.
+    @system {
+        number_at(static_of<Report>()).write(1);
+        val stack = static_of<LastStack>(align: 4096);
+        val top = stack + LAST_STACK_SIZE;
+        number_at(top - 8).write(0);
+        val next: fn() -> () = show_report_now;
+        number_at(top - 16).write(bits_of<fn() -> (), [UInt; 2]>(next)[0]);
+        number_at(top - 24).write(0);
+        number_at(stack_limit()).write(stack + REST);
+        switch_stack(top - 32, top - 24);
+    }
+    halt()
+}
+
+/// Lets the program show the report. When that panics too, or comes back,
+/// nothing more can be done.
+fn show_report() -> Never {
+    // Safety: the function can't use the heap, not even for a list.
+    @system { low_part().write(NEVER_LOW); }
+    // Safety: the report is complete.
+    val report = @system { PanicReport.of(static_of<Report>()) };
+    _ = catching(fn() -> () { show_panic(report); });
+    halt()
+}
+
+/// The first function on the last stack.
+fn show_report_now() -> () {
+    show_report();
+}
+
+/// Called by a function that has no room for its frame.
+pub fn bare_at_limit() -> () {
+    // Safety: the frames are those of active functions. The memory of the
+    // report has room for the lines, and for a text with a number.
+    @system {
+        number_at(stack_limit()).write(0);
+        begin_report();
+        add_words("error: stack overflow");
+        val report = number_at(static_of<Report>());
+        val lines = report.offset(OVERFLOW);
+        trace_to(lines, this_frame(), SHOWN);
+        val count = Int(lines.read());
+        if count > 0 { add_part(lines.offset(1).addr(), count.min(SHOWN), lines: true); }
+        if count > SHOWN {
+            mut t = Text { data: report.offset(MORE_LINES).addr(), len: 0, owner: 0 };
+            put_text(&t, "  … and ");
+            put_int(&t, count - SHOWN);
+            put_text(&t, " more");
+            add_part(t.data, t.len, lines: false);
+        }
+        end_at_once_bare();
+    }
+}
+
+/// Reports `why`, a constant line, and ends the program at once.
+pub fn bare_stop(why: Str) -> Never {
+    begin_report();
+    // Safety: the text is part of the program.
+    @system {
+        val t = text_of(why);
+        // Without the end of the line.
+        add_part(t.data, t.len - 1, lines: false);
+    }
+    end_at_once_bare()
+}
+
+// ---- Memory -----------------------------------------------------------------------
+
+/// How much memory is asked for at once, for small blocks.
+val BARE_CHUNK: Int = 65536;
+
+/// Pages that were given back. Each run starts with the address of the next
+/// one, which is higher, and its own size.
+struct FreePages { first: UInt }
+
+/// One processor runs the program, so a lock has nothing to do.
+///
+/// Safety: none is needed. It has the form of `lock`.
+@system
+pub fn bare_lock(at: UInt) -> () {
+    _ = at;
+}
+
+/// Safety: as for `bare_lock`.
+@system
+pub fn bare_unlock(at: UInt) -> () {
+    _ = at;
+}
+
+/// The size of a new chunk for blocks of `room` bytes.
+pub fn bare_chunk_for(room: Int) -> Int => room.max(BARE_CHUNK);
+
+/// Pages that nothing uses: those that were given back, or new ones from the
+/// program.
+pub fn bare_pages(size: Int) -> UInt {
+    // Safety: a run in the list has at least a page, and belongs to nobody.
+    @system {
+        mut link = number_at(static_of<FreePages>());
+        while link.read() != 0 {
+            val run = number_at(link.read());
+            val room = Int(run.offset(1).read());
+            if room == size {
+                link.write(run.read());
+                return run.addr();
+            }
+            if room > size {
+                // Its end, so that the list stays as it is.
+                run.offset(1).write(UInt(room - size));
+                return run.addr() + UInt(room - size);
+            }
+            link = run;
+        }
+        // The function can't use the heap, not even for a list.
+        val low = low_part().read();
+        low_part().write(NEVER_LOW);
+        defer low_part().write(low);
+        match more_pages(size) {
+            some(p) => p.addr(),
+            none => bare_stop("error: out of memory\n"),
+        }
+    }
+}
+
+/// Keeps pages for later, together with those beside them.
+///
+/// Safety: as for `give_pages`.
+@system
+pub fn bare_give_pages(at: UInt, size: Int) -> () {
+    // Safety: the caller answers for the pages. The runs are in the order of
+    // their addresses, and none touches the next one.
+    @system {
+        mut link = number_at(static_of<FreePages>());
+        mut before = 0;
+        while link.read() != 0 && link.read() < at {
+            link = number_at(link.read());
+            before = link.addr();
+        }
+        val after = link.read();
+        val run = number_at(at);
+        mut room = UInt(size);
+        if after == at + room {
+            room += number_at(after).offset(1).read();
+            run.write(number_at(after).read());
+        } else {
+            run.write(after);
+        }
+        run.offset(1).write(room);
+        if before != 0 && before + number_at(before).offset(1).read() == at {
+            number_at(before).write(run.read());
+            number_at(before).offset(1).write(number_at(before).offset(1).read() + room);
+        } else {
+            link.write(at);
+        }
+    }
+}
