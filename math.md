@@ -178,7 +178,7 @@ The results of `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos` and `tan` are l
 | `fn is_nan(self) -> Bool`, `fn is_finite(self) -> Bool`, `fn is_infinite(self) -> Bool` | whether the value is `NAN`; neither `NAN` nor an infinity; an infinity |
 | `fn approx_eq(self, b: Float, rel: Float = 1e-9, abs: Float = 0.0) -> Bool` | true when the difference is at most `abs`, or at most `rel` times the larger of the two values |
 | `fn min(self, b: Float) -> Float`, `fn max(self, b: Float) -> Float` | if one value is `NAN`, returns the other |
-| `fn clamp(self, lo: Float, hi: Float) -> Float` | `NAN` stays `NAN` |
+| `fn clamp(self, lo: Float, hi: Float) -> Float` | `NAN` stays `NAN`; panics unless `lo <= hi` |
 | `fn total_cmp(self, b: Float) -> Ordering` | an order of all values, for sorting: `-0.0` comes before `0.0`, and `NAN` after every number and equal to itself: `xs.sort_by(fn(a, b) => a.total_cmp(b))` |
 | `fn to_bits(self) -> UInt64`, `Float.from_bits(b: UInt64) -> Float` | the raw IEEE 754 bits, for binary formats. The bits of `NAN` are always the same |
 
