@@ -8,11 +8,13 @@ import std/runtime.{
     check_index,
     compare,
     feed_text,
+    find_byte,
     find_from,
     hex_of,
     is_at,
     Items,
     made,
+    make_room,
     place_or_none,
     same_text,
     share_text,
@@ -22,7 +24,7 @@ import std/runtime.{
     text_with,
     wrong_utf8,
 };
-import std/sys.{bits_of, PtrMut, read_at, set_bits, size_of, write_at};
+import std/sys.{address_of, bits_of, PtrMut, read_at, set_bits, size_of, write_at};
 
 /// Any bytes, shared until they are changed. `b"…"` literals are `Bytes`.
 @builtin
@@ -197,17 +199,18 @@ impl Bytes {
     @builtin
     fn read<T: Fixed>(self, at: Int, big: Bool) -> T {
         // Safety: the bytes are inside `self`, and any bits are right for a
-        // `Fixed` type. `turned` has as many.
+        // `Fixed` type, which has at most as many as `n`.
         @system {
             val size = size_of<T>();
             if at < 0 || at + size > self.len() {
                 panic("a number of {size} bytes at {at} is out of bounds for length {self.len()}");
             }
-            val from = text_of(self).data + UInt(at);
-            if !big { return read_at<T>(from); }
-            // In the other order first.
-            val turned = List.from_fn(size, fn(i) => self[at + size - 1 - i]);
-            read_at<T>(bits_of<List<Byte>, Items>(turned).data)
+            val t = text_of(self);
+            if !big { return read_at<T>(t.data + UInt(at)); }
+            // The number whose lowest bytes are those of the result.
+            mut n: UInt = 0;
+            for i in 0..size { n = n * 256 + UInt(byte_at(t, at + i)); }
+            read_at<T>(address_of(&n))
         }
     }
 
@@ -215,8 +218,9 @@ impl Bytes {
         if at >= 0 && at <= self.len() - size { some(self.read(at, big)) } else { none }
     }
 
+    /// Adds `b` at the end.
     @builtin
-    fn append(mut self, b: Bytes) -> () {
+    pub(pkg) fn append(mut self, b: Bytes) -> () {
         // Safety: both values keep their bytes. `self` gets the text that
         // `append` made of its own one.
         @system {
@@ -225,6 +229,48 @@ impl Bytes {
             append(&t, more.data, more.len);
             set_bits(&self, t);
         }
+    }
+
+    /// Makes room for `more` bytes at the end.
+    @builtin
+    fn reserve(mut self, more: Int) -> () {
+        // Safety: `self` keeps its bytes, and gets the text with more room.
+        @system {
+            mut t = text_of(self);
+            make_room(&t, more);
+            set_bits(&self, t);
+        }
+    }
+
+    /// Adds the bytes of a number at the end.
+    @builtin
+    fn put<T: Fixed>(mut self, x: T, big: Bool) -> () {
+        // Safety: `make_room` leaves room for a value of type `T`, and any bits
+        // are right for bytes. `self` gets the text that has them.
+        @system {
+            val size = size_of<T>();
+            mut t = text_of(self);
+            make_room(&t, size);
+            val at = t.data + UInt(t.len);
+            write_at<T>(at, bits_of(x));
+            if big {
+                val to: PtrMut<Byte> = PtrMut.at(at);
+                for i in 0..size / 2 {
+                    val low = to.offset(i).read();
+                    to.offset(i).write(to.offset(size - 1 - i).read());
+                    to.offset(size - 1 - i).write(low);
+                }
+            }
+            t.len += size;
+            set_bits(&self, t);
+        }
+    }
+
+    /// The place of the first `b` from `start` on.
+    @builtin
+    pub(pkg) fn place_of(self, b: Byte, start: Int) -> Option<Int> {
+        // Safety: `self` keeps the bytes.
+        @system { place_or_none(find_byte(text_of(self), b, start.max(0))) }
     }
 
     /// Where the bytes stop being UTF-8, or -1.
@@ -263,21 +309,6 @@ impl Fixed for Float {}
 fn bytes_array<comptime N: Int>(own items: List<Byte>) -> [Byte; N] {
     // Safety: the caller answers for the number, and any bits are a byte.
     @system { read_at<[Byte; N]>(bits_of<List<Byte>, Items>(items).data) }
-}
-
-/// The bytes of a number.
-@builtin
-fn bytes_of<T: Fixed>(x: T, big: Bool) -> Bytes {
-    // Safety: there is room for a value of type `T`, and any bits are right for
-    // bytes.
-    @system {
-        val size = size_of<T>();
-        mut t = text_with(size);
-        write_at<T>(t.data, bits_of(x));
-        t.len = size;
-        val out: Bytes = made(t);
-        if big { Bytes.from(List.from_fn(size, fn(i) => out[size - 1 - i])) } else { out }
-    }
 }
 
 /// `b[i]`: the byte at `i`; out of bounds is a panic.
@@ -440,7 +471,9 @@ impl BytesBuilder {
     /// An empty builder with room for `n` bytes.
     pub fn with_capacity(n: Int) -> BytesBuilder {
         assert(n >= 0, "a capacity can't be negative");
-        BytesBuilder.new()
+        mut out = BytesBuilder.new();
+        out.bytes.reserve(n);
+        out
     }
 
     /// A builder that holds `n` zero bytes.
@@ -466,7 +499,7 @@ impl BytesBuilder {
     pub fn write(mut self, b: Bytes) -> () => self.bytes.append(b);
 
     /// Adds one byte at the end.
-    pub fn write_byte(mut self, b: Byte) -> () => self.bytes.append(bytes_of(b, false));
+    pub fn write_byte(mut self, b: Byte) -> () => self.bytes.put(b, false);
 
     /// The number of bytes written so far.
     pub fn len(self) -> Int => self.bytes.len();
@@ -479,52 +512,52 @@ impl BytesBuilder {
     }
 
     /// Adds a `UInt16`, lowest byte first.
-    pub fn put_u16_le(mut self, x: UInt16) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_u16_le(mut self, x: UInt16) -> () => self.bytes.put(x, false);
 
     /// Adds a `UInt16`, highest byte first.
-    pub fn put_u16_be(mut self, x: UInt16) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_u16_be(mut self, x: UInt16) -> () => self.bytes.put(x, true);
 
     /// Adds a `UInt32`, lowest byte first.
-    pub fn put_u32_le(mut self, x: UInt32) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_u32_le(mut self, x: UInt32) -> () => self.bytes.put(x, false);
 
     /// Adds a `UInt32`, highest byte first.
-    pub fn put_u32_be(mut self, x: UInt32) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_u32_be(mut self, x: UInt32) -> () => self.bytes.put(x, true);
 
     /// Adds a `UInt64`, lowest byte first.
-    pub fn put_u64_le(mut self, x: UInt64) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_u64_le(mut self, x: UInt64) -> () => self.bytes.put(x, false);
 
     /// Adds a `UInt64`, highest byte first.
-    pub fn put_u64_be(mut self, x: UInt64) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_u64_be(mut self, x: UInt64) -> () => self.bytes.put(x, true);
 
     /// Adds a `Int16`, lowest byte first.
-    pub fn put_i16_le(mut self, x: Int16) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_i16_le(mut self, x: Int16) -> () => self.bytes.put(x, false);
 
     /// Adds a `Int16`, highest byte first.
-    pub fn put_i16_be(mut self, x: Int16) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_i16_be(mut self, x: Int16) -> () => self.bytes.put(x, true);
 
     /// Adds a `Int32`, lowest byte first.
-    pub fn put_i32_le(mut self, x: Int32) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_i32_le(mut self, x: Int32) -> () => self.bytes.put(x, false);
 
     /// Adds a `Int32`, highest byte first.
-    pub fn put_i32_be(mut self, x: Int32) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_i32_be(mut self, x: Int32) -> () => self.bytes.put(x, true);
 
     /// Adds a `Int64`, lowest byte first.
-    pub fn put_i64_le(mut self, x: Int64) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_i64_le(mut self, x: Int64) -> () => self.bytes.put(x, false);
 
     /// Adds a `Int64`, highest byte first.
-    pub fn put_i64_be(mut self, x: Int64) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_i64_be(mut self, x: Int64) -> () => self.bytes.put(x, true);
 
     /// Adds a `Float32`, lowest byte first.
-    pub fn put_f32_le(mut self, x: Float32) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_f32_le(mut self, x: Float32) -> () => self.bytes.put(x, false);
 
     /// Adds a `Float32`, highest byte first.
-    pub fn put_f32_be(mut self, x: Float32) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_f32_be(mut self, x: Float32) -> () => self.bytes.put(x, true);
 
     /// Adds a `Float`, lowest byte first.
-    pub fn put_f64_le(mut self, x: Float) -> () => self.bytes.append(bytes_of(x, false));
+    pub fn put_f64_le(mut self, x: Float) -> () => self.bytes.put(x, false);
 
     /// Adds a `Float`, highest byte first.
-    pub fn put_f64_be(mut self, x: Float) -> () => self.bytes.append(bytes_of(x, true));
+    pub fn put_f64_be(mut self, x: Float) -> () => self.bytes.put(x, true);
 
     /// The bytes.
     pub fn finish(own self) -> Bytes => self.bytes;
