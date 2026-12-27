@@ -140,6 +140,8 @@ Data written by an old version must stay readable by a new one, and usually the 
 
 ### The compatibility check
 
+*Planned.*
+
 `tsootr wire snapshot` records the layout of every public `Wire` type in `wire.lock`, which is committed with the code. `tsootr wire check`, run by `tsootr ci`, compares the current types with that file and fails on any change the table forbids:
 
 ```
@@ -175,8 +177,8 @@ For systems written in other languages, `std/wire/protobuf` reads and writes the
 | enum with data | `oneof` |
 | `Time`, `Duration` | `google.protobuf.Timestamp`, `google.protobuf.Duration` |
 
-- `tsootr gen proto api.proto` generates Tsootr types from a `.proto` file.
-- `tsootr wire schema OrderPlaced --format proto` writes the `.proto` file for a Tsootr type, to give to other teams.
+- *Planned:* `tsootr gen proto api.proto` generates Tsootr types from a `.proto` file.
+- *Planned:* `tsootr wire schema OrderPlaced --format proto` writes the `.proto` file for a Tsootr type, to give to other teams.
 - Views are a feature of the native format; Protocol Buffers data is always decoded in full.
 - gRPC services are not part of this module.
 

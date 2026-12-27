@@ -32,7 +32,7 @@ Guide: [10 — Import rules](https://github.com/tsootr/book/blob/main/10-modules
 | `print<T: Show>(x: T) -> () with Stdio`, `println<T: Show>(x: T) -> () with Stdio`, `eprintln<T: Show>(x: T) -> () with Stdio` | write a value as `"{x}"` shows it to standard output or error |
 | `assert(cond: Bool, msg: Str = "") -> ()` | panics if `cond` is false; for invariants in production code |
 | `panic(msg: Str) -> Never` | stops the current task with a panic: for bugs, never for expected failures ([08](https://github.com/tsootr/book/blob/main/08-errors.md#panics)) |
-| `todo(msg: Str = "") -> Never` | marks unfinished code; `tsootr build --release` warns about it |
+| `todo(msg: Str = "") -> Never` | marks unfinished code; `tsootr build --release` warns about it (*planned*) |
 | `ident(text: Str) -> Code` | only during compilation: the code of a name, for a `quote`; panics if `text` isn't an identifier ([attributes](https://github.com/tsootr/reference/blob/main/attributes.md#code-in-a-quote)) |
 | `unreachable(msg: Str = "") -> Never` | marks code that can't run; panics if it does |
 | `discard(own x: T) -> ()` | destroys a value now instead of at the end of its scope |
