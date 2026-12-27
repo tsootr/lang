@@ -27,6 +27,20 @@ impl<T> Ptr<T> {
         @system { read_at<T>(self.at) }
     }
 
+    /// The value of a register of a device: exactly one read, which stays
+    /// where it is among the other volatile ones.
+    ///
+    /// Safety: the address is a multiple of the size and allows the read, and
+    /// the bytes there are a valid `T`.
+    @system
+    pub fn volatile_read(self) -> T
+        where T: Plain
+    {
+        comptime assert(one_step<T>(), "a volatile access has 1, 2, 4 or 8 bytes");
+        // Safety: the caller answers for the address.
+        @system { volatile_read_at<T>(self.at) }
+    }
+
     /// The address `n` elements further.
     pub fn offset(self, n: Int) -> Ptr<T> => Ptr { at: further<T>(self.at, n) };
 
@@ -70,6 +84,33 @@ impl<T> PtrMut<T> {
         @system { write_at<T>(self.at, x); }
     }
 
+    /// The value of a register of a device: exactly one read, which stays
+    /// where it is among the other volatile ones.
+    ///
+    /// Safety: the address is a multiple of the size and allows the read, and
+    /// the bytes there are a valid `T`.
+    @system
+    pub fn volatile_read(self) -> T
+        where T: Plain
+    {
+        comptime assert(one_step<T>(), "a volatile access has 1, 2, 4 or 8 bytes");
+        // Safety: the caller answers for the address.
+        @system { volatile_read_at<T>(self.at) }
+    }
+
+    /// Writes a register of a device: exactly one write, which stays where it
+    /// is among the other volatile accesses.
+    ///
+    /// Safety: the address is a multiple of the size, and allows the write.
+    @system
+    pub fn volatile_write(self, x: T) -> ()
+        where T: Plain
+    {
+        comptime assert(one_step<T>(), "a volatile access has 1, 2, 4 or 8 bytes");
+        // Safety: the caller answers for the address.
+        @system { volatile_write_at<T>(self.at, x); }
+    }
+
     /// The address `n` elements further.
     pub fn offset(self, n: Int) -> PtrMut<T> => PtrMut { at: further<T>(self.at, n) };
 
@@ -79,6 +120,9 @@ impl<T> PtrMut<T> {
     /// The same address, only for reading.
     pub fn as_const(self) -> Ptr<T> => Ptr { at: self.at };
 }
+
+/// Whether the processor reads and writes a `T` at once.
+fn one_step<T>() -> Bool => [1, 2, 4, 8].contains(size_of<T>());
 
 /// The address `n` values of type `T` after `at`.
 fn further<T>(at: UInt, n: Int) -> UInt {
@@ -100,6 +144,66 @@ pub fn read_at<T>(at: UInt) -> T;
 @builtin
 @system
 pub fn write_at<T>(at: UInt, own x: T) -> ();
+
+/// The address of `x`, which is valid until the function that calls this one
+/// ends.
+@builtin
+pub fn address_of<T>(mut x: T) -> UInt;
+
+/// Calls `f` with the address of `x`, which is valid until `f` ends.
+pub fn with_ptr<T, R, E: Error>(mut x: T, f: fn(PtrMut<T>) -> R fails E) -> R fails E {
+    try f(PtrMut.at(address_of(&x)))
+}
+
+/// The address of `size` bytes that the allocator of the runtime gives.
+@builtin
+fn take_memory(size: Int) -> UInt;
+
+/// Safety: `at` came from `take_memory(size)`, and nothing uses it any more.
+@builtin
+@system
+fn return_memory(at: UInt, size: Int) -> ();
+
+/// New memory with `size` bytes, aligned to 16. The bytes have no known value.
+pub fn allocate(size: Int) -> PtrMut<Byte> {
+    assert(size > 0, "`sys.allocate` needs a size above 0");
+    PtrMut.at(take_memory(size))
+}
+
+/// Tells `--sys-check` that nothing may use `size` bytes from `p` on until
+/// `mark_used`, as in memory that a package divides itself. Without it, this
+/// does nothing. Only whole groups of 8 bytes are marked.
+pub fn mark_free(p: PtrMut<Byte>, size: Int) -> () {
+    _ = (p, size);
+}
+
+/// Tells `--sys-check` that `size` bytes from `p` on are in use again.
+pub fn mark_used(p: PtrMut<Byte>, size: Int) -> () {
+    _ = (p, size);
+}
+
+/// Gives memory back.
+///
+/// Safety: `p` came from `allocate(size)`, and nothing uses it any more.
+@system
+pub fn free(p: PtrMut<Byte>, size: Int) -> () {
+    // Safety: the caller answers for the memory.
+    @system { return_memory(p.addr(), size); }
+}
+
+/// The value at an address, read in one step.
+///
+/// Safety: as for `Ptr.volatile_read`.
+@builtin
+@system
+fn volatile_read_at<T>(at: UInt) -> T;
+
+/// Puts `x` at an address in one step.
+///
+/// Safety: as for `PtrMut.volatile_write`.
+@builtin
+@system
+fn volatile_write_at<T>(at: UInt, x: T) -> ();
 
 /// Copies `n` bytes, from the first one on.
 ///
@@ -199,26 +303,41 @@ pub val LOCALS: Int = 4096;
 @system
 pub fn local_of<T>() -> UInt;
 
+/// Which reads and writes of the same thread stay before or after an atomic
+/// operation, as other threads see them.
+pub enum Order {
+    /// None. The operation is still one step.
+    Relaxed,
+    /// What comes later stays after this read.
+    Acquire,
+    /// What comes earlier stays before this write.
+    Release,
+    /// Both, for an operation that reads and writes.
+    AcquireRelease,
+    /// Both, and all threads see all these operations in the same order.
+    Sequential,
+}
+
 /// The value at an address. This function and the next ones are one step for
-/// all threads, and all threads see these steps in the same order.
+/// all threads.
 ///
 /// Safety: `T` is a whole number, `Bool` or `Char`. The memory is valid, and
 /// the address is a multiple of the size.
 @builtin
 @system
-pub fn atomic_load<T>(at: UInt) -> T;
+pub fn atomic_load<T>(at: UInt, comptime order: Order = .Sequential) -> T;
 
 /// Safety: as for `atomic_load`, and `T` has at most 64 bits.
 @builtin
 @system
-pub fn atomic_store<T>(at: UInt, x: T) -> ();
+pub fn atomic_store<T>(at: UInt, x: T, comptime order: Order = .Sequential) -> ();
 
 /// Puts `x` at an address, and gives the old value.
 ///
 /// Safety: as for `atomic_store`.
 @builtin
 @system
-pub fn atomic_swap<T>(at: UInt, x: T) -> T;
+pub fn atomic_swap<T>(at: UInt, x: T, comptime order: Order = .Sequential) -> T;
 
 /// Adds `x` to the number at an address without looking whether the result
 /// fits, and gives the old value.
@@ -226,14 +345,29 @@ pub fn atomic_swap<T>(at: UInt, x: T) -> T;
 /// Safety: as for `atomic_store`.
 @builtin
 @system
-pub fn atomic_add<T>(at: UInt, x: T) -> T;
+pub fn atomic_add<T>(at: UInt, x: T, comptime order: Order = .Sequential) -> T;
 
 /// Puts `new` at an address if `expected` is there, and gives the old value.
 ///
 /// Safety: as for `atomic_load`.
 @builtin
 @system
-pub fn atomic_compare_swap<T>(at: UInt, expected: T, new: T) -> T;
+pub fn atomic_compare_swap<T>(
+    at: UInt,
+    expected: T,
+    new: T,
+    comptime order: Order = .Sequential,
+) -> T;
+
+/// Orders the reads and writes before it and after it, without an access of
+/// its own, for other threads and for devices.
+@builtin
+pub fn fence(comptime order: Order) -> ();
+
+/// The same, but only for the compiler: enough between a thread and an
+/// interrupt or a signal on the same processor.
+@builtin
+pub fn compiler_fence(comptime order: Order) -> ();
 
 /// The address of the frame of the function that calls this one. The frame
 /// starts with the address of the caller's frame, or 0, and then the address
