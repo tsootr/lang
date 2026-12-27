@@ -189,6 +189,8 @@ fn begin_panic(p: PtrMut<UInt>, message: Text, start: UInt) -> Never {
     @system {
         p.cast<Text>().write(message);
         trace_to(p.offset(COUNT_OF_LINES), start, TRACED);
+        val entry = entry_before(start);
+        if entry != 0 { end_interrupted(p, entry); }
         check_order(p, start);
         go_from(start)
     }
@@ -357,6 +359,7 @@ fn place_before(start: UInt) -> Text {
         while at != 0 {
             val site = bare_site(at);
             at = read_at<UInt>(at);
+            if is_entry(site) { break; }
             if at == 0 { continue; }
             val line = bare_line(site);
             if line == 0 { continue; }
@@ -379,6 +382,35 @@ fn place_before(start: UInt) -> Text {
     }
 }
 
+/// Whether an interrupt entered the function that ends with this call.
+///
+/// Safety: `site` came from `bare_site`.
+@system
+fn is_entry(site: UInt) -> Bool {
+    // Safety: the caller answers for `site`. Every other guarded call has a
+    // cleanup block.
+    @system { site != 0 && short_at(site + 4) == MARK }
+}
+
+/// The frame of the code that an interrupt entered, if a panic would get there:
+/// the innermost one, or 0.
+///
+/// Safety: `start` is the frame of an active function.
+@system
+fn entry_before(start: UInt) -> UInt {
+    // Safety: the frames lead to each other, and the last one to 0.
+    @system {
+        mut at = start;
+        while at != 0 {
+            val site = bare_site(at);
+            at = read_at<UInt>(at);
+            if is_entry(site) { return at; }
+            if site != 0 && short_at(site + 8) >= MARK { return 0; }
+        }
+        0
+    }
+}
+
 /// Writes the number of lines in a backtrace to `to`, and the address of each
 /// one behind it, for at most `most` lines. The number counts all of them.
 ///
@@ -393,6 +425,7 @@ fn trace_to(to: PtrMut<UInt>, start: UInt, most: Int) -> () {
         while at != 0 {
             val site = bare_site(at);
             at = read_at<UInt>(at);
+            if is_entry(site) { break; }
             if at == 0 { continue; }
             val line = bare_line(site);
             if line == 0 || is_hidden(line) { continue; }
@@ -583,6 +616,53 @@ fn end_program(p: PtrMut<UInt>, second: UInt) -> Never {
         if second == 0 { show_report(); }
         add_panic(number_at(second));
         add_words("error: a panic while another panic was cleaning up");
+        end_at_once_bare()
+    }
+}
+
+/// Adds a number in hexadecimal.
+///
+/// Safety: as for `put_text`.
+@system
+fn put_hex(mut t: Text, n: UInt) -> () {
+    mut shift = 60;
+    while shift > 0 && n >> shift == 0 { shift -= 4; }
+    // Safety: the caller answers for the memory.
+    @system {
+        while shift >= 0 {
+            val digit = Byte((n >> shift) % 16);
+            PtrMut.at(t.data + UInt(t.len)).write(if digit < 10 { 48 + digit } else { 87 + digit });
+            t.len += 1;
+            shift -= 4;
+        }
+    }
+}
+
+/// Reports the panic `p` of a function that an interrupt entered, and ends the
+/// program at once. `entry` is the frame of the code that called the function:
+/// above it are an error code and what the processor saved.
+///
+/// Safety: `p` is a panic, and `entry` came from `entry_before`.
+@system
+fn end_interrupted(p: PtrMut<UInt>, entry: UInt) -> Never {
+    // Safety: the caller answers for both. The memory of the report has room
+    // for the lines, and for a text with a number.
+    @system {
+        begin_report();
+        add_panic(p);
+        val report = number_at(static_of<Report>());
+        mut t = Text { data: report.offset(MORE_LINES).addr(), len: 0, owner: 0 };
+        put_text(&t, "interrupted at 0x");
+        put_hex(&t, read_at<UInt>(entry + 16));
+        add_part(t.data, t.len, lines: false);
+        // Code with fewer rights may keep anything in the register for frames.
+        if read_at<UInt>(entry + 24) % 4 == 0 {
+            val lines = report.offset(OVERFLOW);
+            trace_to(lines, read_at<UInt>(entry), SHOWN);
+            val count = Int(lines.read());
+            if count > 0 { add_part(lines.offset(1).addr(), count.min(SHOWN), lines: true); }
+            if count > SHOWN { add_words("  … and more"); }
+        }
         end_at_once_bare()
     }
 }

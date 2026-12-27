@@ -562,7 +562,167 @@ pub(pkg) fn show_panic(report: PanicReport) -> Never;
 
 /// Turns interrupts off and stops the processor for ever.
 @builtin
-pub(pkg) fn halt() -> Never;
+pub fn halt() -> Never;
+
+/// What an instruction for ports takes. Nothing else can implement it.
+pub(pkg) trait PortValue: Plain {}
+
+impl PortValue for UInt8 {}
+impl PortValue for UInt16 {}
+impl PortValue for UInt32 {}
+
+/// Reads from a port: a `UInt8`, a `UInt16` or a `UInt32`.
+///
+/// Safety: a device has this port, and it can be read now.
+@system
+pub fn port_read<T: PortValue>(port: UInt16) -> T {
+    // Safety: the caller answers for the port.
+    @system { read_port<T>(port) }
+}
+
+/// Safety: as for `port_read`.
+@builtin
+@system
+fn read_port<T>(port: UInt16) -> T;
+
+/// Writes to a port: a `UInt8`, a `UInt16` or a `UInt32`.
+///
+/// Safety: a device has this port, and what it does with `x` changes no memory
+/// that belongs to something else.
+@system
+pub fn port_write<T: PortValue>(port: UInt16, x: T) -> () {
+    // Safety: the caller answers for the port.
+    @system { write_port<T>(port, x); }
+}
+
+/// Safety: as for `port_write`.
+@builtin
+@system
+fn write_port<T>(port: UInt16, x: T) -> ();
+
+/// The control register 0, 2, 3, 4 or 8.
+///
+/// Safety: the program runs with all rights.
+@builtin
+@system
+pub fn read_control(comptime n: Int) -> UInt;
+
+/// Changes the control register 0, 3, 4 or 8.
+///
+/// Safety: the program runs with all rights, and the memory that it uses stays
+/// where it is.
+@builtin
+@system
+pub fn write_control(comptime n: Int, x: UInt) -> ();
+
+/// A register that belongs to a model of the processor.
+///
+/// Safety: this processor has it.
+@builtin
+@system
+pub fn read_msr(n: UInt32) -> UInt;
+
+/// Changes a register that belongs to a model of the processor.
+///
+/// Safety: this processor has it and allows `x`, and what it changes doesn't
+/// break this program.
+@builtin
+@system
+pub fn write_msr(n: UInt32, x: UInt) -> ();
+
+/// What the processor says about itself.
+@repr(C)
+@derive(Plain, Debug, Eq)
+pub struct CpuId { pub a: UInt32, pub b: UInt32, pub c: UInt32, pub d: UInt32 }
+
+/// Safety: there is room for a `CpuId` at `to`.
+@builtin
+@system
+fn cpuid_to(leaf: UInt32, part: UInt32, to: UInt) -> ();
+
+/// The answer of the processor to the question `leaf`, some of which have
+/// several parts.
+pub fn cpuid(leaf: UInt32, part: UInt32 = 0) -> CpuId {
+    mut found = CpuId { a: 0, b: 0, c: 0, d: 0 };
+    // Safety: the address is that of a `CpuId`.
+    @system { cpuid_to(leaf, part, address_of(&found)); }
+    found
+}
+
+/// Safety: as for `load_gdt`. The last byte of the table is in the highest 16
+/// bits of `last`.
+@builtin
+@system
+fn load_gdt_at(table: UInt, last: UInt) -> ();
+
+/// Safety: as for `load_gdt_at`.
+@builtin
+@system
+fn load_idt_at(table: UInt, last: UInt) -> ();
+
+/// The position of the last byte of a table, as the processor takes it.
+fn last_byte(size: Int) -> UInt {
+    assert(size > 0 && size <= 65536, "a table of the processor has 1 to 65536 bytes");
+    UInt(size - 1) << 48
+}
+
+/// Uses another table of segments, with `size` bytes. The segments in use stay
+/// as they are until `load_segments`.
+///
+/// Safety: the table is right, and stays where it is.
+@system
+pub fn load_gdt(table: Ptr<UInt>, size: Int) -> () {
+    // Safety: the caller answers for the table.
+    @system { load_gdt_at(table.addr(), last_byte(size)); }
+}
+
+/// Uses another table of interrupts, with `size` bytes.
+///
+/// Safety: the table is right, and stays where it is. Each function in it fits
+/// its interrupt.
+@system
+pub fn load_idt(table: Ptr<UInt>, size: Int) -> () {
+    // Safety: the caller answers for the table.
+    @system { load_idt_at(table.addr(), last_byte(size)); }
+}
+
+/// Uses the segment `code` for code, and `data` for data and the stack.
+///
+/// Safety: the table of segments has both, for 64-bit code with all rights.
+@builtin
+@system
+pub fn load_segments(code: UInt16, data: UInt16) -> ();
+
+/// Uses the segment that names the stacks for interrupts.
+///
+/// Safety: the table of segments has it, and it isn't in use yet.
+@builtin
+@system
+pub fn load_task(segment: UInt16) -> ();
+
+/// Lets the processor look up the page at this address again.
+@builtin
+pub fn forget_page(at: UInt) -> ();
+
+/// Turns interrupts off. Says whether they were on.
+@builtin
+pub fn interrupts_off() -> Bool;
+
+/// Turns interrupts on.
+///
+/// Safety: the table of interrupts is ready, and nothing that an interrupt uses
+/// is being changed.
+@builtin
+@system
+pub fn interrupts_on() -> ();
+
+/// Turns interrupts on and stops the processor until one came. None can come
+/// between the two.
+///
+/// Safety: as for `interrupts_on`.
+@builtin
+@system
+pub fn wait_for_interrupt() -> ();
 
 /// The lowest address of the first stack of the program.
 @builtin
@@ -578,3 +738,44 @@ pub(pkg) fn code_start() -> UInt;
 @builtin
 @system
 pub fn syscall<comptime K: Int>(comptime n: Int, args: [UInt; K]) -> Int;
+
+/// What the processor saved when an interrupt came: where the interrupted code
+/// goes on, and with what.
+@repr(C)
+pub struct Interrupted {
+    pub address: UInt,
+    pub code_segment: UInt,
+    pub flags: UInt,
+    pub stack: UInt,
+    pub stack_segment: UInt,
+}
+
+/// The address of `x`, as `address_of`, for reading.
+@builtin
+fn place_of<T>(x: T) -> UInt;
+
+impl Interrupted {
+    /// One with zeros, for a test that calls such a function itself.
+    pub fn example() -> Interrupted => Interrupted {
+        address: 0,
+        code_segment: 0,
+        flags: 0,
+        stack: 0,
+        stack_segment: 0,
+    };
+
+    /// Lets the interrupted code go on with `next`.
+    ///
+    /// Safety: `self` is what the function got from the interrupt, and code can
+    /// go on at the address in `next`, with its segments and its stack.
+    @system
+    pub fn go_on_with(self, next: Interrupted) -> () {
+        // Safety: the processor reads these numbers when the function ends.
+        @system { write_at<[UInt; 5]>(place_of(self), bits_of<Interrupted, [UInt; 5]>(next)); }
+    }
+}
+
+/// The address for the table of interrupts: of the code that saves the
+/// registers and calls `f`, the name of a function with `@interrupt`.
+@builtin
+pub fn interrupt_entry<F>(f: F) -> UInt;
