@@ -102,24 +102,40 @@ impl Big {
 @derive(Plain)
 struct Parts { whole: UInt, power: Int, small: Bool }
 
-@system
+/// The bits of a float: its sign, its exponent and its fraction.
+fn bits_in(x: Float) -> UInt {
+    // Safety: the types have the same size, and any bits are right for a `UInt`.
+    @system { bits_of(x) }
+}
+
+/// The bits of `x` as a `Float32`.
+fn bits_in_single(x: Float) -> UInt {
+    // Safety: as for `bits_in`, with 32 bits.
+    UInt(@system { bits_of<Float32, UInt32>(Float32(x)) })
+}
+
+/// The float with these bits.
+fn with_bits(bits: UInt) -> Float {
+    // Safety: the types have the same size, and any bits are a `Float`.
+    @system { bits_of(bits) }
+}
+
 fn parts_of(x: Float, single: Bool) -> Parts {
     if single {
-        val b = UInt(bits_of<Float32, UInt32>(Float32(x))) % 2147483648;
+        val b = bits_in_single(x) % 2147483648;
         val power = Int(b / 8388608);
         val rest = b % 8388608;
         if power == 0 { return Parts { whole: rest, power: -149, small: false }; }
         return Parts { whole: rest + 8388608, power: power - 150, small: rest == 0 && power > 1 };
     }
-    val b = bits_of<Float, UInt>(x) % 9223372036854775808;
+    val b = bits_in(x) % 9223372036854775808;
     val power = Int(b / 4503599627370496);
     val rest = b % 4503599627370496;
     if power == 0 { return Parts { whole: rest, power: -1074, small: false }; }
     Parts { whole: rest + 4503599627370496, power: power - 1075, small: rest == 0 && power > 1 }
 }
 
-@system
-fn is_minus(x: Float) -> Bool => bits_of<Float, UInt>(x) >= 9223372036854775808;
+fn is_minus(x: Float) -> Bool => bits_in(x) >= 9223372036854775808;
 
 /// The digits after `0.`, times 10 to the power of `point`.
 struct Decimal { digits: List<Int>, point: Int }
@@ -470,84 +486,91 @@ pub fn format_other(shown: Str, how: Str) -> Str {
 }
 
 /// Reads a float: digits with a point or a power of ten, `inf` or `nan`.
-@system
 pub fn read_float(s: Str, single: Bool) -> Float fails ParseFloatError {
-    val t = text_of(s);
-    if t.len == 0 { fail ParseFloatError.Empty; }
-    val minus = byte_at(t, 0) == 45;
-    mut at = if minus || byte_at(t, 0) == 43 { 1 } else { 0 };
-    val sign = if minus { -1.0 } else { 1.0 };
-    if is_word(t, at, "inf") || is_word(t, at, "infinity") { return sign / 0.0; }
-    if is_word(t, at, "nan") { return 0.0 / 0.0; }
-    // The first 18 digits, which fit a number of 64 bits, and how many there
-    // are after the zeros at the start. More digits go to `n`.
-    mut short: UInt = 0;
-    mut digits = 0;
-    mut n = big(0);
-    mut power = 0;
-    mut some_digit = false;
-    mut after = false;
-    while at < t.len {
-        val b = byte_at(t, at);
-        if b == 46 && !after {
-            after = true;
-        } else if b >= 48 && b <= 57 {
-            if digits < 18 {
-                short = short * 10 + UInt(b - 48);
-                if short > 0 { digits += 1; }
-            } else {
-                if digits == 18 { n = big(short); }
-                digits = 19;
-                n.scale(10, UInt(b - 48));
-            }
-            if after { power -= 1; }
-            some_digit = true;
-        } else {
-            break;
-        }
-        at += 1;
-    }
-    if !some_digit { fail ParseFloatError.Invalid; }
-    if at < t.len {
-        if byte_at(t, at) != 101 && byte_at(t, at) != 69 { fail ParseFloatError.Invalid; }
-        at += 1;
-        val down = at < t.len && byte_at(t, at) == 45;
-        if down || (at < t.len && byte_at(t, at) == 43) { at += 1; }
-        if at == t.len { fail ParseFloatError.Invalid; }
-        mut e = 0;
+    // Safety: `t` isn't used after `s`, and every place that is read is below
+    // its length.
+    @system {
+        val t = text_of(s);
+        if t.len == 0 { fail ParseFloatError.Empty; }
+        val minus = byte_at(t, 0) == 45;
+        mut at = if minus || byte_at(t, 0) == 43 { 1 } else { 0 };
+        val sign = if minus { -1.0 } else { 1.0 };
+        if is_word(t, at, "inf") || is_word(t, at, "infinity") { return sign / 0.0; }
+        if is_word(t, at, "nan") { return 0.0 / 0.0; }
+        // The first 18 digits, which fit a number of 64 bits, and how many there
+        // are after the zeros at the start. More digits go to `n`.
+        mut short: UInt = 0;
+        mut digits = 0;
+        mut n = big(0);
+        mut power = 0;
+        mut some_digit = false;
+        mut after = false;
         while at < t.len {
             val b = byte_at(t, at);
-            if b < 48 || b > 57 { fail ParseFloatError.Invalid; }
-            // No float is that large or that small.
-            e = (e * 10 + b - 48).min(1000000);
+            if b == 46 && !after {
+                after = true;
+            } else if b >= 48 && b <= 57 {
+                if digits < 18 {
+                    short = short * 10 + UInt(b - 48);
+                    if short > 0 { digits += 1; }
+                } else {
+                    if digits == 18 { n = big(short); }
+                    digits = 19;
+                    n.scale(10, UInt(b - 48));
+                }
+                if after { power -= 1; }
+                some_digit = true;
+            } else {
+                break;
+            }
             at += 1;
         }
-        power += if down { -e } else { e };
-    }
-    if digits <= 18 {
-        // The number and the power of ten are exact, so there is one
-        // rounding.
-        if !single && short <= 9007199254740992 && power >= -22 && power <= 22 {
-            mut ten = 1.0;
-            for _ in 0..power.abs() { ten *= 10.0; }
-            val x = Float(Int(short));
-            return sign * (if power < 0 { x / ten } else { x * ten });
+        if !some_digit { fail ParseFloatError.Invalid; }
+        if at < t.len {
+            if byte_at(t, at) != 101 && byte_at(t, at) != 69 { fail ParseFloatError.Invalid; }
+            at += 1;
+            val down = at < t.len && byte_at(t, at) == 45;
+            if down || (at < t.len && byte_at(t, at) == 43) { at += 1; }
+            if at == t.len { fail ParseFloatError.Invalid; }
+            mut e = 0;
+            while at < t.len {
+                val b = byte_at(t, at);
+                if b < 48 || b > 57 { fail ParseFloatError.Invalid; }
+                // No float is that large or that small.
+                e = (e * 10 + b - 48).min(1000000);
+                at += 1;
+            }
+            power += if down { -e } else { e };
         }
-        n = big(short);
+        if digits <= 18 {
+            // The number and the power of ten are exact, so there is one
+            // rounding.
+            if !single && short <= 9007199254740992 && power >= -22 && power <= 22 {
+                mut ten = 1.0;
+                for _ in 0..power.abs() { ten *= 10.0; }
+                val x = Float(Int(short));
+                return sign * (if power < 0 { x / ten } else { x * ten });
+            }
+            n = big(short);
+        }
+        sign * nearest(n, power, if single { 24 } else { 53 }, if single { -149 } else { -1074 })
     }
-    sign * nearest(n, power, if single { 24 } else { 53 }, if single { -149 } else { -1074 })
 }
 
+/// Safety: `t` is valid, and `at` is from 0 to its length.
 @system
 fn is_word(t: Text, at: Int, word: Str) -> Bool {
-    val w = text_of(word);
-    if t.len - at != w.len { return false; }
-    for i in 0..w.len {
-        val b = byte_at(t, at + i);
-        val small = if b >= 65 && b <= 90 { b + 32 } else { b };
-        if small != byte_at(w, i) { return false; }
+    // Safety: the rest of `t` is as long as `w`, which isn't used after `word`.
+    @system {
+        val w = text_of(word);
+        if t.len - at != w.len { return false; }
+        for i in 0..w.len {
+            val b = byte_at(t, at + i);
+            val small = if b >= 65 && b <= 90 { b + 32 } else { b };
+            if small != byte_at(w, i) { return false; }
+        }
+        true
     }
-    true
 }
 
 /// The float with `bits` bits that is nearest to `n` times a power of ten.
@@ -611,9 +634,8 @@ val SIGN: UInt = 9223372036854775808;
 
 /// What is left of `a` after taking `b` away as often as possible, with the
 /// sign of `a`. It is exact.
-@system
 pub fn float_rest(a: Float, b: Float) -> Float {
-    val (x, y) = (bits_of<Float, UInt>(a), bits_of<Float, UInt>(b) & (SIGN - 1));
+    val (x, y) = (bits_in(a), bits_in(b) & (SIGN - 1));
     val sign = x & SIGN;
     val size = x - sign;
     // Not a number, a division by 0, or an endless `a`.
@@ -628,7 +650,7 @@ pub fn float_rest(a: Float, b: Float) -> Float {
         m = (m << step) % n;
         e -= step;
     }
-    if m == 0 { return bits_of<UInt, Float>(sign); }
+    if m == 0 { return with_bits(sign); }
     // Back to a `Float`: the first bit isn't stored.
     e = low;
     while m < WHOLE && e > 1 {
@@ -636,7 +658,7 @@ pub fn float_rest(a: Float, b: Float) -> Float {
         e -= 1;
     }
     val out = if m < WHOLE { m } else { m - WHOLE + UInt(e) * WHOLE };
-    bits_of<UInt, Float>(sign + out)
+    with_bits(sign + out)
 }
 
 /// The fraction of a `Float` with these bits as a whole number, and its
@@ -663,7 +685,6 @@ fn small(kind: Int) -> Small => match kind {
 };
 
 /// The small float with these bits, as a `Float`. It is exact.
-@system
 pub fn grow_float(bits: UInt, kind: Int) -> Float {
     val t = small(kind);
     val size = bits % t.sign;
@@ -676,18 +697,17 @@ pub fn grow_float(bits: UInt, kind: Int) -> Float {
     val n = if e == 0 { Int(size) } else { Int(size) % hidden + hidden };
     // The value of the last bit is a power of two.
     val unit = UInt(1023 + t.low - t.fraction + (e - 1).max(0)) * WHOLE;
-    val x = Float(n) * bits_of<UInt, Float>(unit);
+    val x = Float(n) * with_bits(unit);
     if bits >= t.sign { -x } else { x }
 }
 
 /// The bits of the small float that is the nearest to `x`; the even one if two
 /// are as near.
-@system
 pub fn shrink_float(x: Float, kind: Int) -> UInt {
     val t = small(kind);
     if x != x { return t.nan; }
     val sign = if is_minus(x) { t.sign } else { 0 };
-    val (m, at) = fraction_of(bits_of<Float, UInt>(x) & 9223372036854775807);
+    val (m, at) = fraction_of(bits_in(x) & 9223372036854775807);
     // An endless one is larger than all others.
     val e = (at - 1023).max(t.low);
     val shift = 52 - t.fraction + e - (at - 1023);

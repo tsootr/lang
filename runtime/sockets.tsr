@@ -38,7 +38,6 @@ val WAIT_TIME: Int = 2;
 val FOUND_NOW: Int = 4;
 val FOUND_LATER: Int = 196;
 
-@system
 struct Reports { numbers: [UInt; 388] }
 
 /// How many reports there is room for, with 12 bytes each.
@@ -47,187 +46,250 @@ val MOST_REPORTS: UInt = 128;
 /// The number of the error "in progress".
 val BEGUN_ONLY: Int = -115;
 
-@system
-fn of_reports(n: Int) -> PtrMut<UInt> => slot_of(static_of<Reports>(), n);
+fn of_reports(n: Int) -> PtrMut<UInt> {
+    // Safety: the numbers may start with 0.
+    @system { slot_of(static_of<Reports>(), n) }
+}
 
 // ---- Waiting ------------------------------------------------------------------
 
 /// The numbers of a new socket. This memory is never used for anything else:
 /// a late report about a closed socket then does no harm.
+///
+/// Safety: `file` is the number of an open socket, which nobody else closes.
+/// This worker doesn't have the lock.
 @system
 fn new_socket(file: Int) -> UInt {
-    lock_tasks();
-    val unused = of_reports(UNUSED_SOCKETS);
-    mut s = unused.read();
-    if s == 0 {
-        unlock_tasks();
-        s = zeros(SOCKET_SIZE);
-    } else {
-        unused.write(get(s, NEXT_SOCKET));
-        unlock_tasks();
+    // Safety: the memory is new, or that of a socket that was closed.
+    @system {
+        lock_tasks();
+        val unused = of_reports(UNUSED_SOCKETS);
+        mut s = unused.read();
+        if s == 0 {
+            unlock_tasks();
+            s = zeros(SOCKET_SIZE);
+        } else {
+            unused.write(get(s, NEXT_SOCKET));
+            unlock_tasks();
+        }
+        set(s, FILE, UInt(file));
+        set(s, KNOWN, 0);
+        set(s, OVER_THERE, 0);
+        set(s, EMPTIED, 0);
+        s
     }
-    set(s, FILE, UInt(file));
-    set(s, KNOWN, 0);
-    set(s, OVER_THERE, 0);
-    set(s, EMPTIED, 0);
-    s
 }
 
+/// Safety: `s` is a socket that isn't closed, and isn't used afterwards. This
+/// worker doesn't have the lock.
 @system
 pub fn close_socket(s: UInt) -> () {
-    _ = syscall(3, [get(s, FILE)]);
-    lock_tasks();
-    val unused = of_reports(UNUSED_SOCKETS);
-    set(s, NEXT_SOCKET, unused.read());
-    unused.write(s);
-    unlock_tasks();
+    // Safety: the memory is kept for another socket, so a late report does no
+    // harm.
+    @system {
+        _ = syscall(3, [get(s, FILE)]);
+        lock_tasks();
+        val unused = of_reports(UNUSED_SOCKETS);
+        set(s, NEXT_SOCKET, unused.read());
+        unused.write(s);
+        unlock_tasks();
+    }
 }
 
 /// How many reports of this kind came so far.
+///
+/// Safety: `s` came from `new_socket`.
 @system
-fn reports_of(s: UInt, way: Int) -> UInt => atomic_load<UInt>(slot_of(s, REPORTS + way).addr());
+fn reports_of(s: UInt, way: Int) -> UInt {
+    // Safety: this memory stays for ever.
+    @system { atomic_load<UInt>(slot_of(s, REPORTS + way).addr()) }
+}
 
 /// Waits until the socket may be ready. `seen` is the number of reports from
 /// before the last try.
+///
+/// Safety: `s` is a socket that isn't closed. This worker doesn't have the
+/// lock.
 @system
 fn await_socket(s: UInt, way: Int, seen: UInt) -> () {
-    if !has_other_tasks() {
-        wait_alone(s, way);
-        return;
-    }
-    _ = current();
-    lock_tasks();
-    stop_locked();
-    if get(s, KNOWN) == 0 { ask_for_reports(s); }
-    if get(s, REPORTS + way) == seen {
-        add(shared_by_all(ON_SOCKETS), 1);
-        wait_in(slot_of(s, WANTING + way * 2).addr());
-        wait(IN_SOCKET);
-        add(shared_by_all(ON_SOCKETS), -1);
+    // Safety: the caller answers for both.
+    @system {
+        if !has_other_tasks() {
+            wait_alone(s, way);
+            return;
+        }
+        _ = current();
+        lock_tasks();
         stop_locked();
+        if get(s, KNOWN) == 0 { ask_for_reports(s); }
+        if get(s, REPORTS + way) == seen {
+            add(shared_by_all(ON_SOCKETS), 1);
+            wait_in(slot_of(s, WANTING + way * 2).addr());
+            wait(IN_SOCKET);
+            add(shared_by_all(ON_SOCKETS), -1);
+            stop_locked();
+        }
+        unlock_tasks();
     }
-    unlock_tasks();
 }
 
 /// The same for the only task: the thread sleeps.
+///
+/// Safety: `s` is a socket that isn't closed.
 @system
 fn wait_alone(s: UInt, way: Int) -> () {
-    val at = zeros(16);
-    set(at, 0, get(s, FILE) + (if way == TO_READ { 1 } else { 4 }) * 4294967296);
-    _ = syscall(7, [at, 1, 18446744073709551615]);
-    free(at, 16);
+    // Safety: the memory has room for one file, and is given back once.
+    @system {
+        val at = zeros(16);
+        set(at, 0, get(s, FILE) + (if way == TO_READ { 1 } else { 4 }) * 4294967296);
+        _ = syscall(7, [at, 1, 18446744073709551615]);
+        free(at, 16);
+    }
 }
 
 /// From now on the system reports each time when something changes. If the
-/// socket is ready already, a report comes at once. Needs the lock, like the
-/// next functions.
+/// socket is ready already, a report comes at once.
+///
+/// Safety: `s` is a socket that isn't closed, and this worker has the lock.
 @system
 fn ask_for_reports(s: UInt) -> () {
-    if of_reports(REPORTER).read() == 0 { start_reports(); }
-    set(s, KNOWN, 1);
-    // To read, to write, the end of the other side, and only changes.
-    report_about(get(s, FILE), 2147483648 + 8192 + 4 + 1, s);
+    // Safety: the caller answers for both.
+    @system {
+        if of_reports(REPORTER).read() == 0 { start_reports(); }
+        set(s, KNOWN, 1);
+        // To read, to write, the end of the other side, and only changes.
+        report_about(get(s, FILE), 2147483648 + 8192 + 4 + 1, s);
+    }
 }
 
+/// Safety: reports were started, and `s` is what `take_reports` expects: 0, a
+/// socket, or a ring plus 1.
 @system
 fn report_about(file: UInt, what: UInt, s: UInt) -> () {
-    // 32 bits for `what`, and then the 64 of `s`.
-    val at = zeros(16);
-    set(at, 0, what);
-    write_at<UInt>(at + 4, s);
-    val n = syscall(233, [of_reports(REPORTER).read(), 1, file, at]);
-    free(at, 16);
-    if n < 0 { stop("error: the system doesn't report about a socket\n"); }
+    // Safety: the memory has room for both, and the system only reads it.
+    @system {
+        // 32 bits for `what`, and then the 64 of `s`.
+        val at = zeros(16);
+        set(at, 0, what);
+        write_at<UInt>(at + 4, s);
+        val n = syscall(233, [of_reports(REPORTER).read(), 1, file, at]);
+        free(at, 16);
+        if n < 0 { stop("error: the system doesn't report about a socket\n"); }
+    }
 }
 
 /// Lets the process open as many files as the user allows. Most systems start
 /// it with a limit of 1,024, for programs that are older than `epoll`.
-@system
 fn raise_limit() -> () {
-    // The limit that counts, and the one up to which it can be raised.
-    val at = zeros(16);
-    if syscall(302, [0, 7, 0, at]) >= 0 {
-        set(at, 0, get(at, 1));
-        _ = syscall(302, [0, 7, at, 0]);
+    // Safety: the memory has room for both numbers, and is given back once.
+    @system {
+        // The limit that counts, and the one up to which it can be raised.
+        val at = zeros(16);
+        if syscall(302, [0, 7, 0, at]) >= 0 {
+            set(at, 0, get(at, 1));
+            _ = syscall(302, [0, 7, at, 0]);
+        }
+        free(at, 16);
     }
-    free(at, 16);
 }
 
+/// Safety: this worker has the lock.
 @system
 fn start_reports() -> () {
-    raise_limit();
-    // Both are closed in programs that this one starts.
-    val reporter = syscall(291, [524288]);
-    val bell = syscall(290, [0, 526336]);
-    if reporter < 0 || bell < 0 { stop("error: the system allows no more files\n"); }
-    of_reports(REPORTER).write(UInt(reporter));
-    set_of_all(BELL, UInt(bell));
-    report_about(UInt(bell), 2147483648 + 1, 0);
-    val polls: fn(Int) -> () = look_at_sockets;
-    write_at<fn(Int) -> ()>(shared_by_all(POLLS).addr(), polls);
+    // Safety: the function is there before a task waits for a socket.
+    @system {
+        raise_limit();
+        // Both are closed in programs that this one starts.
+        val reporter = syscall(291, [524288]);
+        val bell = syscall(290, [0, 526336]);
+        if reporter < 0 || bell < 0 { stop("error: the system allows no more files\n"); }
+        of_reports(REPORTER).write(UInt(reporter));
+        set_of_all(BELL, UInt(bell));
+        report_about(UInt(bell), 2147483648 + 1, 0);
+        val polls: fn(Int) -> () = look_at_sockets;
+        write_at<fn(Int) -> ()>(shared_by_all(POLLS).addr(), polls);
+    }
 }
 
 /// Lets the tasks go on whose sockets are ready. Waits for a report at most
 /// `time` nanoseconds, and for ever if it is negative; meanwhile others can
 /// have the lock.
+///
+/// Safety: this worker has the lock. Reports were started.
 @system
 fn look_at_sockets(time: Int) -> () {
-    val reporter = of_reports(REPORTER).read();
-    if time == 0 {
-        val found = of_reports(FOUND_NOW).addr();
-        take_reports(found, syscall(232, [reporter, found, MOST_REPORTS, 0]));
-        return;
+    // Safety: only one worker at a time waits for reports, so both places for
+    // them have one user.
+    @system {
+        val reporter = of_reports(REPORTER).read();
+        if time == 0 {
+            val found = of_reports(FOUND_NOW).addr();
+            take_reports(found, syscall(232, [reporter, found, MOST_REPORTS, 0]));
+            return;
+        }
+        val found = of_reports(FOUND_LATER).addr();
+        val at = of_reports(WAIT_TIME);
+        at.write(UInt(time.max(0) / 1000000000));
+        at.offset(1).write(UInt(time.max(0) % 1000000000));
+        unlock_tasks();
+        mut n = syscall(
+            441,
+            [reporter, found, MOST_REPORTS, if time < 0 { 0 } else { at.addr() }, 0],
+        );
+        if n == -38 {
+            // Linux before 5.11 counts in milliseconds.
+            val ms = if time < 0 {
+                18446744073709551615
+            } else {
+                UInt((time / 1000000 + 1).min(60000))
+            };
+            n = syscall(232, [reporter, found, MOST_REPORTS, ms]);
+        }
+        lock_tasks();
+        // It looks for work now, so nobody else has to.
+        val w = worker();
+        if get(w, PARKED) == 1 {
+            leave_sleepers(w);
+            set(w, SEARCHES, 1);
+            add(shared_by_all(SEARCHING), 1);
+        }
+        take_reports(found, n);
     }
-    val found = of_reports(FOUND_LATER).addr();
-    val at = of_reports(WAIT_TIME);
-    at.write(UInt(time.max(0) / 1000000000));
-    at.offset(1).write(UInt(time.max(0) % 1000000000));
-    unlock_tasks();
-    mut n = syscall(441, [reporter, found, MOST_REPORTS, if time < 0 { 0 } else { at.addr() }, 0]);
-    if n == -38 {
-        // Linux before 5.11 counts in milliseconds.
-        val ms = if time < 0 {
-            18446744073709551615
-        } else {
-            UInt((time / 1000000 + 1).min(60000))
-        };
-        n = syscall(232, [reporter, found, MOST_REPORTS, ms]);
-    }
-    lock_tasks();
-    // It looks for work now, so nobody else has to.
-    val w = worker();
-    if get(w, PARKED) == 1 {
-        leave_sleepers(w);
-        set(w, SEARCHES, 1);
-        add(shared_by_all(SEARCHING), 1);
-    }
-    take_reports(found, n);
 }
 
+/// Safety: there are `count` reports at `found`, and this worker has the lock.
 @system
 fn take_reports(found: UInt, count: Int) -> () {
-    for i in 0..count.max(0) {
-        val at = found + UInt(i * 12);
-        val (what, s) = (get(at, 0) & 4294967295, get(at + 4, 0));
-        // The bell only ends the wait.
-        if s == 0 { continue; }
-        if s % 2 == 1 {
-            take_results(s - 1);
-            continue;
+    // Safety: each one has the address of a socket or a ring, which stay for
+    // ever.
+    @system {
+        for i in 0..count.max(0) {
+            val at = found + UInt(i * 12);
+            val (what, s) = (get(at, 0) & 4294967295, get(at + 4, 0));
+            // The bell only ends the wait.
+            if s == 0 { continue; }
+            if s % 2 == 1 {
+                take_results(s - 1);
+                continue;
+            }
+            // An error or the end of both sides is news for everybody.
+            val ended = what & (8 + 16) != 0;
+            if ended || what & 8192 != 0 { set(s, OVER_THERE, 1); }
+            if ended || what & (1 + 8192) != 0 { report(s, TO_READ); }
+            if ended || what & 4 != 0 { report(s, TO_WRITE); }
         }
-        // An error or the end of both sides is news for everybody.
-        val ended = what & (8 + 16) != 0;
-        if ended || what & 8192 != 0 { set(s, OVER_THERE, 1); }
-        if ended || what & (1 + 8192) != 0 { report(s, TO_READ); }
-        if ended || what & 4 != 0 { report(s, TO_WRITE); }
     }
 }
 
+/// Safety: `s` came from `new_socket`, and this worker has the lock.
 @system
 fn report(s: UInt, way: Int) -> () {
-    val at = slot_of(s, REPORTS + way);
-    atomic_store<UInt>(at.addr(), at.read() + 1);
-    wake(slot_of(s, WANTING + way * 2).addr());
+    // Safety: the caller answers for both.
+    @system {
+        val at = slot_of(s, REPORTS + way);
+        atomic_store<UInt>(at.addr(), at.read() + 1);
+        wake(slot_of(s, WANTING + way * 2).addr());
+    }
 }
 
 // ---- Places -------------------------------------------------------------------
@@ -235,7 +297,6 @@ fn report(s: UInt, way: Int) -> () {
 /// What the system takes for a place: 28 bytes, or 16 for IPv4.
 val PLACE_ROOM: Int = 32;
 
-@system
 fn room_of(p: Place) -> UInt => if p.v6 { 28 } else { 16 };
 
 /// A number with the bytes in the other order, as the network has them.
@@ -249,275 +310,357 @@ fn turned(n: UInt, bytes: Int) -> UInt {
 }
 
 /// Writes a place to 32 bytes of zeros at `at`.
+///
+/// Safety: there is room for `PLACE_ROOM` bytes at `at`.
 @system
 fn write_place(at: UInt, p: Place) -> () {
-    val port = turned(UInt(p.port), 2) * 65536;
-    if p.v6 {
-        set(at, 0, 10 + port);
-        set(at, 1, turned(p.high, 8));
-        set(at, 2, turned(p.low, 8));
-    } else {
-        set(at, 0, 2 + port + turned(p.low, 4) * 4294967296);
+    // Safety: the caller answers for `at`.
+    @system {
+        val port = turned(UInt(p.port), 2) * 65536;
+        if p.v6 {
+            set(at, 0, 10 + port);
+            set(at, 1, turned(p.high, 8));
+            set(at, 2, turned(p.low, 8));
+        } else {
+            set(at, 0, 2 + port + turned(p.low, 4) * 4294967296);
+        }
     }
 }
 
+/// Safety: the system wrote a place to `at`.
 @system
 fn read_place(at: UInt) -> Place {
-    val first = get(at, 0);
-    val port = Int(turned(first / 65536 % 65536, 2));
-    if first % 65536 == 10 {
-        return Place { v6: true, high: turned(get(at, 1), 8), low: turned(get(at, 2), 8), port };
+    // Safety: the caller answers for `at`.
+    @system {
+        val first = get(at, 0);
+        val port = Int(turned(first / 65536 % 65536, 2));
+        if first % 65536 == 10 {
+            return Place {
+                v6: true,
+                high: turned(get(at, 1), 8),
+                low: turned(get(at, 2), 8),
+                port,
+            };
+        }
+        Place { v6: false, high: 0, low: turned(first / 4294967296, 4), port }
     }
-    Place { v6: false, high: 0, low: turned(first / 4294967296, 4), port }
 }
 
 // ---- What sockets do ------------------------------------------------------------
 
 /// A socket for streams (1) or datagrams (2) at a place like `p`.
-@system
 fn socket_for(p: Place, kind: UInt) -> Int fails Failed {
-    may_stop();
-    // It never waits, and is closed in programs that this one starts.
-    try check(syscall(41, [if p.v6 { 10 } else { 2 }, kind + 2048 + 524288, 0]))
+    // Safety: the system gets no address.
+    @system {
+        may_stop();
+        // It never waits, and is closed in programs that this one starts.
+        try check(syscall(41, [if p.v6 { 10 } else { 2 }, kind + 2048 + 524288, 0]))
+    }
 }
 
-@system
 fn set_option(file: Int, level: UInt, name: UInt, on: Bool) -> () {
-    val at = zeros(16);
-    set(at, 0, if on { 1 } else { 0 });
-    _ = syscall(54, [UInt(file), level, name, at, 4]);
-    free(at, 16);
+    // Safety: the memory has room for the number, and is given back once.
+    @system {
+        val at = zeros(16);
+        set(at, 0, if on { 1 } else { 0 });
+        _ = syscall(54, [UInt(file), level, name, at, 4]);
+        free(at, 16);
+    }
 }
 
 /// Gives the socket the place `p`.
-@system
 fn bind_to(file: Int, p: Place) -> Int {
-    val at = zeros(PLACE_ROOM);
-    write_place(at, p);
-    val n = syscall(49, [UInt(file), at, room_of(p)]);
-    free(at, PLACE_ROOM);
-    n
+    // Safety: the memory has room for a place, and is given back once.
+    @system {
+        val at = zeros(PLACE_ROOM);
+        write_place(at, p);
+        val n = syscall(49, [UInt(file), at, room_of(p)]);
+        free(at, PLACE_ROOM);
+        n
+    }
 }
 
 /// Closes `file` if `n` is an error, and gives its socket otherwise.
+///
+/// Safety: as for `new_socket`.
 @system
 fn socket_or_error(file: Int, n: Int) -> UInt fails Failed {
-    if n < 0 {
-        close_file(file);
-        fail Failed { number: -n };
+    // Safety: the caller answers for `file`, which is closed or gets a socket.
+    @system {
+        if n < 0 {
+            close_file(file);
+            fail Failed { number: -n };
+        }
+        new_socket(file)
     }
-    new_socket(file)
 }
 
 /// Listens at `p`. The place `::` is there for IPv4 too.
-@system
 pub fn listen_at(p: Place) -> UInt fails Failed {
-    val file = try socket_for(p, 1);
-    // A program that starts again can have its place at once.
-    set_option(file, level: 1, name: 2, on: true);
-    if p.v6 { set_option(file, level: 41, name: 26, on: false); }
-    mut n = bind_to(file, p);
-    if n >= 0 { n = syscall(50, [UInt(file), 4096]); }
-    try socket_or_error(file, n)
+    // Safety: the file is new, and only this function knows it.
+    @system {
+        val file = try socket_for(p, 1);
+        // A program that starts again can have its place at once.
+        set_option(file, level: 1, name: 2, on: true);
+        if p.v6 { set_option(file, level: 41, name: 26, on: false); }
+        mut n = bind_to(file, p);
+        if n >= 0 { n = syscall(50, [UInt(file), 4096]); }
+        try socket_or_error(file, n)
+    }
 }
 
 /// A socket for datagrams at `p`.
-@system
 pub fn datagrams_at(p: Place) -> UInt fails Failed {
-    val file = try socket_for(p, 2);
-    if p.v6 { set_option(file, level: 41, name: 26, on: false); }
-    try socket_or_error(file, bind_to(file, p))
+    // Safety: as for `listen_at`.
+    @system {
+        val file = try socket_for(p, 2);
+        if p.v6 { set_option(file, level: 41, name: 26, on: false); }
+        try socket_or_error(file, bind_to(file, p))
+    }
 }
 
 /// Connects to `p`.
-@system
 pub fn connect_to(p: Place) -> UInt fails Failed {
-    val file = try socket_for(p, 1);
-    val at = zeros(PLACE_ROOM);
-    write_place(at, p);
-    val n = syscall(42, [UInt(file), at, room_of(p)]);
-    free(at, PLACE_ROOM);
-    val s = try socket_or_error(file, if n == BEGUN_ONLY { 0 } else { n });
-    // Closed if the task is stopped while it waits, or if that fails.
-    mut opening = Opening { socket: s };
-    while n == BEGUN_ONLY {
-        val seen = reports_of(s, TO_WRITE);
-        if try is_connected(s) { break; }
-        await_socket(s, TO_WRITE, seen);
+    // Safety: as for `listen_at`. The memory has room for a place, and is given
+    // back once.
+    @system {
+        val file = try socket_for(p, 1);
+        val at = zeros(PLACE_ROOM);
+        write_place(at, p);
+        val n = syscall(42, [UInt(file), at, room_of(p)]);
+        free(at, PLACE_ROOM);
+        val s = try socket_or_error(file, if n == BEGUN_ONLY { 0 } else { n });
+        // Closed if the task is stopped while it waits, or if that fails.
+        mut opening = Opening { socket: s };
+        while n == BEGUN_ONLY {
+            val seen = reports_of(s, TO_WRITE);
+            if try is_connected(s) { break; }
+            await_socket(s, TO_WRITE, seen);
+        }
+        set_option(file, level: 6, name: 1, on: true);
+        opening.socket = 0;
+        s
     }
-    set_option(file, level: 6, name: 1, on: true);
-    opening.socket = 0;
-    s
 }
 
 /// The number of a socket that is closed unless the number is taken out.
-@system
 struct Opening { socket: UInt }
 
-@system
 impl Drop for Opening {
     fn drop(mut self) -> () {
-        if self.socket != 0 { close_socket(self.socket); }
+        // Safety: only `connect_to` makes such a value, with its own socket.
+        if self.socket != 0 { @system { close_socket(self.socket); } }
     }
 }
 
 /// Whether the connection exists. Fails with the reason why it can't.
+///
+/// Safety: `s` is a socket that isn't closed. This worker doesn't have the
+/// lock.
 @system
 fn is_connected(s: UInt) -> Bool fails Failed {
-    val (at, size) = (zeros(16), zeros(16));
-    set(size, 0, 4);
-    _ = syscall(55, [get(s, FILE), 1, 4, at, size]);
-    val error = Int(get(at, 0));
-    free(at, 16);
-    free(size, 16);
-    if error != 0 { fail Failed { number: error }; }
-    // Only then the other end has a place.
-    _ = place_of(s, true) catch {
-        e if e.number == 107 => return false,
-        e => fail e,
-    };
-    true
+    // Safety: the memory has room for the error and its size, and is given back
+    // once.
+    @system {
+        val (at, size) = (zeros(16), zeros(16));
+        set(size, 0, 4);
+        _ = syscall(55, [get(s, FILE), 1, 4, at, size]);
+        val error = Int(get(at, 0));
+        free(at, 16);
+        free(size, 16);
+        if error != 0 { fail Failed { number: error }; }
+        // Only then the other end has a place.
+        _ = place_of(s, true) catch {
+            e if e.number == 107 => return false,
+            e => fail e,
+        };
+        true
+    }
 }
 
 /// The next connection, and where it comes from.
+///
+/// Safety: `s` is a socket that isn't closed. This worker doesn't have the
+/// lock.
 @system
 pub fn accept_at(s: UInt) -> (UInt, Place) fails Failed {
-    val (at, size) = (zeros(PLACE_ROOM), zeros(16));
-    defer free(at, PLACE_ROOM);
-    defer free(size, 16);
-    loop {
-        may_stop();
-        val seen = reports_of(s, TO_READ);
-        set(size, 0, 28);
-        val n = syscall(288, [get(s, FILE), at, size, 2048 + 524288]);
-        if n >= 0 {
-            set_option(n, level: 6, name: 1, on: true);
-            return (new_socket(n), read_place(at));
-        }
-        match n {
-            -11 => await_socket(s, TO_READ, seen),
-            // It ended before anybody accepted it, or the network has lost it.
-            // The next one is another matter.
-            -1 | -4 | -64 | -71 | -92 | -100 | -101 | -103 | -112 | -113 => {}
-            _ => fail Failed { number: -n },
+    // Safety: the memory has room for a place and its size, and is given back
+    // once.
+    @system {
+        val (at, size) = (zeros(PLACE_ROOM), zeros(16));
+        defer free(at, PLACE_ROOM);
+        defer free(size, 16);
+        loop {
+            may_stop();
+            val seen = reports_of(s, TO_READ);
+            set(size, 0, 28);
+            val n = syscall(288, [get(s, FILE), at, size, 2048 + 524288]);
+            if n >= 0 {
+                set_option(n, level: 6, name: 1, on: true);
+                return (new_socket(n), read_place(at));
+            }
+            match n {
+                -11 => await_socket(s, TO_READ, seen),
+                // It ended before anybody accepted it, or the network has lost it.
+                // The next one is another matter.
+                -1 | -4 | -64 | -71 | -92 | -100 | -101 | -103 | -112 | -113 => {}
+                _ => fail Failed { number: -n },
+            }
         }
     }
 }
 
 /// Up to `max` of the next bytes, as soon as there are any; none at the end.
+///
+/// Safety: `s` is a socket that isn't closed. This worker doesn't have the
+/// lock.
 @system
 pub fn receive_some(s: UInt, max: Int) -> Bytes fails Failed {
-    val room = max.clamp(0, 16777216);
-    if room == 0 { return b""; }
-    loop {
-        may_stop();
-        val seen = reports_of(s, TO_READ);
-        // The last read took everything, and nothing came since.
-        if get(s, EMPTIED) == seen + 1 && get(s, OVER_THERE) == 0 {
-            await_socket(s, TO_READ, seen);
-            continue;
-        }
-        mut t = text_with(room);
-        val n = syscall(45, [get(s, FILE), t.data, UInt(room), 0, 0, 0]);
-        t.len = n.max(0);
-        val data: Bytes = made(t);
-        if n >= 0 {
-            val all = n < room && get(s, KNOWN) == 1;
-            set(s, EMPTIED, if all { seen + 1 } else { 0 });
-            return data;
-        }
-        match n {
-            -11 => await_socket(s, TO_READ, seen),
-            -4 => {}
-            _ => fail Failed { number: -n },
+    // Safety: there is room for `room` bytes, and only `t` has them.
+    @system {
+        val room = max.clamp(0, 16777216);
+        if room == 0 { return b""; }
+        loop {
+            may_stop();
+            val seen = reports_of(s, TO_READ);
+            // The last read took everything, and nothing came since.
+            if get(s, EMPTIED) == seen + 1 && get(s, OVER_THERE) == 0 {
+                await_socket(s, TO_READ, seen);
+                continue;
+            }
+            mut t = text_with(room);
+            val n = syscall(45, [get(s, FILE), t.data, UInt(room), 0, 0, 0]);
+            t.len = n.max(0);
+            val data: Bytes = made(t);
+            if n >= 0 {
+                val all = n < room && get(s, KNOWN) == 1;
+                set(s, EMPTIED, if all { seen + 1 } else { 0 });
+                return data;
+            }
+            match n {
+                -11 => await_socket(s, TO_READ, seen),
+                -4 => {}
+                _ => fail Failed { number: -n },
+            }
         }
     }
 }
 
 /// Sends the first bytes of `t`, as many as there is room for, and says how
 /// many.
+///
+/// Safety: `s` is a socket that isn't closed, and `t` is valid. This worker
+/// doesn't have the lock.
 @system
 pub fn send_some(s: UInt, t: Text) -> Int fails Failed {
-    loop {
-        may_stop();
-        val seen = reports_of(s, TO_WRITE);
-        // Without a signal when nobody reads any more.
-        val n = syscall(44, [get(s, FILE), t.data, UInt(t.len), 16384, 0, 0]);
-        if n >= 0 { return n; }
-        match n {
-            -11 => await_socket(s, TO_WRITE, seen),
-            -4 => {}
-            _ => fail Failed { number: -n },
+    // Safety: the caller answers for both.
+    @system {
+        loop {
+            may_stop();
+            val seen = reports_of(s, TO_WRITE);
+            // Without a signal when nobody reads any more.
+            val n = syscall(44, [get(s, FILE), t.data, UInt(t.len), 16384, 0, 0]);
+            if n >= 0 { return n; }
+            match n {
+                -11 => await_socket(s, TO_WRITE, seen),
+                -4 => {}
+                _ => fail Failed { number: -n },
+            }
         }
     }
 }
 
 /// Sends one datagram to `p`.
+///
+/// Safety: as for `send_some`.
 @system
 pub fn send_datagram(s: UInt, t: Text, p: Place) -> () fails Failed {
-    val at = zeros(PLACE_ROOM);
-    defer free(at, PLACE_ROOM);
-    write_place(at, p);
-    loop {
-        may_stop();
-        val seen = reports_of(s, TO_WRITE);
-        val n = syscall(44, [get(s, FILE), t.data, UInt(t.len), 16384, at, room_of(p)]);
-        if n >= 0 { return; }
-        match n {
-            -11 => await_socket(s, TO_WRITE, seen),
-            -4 => {}
-            _ => fail Failed { number: -n },
+    // Safety: the caller answers for both. The memory has room for a place and
+    // its size, and is given back once.
+    @system {
+        val at = zeros(PLACE_ROOM);
+        defer free(at, PLACE_ROOM);
+        write_place(at, p);
+        loop {
+            may_stop();
+            val seen = reports_of(s, TO_WRITE);
+            val n = syscall(44, [get(s, FILE), t.data, UInt(t.len), 16384, at, room_of(p)]);
+            if n >= 0 { return; }
+            match n {
+                -11 => await_socket(s, TO_WRITE, seen),
+                -4 => {}
+                _ => fail Failed { number: -n },
+            }
         }
     }
 }
 
 /// The next datagram, and where it comes from.
+///
+/// Safety: `s` is a socket that isn't closed. This worker doesn't have the
+/// lock.
 @system
 pub fn receive_datagram(s: UInt) -> (Bytes, Place) fails Failed {
-    val (at, size) = (zeros(PLACE_ROOM), zeros(16));
-    defer free(at, PLACE_ROOM);
-    defer free(size, 16);
-    loop {
-        may_stop();
-        val seen = reports_of(s, TO_READ);
-        // No datagram is larger.
-        mut t = text_with(65536);
-        set(size, 0, 28);
-        val n = syscall(45, [get(s, FILE), t.data, 65536, 0, at, size]);
-        t.len = n.max(0);
-        val data: Bytes = made(t);
-        if n >= 0 { return (data, read_place(at)); }
-        match n {
-            -11 => await_socket(s, TO_READ, seen),
-            // An earlier datagram reached nobody.
-            -4 | -111 => {}
-            _ => fail Failed { number: -n },
+    // Safety: the memory has room for a place and its size, and is given back
+    // once. The bytes have room too, and only `t` has them.
+    @system {
+        val (at, size) = (zeros(PLACE_ROOM), zeros(16));
+        defer free(at, PLACE_ROOM);
+        defer free(size, 16);
+        loop {
+            may_stop();
+            val seen = reports_of(s, TO_READ);
+            // No datagram is larger.
+            mut t = text_with(65536);
+            set(size, 0, 28);
+            val n = syscall(45, [get(s, FILE), t.data, 65536, 0, at, size]);
+            t.len = n.max(0);
+            val data: Bytes = made(t);
+            if n >= 0 { return (data, read_place(at)); }
+            match n {
+                -11 => await_socket(s, TO_READ, seen),
+                // An earlier datagram reached nobody.
+                -4 | -111 => {}
+                _ => fail Failed { number: -n },
+            }
         }
     }
 }
 
 /// Ends what this side sends, or what it receives.
+///
+/// Safety: `s` is a socket that isn't closed.
 @system
 pub fn end_side(s: UInt, sends: Bool) -> () {
-    _ = syscall(48, [get(s, FILE), if sends { 1 } else { 0 }]);
+    // Safety: the caller answers for `s`.
+    @system { _ = syscall(48, [get(s, FILE), if sends { 1 } else { 0 }]); }
 }
 
 /// Whether small writes are sent at once.
+///
+/// Safety: `s` is a socket that isn't closed.
 @system
 pub fn send_at_once(s: UInt, on: Bool) -> () {
-    set_option(Int(get(s, FILE)), level: 6, name: 1, on: on);
+    // Safety: the caller answers for `s`.
+    @system { set_option(Int(get(s, FILE)), level: 6, name: 1, on: on); }
 }
 
 /// The place of this end, or of the other one if `there` is true.
+///
+/// Safety: `s` is a socket that isn't closed.
 @system
 pub fn place_of(s: UInt, there: Bool) -> Place fails Failed {
-    val (at, size) = (zeros(PLACE_ROOM), zeros(16));
-    defer free(at, PLACE_ROOM);
-    defer free(size, 16);
-    set(size, 0, 28);
-    val file = get(s, FILE);
-    _ = try check(
-        if there { syscall(52, [file, at, size]) } else { syscall(51, [file, at, size]) },
-    );
-    read_place(at)
+    // Safety: the caller answers for `s`. The memory has room for a place and
+    // its size, and is given back once.
+    @system {
+        val (at, size) = (zeros(PLACE_ROOM), zeros(16));
+        defer free(at, PLACE_ROOM);
+        defer free(size, 16);
+        set(size, 0, 28);
+        val file = get(s, FILE);
+        _ = try check(
+            if there { syscall(52, [file, at, size]) } else { syscall(51, [file, at, size]) },
+        );
+        read_place(at)
+    }
 }
