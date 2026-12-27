@@ -4,16 +4,17 @@
 import std/sys.{atomic_add, PtrMut, read_at, size_of, write_at};
 
 /// The address of a value on the heap.
-@system
 @derive(Plain)
 pub struct Held { pub at: UInt }
 
-/// Moves `x` to the heap.
-@system
+/// Moves `x` to the heap. The memory is taken until `unboxed`.
 pub fn boxed<T>(own x: T) -> UInt {
-    val at = allocate(size_of<T>());
-    write_at<T>(at, x);
-    at
+    // Safety: the new memory has the size of a `T`, and only `at` leads to it.
+    @system {
+        val at = allocate(size_of<T>());
+        write_at<T>(at, x);
+        at
+    }
 }
 
 /// Takes the value out, and gives its memory back.
@@ -21,15 +22,21 @@ pub fn boxed<T>(own x: T) -> UInt {
 /// Safety: `h` is of a `Box<T>` that isn't used afterwards.
 @system
 pub fn unboxed<T>(h: Held) -> T {
-    val x = read_at<T>(h.at);
-    free(h.at, size_of<T>());
-    x
+    // Safety: the caller answers for `h`, and `boxed` made it.
+    @system {
+        val x = read_at<T>(h.at);
+        free(h.at, size_of<T>());
+        x
+    }
 }
 
 /// Called when a `Box<T>` is destroyed.
+///
+/// Safety: as for `unboxed`.
 @system
 pub fn end_box<T>(own h: Held) -> () {
-    _ = unboxed<T>(h);
+    // Safety: the caller answers for `h`.
+    _ = @system { unboxed<T>(h) };
 }
 
 /// The numbers in front of the value of an `Rc`, an `Arc` or a `Cell`: how
@@ -37,100 +44,154 @@ pub fn end_box<T>(own h: Held) -> () {
 /// handles that keep it, and those that don't. One is unused.
 val COUNTS: Int = 32;
 
-@system
 fn state_at(h: Held) -> PtrMut<Int> => PtrMut.at(h.at - 32);
 
-@system
-pub fn strong_at(h: Held) -> PtrMut<Int> => PtrMut.at(h.at - 24);
+pub(pkg) fn strong_at(h: Held) -> PtrMut<Int> => PtrMut.at(h.at - 24);
 
-@system
-pub fn weak_at(h: Held) -> PtrMut<Int> => PtrMut.at(h.at - 16);
+pub(pkg) fn weak_at(h: Held) -> PtrMut<Int> => PtrMut.at(h.at - 16);
 
 /// Moves `x` to the heap, with one handle.
-@system
 pub fn shared<T>(own x: T) -> Held {
-    val h = Held { at: allocate(size_of<T>() + COUNTS) + UInt(COUNTS) };
-    state_at(h).write(0);
-    strong_at(h).write(1);
-    weak_at(h).write(0);
-    write_at<T>(h.at, x);
-    h
+    // Safety: the new memory has room for the numbers and a `T`, and only `h`
+    // leads to it.
+    @system {
+        val h = Held { at: allocate(size_of<T>() + COUNTS) + UInt(COUNTS) };
+        state_at(h).write(0);
+        strong_at(h).write(1);
+        weak_at(h).write(0);
+        write_at<T>(h.at, x);
+        h
+    }
 }
 
+/// Safety: `h` came from `shared<T>`. Its value is gone, and nothing uses `h`
+/// any more.
 @system
 fn free_shared<T>(h: Held) -> () {
-    free(h.at - UInt(COUNTS), size_of<T>() + COUNTS);
+    // Safety: the caller answers for `h`.
+    @system { free(h.at - UInt(COUNTS), size_of<T>() + COUNTS); }
 }
 
+/// Safety: there is a number at `at`, which other threads change only with
+/// this function.
 @system
-fn add_to(at: PtrMut<Int>, n: Int) -> Int => atomic_add<Int>(at.addr(), n) + n;
+fn add_to(at: PtrMut<Int>, n: Int) -> Int {
+    // Safety: the caller answers for `at`.
+    @system { atomic_add<Int>(at.addr(), n) + n }
+}
 
 /// One more handle to the value.
+///
+/// Safety: `h` came from `shared`, and has a handle or a weak one.
 @system
 pub fn keep_handle(h: Held) -> () {
-    _ = add_to(strong_at(h), 1);
+    // Safety: the caller answers for `h`.
+    _ = @system { add_to(strong_at(h), 1) };
 }
 
+/// One more weak handle.
+///
+/// Safety: as for `keep_handle`.
 @system
 pub fn keep_weak(h: Held) -> () {
-    _ = add_to(weak_at(h), 1);
+    // Safety: the caller answers for `h`.
+    _ = @system { add_to(weak_at(h), 1) };
 }
 
 /// Called when an `Rc<T>` or an `Arc<T>` is destroyed.
+///
+/// Safety: `h` came from `shared<T>`, and this handle isn't used afterwards.
 @system
 pub fn end_handle<T>(own h: Held) -> () {
-    if add_to(strong_at(h), -1) > 0 { return; }
-    // The value can have weak handles to itself.
-    keep_weak(h);
-    defer end_weak<T>(h);
-    _ = read_at<T>(h.at);
+    // Safety: the caller answers for `h`. The last handle destroys the value,
+    // and the weak one that it takes before keeps the memory until then.
+    @system {
+        if add_to(strong_at(h), -1) > 0 { return; }
+        // The value can have weak handles to itself.
+        keep_weak(h);
+        defer end_weak<T>(h);
+        _ = read_at<T>(h.at);
+    }
 }
 
 /// Called when a `Weak<T>` is destroyed.
+///
+/// Safety: `h` came from `shared<T>`, and this weak handle isn't used
+/// afterwards.
 @system
 pub fn end_weak<T>(own h: Held) -> () {
-    leave_shared(h, size_of<T>());
+    // Safety: the caller answers for `h`.
+    @system { leave_shared(h, size_of<T>()); }
 }
 
 /// One weak handle less to a value of `size` bytes.
+///
+/// Safety: as for `end_weak`, and `size` is that of the value.
 @system
 pub fn leave_shared(h: Held, size: Int) -> () {
-    if add_to(weak_at(h), -1) == 0 && strong_at(h).read() == 0 {
-        free(h.at - UInt(COUNTS), size + COUNTS);
+    // Safety: the caller answers for `h`. Without any handle, nothing else
+    // leads to the memory.
+    @system {
+        if add_to(weak_at(h), -1) == 0 && strong_at(h).read() == 0 {
+            free(h.at - UInt(COUNTS), size + COUNTS);
+        }
     }
 }
 
 /// Called when a `Cell<T>` is destroyed.
+///
+/// Safety: `h` is of a `Cell<T>` that isn't used afterwards.
 @system
 pub fn end_cell<T>(own h: Held) -> () {
-    defer free_shared<T>(h);
-    if state_at(h).read() >= 0 { _ = read_at<T>(h.at); }
+    // Safety: the caller answers for `h`. A cell whose value was taken has
+    // none to destroy.
+    @system {
+        defer free_shared<T>(h);
+        if state_at(h).read() >= 0 { _ = read_at<T>(h.at); }
+    }
 }
 
 /// The value of a cell, which has none until `put_cell`.
+///
+/// Safety: `h` is of a `Cell<T>`.
 @system
 pub fn take_cell<T>(h: Held) -> T {
-    if state_at(h).read() != 0 { start_panic("the cell is already in use"); }
-    state_at(h).write(-1);
-    read_at<T>(h.at)
+    // Safety: the caller answers for `h`. The number -1 says that the value has
+    // left, so nothing takes it twice.
+    @system {
+        if state_at(h).read() != 0 { start_panic("the cell is already in use"); }
+        state_at(h).write(-1);
+        read_at<T>(h.at)
+    }
 }
 
+/// Safety: `h` is of a `Cell<T>` whose value `take_cell` took.
 @system
 pub fn put_cell<T>(h: Held, own x: T) -> () {
-    write_at<T>(h.at, x);
-    state_at(h).write(0);
+    // Safety: the caller answers for `h`.
+    @system {
+        write_at<T>(h.at, x);
+        state_at(h).write(0);
+    }
 }
 
 /// A handle to the value of a cell.
+///
+/// Safety: `h` is of a `Cell`.
 @system
 pub fn look_cell(h: Held) -> Held {
-    if state_at(h).read() < 0 { start_panic("the cell is already in use"); }
-    _ = add_to(state_at(h), 1);
-    keep_handle(h);
+    // Safety: the caller answers for `h`.
+    @system {
+        if state_at(h).read() < 0 { start_panic("the cell is already in use"); }
+        _ = add_to(state_at(h), 1);
+        keep_handle(h);
+    }
     h
 }
 
+/// Safety: `h` came from `look_cell`, and this is called once for it.
 @system
 pub fn looked_cell(h: Held) -> () {
-    _ = add_to(state_at(h), -1);
+    // Safety: the caller answers for `h`.
+    _ = @system { add_to(state_at(h), -1) };
 }
