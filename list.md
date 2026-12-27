@@ -179,7 +179,7 @@ println(prices.all(fn(p) => p > 0));
 
 ## Fixed-size arrays
 
-`[T; N]` holds exactly `N` items inline, without a heap allocation: `val rgb: [Byte; 3] = [255, 128, 0];`. `[value; N]` holds `N` copies of `value`, which it borrows; the type of the value must implement `Copy` (`E0604`). It has the methods of a list that only read it, such as `len`, `map`, `sum` and `join`, and also `x in xs` and `xs[a..b]`. They read the items where they are, without copying the array. The methods that change a list, such as `push` and `sort`, need a `List`. `SmallList<T, N>` ([collections](collections.md)) is a growable list that stores up to `N` items inline.
+`[T; N]` holds exactly `N` items inline, without a heap allocation: `val rgb: [Byte; 3] = [255, 128, 0];`. `[value; N]` holds `N` copies of `value`, which it borrows; the type of the value must implement `Copy` (`E0604`). `[none; N]` works for every type. The array has the methods of a list that only read it, such as `len`, `map`, `sum` and `join`, and also `x in xs` and `xs[a..b]`. They read the items where they are, without copying the array. The methods that change a list, such as `push` and `sort`, need a `List`. `SmallList<T, N>` ([collections](collections.md)) is a growable list that stores up to `N` items inline.
 
 ## See also
 
