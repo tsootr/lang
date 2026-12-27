@@ -53,7 +53,6 @@ val SERVES: Int = 16;
 /// Its ring (`rings.tsr`): 0 before the first call, and 1 if it can't have one.
 val RING: Int = 17;
 
-@system
 struct Worker { numbers: [UInt; 18] }
 
 /// What all workers share: the lock, the first and the last of all tasks, and
@@ -98,7 +97,6 @@ val TURNS_PASSED: Int = 31;
 /// The numbers of each worker.
 val EACH: Int = 32;
 
-@system
 struct Workers { numbers: [UInt; 288] }
 
 /// No program has more workers.
@@ -124,281 +122,391 @@ val NOW: UInt = 18446744073709551615;
 
 /// The numbers of this worker. A task can go on with another worker after it
 /// waited, so the address is only valid until then.
-@system
-fn worker() -> UInt => local_of<Worker>();
+fn worker() -> UInt {
+    // Safety: the numbers may start with 0.
+    @system { local_of<Worker>() }
+}
 
-@system
-fn shared_by_all(n: Int) -> PtrMut<UInt> => slot_of(static_of<Workers>(), n);
+fn shared_by_all(n: Int) -> PtrMut<UInt> {
+    // Safety: as for `worker`.
+    @system { slot_of(static_of<Workers>(), n) }
+}
 
 /// The number `n` that all workers share.
+///
+/// Safety: `n` is one of the positions above. If another thread can change the
+/// number, this one has the lock, or an old number does no harm.
 @system
-fn of_all(n: Int) -> UInt => read_at<UInt>(static_of<Workers>() + UInt(n * 8));
+fn of_all(n: Int) -> UInt {
+    // Safety: the caller answers for the position.
+    @system { read_at<UInt>(static_of<Workers>() + UInt(n * 8)) }
+}
 
+/// Safety: `n` is one of the positions above, `x` is what belongs there, and
+/// nobody else uses the number now.
 @system
 fn set_of_all(n: Int, x: UInt) -> () {
-    write_at<UInt>(static_of<Workers>() + UInt(n * 8), x);
+    // Safety: the caller answers for both.
+    @system { write_at<UInt>(static_of<Workers>() + UInt(n * 8), x); }
 }
 
 /// Changes a number by `n`.
+///
+/// Safety: there is a number at `at` that nobody else changes now.
 @system
 fn add(at: PtrMut<UInt>, n: Int) -> () {
-    val a = bits_of<PtrMut<UInt>, UInt>(at);
-    write_at<UInt>(a, read_at<UInt>(a).wrapping_add(bits_of<Int, UInt>(n)));
+    // Safety: the caller answers for `at`. An `Int` and a `UInt` have the same
+    // size.
+    @system {
+        val a = bits_of<PtrMut<UInt>, UInt>(at);
+        write_at<UInt>(a, read_at<UInt>(a).wrapping_add(bits_of<Int, UInt>(n)));
+    }
 }
 
 /// Takes the lock for tasks. Functions that need it say so.
+///
+/// Safety: this thread doesn't have the lock.
 @system
 fn lock_tasks() -> () {
-    lock(static_of<Workers>());
-    set(worker(), HELD, 1);
+    // Safety: the lock is the first number, and starts with 0.
+    @system {
+        lock(static_of<Workers>());
+        set(worker(), HELD, 1);
+    }
 }
 
+/// Safety: this thread has the lock.
 @system
 fn unlock_tasks() -> () {
-    val w = worker();
-    set(w, HELD, 0);
-    unlock(static_of<Workers>());
-    if get(w, LATE) == 0 { return; }
-    set(w, LATE, 0);
-    number_at(stack_limit()).write(NOW);
+    // Safety: the caller answers for the lock. The limit belongs to this
+    // thread.
+    @system {
+        val w = worker();
+        set(w, HELD, 0);
+        unlock(static_of<Workers>());
+        if get(w, LATE) == 0 { return; }
+        set(w, LATE, 0);
+        number_at(stack_limit()).write(NOW);
+    }
 }
 
 // ---- Taking turns ------------------------------------------------------------
 
-/// Puts a task behind those of this worker that can run. Needs the lock.
+/// Puts a task behind those of this worker that can run.
+///
+/// Safety: `t` can run and isn't in a queue, and this thread has the lock.
 @system
 fn line_up(t: UInt) -> () {
-    mut w = worker();
-    if get(w, SERVES) != 0 { w = get(w, SERVES); }
-    val last = get(w, QUEUE_END);
-    set(t, NEXT, 0);
-    if last == 0 { set(w, QUEUE, t); } else { set(last, NEXT, t); }
-    set(w, QUEUE_END, t);
-    add(slot_of(w, QUEUED), 1);
-    add(shared_by_all(LINED_UP), 1);
-    wake_watch();
-    offer_work();
+    // Safety: the caller answers for `t`.
+    @system {
+        mut w = worker();
+        if get(w, SERVES) != 0 { w = get(w, SERVES); }
+        val last = get(w, QUEUE_END);
+        set(t, NEXT, 0);
+        if last == 0 { set(w, QUEUE, t); } else { set(last, NEXT, t); }
+        set(w, QUEUE_END, t);
+        add(slot_of(w, QUEUED), 1);
+        add(shared_by_all(LINED_UP), 1);
+        wake_watch();
+        offer_work();
+    }
 }
 
-/// The task of this worker that has been ready the longest, or 0. Needs the
-/// lock.
+/// The task of this worker that has been ready the longest, or 0.
+///
+/// Safety: `w` is a worker, and this one has the lock.
 @system
-fn take_next(w: UInt) -> UInt => if get(w, QUEUE) == 0 { 0 } else { take_from(w) };
+fn take_next(w: UInt) -> UInt {
+    // Safety: the caller answers for both.
+    @system { if get(w, QUEUE) == 0 { 0 } else { take_from(w) } }
+}
 
+/// Safety: the queue of `w` isn't empty, and this worker has the lock.
 @system
 fn take_from(w: UInt) -> UInt {
-    val t = get(w, QUEUE);
-    val after = get(t, NEXT);
-    set(w, QUEUE, after);
-    if after == 0 { set(w, QUEUE_END, 0); }
-    add(slot_of(w, QUEUED), -1);
-    add(shared_by_all(LINED_UP), -1);
-    t
+    // Safety: the caller answers for both.
+    @system {
+        val t = get(w, QUEUE);
+        val after = get(t, NEXT);
+        set(w, QUEUE, after);
+        if after == 0 { set(w, QUEUE_END, 0); }
+        add(slot_of(w, QUEUED), -1);
+        add(shared_by_all(LINED_UP), -1);
+        t
+    }
 }
 
-/// A task that waits for another worker, or 0. Needs the lock.
+/// A task that waits for another worker, or 0.
+///
+/// Safety: as for `take_next`.
 @system
 fn take_from_others(w: UInt) -> UInt {
-    if of_all(LINED_UP) == 0 { return 0; }
-    val all = Int(of_all(WORKERS));
-    mut n = Int(get(w, POSITION));
-    mut from = w;
-    while get(from, QUEUE) == 0 {
-        n = if n + 1 >= all { 0 } else { n + 1 };
-        from = of_all(EACH + n);
+    // Safety: a task waits for a turn, so one of the queues isn't empty.
+    @system {
+        if of_all(LINED_UP) == 0 { return 0; }
+        val all = Int(of_all(WORKERS));
+        mut n = Int(get(w, POSITION));
+        mut from = w;
+        while get(from, QUEUE) == 0 {
+            n = if n + 1 >= all { 0 } else { n + 1 };
+            from = of_all(EACH + n);
+        }
+        take_from(from)
     }
-    take_from(from)
 }
 
 /// Takes tasks from the worker with the most, until this one has as many.
 /// Otherwise a worker whose tasks never wait would give every turn to them.
-/// Needs the lock.
+///
+/// Safety: as for `take_next`.
 @system
 fn even_out(w: UInt) -> () {
-    mut from = w;
-    for n in 0..Int(of_all(WORKERS)) {
-        val other = of_all(EACH + n);
-        if get(other, QUEUED) > get(from, QUEUED) { from = other; }
-    }
-    mut n = 0;
-    while n < MOST_MOVED && get(from, QUEUED) > get(w, QUEUED) + 1 {
-        line_up(take_from(from));
-        n += 1;
-    }
-}
-
-/// Goes on with the next task. Comes back when it is the turn of this one
-/// again, perhaps with another worker. Needs the lock, and has it afterwards.
-@system
-fn run_next() -> () {
-    look_at_timers(false);
-    if needs_poller() {
-        add(shared_by_all(TURNS_PASSED), 1);
-        if of_all(TURNS_PASSED) >= UInt(TURNS) { poll(0); }
-    }
-    val w = worker();
-    val me = get(w, RUNS);
-    mut next = take_next(w);
-    if next == 0 {
-        look_at_timers(true);
-        next = take_next(w);
-    }
-    if next == me {
-        begin_turn(w, me);
-        return;
-    }
-    set(me, PANIC, newest().read());
-    set(me, CLEANS, cleanups());
-    if next == 0 {
-        set(w, RUNS, 0);
-        // The limit of the task isn't that of the stack where it rests.
-        number_at(stack_limit()).write(0);
-        add(shared_by_all(BUSY), -1);
-        switch_stack(me, resting(w));
-    } else {
-        begin_turn(w, next);
-        switch_to(me, next);
-    }
-    keep_stack();
-}
-
-/// From here until `switch_to` nothing may look at the limit: `give_way` would
-/// set the one of `t`, whose stack isn't in use yet.
-@system
-fn begin_turn(w: UInt, t: UInt) -> () {
-    // One that only waits for its turn.
-    rouse(t);
-    add(slot_of(w, GIVEN), 1);
-    set(w, RUNS, t);
-}
-
-/// Goes from the stack whose state belongs at `from` to that of `t`. The
-/// limit changes last, because it is wrong for the functions called here.
-@system
-fn switch_to(from: UInt, t: UInt) -> () {
-    newest().write(get(t, PANIC));
-    set_cleanups(get(t, CLEANS));
-    val to = get(t, PAUSED);
-    number_at(stack_limit()).write(get(t, LIMIT));
-    switch_stack(from, to);
-}
-
-/// The state of the stack where the worker looks for work.
-@system
-fn resting(w: UInt) -> UInt {
-    val at = slot_of(w, RESTS);
-    if at.read() == 0 { at.write(new_rest(rest)); }
-    at.read()
-}
-
-/// A new stack whose first function is `f`.
-@system
-fn new_rest(own f: fn() -> ()) -> UInt {
-    val top = stack_pages(REST_SIZE) + UInt(REST_SIZE);
-    // As for the stack of a task.
-    number_at(top - 16).write(bits_of<fn() -> (), [UInt; 2]>(f)[0]);
-    top - 24
-}
-
-/// Looks for work, for ever. Starts with the lock.
-@system
-fn rest() -> () {
-    val w = worker();
-    mut patient = false;
-    loop {
-        keep_stack();
-        look_at_timers(true);
-        mut next = take_next(w);
-        if next == 0 && patient { next = take_from_others(w); }
-        patient = false;
-        if next != 0 {
-            add(shared_by_all(BUSY), 1);
-            wake_watch();
-            if of_all(LINED_UP) > 0 { offer_work(); }
-            find_keeper();
-            begin_turn(w, next);
-            switch_to(slot_of(w, RESTS).addr(), next);
-        } else if !hears_from_sockets() && !move_fakes() && !move_clock() {
-            find_work(w);
-            patient = true;
+    // Safety: a queue with more tasks than another one isn't empty.
+    @system {
+        mut from = w;
+        for n in 0..Int(of_all(WORKERS)) {
+            val other = of_all(EACH + n);
+            if get(other, QUEUED) > get(from, QUEUED) { from = other; }
+        }
+        mut n = 0;
+        while n < MOST_MOVED && get(from, QUEUED) > get(w, QUEUED) + 1 {
+            line_up(take_from(from));
+            n += 1;
         }
     }
 }
 
-/// Waits until there may be work. Needs the lock, and has it afterwards.
+/// Goes on with the next task. Comes back when it is the turn of this one
+/// again, perhaps with another worker. Has the lock afterwards.
+///
+/// Safety: this worker has the lock.
+@system
+fn run_next() -> () {
+    // Safety: the task keeps its stack and its numbers until another worker or
+    // this one goes on with it. That needs the lock, which stays taken until
+    // its stack isn't in use any more.
+    @system {
+        look_at_timers(false);
+        if needs_poller() {
+            add(shared_by_all(TURNS_PASSED), 1);
+            if of_all(TURNS_PASSED) >= UInt(TURNS) { poll(0); }
+        }
+        val w = worker();
+        val me = get(w, RUNS);
+        mut next = take_next(w);
+        if next == 0 {
+            look_at_timers(true);
+            next = take_next(w);
+        }
+        if next == me {
+            begin_turn(w, me);
+            return;
+        }
+        set(me, PANIC, newest().read());
+        set(me, CLEANS, cleanups());
+        if next == 0 {
+            set(w, RUNS, 0);
+            // The limit of the task isn't that of the stack where it rests.
+            number_at(stack_limit()).write(0);
+            add(shared_by_all(BUSY), -1);
+            switch_stack(me, resting(w));
+        } else {
+            begin_turn(w, next);
+            switch_to(me, next);
+        }
+        keep_stack();
+    }
+}
+
+/// From here until `switch_to` nothing may look at the limit: `give_way` would
+/// set the one of `t`, whose stack isn't in use yet.
+///
+/// Safety: `w` is this worker, `t` was taken out of a queue, and this worker
+/// has the lock.
+@system
+fn begin_turn(w: UInt, t: UInt) -> () {
+    // Safety: the caller answers for both.
+    @system {
+        // One that only waits for its turn.
+        rouse(t);
+        add(slot_of(w, GIVEN), 1);
+        set(w, RUNS, t);
+    }
+}
+
+/// Goes from the stack whose state belongs at `from` to that of `t`. The
+/// limit changes last, because it is wrong for the functions called here.
+///
+/// Safety: the current stack is that of `from`. `begin_turn` was called for
+/// `t`, and this worker has the lock.
+@system
+fn switch_to(from: UInt, t: UInt) -> () {
+    // Safety: `t` is paused, so its state is that of its stack.
+    @system {
+        newest().write(get(t, PANIC));
+        set_cleanups(get(t, CLEANS));
+        val to = get(t, PAUSED);
+        number_at(stack_limit()).write(get(t, LIMIT));
+        switch_stack(from, to);
+    }
+}
+
+/// The state of the stack where the worker looks for work.
+///
+/// Safety: `w` is this worker.
+@system
+fn resting(w: UInt) -> UInt {
+    // Safety: `rest` never returns.
+    @system {
+        val at = slot_of(w, RESTS);
+        if at.read() == 0 { at.write(new_rest(rest)); }
+        at.read()
+    }
+}
+
+/// A new stack whose first function is `f`.
+///
+/// Safety: `f` never returns.
+@system
+fn new_rest(own f: fn() -> ()) -> UInt {
+    // Safety: the stack is new and its bytes are 0, so nobody is the caller of
+    // `f`.
+    @system {
+        val top = stack_pages(REST_SIZE) + UInt(REST_SIZE);
+        // As for the stack of a task.
+        number_at(top - 16).write(bits_of<fn() -> (), [UInt; 2]>(f)[0]);
+        top - 24
+    }
+}
+
+/// Looks for work, for ever. Starts with the lock.
+///
+/// Safety: it is the first function on the stack of a worker, which has the
+/// lock.
+@system
+fn rest() -> () {
+    // Safety: the worker goes on with a task only when it took it out of a
+    // queue.
+    @system {
+        val w = worker();
+        mut patient = false;
+        loop {
+            keep_stack();
+            look_at_timers(true);
+            mut next = take_next(w);
+            if next == 0 && patient { next = take_from_others(w); }
+            patient = false;
+            if next != 0 {
+                add(shared_by_all(BUSY), 1);
+                wake_watch();
+                if of_all(LINED_UP) > 0 { offer_work(); }
+                find_keeper();
+                begin_turn(w, next);
+                switch_to(slot_of(w, RESTS).addr(), next);
+            } else if !hears_from_sockets() && !move_fakes() && !move_clock() {
+                find_work(w);
+                patient = true;
+            }
+        }
+    }
+}
+
+/// Waits until there may be work. Has the lock afterwards.
+///
+/// Safety: `w` is this worker, which has the lock.
 @system
 fn find_work(w: UInt) -> () {
-    if needs_poller() {
-        poll(0);
-        if of_all(LINED_UP) > 0 { return; }
-    }
-    if of_all(BUSY) == 0 {
-        // A task of a worker that has just started, or that sleeps.
-        if of_all(LINED_UP) > 0 { return; }
-        if first_time() == 0 && of_all(CALLS) == 0 && of_all(ON_SOCKETS) == 0 { report_deadlock(); }
-    } else if of_all(SEARCHING) == 0 {
-        // Sleeping and waking up takes longer than most tasks need until
-        // another one can go on.
-        set_of_all(SEARCHING, 1);
-        unlock_tasks();
-        val found = is_work_left();
-        lock_tasks();
-        add(shared_by_all(SEARCHING), -1);
-        // One that came just now relied on this worker.
-        if found || of_all(LINED_UP) > 0 { return; }
-    }
-    val parked = slot_of(w, PARKED);
-    parked.write(1);
-    set(w, NEXT_PARKED, of_all(SLEEPERS));
-    set_of_all(SLEEPERS, w);
-    mut alarm = 0;
-    val until = first_time();
-    if until != 0 && of_all(KEEPER) == 0 {
-        set_of_all(KEEPER, w);
-        set(w, ALARM, until / 1000000000);
-        set(w, ALARM + 1, until % 1000000000);
-        alarm = slot_of(w, ALARM).addr();
-    }
-    if needs_poller() {
-        set_of_all(POLLER, w);
-        poll(if alarm == 0 { -1 } else { (Int(until) - time_now()).max(1) });
-        set_of_all(POLLER, 0);
-    } else {
-        sleep_until(parked.addr(), alarm);
-        lock_tasks();
-    }
-    if parked.read() == 1 { leave_sleepers(w); }
-    if get(w, SEARCHES) == 1 {
-        set(w, SEARCHES, 0);
-        add(shared_by_all(SEARCHING), -1);
+    // Safety: the caller answers for both. The place that it sleeps at belongs
+    // to it for ever.
+    @system {
+        if needs_poller() {
+            poll(0);
+            if of_all(LINED_UP) > 0 { return; }
+        }
+        if of_all(BUSY) == 0 {
+            // A task of a worker that has just started, or that sleeps.
+            if of_all(LINED_UP) > 0 { return; }
+            if first_time() == 0 && of_all(CALLS) == 0 && of_all(ON_SOCKETS) == 0 {
+                report_deadlock();
+            }
+        } else if of_all(SEARCHING) == 0 {
+            // Sleeping and waking up takes longer than most tasks need until
+            // another one can go on.
+            set_of_all(SEARCHING, 1);
+            unlock_tasks();
+            val found = is_work_left();
+            lock_tasks();
+            add(shared_by_all(SEARCHING), -1);
+            // One that came just now relied on this worker.
+            if found || of_all(LINED_UP) > 0 { return; }
+        }
+        val parked = slot_of(w, PARKED);
+        parked.write(1);
+        set(w, NEXT_PARKED, of_all(SLEEPERS));
+        set_of_all(SLEEPERS, w);
+        mut alarm = 0;
+        val until = first_time();
+        if until != 0 && of_all(KEEPER) == 0 {
+            set_of_all(KEEPER, w);
+            set(w, ALARM, until / 1000000000);
+            set(w, ALARM + 1, until % 1000000000);
+            alarm = slot_of(w, ALARM).addr();
+        }
+        if needs_poller() {
+            set_of_all(POLLER, w);
+            poll(if alarm == 0 { -1 } else { (Int(until) - time_now()).max(1) });
+            set_of_all(POLLER, 0);
+        } else {
+            sleep_until(parked.addr(), alarm);
+            lock_tasks();
+        }
+        if parked.read() == 1 { leave_sleepers(w); }
+        if get(w, SEARCHES) == 1 {
+            set(w, SEARCHES, 0);
+            add(shared_by_all(SEARCHING), -1);
+        }
     }
 }
 
 /// Sleeps until another worker writes to `parked`, or until the time at
 /// `alarm`, if it isn't 0. Gives the lock back first.
+///
+/// Safety: there are numbers at `parked`, and at `alarm` if it isn't 0. This
+/// worker has the lock.
 @system
 fn sleep_until(parked: UInt, alarm: UInt) -> () {
-    unlock_tasks();
-    // By the clock that `time_now` reads, and until that moment. The result
-    // -110 says that it has come.
-    while atomic_load<UInt>(parked) == 1 {
-        if syscall(202, [parked, 137, 1, alarm, 0, 4294967295]) == -110 { break; }
+    // Safety: the caller answers for the addresses, which the system only
+    // reads.
+    @system {
+        unlock_tasks();
+        // By the clock that `time_now` reads, and until that moment. The result
+        // -110 says that it has come.
+        while atomic_load<UInt>(parked) == 1 {
+            if syscall(202, [parked, 137, 1, alarm, 0, 4294967295]) == -110 { break; }
+        }
     }
 }
 
 // ---- Sockets --------------------------------------------------------------------
 
 /// Whether tasks wait for sockets, and no worker sleeps until one is ready.
-@system
-fn needs_poller() -> Bool => of_all(ON_SOCKETS) != 0 && of_all(POLLER) == 0;
+fn needs_poller() -> Bool {
+    // Safety: an old number does no harm: the next turn looks again.
+    @system { of_all(ON_SOCKETS) != 0 && of_all(POLLER) == 0 }
+}
 
 /// Looks at the sockets. Waits at most `time` nanoseconds for one, and for
-/// ever if it is negative. Needs the lock, and has it afterwards.
+/// ever if it is negative. Has the lock afterwards.
+///
+/// Safety: this worker has the lock.
 @system
 fn poll(time: Int) -> () {
-    set_of_all(TURNS_PASSED, 0);
-    val f = read_at<fn(Int) -> ()>(shared_by_all(POLLS).addr());
-    f(time);
+    // Safety: tasks that wait for sockets wrote the function there.
+    @system {
+        set_of_all(TURNS_PASSED, 0);
+        val f = read_at<fn(Int) -> ()>(shared_by_all(POLLS).addr());
+        f(time);
+    }
 }
 
 /// How long a clock that stands still waits for the network before it moves on.
@@ -406,143 +514,203 @@ val GRACE: Int = 20000000;
 
 /// At a fixed time, and on a fake clock, the network comes before the next timer. Says whether a
 /// task can go on.
+///
+/// Safety: this worker has the lock.
 @system
 fn hears_from_sockets() -> Bool {
-    val fake = fakes().read().count > 0 && of_all(BUSY) == 0;
-    val fixed = has_fixed_time() && first_time() != 0;
-    if of_all(ON_SOCKETS) == 0 || !fake && !fixed { return false; }
-    if of_all(POLLER) != 0 {
-        // Another worker listens, and wakes the tasks.
-        unlock_tasks();
-        _ = syscall(7, [0, 0, UInt(GRACE / 1000000)]);
-        lock_tasks();
-        return of_all(BUSY) + of_all(LINED_UP) != 0;
+    // Safety: the system gets no address.
+    @system {
+        val fake = fakes().read().count > 0 && of_all(BUSY) == 0;
+        val fixed = has_fixed_time() && first_time() != 0;
+        if of_all(ON_SOCKETS) == 0 || !fake && !fixed { return false; }
+        if of_all(POLLER) != 0 {
+            // Another worker listens, and wakes the tasks.
+            unlock_tasks();
+            _ = syscall(7, [0, 0, UInt(GRACE / 1000000)]);
+            lock_tasks();
+            return of_all(BUSY) + of_all(LINED_UP) != 0;
+        }
+        poll(GRACE);
+        of_all(LINED_UP) > 0
     }
-    poll(GRACE);
-    of_all(LINED_UP) > 0
 }
 
 /// Looks for a while whether tasks wait for a turn. A worker often runs such a
 /// task soon, and faster than another one could, so it gets a moment.
-@system
 fn is_work_left() -> Bool {
-    val lined_up = shared_by_all(LINED_UP).addr();
-    mut n = 0;
-    mut seen = 0;
-    while n < TRIES {
-        n += 1;
-        seen = if atomic_load<UInt>(lined_up) == 0 { 0 } else { seen + 1 };
-        if seen >= PATIENCE { return true; }
+    // Safety: the number stays for ever, and is only read.
+    @system {
+        val lined_up = shared_by_all(LINED_UP).addr();
+        mut n = 0;
+        mut seen = 0;
+        while n < TRIES {
+            n += 1;
+            seen = if atomic_load<UInt>(lined_up) == 0 { 0 } else { seen + 1 };
+            if seen >= PATIENCE { return true; }
+        }
+        false
     }
-    false
 }
 
+/// Safety: `w` sleeps, and this worker has the lock.
 @system
 fn leave_sleepers(w: UInt) -> () {
-    set(w, PARKED, 0);
-    if of_all(KEEPER) == w { set_of_all(KEEPER, 0); }
-    mut at = shared_by_all(SLEEPERS);
-    while at.read() != w { at = slot_of(at.read(), NEXT_PARKED); }
-    at.write(get(w, NEXT_PARKED));
+    // Safety: the caller answers for `w`, so the search ends.
+    @system {
+        set(w, PARKED, 0);
+        if of_all(KEEPER) == w { set_of_all(KEEPER, 0); }
+        mut at = shared_by_all(SLEEPERS);
+        while at.read() != w { at = slot_of(at.read(), NEXT_PARKED); }
+        at.write(get(w, NEXT_PARKED));
+    }
 }
 
-/// Wakes a worker that sleeps. Needs the lock.
+/// Wakes a worker that sleeps.
+///
+/// Safety: as for `leave_sleepers`.
 @system
 fn wake_worker(w: UInt) -> () {
-    leave_sleepers(w);
-    set(w, SEARCHES, 1);
-    add(shared_by_all(SEARCHING), 1);
-    if of_all(POLLER) != w {
-        wake_threads(slot_of(w, PARKED).addr(), 1);
-        return;
+    // Safety: the caller answers for `w`. The system reads the one number,
+    // which is given back afterwards.
+    @system {
+        leave_sleepers(w);
+        set(w, SEARCHES, 1);
+        add(shared_by_all(SEARCHING), 1);
+        if of_all(POLLER) != w {
+            wake_threads(slot_of(w, PARKED).addr(), 1);
+            return;
+        }
+        val one = zeros(16);
+        set(one, 0, 1);
+        _ = syscall(1, [of_all(BELL), one, 8]);
+        free(one, 16);
     }
-    val one = zeros(16);
-    set(one, 0, 1);
-    _ = syscall(1, [of_all(BELL), one, 8]);
-    free(one, 16);
 }
 
 /// Finds a worker for a task that waits for a turn, unless one is looking
-/// for it already. Needs the lock.
+/// for it already.
+///
+/// Safety: this thread has the lock.
 @system
 fn offer_work() -> () {
-    if of_all(SEARCHING) > 0 { return; }
-    val w = of_all(SLEEPERS);
-    if w != 0 { wake_worker(w); } else if of_all(WORKERS) < of_all(MOST_WORKERS) { new_worker(); }
+    // Safety: the first one in the list of those that sleep does so.
+    @system {
+        if of_all(SEARCHING) > 0 { return; }
+        val w = of_all(SLEEPERS);
+        if w != 0 {
+            wake_worker(w);
+        } else if of_all(WORKERS) < of_all(MOST_WORKERS) {
+            new_worker();
+        }
+    }
 }
 
 /// Sees to it that a worker wakes up for the first timer and for sockets, if
-/// any sleeps. Needs the lock.
+/// any sleeps.
+///
+/// Safety: this worker has the lock.
 @system
 fn find_keeper() -> () {
-    val w = of_all(SLEEPERS);
-    if w == 0 { return; }
-    if needs_poller() || first_time() != 0 && of_all(KEEPER) == 0 { wake_worker(w); }
+    // Safety: as for `offer_work`.
+    @system {
+        val w = of_all(SLEEPERS);
+        if w == 0 { return; }
+        if needs_poller() || first_time() != 0 && of_all(KEEPER) == 0 { wake_worker(w); }
+    }
 }
 
-/// The first timer has changed. Needs the lock.
+/// The first timer has changed.
+///
+/// Safety: this worker has the lock.
 @system
 fn reset_alarm() -> () {
-    val w = of_all(KEEPER);
-    if w != 0 { wake_worker(w); } else { find_keeper(); }
+    // Safety: the keeper sleeps until its alarm, or until somebody wakes it.
+    @system {
+        val w = of_all(KEEPER);
+        if w != 0 { wake_worker(w); } else { find_keeper(); }
+    }
 }
 
 // ---- Threads -------------------------------------------------------------------
 
 /// The memory that a new thread has for itself.
-@system
 fn new_locals() -> UInt {
-    val locals = stack_pages(LOCALS);
-    number_at(locals + 8).write(locals);
-    locals
+    // Safety: the pages are new.
+    @system {
+        val locals = stack_pages(LOCALS);
+        number_at(locals + 8).write(locals);
+        locals
+    }
 }
 
 /// Starts a thread that runs `f`, which never returns, with memory of its own.
 /// Says whether the system allows another one.
+///
+/// Safety: `f` never returns, and `locals` came from `new_locals` and belongs
+/// to no thread.
 @system
 fn new_thread(own f: fn() -> (), locals: UInt) -> Bool {
-    val stack = new_rest(f);
-    if has_c() {
-        // The C library needs memory for each thread too.
-        number_at(stack + 16).write(locals);
-        val id = zeros(16);
-        val error = call_c(3, [id, 0, c_thread(), stack]);
-        free(id, 16);
-        return error & 4294967295 == 0;
+    // Safety: the stack is new. The C library is there when `has_c` says so,
+    // and gets its own memory for the thread.
+    @system {
+        val stack = new_rest(f);
+        if has_c() {
+            // The C library needs memory for each thread too.
+            number_at(stack + 16).write(locals);
+            val id = zeros(16);
+            val error = call_c(3, [id, 0, c_thread(), stack]);
+            free(id, 16);
+            return error & 4294967295 == 0;
+        }
+        // The same memory, files and signals, and the same process.
+        start_thread(331520, stack, locals) >= 0
     }
-    // The same memory, files and signals, and the same process.
-    start_thread(331520, stack, locals) >= 0
 }
 
-/// Starts a worker. Needs the lock.
+/// Starts a worker.
+///
+/// Safety: this worker has the lock.
 @system
 fn new_worker() -> () {
-    val locals = new_locals();
-    val w = locals + (worker() - stack_limit());
-    set(w, SEARCHES, 1);
-    add(shared_by_all(SEARCHING), 1);
-    add_worker(w);
-    if new_thread(first_rest, locals) { return; }
-    // The system allows no more threads.
-    add(shared_by_all(SEARCHING), -1);
-    add(shared_by_all(WORKERS), -1);
-    set_of_all(MOST_WORKERS, of_all(WORKERS));
+    // Safety: every thread has its numbers at the same place in its memory.
+    // `first_rest` never returns.
+    @system {
+        val locals = new_locals();
+        val w = locals + (worker() - stack_limit());
+        set(w, SEARCHES, 1);
+        add(shared_by_all(SEARCHING), 1);
+        add_worker(w);
+        if new_thread(first_rest, locals) { return; }
+        // The system allows no more threads.
+        add(shared_by_all(SEARCHING), -1);
+        add(shared_by_all(WORKERS), -1);
+        set_of_all(MOST_WORKERS, of_all(WORKERS));
+    }
 }
 
+/// Safety: `w` is a new worker, there are fewer than `LIMIT_OF_WORKERS`, and
+/// nobody else changes their number.
 @system
 fn add_worker(w: UInt) -> () {
-    val n = of_all(WORKERS);
-    set(w, POSITION, n);
-    set_of_all(EACH + Int(n), w);
-    set_of_all(WORKERS, n + 1);
+    // Safety: the caller answers for all of it.
+    @system {
+        val n = of_all(WORKERS);
+        set(w, POSITION, n);
+        set_of_all(EACH + Int(n), w);
+        set_of_all(WORKERS, n + 1);
+    }
 }
 
+/// Safety: it is the first function of a new worker.
 @system
 fn first_rest() -> () {
-    lock_tasks();
-    set(worker(), SEARCHES, 0);
-    add(shared_by_all(SEARCHING), -1);
-    rest();
+    // Safety: the worker takes the lock before it does anything.
+    @system {
+        lock_tasks();
+        set(worker(), SEARCHES, 0);
+        add(shared_by_all(SEARCHING), -1);
+        rest();
+    }
 }
 
 /// What the variable `TSOOTR_WORKERS` says, or else one worker for each core
@@ -552,43 +720,48 @@ fn wanted_workers() -> Int {
     if wanted > 0 { wanted.min(LIMIT_OF_WORKERS) } else { cores().max(1).min(LIMIT_OF_WORKERS) }
 }
 
-@system
 fn cores() -> Int {
-    // One bit for each core.
-    val at = zeros(128);
-    val size = syscall(204, [0, 128, at]);
-    mut n = 0;
-    for i in 0..size / 8 {
-        mut left = get(at, i);
-        while left != 0 {
-            left = left & (left - 1);
-            n += 1;
+    // Safety: the system writes at most 128 bytes, and says how many.
+    @system {
+        // One bit for each core.
+        val at = zeros(128);
+        val size = syscall(204, [0, 128, at]);
+        mut n = 0;
+        for i in 0..size / 8 {
+            mut left = get(at, i);
+            while left != 0 {
+                left = left & (left - 1);
+                n += 1;
+            }
         }
+        free(at, 128);
+        n
     }
-    free(at, 128);
-    n
 }
 
 /// Starts what programs with several tasks need, once.
-@system
 fn start_workers() -> () {
-    val watched = shared_by_all(WATCHED);
-    if watched.read() != 0 { return; }
-    watched.write(1);
-    set_of_all(MOST_WORKERS, 1);
-    val stops: fn() -> () = stop_here;
-    write_at<fn() -> ()>(shared_by_all(STOPS_TASKS).addr(), stops);
-    // Such a program is compared with the interpreter.
-    if has_fixed_time() { return; }
-    set_of_all(MOST_WORKERS, UInt(wanted_workers()));
-    set_of_all(SHORT + 1, 10000000);
-    set_of_all(LONG + 1, 500000000);
-    val gives: fn() -> () = give_way;
-    write_at<fn() -> ()>(shared_by_all(GIVES).addr(), gives);
-    val helps: fn(UInt) -> () = if wants_rings() { let_ring } else { let_help };
-    write_at<fn(UInt) -> ()>(shared_by_all(HELPS).addr(), helps);
-    // It shares the memory of the first worker, and never calls C.
-    _ = start_thread(331520, new_rest(watch), locals: 0);
+    // Safety: only the first task gets here with the number 0, before there is
+    // another one. `watch` never returns, and calls no function of C.
+    @system {
+        val watched = shared_by_all(WATCHED);
+        if watched.read() != 0 { return; }
+        watched.write(1);
+        set_of_all(MOST_WORKERS, 1);
+        val stops: fn() -> () = stop_here;
+        write_at<fn() -> ()>(shared_by_all(STOPS_TASKS).addr(), stops);
+        // Such a program is compared with the interpreter.
+        if has_fixed_time() { return; }
+        set_of_all(MOST_WORKERS, UInt(wanted_workers()));
+        set_of_all(SHORT + 1, 10000000);
+        set_of_all(LONG + 1, 500000000);
+        val gives: fn() -> () = give_way;
+        write_at<fn() -> ()>(shared_by_all(GIVES).addr(), gives);
+        val helps: fn(UInt) -> () = if wants_rings() { let_ring } else { let_help };
+        write_at<fn(UInt) -> ()>(shared_by_all(HELPS).addr(), helps);
+        // It shares the memory of the first worker, and never calls C.
+        _ = start_thread(331520, new_rest(watch), locals: 0);
+    }
 }
 
 // ---- Giving way -------------------------------------------------------------------
@@ -596,79 +769,98 @@ fn start_workers() -> () {
 /// Looks every 10 ms whether a worker still runs the same task as the last
 /// time although others wait, and then lets that task give way. This thread
 /// uses no memory but its stack and the numbers above.
+///
+/// Safety: it is the first function of a thread of its own, after there is a
+/// worker.
 @system
 fn watch() -> () {
-    val limit = worker() - stack_limit();
-    mut idle = 0;
-    loop {
-        _ = syscall(230, [1, 0, shared_by_all(SHORT).addr(), 0]);
-        val waiting = is_any_waiting();
-        for n in 0..Int(atomic_load<UInt>(shared_by_all(WORKERS).addr())) {
-            val w = of_all(EACH + n);
-            val given = get(w, GIVEN);
-            if waiting && get(w, SEEN) == given && get(w, RUNS) != 0 {
-                number_at(w - limit).write(NOW);
+    // Safety: the numbers of a worker stay for ever. This thread changes only
+    // `SEEN`, and the limit of a stack, which may be late.
+    @system {
+        val limit = worker() - stack_limit();
+        mut idle = 0;
+        loop {
+            _ = syscall(230, [1, 0, shared_by_all(SHORT).addr(), 0]);
+            val waiting = is_any_waiting();
+            for n in 0..Int(atomic_load<UInt>(shared_by_all(WORKERS).addr())) {
+                val w = of_all(EACH + n);
+                val given = get(w, GIVEN);
+                if waiting && get(w, SEEN) == given && get(w, RUNS) != 0 {
+                    number_at(w - limit).write(NOW);
+                }
+                set(w, SEEN, given);
             }
-            set(w, SEEN, given);
-        }
-        idle = if waiting { 0 } else { idle + 1 };
-        if idle >= IDLE {
-            idle = 0;
-            val at = shared_by_all(ASLEEP).addr();
-            atomic_store<UInt>(at, 1);
-            // Not for ever: a worker may just have looked.
-            if !is_any_waiting() { sleep_while(at, state: 1, time: shared_by_all(LONG).addr()); }
-            atomic_store<UInt>(at, 0);
+            idle = if waiting { 0 } else { idle + 1 };
+            if idle >= IDLE {
+                idle = 0;
+                val at = shared_by_all(ASLEEP).addr();
+                atomic_store<UInt>(at, 1);
+                // Not for ever: a worker may just have looked.
+                if !is_any_waiting() {
+                    sleep_while(at, state: 1, time: shared_by_all(LONG).addr());
+                }
+                atomic_store<UInt>(at, 0);
+            }
         }
     }
 }
 
 /// Whether a task waits for a turn, or for a time that no worker wakes up
 /// or a socket for, while others run.
-@system
 fn is_any_waiting() -> Bool {
-    if of_all(BUSY) == 0 { return false; }
-    of_all(LINED_UP) != 0 || needs_poller() || first_time() != 0 && of_all(KEEPER) == 0
+    // Safety: as for `needs_poller`: the watch looks again.
+    @system {
+        if of_all(BUSY) == 0 { return false; }
+        of_all(LINED_UP) != 0 || needs_poller() || first_time() != 0 && of_all(KEEPER) == 0
+    }
 }
 
 /// Called when a task has to wait for another one.
-@system
 fn wake_watch() -> () {
-    val at = shared_by_all(ASLEEP);
-    if at.read() == 0 { return; }
-    atomic_store<UInt>(at.addr(), 0);
-    wake_threads(at.addr(), 1);
+    // Safety: the number stays for ever.
+    @system {
+        val at = shared_by_all(ASLEEP);
+        if at.read() == 0 { return; }
+        atomic_store<UInt>(at.addr(), 0);
+        wake_threads(at.addr(), 1);
+    }
 }
 
 /// Whether the current task should give way, and not that its stack is used
 /// up. Then it does.
-@system
 fn gives_way() -> Bool {
-    val at = shared_by_all(GIVES);
-    if number_at(stack_limit()).read() != NOW || at.read() == 0 { return false; }
-    val give = read_at<fn() -> ()>(at.addr());
-    give();
-    true
+    // Safety: the number is 0, or the function that `start_workers` wrote
+    // there.
+    @system {
+        val at = shared_by_all(GIVES);
+        if number_at(stack_limit()).read() != NOW || at.read() == 0 { return false; }
+        val give = read_at<fn() -> ()>(at.addr());
+        give();
+        true
+    }
 }
 
-@system
 fn give_way() -> () {
-    val w = worker();
-    val me = get(w, RUNS);
-    number_at(stack_limit()).write(if me == 0 { 0 } else { get(me, LIMIT) });
-    // The worker rests now, and the watch was late.
-    if me == 0 { return; }
-    if get(w, HELD) != 0 {
-        set(w, LATE, 1);
-        return;
+    // Safety: this worker takes the lock only if it doesn't have it. The task
+    // joins the queue while it runs, and `run_next` finds it there.
+    @system {
+        val w = worker();
+        val me = get(w, RUNS);
+        number_at(stack_limit()).write(if me == 0 { 0 } else { get(me, LIMIT) });
+        // The worker rests now, and the watch was late.
+        if me == 0 { return; }
+        if get(w, HELD) != 0 {
+            set(w, LATE, 1);
+            return;
+        }
+        lock_tasks();
+        // Before this task, because they have waited longer.
+        even_out(w);
+        line_up(me);
+        // The time of another one may have come.
+        look_at_timers(true);
+        if needs_poller() { poll(0); }
+        run_next();
+        unlock_tasks();
     }
-    lock_tasks();
-    // Before this task, because they have waited longer.
-    even_out(w);
-    line_up(me);
-    // The time of another one may have come.
-    look_at_timers(true);
-    if needs_poller() { poll(0); }
-    run_next();
-    unlock_tasks();
 }

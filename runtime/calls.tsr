@@ -51,7 +51,6 @@ val HELPERS: Int = 3;
 val IDLE_HELPERS: Int = 4;
 val NEWS: Int = 5;
 
-@system
 struct Helpers { numbers: [UInt; 8] }
 
 /// More calls than this wait for each other.
@@ -60,269 +59,365 @@ val MOST_HELPERS: UInt = 64;
 /// What a stream takes without waiting, once it takes anything.
 val SMALL_WRITE: Int = 4096;
 
-@system
-fn of_helpers(n: Int) -> PtrMut<UInt> => slot_of(static_of<Helpers>(), n);
+fn of_helpers(n: Int) -> PtrMut<UInt> {
+    // Safety: the numbers may start with 0.
+    @system { slot_of(static_of<Helpers>(), n) }
+}
 
 /// A point where a task may be stopped. A program without tasks doesn't have
 /// the function for it.
-@system
 fn may_stop() -> () {
-    val at = shared_by_all(STOPS_TASKS);
-    if at.read() == 0 { return; }
-    val f = read_at<fn() -> ()>(at.addr());
-    f();
+    // Safety: the number is 0, or the function that `start_workers` wrote
+    // there.
+    @system {
+        val at = shared_by_all(STOPS_TASKS);
+        if at.read() == 0 { return; }
+        val f = read_at<fn() -> ()>(at.addr());
+        f();
+    }
 }
 
 /// Whether nobody else could run during a call.
-@system
-fn is_alone() -> Bool => of_all(HELPS) == 0 || !has_other_tasks();
+fn is_alone() -> Bool {
+    // Safety: the function for a helper is written once, before there is
+    // another task.
+    @system { of_all(HELPS) == 0 || !has_other_tasks() }
+}
 
 /// Asks the system for something that may take long.
+///
+/// Safety: `number` and `needs` are what `ask` or the other ways expect. What
+/// they point to stays there until the end.
 @system
 fn call(way: UInt, number: UInt, needs: [UInt; 5]) -> Int {
-    if is_alone() { return ask(number, needs); }
-    val c = zeros(CALL_SIZE);
-    set(c, WAY, way);
-    set(c, CALL_NUMBER, number);
-    for n in 0..5 { set(c, NEEDS + n, needs[n]); }
-    val f = read_at<fn(UInt) -> ()>(shared_by_all(HELPS).addr());
-    f(c);
-    val result: PtrMut<Int> = PtrMut.at(c + UInt(OUTCOME * 8));
-    val n = result.read();
-    free(c, CALL_SIZE);
-    n
+    // Safety: the memory of the call has these numbers, and is given back after
+    // the helper is done with it. `HELPS` is a function here, because this task
+    // isn't alone.
+    @system {
+        if is_alone() { return ask(number, needs); }
+        val c = zeros(CALL_SIZE);
+        set(c, WAY, way);
+        set(c, CALL_NUMBER, number);
+        for n in 0..5 { set(c, NEEDS + n, needs[n]); }
+        val f = read_at<fn(UInt) -> ()>(shared_by_all(HELPS).addr());
+        f(c);
+        val result: PtrMut<Int> = PtrMut.at(c + UInt(OUTCOME * 8));
+        val n = result.read();
+        free(c, CALL_SIZE);
+        n
+    }
 }
 
 /// Calls a C function that may take long, with the arguments of `run_c`.
+///
+/// Safety: as for `run_c`.
 @system
 pub fn wait_for_c(block: UInt, f: UInt, size: UInt) -> () {
-    if is_alone() {
-        run_c(block, f, size);
-    } else {
-        _ = call(OF_C, number: 0, needs: [block, f, size, 0, 0]);
+    // Safety: the caller answers for the call. This task waits until it is
+    // over, so the block stays.
+    @system {
+        if is_alone() {
+            run_c(block, f, size);
+        } else {
+            _ = call(OF_C, number: 0, needs: [block, f, size, 0, 0]);
+        }
     }
 }
 
 /// Lets a helper do the call `c`, and waits for it.
+///
+/// Safety: `c` is a new call of the current task, which doesn't have the lock.
 @system
 fn let_help(c: UInt) -> () {
-    val me = current();
-    set(c, CALLER, me);
-    lock_tasks();
-    set(c, CALLED_ON, worker());
-    val last = of_helpers(LAST_CALL).read();
-    if last == 0 { of_helpers(FIRST_CALL).write(c); } else { set(last, NEXT_CALL, c); }
-    of_helpers(LAST_CALL).write(c);
-    add(of_helpers(CALLS_LEFT), 1);
-    add(shared_by_all(CALLS), 1);
-    if of_helpers(CALLS_LEFT).read() > of_helpers(IDLE_HELPERS).read() { new_helper(); }
-    add(of_helpers(NEWS), 1);
-    if of_helpers(IDLE_HELPERS).read() > 0 { wake_threads(of_helpers(NEWS).addr(), 1); }
-    if of_helpers(HELPERS).read() == 0 {
-        // The system allows no more threads.
-        take_call(c);
-        unlock_tasks();
-        val n = done(c);
+    // Safety: the queue is only used with the lock, and `c` stays until this
+    // task sees that it is over.
+    @system {
+        val me = current();
+        set(c, CALLER, me);
         lock_tasks();
-        finish(c, n);
-    }
-    while get(c, PROGRESS) != OVER {
-        // Input may never come. Everything else ends, and may have changed
-        // something already.
-        if get(c, WAY) == WHEN_READY && get(c, TOLD) == 0 && must_stop(0) != 0 {
-            give_up(c);
-        } else {
-            wait(IN_CALL);
-        }
-    }
-    unlock_tasks();
-}
-
-/// Ends a call that waits for input. Needs the lock, like the next functions.
-@system
-fn give_up(c: UInt) -> () {
-    set(c, TOLD, 1);
-    if get(c, PROGRESS) == BEGUN {
-        val one = zeros(16);
-        set(one, 0, 1);
-        _ = syscall(1, [get(c, EVENT), one, 8]);
-        free(one, 16);
-        return;
-    }
-    take_call(c);
-    finish(c, INTERRUPTED);
-}
-
-/// Takes a call out of the queue.
-@system
-fn take_call(c: UInt) -> () {
-    mut before = 0;
-    mut at = of_helpers(FIRST_CALL).read();
-    while at != c {
-        before = at;
-        at = get(at, NEXT_CALL);
-    }
-    val after = get(c, NEXT_CALL);
-    if before == 0 { of_helpers(FIRST_CALL).write(after); } else { set(before, NEXT_CALL, after); }
-    if after == 0 { of_helpers(LAST_CALL).write(before); }
-    add(of_helpers(CALLS_LEFT), -1);
-    set(c, PROGRESS, BEGUN);
-}
-
-@system
-fn finish(c: UInt, n: Int) -> () {
-    val result: PtrMut<Int> = PtrMut.at(c + UInt(OUTCOME * 8));
-    result.write(n);
-    set(c, PROGRESS, OVER);
-    add(shared_by_all(CALLS), -1);
-    rouse(get(c, CALLER));
-}
-
-@system
-fn new_helper() -> () {
-    if of_helpers(HELPERS).read() >= MOST_HELPERS { return; }
-    if new_thread(help, new_locals()) { add(of_helpers(HELPERS), 1); }
-}
-
-/// Does one call after the other, for ever.
-@system
-fn help() -> () {
-    // It counts, and never lets its reader wait.
-    val event = syscall(290, [0, 2048]);
-    lock_tasks();
-    loop {
-        val c = of_helpers(FIRST_CALL).read();
-        if c == 0 {
-            val news = of_helpers(NEWS);
-            val seen = news.read();
-            add(of_helpers(IDLE_HELPERS), 1);
-            unlock_tasks();
-            sleep_while(news.addr(), seen, time: 0);
-            lock_tasks();
-            add(of_helpers(IDLE_HELPERS), -1);
-        } else {
-            set(c, EVENT, UInt(event.max(0)));
+        set(c, CALLED_ON, worker());
+        val last = of_helpers(LAST_CALL).read();
+        if last == 0 { of_helpers(FIRST_CALL).write(c); } else { set(last, NEXT_CALL, c); }
+        of_helpers(LAST_CALL).write(c);
+        add(of_helpers(CALLS_LEFT), 1);
+        add(shared_by_all(CALLS), 1);
+        if of_helpers(CALLS_LEFT).read() > of_helpers(IDLE_HELPERS).read() { new_helper(); }
+        add(of_helpers(NEWS), 1);
+        if of_helpers(IDLE_HELPERS).read() > 0 { wake_threads(of_helpers(NEWS).addr(), 1); }
+        if of_helpers(HELPERS).read() == 0 {
+            // The system allows no more threads.
             take_call(c);
             unlock_tasks();
             val n = done(c);
             lock_tasks();
-            if get(c, TOLD) != 0 {
-                val told = zeros(16);
-                _ = syscall(0, [UInt(event), told, 8]);
-                free(told, 16);
-            }
-            // The task joins the queue of its worker.
-            set(worker(), SERVES, get(c, CALLED_ON));
             finish(c, n);
+        }
+        while get(c, PROGRESS) != OVER {
+            // Input may never come. Everything else ends, and may have changed
+            // something already.
+            if get(c, WAY) == WHEN_READY && get(c, TOLD) == 0 && must_stop(0) != 0 {
+                give_up(c);
+            } else {
+                wait(IN_CALL);
+            }
+        }
+        unlock_tasks();
+    }
+}
+
+/// Ends a call that waits for input.
+///
+/// Safety: `c` is a call that waits for input and isn't over. This worker has
+/// the lock.
+@system
+fn give_up(c: UInt) -> () {
+    // Safety: the helper that began the call has written its event there. A
+    // call that nobody began is in the queue.
+    @system {
+        set(c, TOLD, 1);
+        if get(c, PROGRESS) == BEGUN {
+            val one = zeros(16);
+            set(one, 0, 1);
+            _ = syscall(1, [get(c, EVENT), one, 8]);
+            free(one, 16);
+            return;
+        }
+        take_call(c);
+        finish(c, INTERRUPTED);
+    }
+}
+
+/// Takes a call out of the queue.
+///
+/// Safety: `c` is in the queue, and this thread has the lock.
+@system
+fn take_call(c: UInt) -> () {
+    // Safety: the caller answers for `c`, so the search ends.
+    @system {
+        mut before = 0;
+        mut at = of_helpers(FIRST_CALL).read();
+        while at != c {
+            before = at;
+            at = get(at, NEXT_CALL);
+        }
+        val after = get(c, NEXT_CALL);
+        if before == 0 {
+            of_helpers(FIRST_CALL).write(after);
+        } else {
+            set(before, NEXT_CALL, after);
+        }
+        if after == 0 { of_helpers(LAST_CALL).write(before); }
+        add(of_helpers(CALLS_LEFT), -1);
+        set(c, PROGRESS, BEGUN);
+    }
+}
+
+/// Safety: `c` was taken out of the queue, and isn't over. This thread has the
+/// lock.
+@system
+fn finish(c: UInt, n: Int) -> () {
+    // Safety: the task that waits for `c` gives it back only later, when it has
+    // the lock.
+    @system {
+        val result: PtrMut<Int> = PtrMut.at(c + UInt(OUTCOME * 8));
+        result.write(n);
+        set(c, PROGRESS, OVER);
+        add(shared_by_all(CALLS), -1);
+        rouse(get(c, CALLER));
+    }
+}
+
+/// Safety: this thread has the lock.
+@system
+fn new_helper() -> () {
+    // Safety: `help` never returns, and the thread gets memory of its own.
+    @system {
+        if of_helpers(HELPERS).read() >= MOST_HELPERS { return; }
+        if new_thread(help, new_locals()) { add(of_helpers(HELPERS), 1); }
+    }
+}
+
+/// Does one call after the other, for ever.
+///
+/// Safety: it is the first function of a thread with memory of its own.
+@system
+fn help() -> () {
+    // Safety: the queue is only used with the lock. A call stays until
+    // `finish`, and only one helper takes it.
+    @system {
+        // It counts, and never lets its reader wait.
+        val event = syscall(290, [0, 2048]);
+        lock_tasks();
+        loop {
+            val c = of_helpers(FIRST_CALL).read();
+            if c == 0 {
+                val news = of_helpers(NEWS);
+                val seen = news.read();
+                add(of_helpers(IDLE_HELPERS), 1);
+                unlock_tasks();
+                sleep_while(news.addr(), seen, time: 0);
+                lock_tasks();
+                add(of_helpers(IDLE_HELPERS), -1);
+            } else {
+                set(c, EVENT, UInt(event.max(0)));
+                take_call(c);
+                unlock_tasks();
+                val n = done(c);
+                lock_tasks();
+                if get(c, TOLD) != 0 {
+                    val told = zeros(16);
+                    _ = syscall(0, [UInt(event), told, 8]);
+                    free(told, 16);
+                }
+                // The task joins the queue of its worker.
+                set(worker(), SERVES, get(c, CALLED_ON));
+                finish(c, n);
+            }
         }
     }
 }
 
 /// Does the call `c`, and gives its result.
+///
+/// Safety: `c` was taken out of the queue, and isn't over.
 @system
 fn done(c: UInt) -> Int {
-    val (a, b, d) = (get(c, NEEDS), get(c, NEEDS + 1), get(c, NEEDS + 2));
-    val way = get(c, WAY);
-    if way == TOGETHER { return write_together(a, Text { data: b, len: Int(d), owner: 0 }); }
-    if way == OF_C {
-        run_c(a, b, d);
-        return 0;
-    }
-    if way == WHEN_READY {
-        loop {
-            if !waits_for_input(a, get(c, EVENT)) { return INTERRUPTED; }
-            // Another reader may have been faster.
-            val n = read_ready(a, b, d);
-            if n != TRY_AGAIN { return if n >= 0 { n } else { syscall(0, [a, b, d]) }; }
+    // Safety: whoever made the call answers for what it needs, and waits until
+    // it is over.
+    @system {
+        val (a, b, d) = (get(c, NEEDS), get(c, NEEDS + 1), get(c, NEEDS + 2));
+        val way = get(c, WAY);
+        if way == TOGETHER { return write_together(a, Text { data: b, len: Int(d), owner: 0 }); }
+        if way == OF_C {
+            run_c(a, b, d);
+            return 0;
         }
+        if way == WHEN_READY {
+            loop {
+                if !waits_for_input(a, get(c, EVENT)) { return INTERRUPTED; }
+                // Another reader may have been faster.
+                val n = read_ready(a, b, d);
+                if n != TRY_AGAIN { return if n >= 0 { n } else { syscall(0, [a, b, d]) }; }
+            }
+        }
+        ask(get(c, CALL_NUMBER), [a, b, d, get(c, NEEDS + 3), get(c, NEEDS + 4)])
     }
-    ask(get(c, CALL_NUMBER), [a, b, d, get(c, NEEDS + 3), get(c, NEEDS + 4)])
 }
 
 /// One of the calls that may take long: their numbers are part of the code.
+///
+/// Safety: `needs` is what the call `number` of the system expects.
 @system
-fn ask(number: UInt, needs: [UInt; 5]) -> Int => match number {
-    0 => syscall(0, needs),
-    1 => syscall(1, needs),
-    2 => syscall(2, needs),
-    74 => syscall(74, needs),
-    82 => syscall(82, needs),
-    83 => syscall(83, needs),
-    84 => syscall(84, needs),
-    87 => syscall(87, needs),
-    217 => syscall(217, needs),
-    332 => syscall(332, needs),
-    _ => stop("error: a call of the system that nobody knows\n"),
-};
+fn ask(number: UInt, needs: [UInt; 5]) -> Int {
+    // Safety: the caller answers for the arguments.
+    @system {
+        match number {
+            0 => syscall(0, needs),
+            1 => syscall(1, needs),
+            2 => syscall(2, needs),
+            74 => syscall(74, needs),
+            82 => syscall(82, needs),
+            83 => syscall(83, needs),
+            84 => syscall(84, needs),
+            87 => syscall(87, needs),
+            217 => syscall(217, needs),
+            332 => syscall(332, needs),
+            _ => stop("error: a call of the system that nobody knows\n"),
+        }
+    }
+}
 
 /// Waits until the file has something to read, or has ended. False if the
 /// task doesn't want it any more.
-@system
 fn waits_for_input(file: UInt, event: UInt) -> Bool {
-    // For each file its number, 1 for "can be read" in the next 16 bits, and
-    // what the system says about it in the last ones.
-    val at = zeros(16);
-    defer free(at, 16);
-    set(at, 0, file + 4294967296);
-    set(at, 1, event + 4294967296);
-    loop {
-        _ = syscall(7, [at, 2, 18446744073709551615]);
-        if event != 0 && get(at, 1) / 281474976710656 != 0 { return false; }
-        if get(at, 0) / 281474976710656 != 0 { return true; }
+    // Safety: the memory has room for both files, and the system changes
+    // nothing else.
+    @system {
+        // For each file its number, 1 for "can be read" in the next 16 bits, and
+        // what the system says about it in the last ones.
+        val at = zeros(16);
+        defer free(at, 16);
+        set(at, 0, file + 4294967296);
+        set(at, 1, event + 4294967296);
+        loop {
+            _ = syscall(7, [at, 2, 18446744073709551615]);
+            if event != 0 && get(at, 1) / 281474976710656 != 0 { return false; }
+            if get(at, 0) / 281474976710656 != 0 { return true; }
+        }
     }
 }
 
 /// Reads what is there already, and fails when the system would have to wait
 /// or can't tell.
+///
+/// Safety: there is room for `room` bytes at `data`.
 @system
 fn read_ready(file: UInt, data: UInt, room: UInt) -> Int {
-    val at = zeros(16);
-    set(at, 0, data);
-    set(at, 1, room);
-    // From where the last call ended, and without waiting.
-    val n = syscall(327, [file, at, 1, 18446744073709551615, 0, 8]);
-    free(at, 16);
-    n
+    // Safety: the caller answers for the room. The memory for the two numbers
+    // is only used here.
+    @system {
+        val at = zeros(16);
+        set(at, 0, data);
+        set(at, 1, room);
+        // From where the last call ended, and without waiting.
+        val n = syscall(327, [file, at, 1, 18446744073709551615, 0, 8]);
+        free(at, 16);
+        n
+    }
 }
 
 /// Whether the stream takes a small text now.
-@system
 fn takes_more(to: UInt) -> Bool {
-    val at = zeros(16);
-    set(at, 0, to + 17179869184);
-    _ = syscall(7, [at, 1, 0]);
-    val ready = get(at, 0) / 281474976710656 != 0;
-    free(at, 16);
-    ready
+    // Safety: the memory has room for one file, and the system changes nothing
+    // else.
+    @system {
+        val at = zeros(16);
+        set(at, 0, to + 17179869184);
+        _ = syscall(7, [at, 1, 0]);
+        val ready = get(at, 0) / 281474976710656 != 0;
+        free(at, 16);
+        ready
+    }
 }
 
 /// A lock for each stream, by its number: one that nobody reads doesn't hold
 /// up the other.
-@system
 struct Output { locks: [UInt; 3] }
 
 /// Writes `t` without the texts of other tasks in between.
+///
+/// Safety: `t` is valid, and `to` is 1 or 2.
 @system
 fn write_together(to: UInt, t: Text) -> Int {
-    val at = static_of<Output>() + to * 8;
-    lock(at);
-    val error = write_all(to, t);
-    unlock(at);
-    error
+    // Safety: there is a lock for each of the two streams, and it is only used
+    // by these functions.
+    @system {
+        val at = static_of<Output>() + to * 8;
+        lock(at);
+        val error = write_all(to, t);
+        unlock(at);
+        error
+    }
 }
 
 /// Writes to the standard output or the standard error, like `write_all`. The
 /// text stays together when several tasks write.
+///
+/// Safety: as for `write_together`.
 @system
 pub fn write_out(to: UInt, t: Text) -> Int {
-    may_stop();
-    if is_alone() { return write_together(to, t); }
-    val at = static_of<Output>() + to * 8;
-    if t.len <= SMALL_WRITE && try_lock(at) {
-        val now = takes_more(to);
-        val error = if now { write_all(to, t) } else { 0 };
-        unlock(at);
-        if now { return error; }
+    // Safety: the caller answers for both, and the text stays until this task
+    // goes on.
+    @system {
+        may_stop();
+        if is_alone() { return write_together(to, t); }
+        val at = static_of<Output>() + to * 8;
+        if t.len <= SMALL_WRITE && try_lock(at) {
+            val now = takes_more(to);
+            val error = if now { write_all(to, t) } else { 0 };
+            unlock(at);
+            if now { return error; }
+        }
+        call(TOGETHER, number: 1, needs: [to, t.data, UInt(t.len), 0, 0])
     }
-    call(TOGETHER, number: 1, needs: [to, t.data, UInt(t.len), 0, 0])
 }
