@@ -1,15 +1,14 @@
 # The compiler in Tsootr
 
-The place for a compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself. Nothing is here yet: the language comes first ([plan](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr)). Until then, [bootstrap](https://github.com/tsootr/bootstrap) has the compiler, written in Rust.
+The place for a compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself, and for the documents that define the language. The compiler doesn't exist yet ([plan](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr)). Until then, [bootstrap](https://github.com/tsootr/bootstrap) has one, written in Rust.
 
-It will be a package like any other, and each of its parts a module:
+| Folder | What is in it |
+|---|---|
+| [docs/rules/](docs/rules/README.md) | every rule of the language, with a number |
+| [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
+| [docs/reference/](docs/reference/memory.md) | the explanation of the rules, with examples and tables |
 
-```text
-tsootr.toml
-src/
-  main.tsr
-  syntax/      imported as `~/syntax`
-```
+So far, these pages have only the rules about memory. The others are in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), and move here one after the other.
 
 ## Licence
 

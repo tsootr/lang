@@ -1,0 +1,50 @@
+# The rules of Tsootr
+
+Every rule of the language, with a number. A rule is stated here and nowhere else: the [reference](../reference/) explains the rules and shows examples, the [errors](../errors/) say what to do when one is broken, and both name the rule by its number. Where another page disagrees with a rule, the rule is right.
+
+## Concerns
+
+The first two digits of a number are its concern. Where a concern has error codes, both start with the same digits: `R03xx` and `E03xx` are about memory.
+
+| Numbers | Concern | Page |
+|---|---|---|
+| `R03xx` | memory: owning, copying, moving and borrowing values | [03-memory.md](03-memory.md) |
+| `R20xx` | memory: the life of a value, from its destruction to shared values and functions that don't allocate | [20-life-of-a-value.md](20-life-of-a-value.md) |
+
+The other concerns are still in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), without numbers. They move here one after the other.
+
+## An entry
+
+```text
+### R0326 Only an owner can give a value away
+
+Moving out of something borrowed is an error.
+
+- Error: E0303
+- Except: R0327
+- Why: the owner would be left without a value, and nothing in its code shows it.
+```
+
+1. The title is short. The text below it is the rule, complete: a reader needs no other page to know what is allowed.
+2. An entry makes one claim, so that one test can show it.
+3. These lines can follow, in this order:
+
+| Line | Meaning |
+|---|---|
+| `Error:` | the [codes](../errors/) that report a program that breaks the rule |
+| `Lint:` | the lint that reports it |
+| `Except:` | the rules that take something away from this one |
+| `See:` | rules that are needed to understand this one |
+| `Planned:` | the compiler can't do it yet, and why |
+| `Why:` | the reason for the rule, where it isn't obvious |
+
+## Numbers
+
+1. A number is never used again. A rule that is removed keeps its entry, which says since when it doesn't hold.
+2. A new rule gets the next free number of its concern, and stands in the section where a reader looks for it. So the order of the numbers means nothing.
+3. A concern that has used its 100 numbers gets a second range.
+4. When the text of a rule changes, its meaning may change only as [versions and stability](https://github.com/tsootr/reference/blob/main/versions.md#changes-of-the-core) allows.
+
+## Tests
+
+Every rule has an entry in the repository [tests](https://github.com/tsootr/tests), under its number, or a reason there why no test can show it.
