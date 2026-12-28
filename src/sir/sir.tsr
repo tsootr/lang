@@ -1,0 +1,192 @@
+//! SIR: a function as blocks of small steps.
+//!
+//! ```text
+//! fn f(a: Int) -> Int { if a > 0 { return a; } 0 }
+//!
+//!     fn f
+//!         a: Int, parameter
+//!     block 0:
+//!         v0 = copy a
+//!         v1 = 0
+//!         v2 = v0 > v1
+//!         if v2 block 1 else block 2
+//!     block 1:
+//!         v3 = copy a
+//!         end a
+//!         return v3
+//!     block 2:
+//!         …
+//! ```
+//!
+//! The order of all steps is visible, and so is each copy, move and borrow. That
+//! is why the rules about moves are checked here (`own`), and not in the tree.
+//!
+//! # The data
+//!
+//! - A **local** is a place in memory: a variable, a parameter, or a temporary
+//!   value. It can change.
+//! - A **value** is the result of one step, and never changes.
+//! - A **place** is a local or a part of one, such as `o.p.x`.
+//!
+//! What two branches both compute goes through a local. So a block needs no
+//! parameters, and the way from a block to the next one has no other effect.
+//!
+//! # What always holds
+//!
+//! `check.tsr` checks this after every stage that makes or changes SIR, in
+//! every debug build:
+//!
+//! - every value is made once, before all its uses, and has the right type;
+//! - a value that isn't plain is used once, and directly: only an `end` or a
+//!   `drop` can stand between. So nothing that has to be destroyed waits in a
+//!   value: what waits is in a local, where `own` sees it;
+//! - a block that several others lead to is reached only by `goto`. So `own` can
+//!   add a `drop` for one of these ways, at the end of the block before.
+//!
+//! # Adding a step
+//!
+//! A new variant of `Op`, and then what the compiler reports: its text, its
+//! type in `check.tsr`, and its translation in `lir`.
+
+import ~/base.{Id, Span, Table};
+import ~/check.{Arithmetic, Comparison};
+import ~/syntax.{FunctionItem, StructItem};
+import ~/types.{Type};
+
+pub struct Function {
+    pub name: Str,
+    /// The locals for the parameters, in their order.
+    pub params: List<Id<Local>>,
+    pub result: Id<Type>,
+    pub locals: Table<Local>,
+    /// The type of each value.
+    pub values: Table<Value>,
+    /// The first one is where the function begins.
+    pub blocks: Table<Block>,
+}
+
+@derive(Copy)
+pub struct Local {
+    /// Empty for a temporary value.
+    pub name: Str,
+    pub ty: Id<Type>,
+    /// Whether it belongs to the caller. Nothing can be moved out of it
+    /// (R0326), and the function doesn't destroy it.
+    pub borrowed: Bool,
+}
+
+@derive(Copy)
+pub struct Value { pub ty: Id<Type> }
+
+pub struct Block { pub steps: List<Step>, pub end: End }
+
+/// One step, and the part of the source that it comes from.
+@derive(Copy)
+pub struct Step { pub kind: StepKind, pub at: Span }
+
+@derive(Copy)
+pub enum StepKind {
+    /// Makes a value.
+    Let(Id<Value>, Op),
+    /// Writes a value into a place. `own` puts a `Drop` before it if the place
+    /// has something to destroy.
+    Store(Place, Id<Value>),
+    /// The local isn't used after this, or is filled again. `own` puts a `Drop`
+    /// before it for what is still inside.
+    End(Id<Local>),
+    /// Destroys what is in the place. Only `own` makes it.
+    Drop(Place),
+}
+
+/// What makes a value.
+@derive(Copy)
+pub enum Op {
+    Unit,
+    Number(Int),
+    Bool(Bool),
+    /// Reads a plain value.
+    Copy(Place),
+    /// Takes a value that isn't plain. Its place is empty afterwards.
+    Move(Place),
+    /// Lends a place to a call.
+    Borrow(Place),
+    /// The values of all fields, in the order of the declaration.
+    Struct(Id<StructItem>, List<Id<Value>>),
+    Negate(Id<Value>),
+    Not(Id<Value>),
+    Arithmetic(Id<Value>, Arithmetic, Id<Value>),
+    Compare(Id<Value>, Comparison, Id<Value>),
+    /// An argument for each parameter. One that is borrowed and isn't plain
+    /// comes from `Borrow`.
+    Call(Id<FunctionItem>, List<Id<Value>>),
+    Print(Id<Value>),
+}
+
+/// How a block ends.
+@derive(Copy)
+pub enum End {
+    Goto(Id<Block>),
+    If(Id<Value>, then: Id<Block>, other: Id<Block>),
+    Return(Id<Value>),
+    /// The block isn't finished. Only while it is made.
+    Missing,
+}
+
+/// A local, or a part of one: each number is the position of a field in the
+/// struct before it.
+@derive(Eq, Debug, Copy)
+pub struct Place { pub local: Id<Local>, pub fields: List<Int> }
+
+impl Place {
+    pub fn whole(local: Id<Local>) -> Place => Place { local, fields: [] };
+
+    pub fn field(self, position: Int) -> Place {
+        mut out = self.copy();
+        out.fields.push(position);
+        out
+    }
+
+    /// Whether `other` is this place or a part of it.
+    pub fn contains(self, other: Place) -> Bool {
+        val n = self.fields.len();
+        self.local == other.local
+            && n <= other.fields.len()
+            && other.fields.slice(0..n) == self.fields
+    }
+
+    pub fn overlaps(self, other: Place) -> Bool => self.contains(other) || other.contains(self);
+}
+
+impl Op {
+    /// The values that it needs.
+    pub fn uses(self) -> List<Id<Value>> => match self {
+        .Unit | .Number(_) | .Bool(_) | .Copy(_) | .Move(_) | .Borrow(_) => [],
+        .Struct(_, values) | .Call(_, values) => values.copy(),
+        .Negate(v) | .Not(v) | .Print(v) => [v],
+        .Arithmetic(left, _, right) => [left, right],
+        .Compare(left, _, right) => [left, right],
+    };
+}
+
+impl StepKind {
+    /// The values that it needs.
+    pub fn uses(self) -> List<Id<Value>> => match self {
+        .Let(_, op) => op.uses(),
+        .Store(_, v) => [v],
+        .End(_) | .Drop(_) => [],
+    };
+}
+
+impl End {
+    pub fn uses(self) -> List<Id<Value>> => match self {
+        .If(v, _, _) | .Return(v) => [v],
+        .Goto(_) | .Missing => [],
+    };
+
+    /// The blocks that can come next.
+    pub fn next(self) -> List<Id<Block>> => match self {
+        .Goto(b) => [b],
+        .If(_, then, other) => [then, other],
+        .Return(_) | .Missing => [],
+    };
+}

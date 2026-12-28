@@ -1,0 +1,130 @@
+import ~/base.{Along, Id, Span, Table};
+import ~/diag.{Diagnostic};
+import ~/sir.{Block, flow, Function, Place, Step, Value};
+import ~/types.{Program};
+
+/// Checks one function, and gives it with its drops.
+fn check_moves(p: Program, f: Function) -> (Function, List<Diagnostic>) {
+    val states = flow(
+        f,
+        State.at_start(f),
+        fn(b, before) => f.blocks[b].steps.fold(
+            before.copy(),
+            fn(own s, x) => s.after(x.kind, x.at),
+        ),
+        fn(a, b) => a.both(b),
+    );
+    mut m = Moves { state: State.at_start(f), lent: [], problems: [] };
+    mut blocks: Table<Block> = Table.new();
+    for b in f.blocks.ids() { _ = blocks.add(m.block(p, f, b, states)); }
+    (
+        Function {
+            name: f.name.copy(),
+            params: f.params.copy(),
+            result: f.result,
+            locals: f.locals.copy(),
+            values: f.values.copy(),
+            blocks,
+        },
+        m.problems,
+    )
+}
+
+/// Goes through a function once, when it is known what is empty.
+struct Moves {
+    /// What is empty before the next step.
+    state: State,
+    /// The values that are borrowed places, for the calls that get them. One
+    /// that was empty already is reported where it is lent, and isn't here.
+    lent: List<(Id<Value>, Place)>,
+    problems: List<Diagnostic>,
+}
+
+impl Moves {
+    /// The block with its drops.
+    fn block(
+        mut self,
+        p: Program,
+        f: Function,
+        b: Id<Block>,
+        states: Along<Block, Option<State>>,
+    ) -> Block {
+        self.state = states[b].copy() ?? panic("`lower` makes no block that is never reached");
+        mut steps: List<Step> = [];
+        for s in f.blocks[b].steps {
+            self.check(p, f, s);
+            val gone = match s.kind {
+                .Store(place, _) => self.state.left_in(p, f, place),
+                .End(l) => self.state.left_in(p, f, Place.whole(l)),
+                .Let(_, _) | .Drop(_) => [],
+            };
+            for place in own gone { steps.push(Step { kind: .Drop(place), at: s.at }); }
+            steps.push(s.copy());
+            self.state = self.state.after(s.kind, s.at);
+        }
+        // What another way to the next block has emptied is destroyed on this one.
+        if f.blocks[b].end is .Goto(next) && states[next] is some(met) {
+            val at = f.blocks[b].steps.last().map(fn(s) => s.at) ?? Span { start: 0, end: 0 };
+            for e in met.empty {
+                for place in own self.state.left_in(p, f, e.place) {
+                    steps.push(Step { kind: .Drop(place), at });
+                }
+            }
+        }
+        Block { steps, end: f.blocks[b].end.copy() }
+    }
+
+    fn check(mut self, p: Program, f: Function, s: Step) -> () {
+        match s.kind {
+            .Let(v, .Borrow(place)) => {
+                if self.state.hole(place).is_none() { self.lent.push((v, place.copy())); }
+                self.needs(p, f, place, s.at);
+            }
+            .Let(_, .Copy(place)) => self.needs(p, f, place, s.at),
+            .Let(_, .Move(place)) => {
+                // R0326: only an owner can give a value away.
+                if f.locals[place.local].borrowed {
+                    val name = f.locals[place.local].name.copy();
+                    val message = "cannot move out of `{name}`: it is borrowed";
+                    val problem = Diagnostic.error("E0303", "R0326", s.at, message);
+                    self.problems.push(problem.with_help("declare the parameter as `own {name}`"));
+                }
+                self.needs(p, f, place, s.at);
+            }
+            .Let(_, .Call(_, values)) => { for v in values { self.still_lent(p, f, v, s.at); } }
+            // The new value makes the place full. But what it is a part of has to be
+            // there.
+            .Store(place, _) if !place.fields.is_empty() => {
+                if self.state.empty.any(fn(e) => e.place != place && e.place.contains(place)) {
+                    self.needs(p, f, place, s.at);
+                }
+            }
+            .Let(_, _) | .Store(_, _) | .End(_) | .Drop(_) => {}
+        }
+    }
+
+    /// R0323: what was moved can't be used.
+    fn needs(mut self, p: Program, f: Function, place: Place, at: Span) -> () {
+        val e = self.state.hole(place) ?? return;
+        val name = f.show_place(p, e.place);
+        val moved = e.moved ?? panic("`{name}` of `{f.name}` is used before it is filled");
+        self.problems.push(Diagnostic.error("E0301", "R0323", at, "`{name}` was moved").note(
+            moved,
+            "moved here",
+        ));
+        // One mistake gives one error: the next uses aren't wrong because of it.
+        self.state = self.state.filled(e.place);
+    }
+
+    /// R0379: a call that borrows a value can't also take it. The value was
+    /// there when it was lent, and another argument has moved it since.
+    fn still_lent(mut self, p: Program, f: Function, v: Id<Value>, call: Span) -> () {
+        val place = self.lent.find(fn(l) => l.0 == v).map(fn(l) => l.1) ?? return;
+        val moved = (self.state.hole(place) ?? return).moved ?? return;
+        val message = "`{f.show_place(p, place)}` is moved and lent in the same call";
+        self.problems.push(Diagnostic.error("E0301", "R0379", moved, message).note(
+            call,
+            "lent to this call",
+        ));
+    }
+}

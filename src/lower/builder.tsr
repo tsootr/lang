@@ -1,0 +1,130 @@
+import ~/base.{Along, Id, Span, Table};
+import ~/check;
+import ~/check.{Body};
+import ~/sir.{Block, End, Function, Local, Op, Place, Step, StepKind, Value};
+import ~/syntax.{FunctionItem};
+import ~/types.{Program, Type};
+
+/// Makes the SIR of one function.
+struct Builder {
+    locals: Table<Local>,
+    values: Table<Value>,
+    blocks: Table<Block>,
+    /// The block that gets the next step.
+    block: Id<Block>,
+    /// The locals in use, in the order in which they were filled. They are
+    /// destroyed in reverse (R2003).
+    in_use: List<Id<Local>>,
+    /// The local of each variable.
+    variables: Along<check.Local, Id<Local>>,
+}
+
+fn lower_body(p: Program, id: Id<FunctionItem>, body: Body) -> Function {
+    mut locals: Table<Local> = Table.new();
+    val variables = Along.new(
+        body.locals,
+        fn(_, l) => locals.add(Local {
+            name: l.name.copy(),
+            ty: l.ty,
+            // A plain argument is copied, so the function has its own.
+            borrowed: l.kind == .Borrowed && !p.is_plain(l.ty),
+        }),
+    );
+    // The parameters are the first variables of a body.
+    val params = body.locals
+        .ids()
+        .slice(0..p.functions[id].params.len())
+        .map(fn(l) => variables[l]);
+    mut blocks: Table<Block> = Table.new();
+    val first = blocks.add(Block { steps: [], end: .Missing });
+    mut b = Builder {
+        in_use: params.filter(fn(l) => !locals[l].borrowed),
+        locals,
+        values: Table.new(),
+        blocks,
+        block: first,
+        variables,
+    };
+    val result = p.functions[id].result;
+    val at = body.exprs[body.value].at;
+    // R0107: a body without a result can end with any value.
+    val unused = result == p.known.unit;
+    val value = if unused {
+        b.effect(p, body, body.value).map(fn(_) => b.unit(p, at))
+    } else {
+        b.value(p, body, body.value)
+    };
+    if value is some(v) { b.leave(v, at); }
+    Function {
+        name: p.functions[id].name.text.copy(),
+        params,
+        result,
+        locals: b.locals,
+        values: b.values,
+        blocks: b.blocks,
+    }
+}
+
+impl Builder {
+    // ---- Steps -------------------------------------------------------------------
+
+    fn step(mut self, own kind: StepKind, at: Span) -> () {
+        self.blocks[self.block].steps.push(Step { kind, at });
+    }
+
+    /// The value that a new step makes.
+    fn make(mut self, own op: Op, ty: Id<Type>, at: Span) -> Id<Value> {
+        val v = self.values.add(Value { ty });
+        self.step(.Let(v, op), at);
+        v
+    }
+
+    fn unit(mut self, p: Program, at: Span) -> Id<Value> => self.make(.Unit, p.known.unit, at);
+
+    /// The value in a place: a copy if it is plain, and otherwise the value
+    /// itself.
+    fn read(mut self, p: Program, own place: Place, ty: Id<Type>, at: Span) -> Id<Value> {
+        self.make(if p.is_plain(ty) { .Copy(place) } else { .Move(place) }, ty, at)
+    }
+
+    // ---- Blocks ------------------------------------------------------------------
+
+    /// A block that something will lead to.
+    fn new_block(mut self) -> Id<Block> => self.blocks.add(Block { steps: [], end: .Missing });
+
+    /// Ends the open block.
+    fn finish(mut self, own end: End) -> () {
+        self.blocks[self.block].end = end;
+    }
+
+    /// Opens a block. The one before is finished. `length` is how many locals
+    /// are in use on the way to it: a branch that left the function hasn't
+    /// taken its own out of the list.
+    fn open(mut self, b: Id<Block>, length: Int) -> () {
+        self.block = b;
+        self.in_use.truncate(length);
+    }
+
+    // ---- Locals ------------------------------------------------------------------
+
+    /// A new local that is in use from now on. The caller fills it.
+    fn temporary(mut self, ty: Id<Type>) -> Id<Local> {
+        val l = self.locals.add(Local { name: "", ty, borrowed: false });
+        self.in_use.push(l);
+        l
+    }
+
+    /// Ends the locals that came into use since there were `length` of them.
+    fn end_since(mut self, length: Int, at: Span) -> () {
+        while self.in_use.len() > length {
+            if self.in_use.pop() is some(l) { self.step(.End(l), at); }
+        }
+    }
+
+    /// Leaves the function with a value: ends every local, but keeps the list
+    /// for the other branches.
+    fn leave(mut self, v: Id<Value>, at: Span) -> () {
+        for l in self.in_use.reversed() { self.step(.End(l), at); }
+        self.finish(.Return(v));
+    }
+}

@@ -1,0 +1,283 @@
+import ~/base.{Id, Span};
+import ~/check.{Body, Expr, Statement};
+import ~/sir.{Block, Local, Place, Value};
+import ~/types.{Program, Type};
+
+/// An operand that was computed and waits for the others.
+@derive(Plain)
+enum Waiting {
+    /// A plain value, or something borrowed.
+    Value(Id<Value>),
+    /// In a local, until it is moved out.
+    In(Id<Local>),
+}
+
+impl Builder {
+    /// The steps that compute an expression, and its value.
+    ///
+    /// Afterwards the same locals are in use: every temporary one that the
+    /// expression needed has ended.
+    fn value(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Id<Value>> {
+        val at = body.exprs[e].at;
+        val ty = body.exprs[e].ty;
+        val outside = self.in_use.len();
+        val v = match body.exprs[e].kind {
+            .Unit => self.unit(p, at),
+            .Number(n) => self.make(.Number(n), ty, at),
+            .Bool(b) => self.make(.Bool(b), ty, at),
+            .Local(_) | .Field(_, _) => {
+                val place = try self.place(p, body, e);
+                self.read(p, place, ty, at)
+            }
+            .Struct(s, values) => {
+                val fields = try self.operands(p, body, values, borrowed: []);
+                self.make(.Struct(s, fields), ty, at)
+            }
+            .Negate(of, sign) => {
+                val v = try self.value(p, body, of);
+                self.make(.Negate(v), ty, sign)
+            }
+            .Not(of) => {
+                val v = try self.value(p, body, of);
+                self.make(.Not(v), ty, at)
+            }
+            .Arithmetic(left, operator, sign, right) => {
+                val l = try self.value(p, body, left);
+                val r = try self.value(p, body, right);
+                self.make(.Arithmetic(l, operator, r), ty, sign)
+            }
+            .Compare(left, comparison, right) => {
+                val l = try self.value(p, body, left);
+                val r = try self.value(p, body, right);
+                self.make(.Compare(l, comparison, r), ty, at)
+            }
+            .Both(left, right) => try self.shortened(p, body, left, right, goes_on: true, at),
+            .Either(left, right) => try self.shortened(p, body, left, right, goes_on: false, at),
+            .Call(f, name, arguments) => {
+                val borrowed = p.functions[f].params.map(fn(x) => !x.owned && !p.is_plain(x.ty));
+                val values = try self.operands(p, body, arguments, borrowed);
+                self.make(.Call(f, values), ty, name)
+            }
+            .CallKnown(.Println, name, argument) => {
+                val v = try self.value(p, body, argument);
+                self.make(.Print(v), ty, name)
+            }
+            .CallKnown(_, _, _) => panic("only `println` can be called"),
+            .If(condition, then, other) => {
+                try self.condition(p, body, condition, then, other, into: some(ty), at)
+            }
+            .Block(statements, value) => {
+                try self.statements(p, body, statements);
+                match value {
+                    some(v) => try self.value(p, body, v),
+                    none => self.unit(p, at),
+                }
+            }
+            .Return(value) => {
+                val v = match value {
+                    some(v) => try self.value(p, body, v),
+                    none => self.unit(p, at),
+                };
+                self.leave(v, at);
+                return none;
+            }
+            .Wrong => panic("a program with errors isn't lowered"),
+        };
+        self.end_since(outside, at);
+        some(v)
+    }
+
+    /// The steps of an expression whose value nobody uses. A place stays full,
+    /// and what is made is destroyed.
+    fn effect(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<()> {
+        val at = body.exprs[e].at;
+        val ty = body.exprs[e].ty;
+        val outside = self.in_use.len();
+        match body.exprs[e].kind {
+            .Local(_) | .Field(_, _) => {
+                val place = try self.place(p, body, e);
+                _ = self.make(.Borrow(place), ty, at);
+            }
+            .Block(statements, value) => {
+                try self.statements(p, body, statements);
+                if value is some(v) { try self.effect(p, body, v); }
+            }
+            .If(condition, then, other) => {
+                _ = try self.condition(p, body, condition, then, other, into: none, at);
+            }
+            _ => { _ = try self.held(p, body, e); }
+        }
+        self.end_since(outside, at);
+        some(())
+    }
+
+    fn statements(mut self, p: Program, body: Body, all: List<Statement>) -> Option<()> {
+        for s in all {
+            match s {
+                .Let(l, e) => {
+                    val v = try self.value(p, body, e);
+                    val to = self.variables[l];
+                    self.step(.Store(Place.whole(to), v), body.locals[l].at);
+                    self.in_use.push(to);
+                }
+                .Assign(to, e) => {
+                    // The parts of a place have no steps of their own, so it makes
+                    // no difference that the value comes first (R0207).
+                    val v = try self.value(p, body, e);
+                    val place = try self.place(p, body, to);
+                    self.step(.Store(place, v), body.exprs[to].at);
+                }
+                .Change(to, operator, at, e) => {
+                    // R0208: the value comes first, and then the place is read.
+                    val right = try self.value(p, body, e);
+                    val place = try self.place(p, body, to);
+                    val ty = body.exprs[to].ty;
+                    val left = self.make(.Copy(place.copy()), ty, body.exprs[to].at);
+                    val new = self.make(.Arithmetic(left, operator, right), ty, at);
+                    self.step(.Store(place, new), body.exprs[to].at);
+                }
+                .Expression(e) => try self.effect(p, body, e),
+            }
+        }
+        some(())
+    }
+
+    /// The place of an expression. If it isn't one, its value gets a temporary
+    /// one, which the caller ends.
+    fn place(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Place> {
+        match body.exprs[e].kind {
+            .Local(l) => some(Place.whole(self.variables[l])),
+            .Field(of, position) => some((try self.place(p, body, of)).field(position)),
+            _ => some(Place.whole(self.stored(try self.value(p, body, e), body.exprs[e]))),
+        }
+    }
+
+    /// Puts a value into a new local.
+    fn stored(mut self, v: Id<Value>, from: Expr) -> Id<Local> {
+        val l = self.temporary(from.ty);
+        self.step(.Store(Place.whole(l), v), from.at);
+        l
+    }
+
+    /// Computes an operand that has to wait for others.
+    fn held(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Waiting> {
+        val v = try self.value(p, body, e);
+        if p.is_plain(body.exprs[e].ty) { return some(.Value(v)); }
+        some(.In(self.stored(v, body.exprs[e])))
+    }
+
+    /// Computes the operands of a call or of a struct literal, from left to
+    /// right (R0203), and gives them in the order of the parameters. `borrowed`
+    /// says which ones are only lent.
+    fn operands(
+        mut self,
+        p: Program,
+        body: Body,
+        all: List<(Int, Id<Expr>)>,
+        borrowed: List<Bool>,
+    ) -> Option<List<Id<Value>>> {
+        mut waiting: List<(Int, Id<Expr>, Waiting)> = [];
+        for (position, e) in all {
+            val lent = position < borrowed.len() && borrowed[position];
+            waiting.push(
+                (
+                    position,
+                    e,
+                    if lent {
+                        val place = try self.place(p, body, e);
+                        .Value(self.make(.Borrow(place), body.exprs[e].ty, body.exprs[e].at))
+                    } else {
+                        try self.held(p, body, e)
+                    },
+                ),
+            );
+        }
+        waiting.sort_by_key(fn(w) => w.0);
+        some(waiting.map(
+            fn((_, e, w)) => match w {
+                .Value(v) => v,
+                .In(l) => self.make(.Move(Place.whole(l)), body.exprs[e].ty, body.exprs[e].at),
+            },
+        ))
+    }
+
+    // ---- Branches ----------------------------------------------------------------
+
+    /// `if`. With `into`, both branches have a value of this type, and it is
+    /// the result.
+    fn condition(
+        mut self,
+        p: Program,
+        body: Body,
+        condition: Id<Expr>,
+        then: Id<Expr>,
+        other: Option<Id<Expr>>,
+        into: Option<Id<Type>>,
+        at: Span,
+    ) -> Option<Id<Value>> {
+        val c = try self.value(p, body, condition);
+        // Without an `else`, there is no value.
+        val result = if other.is_none() {
+            none
+        } else {
+            into.map(fn(ty) => (self.temporary(ty), ty))
+        };
+        val length = self.in_use.len();
+        val (yes, no) = (self.new_block(), self.new_block());
+        self.finish(.If(c, then: yes, other: no));
+        mut join: Option<Id<Block>> = none;
+        for (block, branch) in [(yes, some(then)), (no, other)] {
+            self.open(block, length);
+            val finished = match (branch, result) {
+                (none, _) => some(()),
+                (some(e), none) => self.effect(p, body, e),
+                (some(e), some((l, _))) => self.value(p, body, e).map(fn(v) {
+                    self.step(.Store(Place.whole(l), v), body.exprs[e].at);
+                }),
+            };
+            if finished.is_some() {
+                val next = join ?? self.new_block();
+                join = some(next);
+                self.finish(.Goto(next));
+            }
+        }
+        // If both branches return, nothing comes after them.
+        self.open(try join, length);
+        some(
+            match result {
+                some((l, ty)) => self.read(p, Place.whole(l), ty, at),
+                none => self.unit(p, at),
+            },
+        )
+    }
+
+    /// `left && right` and `left || right`. The right side is computed only if
+    /// the left one is `goes_on`; otherwise the left one is the result.
+    fn shortened(
+        mut self,
+        p: Program,
+        body: Body,
+        left: Id<Expr>,
+        right: Id<Expr>,
+        goes_on: Bool,
+        at: Span,
+    ) -> Option<Id<Value>> {
+        val result = self.temporary(p.known.bool);
+        val l = try self.value(p, body, left);
+        self.step(.Store(Place.whole(result), l), at);
+        val length = self.in_use.len();
+        val (more, skip, join) = (self.new_block(), self.new_block(), self.new_block());
+        self.finish(
+            if goes_on { .If(l, then: more, other: skip) } else { .If(l, then: skip, other: more) },
+        );
+        self.open(skip, length);
+        self.finish(.Goto(join));
+        self.open(more, length);
+        if self.value(p, body, right) is some(r) {
+            self.step(.Store(Place.whole(result), r), at);
+            self.finish(.Goto(join));
+        }
+        self.open(join, length);
+        some(self.read(p, Place.whole(result), p.known.bool, at))
+    }
+}
