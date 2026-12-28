@@ -238,10 +238,10 @@ struct TimeParseError { input: Str, reason: Str }
 
 | Method | Description |
 |---|---|
-| `fn now(self) -> Time` | what `Time.now()` gives; by default, the time of the system |
-| `fn timeline(self) -> Timeline` | the time that `Instant`, `sleep`, `timeout` and `after` follow; by default, that of the system |
+| `fn now(self) -> Time` | what `Time.now()` gives |
+| `fn timeline(self) -> Timeline` | the time that `Instant`, `sleep`, `timeout` and `after` follow |
 
-Both have a default, so `impl Clock for MyClock {}` is the clock of the system, as `SystemClock` of `std/prelude` is. An implementation that wraps another clock gives that one's `timeline()`. Only `FakeClock` makes a new `Timeline`.
+`SystemClock` of `std/prelude` is the clock of the system, which `main` starts with. In a test it is virtual, so a test can use it with `using Clock = SystemClock`. An implementation that wraps another clock gives that one's `timeline()`. Only `FakeClock` makes a new `Timeline`.
 
 ## Testing
 
