@@ -1,0 +1,82 @@
+import ~/base.{Source};
+import ~/check.{check_bodies};
+import ~/lower.{lower_bodies};
+import ~/names.{collect_names};
+import ~/syntax.{parse};
+import ~/types.{declare_types};
+
+val DECLARED: Str = """
+    struct P \{ x: Int, y: Bool \}
+    struct O \{ p: P, n: Int \}
+    fn make() -> P => P \{ x: 1, y: true \};
+    fn eat(own p: P) -> Int => p.x;
+    fn look(p: P) -> Int => p.x;
+    fn both(a: P, own b: P) -> Int => a.x;
+
+    """;
+
+/// The function `f` with its drops, and its errors as `code rule part of the
+/// source`.
+fn owned(f: Str) -> (Str, List<Str>) {
+    val (tree, syntax) = parse(Source.new("a.tsr", "{DECLARED}{f}"));
+    assert(syntax.is_empty(), "the text has an error of syntax");
+    val (names, _) = collect_names(tree);
+    val (program, _) = declare_types(tree, names);
+    val (bodies, wrong) = check_bodies(program);
+    assert(wrong.is_empty(), "the text has an error of types");
+    val (functions, problems) = check_ownership(program, lower_bodies(program, bodies));
+    val last = program.names.functions.ids().last() ?? panic("there are functions");
+    val errors = problems.map(fn(d) => "{d.code} {d.rule} {program.tree.source.slice(d.at)}");
+    (functions[last].show(program), errors)
+}
+
+/// The errors of a function with this body and the variables `p`, `o` and `c`.
+fn errors(body: Str) -> List<Str> {
+    owned("fn f(own p: P, own o: O, lent: P, c: Bool) -> () \{ {body} \}").1
+}
+
+/// Its drops, block by block.
+fn drops(body: Str) -> List<Str> {
+    val shown = owned("fn f(own p: P, own o: O, c: Bool) -> () \{ {body} \}").0;
+    shown.lines().map(fn(l) => l.trim()).filter(fn(l) => l.starts_with("drop"))
+}
+
+test "R0323 to R0379: what an owner can't do" for (body, error) in [
+    ("eat(p); look(p);", "E0301 R0323 p"),
+    ("eat(o.p); look(o.p);", "E0301 R0323 o.p"),
+    ("eat(o.p); val a = o;", "E0301 R0323 o"),
+    ("val a = o; val b = o.n;", "E0301 R0323 o.n"),
+    ("val a = o; o.n = 1;", "E0301 R0323 o.n"),
+    ("if c \{ eat(p); \} look(p);", "E0301 R0323 p"),
+    ("if c \{ eat(p); \} else \{ return; \} look(p);", "E0301 R0323 p"),
+    ("val a = c && eat(p) == 1; look(p);", "E0301 R0323 p"),
+    ("eat(p); p.x; look(p); look(p);", "E0301 R0323 p"),
+    ("eat(lent);", "E0303 R0326 lent"),
+    ("both(p, p);", "E0301 R0379 p"),
+] {
+    expect(errors(body) == [error]);
+}
+
+test "what an owner can do" for body in [
+    "eat(o.p); val a = o.n;",
+    "eat(p); p = make(); eat(p);",
+    "eat(o.p); o.p = make(); val a = o;",
+    "if c \{ eat(p); return; \} look(p);",
+    "if c \{ eat(p); \} else \{ eat(p); \}",
+    "eat(p); p;",
+] {
+    expect(errors(body) == []);
+}
+
+test "R2003, R2005: what is left is destroyed" for (body, dropped) in [
+    ("", ["drop o", "drop p"]),
+    ("eat(p);", ["drop o"]),
+    ("eat(o.p);", ["drop p"]),
+    ("val a = make(); eat(p);", ["drop a", "drop o"]),
+    ("make();", ["drop tmp3", "drop o", "drop p"]),
+    ("p = make();", ["drop p", "drop o", "drop p"]),
+    ("if c \{ eat(p); \}", ["drop p", "drop o"]),
+    ("if c \{ return; \} eat(p);", ["drop o", "drop p", "drop o"]),
+] {
+    expect(drops(body) == dropped);
+}

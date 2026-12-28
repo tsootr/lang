@@ -17,7 +17,7 @@ fn check_moves(p: Program, f: Function) -> (Function, List<Diagnostic>)
         ),
         both: fn(a, b) => a.both(b),
     );
-    mut m = Moves { state: State.at_start(f), lent: [], problems: [] };
+    mut m = Moves { state: State.at_start(f), lent: [], late: [], problems: [] };
     mut blocks: Table<Block> = Table.new();
     for b in f.blocks.ids() { _ = blocks.add(m.block(p, f, b, states)); }
     (
@@ -29,7 +29,7 @@ fn check_moves(p: Program, f: Function) -> (Function, List<Diagnostic>)
             values: f.values.copy(),
             blocks,
         },
-        m.problems,
+        m.all_problems(),
     )
 }
 
@@ -40,6 +40,8 @@ struct Moves {
     /// The values that are borrowed places, for the calls that get them. One
     /// that was empty already is reported where it is lent, and isn't here.
     lent: List<(Id<Value>, Place)>,
+    /// The uses after a move, each with the place of the move.
+    late: List<(Span, Diagnostic)>,
     problems: List<Diagnostic>,
 }
 
@@ -97,26 +99,36 @@ impl Moves {
             .Let(_, .Call(_, values)) => { for v in values { self.still_lent(p, f, v, s.at); } }
             // The new value makes the place full. But what it is a part of has to be
             // there.
-            .Store(place, _) if !place.fields.is_empty() => {
-                if self.state.empty.any(fn(e) => e.place != place && e.place.contains(place)) {
-                    self.needs(p, f, place, s.at);
-                }
+            .Store(place, _) => {
+                if self.state.missing_around(place) is some(e) { self.moved(p, f, e, s.at); }
             }
-            .Let(_, _) | .Store(_, _) | .End(_) | .Drop(_) => {}
+            .Let(_, _) | .End(_) | .Drop(_) => {}
         }
     }
 
     /// R0323: what was moved can't be used.
     fn needs(mut self, p: Program, f: Function, place: Place, at: Span) -> () {
-        val e = self.state.hole(place) ?? return;
+        if self.state.hole(place) is some(e) { self.moved(p, f, e, at); }
+    }
+
+    fn moved(mut self, p: Program, f: Function, e: Empty, at: Span) -> () {
         val name = f.show_place(p, e.place);
-        val moved = e.moved ?? panic("`{name}` of `{f.name}` is used before it is filled");
-        self.problems.push(Diagnostic.error("E0301", "R0323", at, "`{name}` was moved").note(
-            moved,
-            "moved here",
-        ));
-        // One mistake gives one error: the next uses aren't wrong because of it.
-        self.state = self.state.filled(e.place);
+        val before = e.moved ?? panic("`{name}` of `{f.name}` is used before it is filled");
+        val problem = Diagnostic.error("E0301", "R0323", at, "`{name}` was moved");
+        self.late.push((before, problem.note(before, "moved here")));
+    }
+
+    /// All errors. A move that several uses come after gives one error, at the
+    /// first of them in the source.
+    fn all_problems(own self) -> List<Diagnostic> {
+        mut out = self.problems;
+        mut named: List<Span> = [];
+        for (before, problem) in self.late.sorted_by_key(fn(l) => l.1.at.start) {
+            if named.contains(before) { continue; }
+            named.push(before);
+            out.push(problem.copy());
+        }
+        out
     }
 
     /// R0379: a call that borrows a value can't also take it. The value was
