@@ -123,7 +123,7 @@ test "PORT overrides the default" {
 
 - [toml](toml.md), [yaml](yaml.md) and [json](json.md) for the file formats.
 - [cli](cli.md) for programs with subcommands.
-- [os](os.md) for reading single environment variables, and [contracts](https://github.com/tsootr/reference/blob/main/contracts.md) for `validate`.
+- [os](os.md) for reading single environment variables, and [contracts](https://github.com/tsootr/lang/blob/main/docs/reference/contracts.md) for `validate`.
 
 ## Design rationale
 

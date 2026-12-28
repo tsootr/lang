@@ -59,7 +59,7 @@ Guide, with test blocks, table tests, deterministic scheduling and the command l
 | `expect_contains(haystack, needle) -> ()` | for `Str`, `List`, `Map`, `Set` |
 | `expect_equivalent<Trait, Ids>(left, right, calls: Int = 20, cases: Int = 100) -> ()` | two implementations of a trait answer random sequences of calls in the same way ([below](#comparing-two-implementations)) |
 
-A failing call passed directly to `expect_ok`, `expect_err`, `expect_eq`, `expect_ne` or `expect_match` doesn't need `try`: it is captured as a `Result` ([11](https://github.com/tsootr/book/blob/main/11-testing.md#assertions)). The exact rules are in the [reference](https://github.com/tsootr/reference/blob/main/testing.md#assertions).
+A failing call passed directly to `expect_ok`, `expect_err`, `expect_eq`, `expect_ne` or `expect_match` doesn't need `try`: it is captured as a `Result` ([11](https://github.com/tsootr/book/blob/main/11-testing.md#assertions)). The exact rules are in the [reference](https://github.com/tsootr/lang/blob/main/docs/rules/24-tests.md#assertions).
 
 ## Fakes
 
@@ -124,7 +124,7 @@ These are meant for `@integration` tests, which `tsootr test` runs only with `--
 
 ## Property-test generators
 
-`for (x: T) in any` uses the `Arbitrary` implementation of `T`. The types of the prelude have one, and `@derive(Arbitrary)` gives one to a struct or an enum whose parts have it. Generated floats are always finite. The rules of these tests are in the [reference](https://github.com/tsootr/reference/blob/main/testing.md#property-tests).
+`for (x: T) in any` uses the `Arbitrary` implementation of `T`. The types of the prelude have one, and `@derive(Arbitrary)` gives one to a struct or an enum whose parts have it. Generated floats are always finite. The rules of these tests are in the [reference](https://github.com/tsootr/lang/blob/main/docs/rules/24-tests.md#property-tests).
 
 A `Gen<T>` makes values of the type `T`. The module `std/testing/gen` has the usual ones:
 

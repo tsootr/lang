@@ -34,7 +34,7 @@ fn echo(own conn: TcpStream) -> () fails IoError, Utf8Error {
 
 Guide: [12 — The standard capabilities](https://github.com/tsootr/book/blob/main/12-capabilities.md#standard-capabilities); most network code goes through [14 — Building a web service](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md).
 
-Reads and writes suspend the task, not the thread: thousands of connections each in their own task are normal ([runtime](https://github.com/tsootr/reference/blob/main/runtime.md)). Each connection is an open file. A program raises its limit for open files as far as the user allows, which `ulimit -Hn` shows.
+Reads and writes suspend the task, not the thread: thousands of connections each in their own task are normal ([runtime](https://github.com/tsootr/lang/blob/main/docs/reference/runtime.md)). Each connection is an open file. A program raises its limit for open files as far as the user allows, which `ulimit -Hn` shows.
 
 ## TCP
 
@@ -288,5 +288,5 @@ See [11](https://github.com/tsootr/book/blob/main/11-testing.md#fakes-through-ca
 ## Design rationale
 
 - **The network is a capability.** A function that opens connections says `with Net`, so a reader sees it in the signature and a test replaces the network with `FakeNet`.
-- **Plain sockets, no callbacks.** Each connection is ordinary sequential code in its own task; the runtime suspends the task while it waits ([runtime](https://github.com/tsootr/reference/blob/main/runtime.md)).
+- **Plain sockets, no callbacks.** Each connection is ordinary sequential code in its own task; the runtime suspends the task while it waits ([runtime](https://github.com/tsootr/lang/blob/main/docs/reference/runtime.md)).
 - **Addresses are values.** `SocketAddr`, `IpAddr` and `IpNet` are parsed once and then compared, hashed and stored like numbers, which makes allow-lists (`ip in net`) simple and exact.

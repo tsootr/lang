@@ -1,6 +1,6 @@
 # Tensors and inference operations: `std/gpu/ops`
 
-> **Not frozen.** This module doesn't belong to [the core](https://github.com/tsootr/reference/blob/main/versions.md#the-core), and can change with every version.
+> **Not frozen.** This module doesn't belong to [the core](https://github.com/tsootr/lang/blob/main/docs/rules/30-versions.md#the-core), and can change with every version.
 
 The operations a language model needs to generate text, ready to use on every GPU and on Huawei Ascend NPUs: matrix products (also with compressed weights), attention with a KV cache, normalisation, position encoding, activations and sampling. Each one is written as a Tsootr [tile kernel](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#tile-kernels), so the same code runs on GPUs and NPUs; it is tuned for each family and checked against a CPU version.
 
@@ -58,10 +58,10 @@ Models store numbers with fewer bits than `Float32` to save memory and memory ba
 
 | Type | Bits | Range and precision | Use |
 |---|---|---|---|
-| `Float16` ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#scalars)) | 16 | ±65504, about 3 decimal digits | activations, weights |
-| `BFloat16` ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#scalars)) | 16 | the range of `Float32`, about 2 decimal digits | activations, weights |
-| `F8E4M3` ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#scalars)) | 8 | ±448, about 1 decimal digit | weights, KV cache |
-| `F8E5M2` ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#scalars)) | 8 | ±57344, less precise | gradients, some KV caches |
+| `Float16` ([built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#overview)) | 16 | ±65504, about 3 decimal digits | activations, weights |
+| `BFloat16` ([built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#overview)) | 16 | the range of `Float32`, about 2 decimal digits | activations, weights |
+| `F8E4M3` ([built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#overview)) | 8 | ±448, about 1 decimal digit | weights, KV cache |
+| `F8E5M2` ([built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#overview)) | 8 | ±57344, less precise | gradients, some KV caches |
 
 `F8E4M3` and `F8E5M2` are storage types: they convert to and from `Float32` (`F8E4M3.from_f32(x)`, `v.to_f32()`), and arithmetic converts them first, except on GPUs with the `Fp8` feature, where matrix products use them directly.
 

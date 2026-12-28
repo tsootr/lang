@@ -75,7 +75,7 @@ println("{a.count()} {a.len()} {b.len()}");
 
 ### Reading the value inside
 
-`Box<T>`, `Rc<T>` and `Arc<T>` are accepted wherever a `T` is only read, so the value inside needs no extra step ([memory](https://github.com/tsootr/reference/blob/main/memory.md#reading-through-box-rc-and-arc)):
+`Box<T>`, `Rc<T>` and `Arc<T>` are accepted wherever a `T` is only read, so the value inside needs no extra step ([memory](https://github.com/tsootr/lang/blob/main/docs/rules/20-life-of-a-value.md#reading-through-box-rc-and-arc)):
 
 ```tsootr
 fn total(xs: List<Int>) -> Int => xs.sum();
@@ -249,7 +249,7 @@ Code that shares state between tasks is tested with `@deterministic` tests, whic
 
 - [task](task.md) for tasks, scopes and channels.
 - [06](https://github.com/tsootr/book/blob/main/06-memory.md#shared-ownership) and [13](https://github.com/tsootr/book/blob/main/13-concurrency.md#shared-state) for when sharing is needed at all.
-- [concurrency](https://github.com/tsootr/reference/blob/main/concurrency.md#send) for which types can cross into another task.
+- [concurrency](https://github.com/tsootr/lang/blob/main/docs/rules/09-tasks.md#send) for which types can cross into another task.
 
 ## Design rationale
 

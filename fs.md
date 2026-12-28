@@ -184,7 +184,7 @@ trait FileHandle: Send {
 }
 ```
 
-`SystemFs` is the file system of the computer, which `main` starts with. Only `main` and `@integration` tests can name it ([capabilities](https://github.com/tsootr/reference/blob/main/capabilities.md#the-rights-of-a-program)).
+`SystemFs` is the file system of the computer, which `main` starts with. Only `main` and `@integration` tests can name it ([capabilities](https://github.com/tsootr/lang/blob/main/docs/reference/capabilities.md#the-rights-of-a-program)).
 
 ## Testing
 

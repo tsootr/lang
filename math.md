@@ -22,7 +22,7 @@ Guide: [02 — Arithmetic and overflow](https://github.com/tsootr/book/blob/main
 
 ## Integers
 
-The integer types are `Int` (64-bit, the default), `Int8` … `Int128`, `UInt` and `UInt8` (`Byte`) … `UInt128` ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#scalars)). Every method below exists on each of them; `T` stands for the type itself.
+The integer types are `Int` (64-bit, the default), `Int8` … `Int128`, `UInt` and `UInt8` (`Byte`) … `UInt128` ([built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#overview)). Every method below exists on each of them; `T` stands for the type itself.
 
 **Constants:** `T.MIN`, `T.MAX`, `T.BITS` (`Int32.MAX` is 2147483647, `UInt8.BITS` is 8).
 
@@ -94,7 +94,7 @@ println(10.div_ceil(3));
 
 ### Bits and bytes
 
-A number is stored as a row of bits (binary digits). The operators `&`, `|`, `^`, `~`, `<<` and `>>` work on that row directly ([operators](https://github.com/tsootr/reference/blob/main/operators.md#bitwise-operators)), and so do these methods. They are used by hashes, checksums, compression and binary formats ([18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md)).
+A number is stored as a row of bits (binary digits). The operators `&`, `|`, `^`, `~`, `<<` and `>>` work on that row directly ([operators](https://github.com/tsootr/lang/blob/main/docs/reference/operators.md#logic-and-bits)), and so do these methods. They are used by hashes, checksums, compression and binary formats ([18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md)).
 
 | Signature | Description |
 |---|---|
@@ -182,7 +182,7 @@ The results of `exp`, `ln`, `log2`, `log10`, `pow`, `sin`, `cos` and `tan` are l
 | `fn total_cmp(self, b: Float) -> Ordering` | an order of all values, for sorting: `-0.0` comes before `0.0`, and `NAN` after every number and equal to itself: `xs.sort_by(fn(a, b) => a.total_cmp(b))` |
 | `fn to_bits(self) -> UInt64`, `Float.from_bits(b: UInt64) -> Float` | the raw IEEE 754 bits, for binary formats. The bits of `NAN` are always the same |
 
-`NAN` is not equal to anything, itself included, so `x == x` is false when `x` is `NAN` ([operators](https://github.com/tsootr/reference/blob/main/operators.md#arithmetic)).
+`NAN` is not equal to anything, itself included, so `x == x` is false when `x` is `NAN` ([operators](https://github.com/tsootr/lang/blob/main/docs/reference/operators.md#arithmetic)).
 
 ## Constants
 
@@ -412,8 +412,8 @@ test "allocation never loses a cent" for (cents: Int) in gen.range(0..1_000_000)
 
 ## See also
 
-- [built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#scalars) for the number types and their literals.
-- [operators](https://github.com/tsootr/reference/blob/main/operators.md) for arithmetic, wrapping and bitwise operators.
+- [built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#overview) for the number types and their literals.
+- [operators](https://github.com/tsootr/lang/blob/main/docs/reference/operators.md) for arithmetic, wrapping and bitwise operators.
 - [simd](simd.md) to compute on many numbers at once, and [gpu-ops](gpu-ops.md) for tensors.
 - [sql](sql.md#mapping-rows-deriverow) for `numeric` columns as `Decimal`.
 
