@@ -91,7 +91,7 @@ Error types are shown as declarations with their `@{ msg: … }` attributes ([08
 
 ## Stability
 
-Every item here is part of the **stable API** unless its page marks it *experimental*. Within an edition, stable items are never removed or changed incompatibly; changes go through deprecation (`@deprecated`) and `tsootr fix` ([10](https://github.com/tsootr/book/blob/main/10-modules-and-packages.md)).
+The prelude and `std/sync` belong to [the core](https://github.com/tsootr/reference/blob/main/versions.md#the-core) of the language, which is frozen. All other modules can still change with every version. The [change log](https://github.com/tsootr/reference/blob/main/CHANGELOG.md) lists each change, under *Standard library*.
 
 ## Tests
 

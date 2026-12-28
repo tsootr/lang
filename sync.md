@@ -6,6 +6,8 @@ Types for sharing a value between several owners and between tasks. `Box`, `Rc`,
 import std/sync.{Mutex, RwLock, Atomic, Semaphore, Once, Lazy, WorkQueue};
 ```
 
+`Mutex` and `Atomic` exist today. The other types of `std/sync` on this page are *planned*.
+
 ```tsootr
 val hits = Arc.new(Atomic<Int>.new(0));
 val seen = Arc.new(Mutex.new(Set<Str>.new()));

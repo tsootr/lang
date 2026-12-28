@@ -1,5 +1,7 @@
 # GPU: `std/gpu`
 
+> **Not frozen.** This module doesn't belong to [the core](https://github.com/tsootr/reference/blob/main/versions.md#the-core), and can change with every version.
+
 Devices, memory, queues and launches for running [kernels](https://github.com/tsootr/book/blob/main/19-gpu-programming.md) on a graphics processor or an NPU. The same program runs on NVIDIA, AMD, Apple, Intel, Qualcomm and mobile GPUs, on Huawei Ascend NPUs (tile kernels), and in browsers with WebGPU. Ready-made operations for LLM inference are in [gpu/ops](gpu-ops.md).
 
 Using a GPU goes through the `Gpu` capability. The lowercase name `gpu` gives free functions that use the current implementation: `gpu.best()` is `Gpu.best()` ([12](https://github.com/tsootr/book/blob/main/12-capabilities.md#standard-capabilities)). `main` holds `Gpu` as part of `Std`; looking for devices happens on first use, so a program that doesn't use the GPU pays nothing.

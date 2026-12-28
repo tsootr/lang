@@ -1,5 +1,7 @@
 # Vector instructions: `std/simd`
 
+> **Not frozen.** This module doesn't belong to [the core](https://github.com/tsootr/reference/blob/main/versions.md#the-core), and can change with every version.
+
 Modern processors have instructions that work on several numbers at once: one addition instruction can add 8 pairs of 32-bit floats, or compare 32 bytes with 32 others. This is called SIMD ("single instruction, multiple data"). Code that processes large amounts of bytes or numbers (searching a buffer, checksums, image filters, statistics) can run several times faster with it.
 
 `std/simd` gives a portable vector type, `Simd`: the same code compiles to the vector instructions of each target processor, or to ordinary loops on a processor without them. Like everything else in Tsootr, it is checked: loads and stores are bounds-checked and integer lanes follow the overflow rules.

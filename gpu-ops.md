@@ -1,5 +1,7 @@
 # Tensors and inference operations: `std/gpu/ops`
 
+> **Not frozen.** This module doesn't belong to [the core](https://github.com/tsootr/reference/blob/main/versions.md#the-core), and can change with every version.
+
 The operations a language model needs to generate text, ready to use on every GPU and on Huawei Ascend NPUs: matrix products (also with compressed weights), attention with a KV cache, normalisation, position encoding, activations and sampling. Each one is written as a Tsootr [tile kernel](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#tile-kernels), so the same code runs on GPUs and NPUs; it is tuned for each family and checked against a CPU version.
 
 This module is for **running** models (inference). Loading a model file, splitting text into tokens, scheduling many requests and serving an HTTP API are left to packages built on it, as are training and gradients ([what is not here](#what-is-not-here)).
