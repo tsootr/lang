@@ -1,0 +1,137 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{BinaryOperator, Block, Name, Node};
+import ~/types.{Program};
+
+impl Checker {
+    /// `{ … }`: its variables disappear at the end.
+    fn block(mut self, p: Program, b: Block, at: Span, context: Context) -> Id<Expr> {
+        val outside = self.visible.len();
+        mut statements: List<Statement> = [];
+        mut ends = false;
+        for n in b.statements {
+            if self.statement(p, n, context) is some(s) {
+                ends = ends || s is .Expression(e) && self.type_of(e) == p.known.never;
+                statements.push(s);
+            }
+        }
+        val value = b.value.map(fn(v) => self.expr(p, v, context));
+        self.visible.truncate(outside);
+        val ty = match value {
+            some(v) => self.type_of(v),
+            // What stands after a `return` never runs, and neither does the end.
+            none => if ends { p.known.never } else { p.known.unit }
+        };
+        if value.is_none() && context.wanted is .Type(wanted) && !fits(p, ty, wanted) {
+            // The last statement stands where the value is missing.
+            val end = b.statements.last().map(fn(s) => p.tree.at(s)) ?? at;
+            return self.mismatch(p, wanted, ty, "R0107", end);
+        }
+        self.exprs.add(Expr { kind: .Block(statements, value), ty, at })
+    }
+
+    fn statement(mut self, p: Program, n: Id<Node>, context: Context) -> Option<Statement> {
+        match p.tree.statement(n) {
+            .Let(name, changes, form, value) => {
+                some(self.declaration(p, name, changes, form, value, context))
+            }
+            .Assign(to, operator, at, value) => {
+                self.assignment(p, to, operator, at, value, context)
+            }
+            .Expression(e) => some(.Expression(self.expr(p, e, context.wants(.Nothing)))),
+            .Wrong => none,
+        }
+    }
+
+    fn declaration(
+        mut self,
+        p: Program,
+        name: Name,
+        changes: Bool,
+        form: Option<Id<Node>>,
+        value: Id<Node>,
+        context: Context,
+    ) -> Statement {
+        val written = form.map(fn(f) {
+            val (ty, problem) = p.written(f);
+            if problem is some(d) { self.problems.push(d); }
+            ty
+        });
+        val wanted: Wanted = match written {
+            some(t) => .Type(t),
+            none => .Any,
+        };
+        val e = self.expr(p, value, context.wants(wanted));
+        // The variable exists only after its value (R0133).
+        val ty = written ?? self.type_of(e);
+        .Let(self.declare(name, ty, if changes { .Mut } else { .Val }), e)
+    }
+
+    fn assignment(
+        mut self,
+        p: Program,
+        to: Id<Node>,
+        operator: Option<BinaryOperator>,
+        at: Span,
+        value: Id<Node>,
+        context: Context,
+    ) -> Option<Statement> {
+        val place = self.place(p, to, context);
+        val ty = self.type_of(place);
+        val first = operator
+            ?? {
+                return some(
+                    .Assign(to: place, value: self.expr(p, value, context.wants(.Type(ty)))),
+                );
+            };
+        val arithmetic = arithmetic(first) ?? panic("the grammar has no other operator with `=`");
+        val e = try self.operand(p, ty, first, value, context);
+        some(.Change(to: place, operator: arithmetic, at, value: e))
+    }
+
+    /// The left side of an assignment: a variable that can change, or a part
+    /// of one.
+    fn place(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
+        if p.tree.expr(n) is .Name(name) && self.variable(name.text).is_none() {
+            val problem = Diagnostic.error(
+                "E0122",
+                "R0128",
+                name.at,
+                "`{name.text}` is not declared",
+            );
+            return self.wrong(p, name.at, problem);
+        }
+        val e = self.expr(p, n, context.wants(.Any));
+        val root = self.root(e)
+            ?? {
+                if self.type_of(e) == p.known.wrong { return e; }
+                val at = p.tree.at(n);
+                val message = "`{p.tree.source.slice(at)}` isn't a variable or a part of one, so it can't be assigned";
+                return self.wrong(p, at, Diagnostic.error("E0120", "R0129", at, message));
+            };
+        val kind = self.locals[root].kind;
+        if kind.can_change() { return e; }
+        val name = self.locals[root].name.copy();
+        val at = p.tree.at(n);
+        val whole = self.exprs[e].kind is .Local(_);
+        val message = if kind == .Val {
+            "`{name}` is a `val`"
+        } else {
+            "parameter `{name}` can't be changed"
+        };
+        val problem = Diagnostic.error(
+            "E0120",
+            if whole { "R0123" } else { "R0125" },
+            at,
+            message,
+        ).note(self.locals[root].at, "declared here");
+        self.wrong(p, at, problem)
+    }
+
+    /// The variable that an expression is, or is a part of.
+    fn root(self, e: Id<Expr>) -> Option<Id<Local>> => match self.exprs[e].kind {
+        .Local(l) => some(l),
+        .Field(of, _) => self.root(of),
+        _ => none,
+    };
+}

@@ -1,0 +1,131 @@
+import ~/base.{Id, Source, Span, Table};
+import ~/diag.{Diagnostic};
+
+/// Moves through the tokens, and makes nodes. What the forms look like is in
+/// `grammar.tsr`.
+struct Parser {
+    source: Source,
+    tokens: Table<Token>,
+    /// The tokens that aren't spaces or comments. The last one is `End`.
+    words: List<Id<Token>>,
+    /// The next one, in `words`.
+    next: Int,
+    nodes: Table<Node>,
+    problems: List<Diagnostic>,
+}
+
+impl Parser {
+    fn new(own source: Source) -> Parser {
+        val all = tokens(source.text);
+        val words = all.ids().filter(fn(t) => !(all[t].kind == .Space || all[t].kind == .Comment));
+        Parser { source, tokens: all, words, next: 0, nodes: Table.new(), problems: [] }
+    }
+
+    // ---- Tokens ------------------------------------------------------------------
+
+    /// The next token, which stays the next one.
+    fn token(self) -> Token => self.tokens[self.words[self.next]];
+
+    /// What the token after the next one is.
+    fn second(self) -> TokenKind {
+        self.tokens[self.words[(self.next + 1).min(self.words.len() - 1)]].kind
+    }
+
+    fn is_at(self, kind: TokenKind) -> Bool => self.token().kind == kind;
+
+    /// Takes the next token. `End` stays, so that the next one always exists.
+    fn take(mut self) -> Part {
+        val t = self.words[self.next];
+        if self.next < self.words.len() - 1 { self.next += 1; }
+        .Token(t)
+    }
+
+    /// Takes the next token if it is of this kind.
+    fn take_if(mut self, kind: TokenKind) -> Option<Part> {
+        if self.is_at(kind) { some(self.take()) } else { none }
+    }
+
+    /// Takes a token that has to be there. `none` is an error, which is
+    /// reported.
+    fn expect(mut self, kind: TokenKind, name: Str) -> Option<Part> {
+        val found = self.take_if(kind);
+        if found.is_none() { self.expected(name); }
+        found
+    }
+
+    // ---- Mistakes ----------------------------------------------------------------
+
+    /// Reports that something else should stand here.
+    fn expected(mut self, name: Str) -> () {
+        val t = self.token();
+        val found = if t.kind == .End {
+            "the end of the file"
+        } else {
+            "`{self.source.slice(t.at)}`"
+        };
+        self.report("R2701", "expected {name}, found {found}");
+    }
+
+    /// Reports something about the next token.
+    fn report(mut self, rule: Str, message: Str) -> () {
+        val t = self.token();
+        // What is missing at the end of the file belongs after the last word, not
+        // after the spaces and comments behind it.
+        val at = if t.kind == .End && self.next > 0 {
+            val end = self.tokens[self.words[self.next - 1]].at.end;
+            Span { start: end, end }
+        } else {
+            t.at
+        };
+        self.problems.push(Diagnostic.error("E0002", rule, at, message));
+    }
+
+    /// Leaves a statement that can't be finished: up to its `;`, or to the end
+    /// of the block around it.
+    fn skip_statement(mut self) -> () {
+        mut depth = 0;
+        while !self.is_at(.End) {
+            match self.token().kind {
+                .Semicolon if depth == 0 => {
+                    _ = self.take();
+                    return;
+                }
+                .CloseBrace if depth == 0 => return,
+                .OpenBrace => { depth += 1; }
+                .CloseBrace => { depth -= 1; }
+                _ => {}
+            }
+            _ = self.take();
+        }
+    }
+
+    /// Leaves a declaration that can't be finished: up to the next one.
+    fn skip_item(mut self) -> () {
+        while !(self.is_at(.End) || self.is_at(.Fn) || self.is_at(.Struct)) { _ = self.take(); }
+    }
+
+    // ---- Nodes -------------------------------------------------------------------
+
+    /// A new node with these parts, of which there is at least one.
+    fn node(mut self, kind: NodeKind, own parts: List<Part>) -> Part {
+        val at = self.span(parts[0]).to(self.span(parts[parts.len() - 1]));
+        .Node(self.nodes.add(Node { kind, parts, at }))
+    }
+
+    /// A node for the text from `start` up to the next token, which isn't a
+    /// form of the language.
+    fn wrong(mut self, start: Int) -> Part {
+        val at = Span { start, end: self.token().at.start.max(start) };
+        .Node(self.nodes.add(Node { kind: .Wrong, parts: [], at }))
+    }
+
+    fn span(self, p: Part) -> Span => match p {
+        .Token(t) => self.tokens[t].at,
+        .Node(n) => self.nodes[n].at,
+    };
+
+    fn kind(self, p: Part) -> Option<NodeKind> => match p {
+        .Token(_) => none,
+        .Node(n) => some(self.nodes[n].kind),
+    };
+}

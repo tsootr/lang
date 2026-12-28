@@ -1,0 +1,216 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{BASES, digit, FieldValue, Name, Node};
+import ~/types.{Program, Type};
+
+impl Checker {
+    /// Checks one expression, and all in it.
+    fn expr(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
+        val at = p.tree.at(n);
+        val known = p.known;
+        match p.tree.expr(n) {
+            .Unit => self.made(p, .Unit, known.unit, at, context),
+            .Bool(b) => self.made(p, .Bool(b), known.bool, at, context),
+            .Number(digits) => self.number(p, digits, negative: false, at, context),
+            .Name(name) => self.name(p, name, context),
+            .Group(inner) => self.expr(p, inner, context),
+            .Unary(.Not, of) => {
+                val e = self.expr(p, of, context.wants(.Type(known.bool)));
+                self.made(p, .Not(e), known.bool, at, context)
+            }
+            .Unary(.Negate, of) => self.negation(p, of, at, context),
+            .Binary(left, operator, sign, right) => {
+                self.binary(p, left, operator, sign, right, at, context)
+            }
+            .Call(callee, arguments) => self.call(p, callee, arguments, at, context),
+            .Member(of, name) => self.member(p, of, name, at, context),
+            .Literal(name, values) => self.literal(p, name, values, at, context),
+            .If(condition, then, other) => self.condition(p, condition, then, other, at, context),
+            .Block(b) => self.block(p, b, at, context),
+            .Return(value) => {
+                val e = match value {
+                    some(v) => some(self.expr(p, v, context.wants(.Type(context.result)))),
+                    none => {
+                        if !fits(p, known.unit, context.result) {
+                            _ = self.mismatch(p, context.result, known.unit, "R0265", at);
+                        }
+                        none
+                    }
+                };
+                self.made(p, .Return(e), known.never, at, context)
+            }
+            .Wrong => self.silent(p, at),
+        }
+    }
+
+    /// A whole number. The digits after a `-` can be larger by 1.
+    fn number(mut self, p: Program, digits: Str, negative: Bool, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        val n = value_of(digits, negative)
+            ?? {
+                val sign = if negative { "-" } else { "" };
+                val message = "{sign}{digits} doesn't fit `Int`";
+                return self.wrong(p, at, Diagnostic.error("E0219", "R2105", at, message));
+            };
+        self.made(p, .Number(n), p.known.int, at, context)
+    }
+
+    /// `-of`
+    fn negation(mut self, p: Program, of: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        if p.tree.expr(of) is .Number(digits) {
+            return self.number(p, digits, negative: true, at, context);
+        }
+        val e = self.expr(p, of, context.wants(.Any));
+        val ty = self.type_of(e);
+        if !fits(p, ty, p.known.int) {
+            val message = "`{p.show(ty)}` doesn't implement `Neg`";
+            return self.wrong(p, at, Diagnostic.error("E0604", "R2157", at, message));
+        }
+        val sign = Span { start: at.start, end: at.start + 1 };
+        self.made(p, .Negate(e, sign), p.known.int, at, context)
+    }
+
+    /// A name that stands for a value.
+    fn name(mut self, p: Program, name: Name, context: Context) -> Id<Expr> {
+        if self.variable(name.text) is some(l) {
+            return self.made(p, .Local(l), self.locals[l].ty, name.at, context);
+        }
+        val problem = match p.names.find(name.text) {
+            some(.Function(_)) | some(.Known(.Println)) => {
+                Diagnostic.not_yet(name.at, "functions as values")
+            }
+            some(.Struct(_)) | some(.Known(.Int)) | some(.Known(.Bool)) => {
+                Diagnostic.error("E0124", "R0144", name.at, "`{name.text}` is a type, not a value")
+            }
+            some(.Known(.Stdio)) => {
+                Diagnostic.error("E0124", "R0144", name.at, "`{name.text}` is a trait, not a value")
+            }
+            none => {
+                Diagnostic.error("E0124", "R0143", name.at, "no value `{name.text}` in scope")
+            }
+        };
+        self.wrong(p, name.at, problem)
+    }
+
+    /// `of.name`
+    fn member(mut self, p: Program, of: Id<Node>, name: Name, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        val e = self.expr(p, of, context.wants(.Any));
+        val ty = self.type_of(e);
+        if ty == p.known.wrong { return self.silent(p, at); }
+        if p.types[ty] is .Struct(s) {
+            if p.structs[s].field(name.text) is some(i) {
+                return self.made(p, .Field(e, i), p.structs[s].fields[i].ty, at, context);
+            }
+        }
+        val message = "no field `{name.text}` on `{p.show(ty)}`";
+        self.wrong(p, at, Diagnostic.error("E0204", "R0515", name.at, message))
+    }
+
+    /// `name { x: 1, y }`
+    fn literal(
+        mut self,
+        p: Program,
+        name: Name,
+        values: List<FieldValue>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val id = match p.names.find(name.text) {
+            some(.Struct(s)) => s,
+            _ => {
+                val message = "no value `{name.text}` in scope";
+                return self.wrong(p, at, Diagnostic.error("E0124", "R0143", name.at, message));
+            }
+        };
+        mut out: List<(Int, Id<Expr>)> = [];
+        for v in values {
+            val text = v.name.text;
+            val i = p.structs[id].field(text)
+                ?? {
+                    val message = "no field `{text}` on `{name.text}`";
+                    self.problems.push(Diagnostic.error("E0204", "R0515", v.name.at, message));
+                    continue;
+                };
+            if out.any(fn(o) => o.0 == i) {
+                val message = "field `{text}` is given twice";
+                self.problems.push(Diagnostic.error("E0210", "R0505", v.name.at, message));
+            }
+            val wanted = context.wants(.Type(p.structs[id].fields[i].ty));
+            out.push(
+                (
+                    i,
+                    match v.value {
+                        some(e) => self.expr(p, e, wanted),
+                        none => self.name(p, v.name, wanted),
+                    },
+                ),
+            );
+        }
+        for i, field in p.structs[id].fields.map(fn(f) => f.name.text.copy()).enumerate() {
+            if out.any(fn(o) => o.0 == i) { continue; }
+            val message = "missing field `{field}` in the literal of `{name.text}`";
+            self.problems.push(Diagnostic.error("E0210", "R0505", name.at, message));
+            break;
+        }
+        self.made(p, .Struct(id, out), p.structs[id].ty, at, context)
+    }
+
+    fn condition(
+        mut self,
+        p: Program,
+        condition: Id<Node>,
+        then: Id<Node>,
+        other: Option<Id<Node>>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val c = self.expr(p, condition, context.wants(.Type(p.known.bool)));
+        val otherwise = other
+            ?? {
+                // Without an `else`, nobody can use the value of the block.
+                val t = self.expr(p, then, context.wants(.Nothing));
+                if context.wanted is .Type(wanted) && !fits(p, p.known.unit, wanted) {
+                    return self.mismatch(p, wanted, p.known.unit, "R0211", at);
+                }
+                return self.made(
+                    p,
+                    .If(condition: c, then: t, other: none),
+                    p.known.unit,
+                    at,
+                    context,
+                );
+            };
+        val t = self.expr(p, then, context);
+        val first = self.type_of(t);
+        // The second branch has the type of the first one (R0213), unless that
+        // has no value.
+        val same = context.wanted is .Any && !is_open(p, first);
+        val o = self.expr(p, otherwise, if same { context.wants(.Type(first)) } else { context });
+        val ty = if context.wanted is .Nothing {
+            p.known.unit
+        } else if is_open(p, first) {
+            self.type_of(o)
+        } else {
+            first
+        };
+        val both_end = first == p.known.never && self.type_of(o) == p.known.never;
+        val kind: ExprKind = .If(condition: c, then: t, other: some(o));
+        self.exprs.add(Expr { kind, ty: if both_end { p.known.never } else { ty }, at })
+    }
+}
+
+/// The number that the digits stand for, if it fits `Int`.
+fn value_of(digits: Str, negative: Bool) -> Option<Int> {
+    val known = BASES.find(fn(b) => digits.starts_with(b.0));
+    val (prefix, base) = known ?? ("", 10);
+    mut n = 0;
+    for b in digits.to_bytes().slice(prefix.len()..digits.len()) {
+        if b == b'_' { continue; }
+        // Numbers below 0 reach one further, so all are computed there.
+        n = try (try n.checked_mul(base)).checked_sub(digit(b));
+    }
+    if negative { some(n) } else if n == Int.MIN { none } else { some(-n) }
+}

@@ -1,0 +1,163 @@
+//! Finds the type of every expression, and makes the typed tree.
+//!
+//! ```text
+//! val far = p.x > 10;
+//!
+//!     →   Let(far, Compare(Field(Local(p), 0), .Greater, Number(10)))
+//!         every part with its type: Bool, Int, Point, Int
+//! ```
+//!
+//! Each body is checked on its own, against the signatures of a `Program`. The
+//! result has no names and no syntax any more, and no later stage reads either.
+//!
+//! # What surrounds an expression
+//!
+//! The function for an expression gets a `Context`: what is wanted of it, and
+//! what `return` gives. The context is passed down, and never stored, so nobody
+//! has to set it back. What an expression *is* comes back as its result.
+//!
+//! # What belongs here
+//!
+//! Only what is needed to find the types. A rule that can wait until all types
+//! are known is a pass of its own in `rules`.
+//!
+//! # Adding a form
+//!
+//! 1. the variant in `typed.tsr`, and its arm in `Expr.parts`;
+//! 2. a function that makes it, called from `Checker.expr` or
+//!    `Checker.statement`.
+
+import ~/base.{Along, Id, Span, Table};
+import ~/diag.{Diagnostic};
+import ~/syntax.{FunctionItem, Name};
+import ~/types.{already_declared, Program, Type};
+
+/// The bodies of all functions.
+pub type Bodies = Along<FunctionItem, Body>;
+
+/// Checks the bodies of a program.
+pub fn check_bodies(p: Program) -> (Bodies, List<Diagnostic>) {
+    mut problems: List<Diagnostic> = [];
+    val bodies = Along.new(p.names.functions, fn(id, f) {
+        val (body, found) = check_body(p, id, f);
+        problems.extend(found);
+        body
+    });
+    (bodies, problems)
+}
+
+fn check_body(p: Program, id: Id<FunctionItem>, f: FunctionItem) -> (Body, List<Diagnostic>) {
+    mut c = Checker { locals: Table.new(), exprs: Table.new(), visible: [], problems: [] };
+    for param in p.functions[id].params {
+        c.visible.push(c.locals.add(Local {
+            name: param.name.text.copy(),
+            at: param.name.at,
+            ty: param.ty,
+            kind: if param.owned { .Owned } else { .Borrowed },
+        }));
+    }
+    val result = p.functions[id].result;
+    // A block without a result may end with any value (R0107), but what stands
+    // after `=>` is the result.
+    val block = p.tree.expr(f.body) is .Block(_);
+    val wanted: Wanted = if block && result == p.known.unit { .Nothing } else { .Type(result) };
+    val value = c.expr(p, f.body, Context { wanted, result });
+    (Body { locals: c.locals, exprs: c.exprs, value }, c.problems)
+}
+
+/// Makes the typed tree of one body.
+struct Checker {
+    locals: Table<Local>,
+    exprs: Table<Expr>,
+    /// The variables that can be used at this place. The last one is the
+    /// newest.
+    visible: List<Id<Local>>,
+    problems: List<Diagnostic>,
+}
+
+/// What surrounds an expression.
+@derive(Plain)
+struct Context {
+    wanted: Wanted,
+    /// What the function gives, for `return`.
+    result: Id<Type>,
+}
+
+/// What the code around an expression does with its value.
+@derive(Plain)
+enum Wanted {
+    /// It takes any type.
+    Any,
+    /// Nobody uses the value.
+    Nothing,
+    /// It needs this type.
+    Type(Id<Type>),
+}
+
+impl Context {
+    /// The same place, with something else wanted.
+    fn wants(self, wanted: Wanted) -> Context => Context { wanted, ..self };
+}
+
+impl Checker {
+    /// Adds an expression to the tree. If another type is wanted, that is an
+    /// error, and the result is `Wrong`.
+    fn made(
+        mut self,
+        p: Program,
+        own kind: ExprKind,
+        ty: Id<Type>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        if context.wanted is .Type(wanted) && !fits(p, ty, wanted) {
+            return self.mismatch(p, wanted, ty, "R0643", at);
+        }
+        self.exprs.add(Expr { kind, ty, at })
+    }
+
+    /// Reports that a value has another type than the wanted one.
+    fn mismatch(mut self, p: Program, wanted: Id<Type>, found: Id<Type>, rule: Str, at: Span) -> Id<
+        Expr,
+    > {
+        val message = "expected `{p.show(wanted)}`, found `{p.show(found)}`";
+        self.wrong(p, at, Diagnostic.error("E0201", rule, at, message))
+    }
+
+    /// Reports something, and gives an expression that fits everywhere.
+    fn wrong(mut self, p: Program, at: Span, own problem: Diagnostic) -> Id<Expr> {
+        self.problems.push(problem);
+        self.silent(p, at)
+    }
+
+    /// The same for something that was reported before.
+    fn silent(mut self, p: Program, at: Span) -> Id<Expr> {
+        self.exprs.add(Expr { kind: .Wrong, ty: p.known.wrong, at })
+    }
+
+    fn type_of(self, e: Id<Expr>) -> Id<Type> => self.exprs[e].ty;
+
+    /// The variable with this name at this place.
+    fn variable(self, name: Str) -> Option<Id<Local>> {
+        self.visible.find(fn(l) => self.locals[l].name == name)
+    }
+
+    /// Declares a variable for the rest of the block.
+    fn declare(mut self, name: Name, ty: Id<Type>, kind: LocalKind) -> Id<Local> {
+        if self.variable(name.text) is some(other) {
+            self.problems.push(already_declared(name, self.locals[other].at));
+        }
+        val new = self.locals.add(Local { name: name.text.copy(), at: name.at, ty, kind });
+        self.visible.push(new);
+        new
+    }
+}
+
+/// Whether a value of the type `found` can stand where `wanted` is needed.
+/// Nothing is converted (R0643).
+fn fits(p: Program, found: Id<Type>, wanted: Id<Type>) -> Bool {
+    found == wanted || is_open(p, found) || is_open(p, wanted)
+}
+
+/// Whether the type fits everywhere: there is no value, or it was reported.
+fn is_open(p: Program, t: Id<Type>) -> Bool => t == p.known.never || t == p.known.wrong;

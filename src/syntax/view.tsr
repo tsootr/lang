@@ -1,0 +1,275 @@
+import ~/base.{Id, Span};
+
+/// A name, and where it is written.
+@derive(Eq, Debug, Copy)
+pub struct Name { pub text: Str, pub at: Span }
+
+/// A declaration.
+pub enum Item {
+    Function(FunctionItem),
+    Struct(StructItem),
+    /// It couldn't be parsed.
+    Wrong,
+}
+
+pub struct FunctionItem {
+    pub name: Name,
+    pub params: List<ParamItem>,
+    /// Without one, the function gives `()`.
+    pub result: Option<Id<Node>>,
+    /// The capabilities after `with`.
+    pub needs: List<Name>,
+    /// An expression: the block, or what stands after `=>`.
+    pub body: Id<Node>,
+}
+
+pub struct ParamItem {
+    pub name: Name,
+    /// Whether the function owns the argument (R0338).
+    pub owned: Bool,
+    pub form: Id<Node>,
+}
+
+pub struct StructItem { pub name: Name, pub fields: List<FieldItem> }
+
+pub struct FieldItem { pub name: Name, pub form: Id<Node> }
+
+/// How a type is written.
+pub enum TypeForm { Name(Name), Unit, Wrong }
+
+pub enum Statement {
+    /// `val name: form = value;`, or with `mut`.
+    Let(name: Name, changes: Bool, form: Option<Id<Node>>, value: Id<Node>),
+    /// `to = value;`. With an operator, `to += value;`, which stands at `at`.
+    Assign(to: Id<Node>, operator: Option<BinaryOperator>, at: Span, value: Id<Node>),
+    Expression(Id<Node>),
+    Wrong,
+}
+
+pub enum Expr {
+    Name(Name),
+    /// The digits as they are written.
+    Number(Str),
+    Bool(Bool),
+    Unit,
+    /// An expression in parentheses.
+    Group(Id<Node>),
+    Unary(UnaryOperator, Id<Node>),
+    /// The operator stands at `at`.
+    Binary(left: Id<Node>, operator: BinaryOperator, at: Span, right: Id<Node>),
+    Call(Id<Node>, List<Argument>),
+    /// `of.name`
+    Member(Id<Node>, Name),
+    /// `Point { x: 1, y }`
+    Literal(Name, List<FieldValue>),
+    If(condition: Id<Node>, then: Id<Node>, other: Option<Id<Node>>),
+    Block(Block),
+    Return(Option<Id<Node>>),
+    Wrong,
+}
+
+pub struct Argument { pub name: Option<Name>, pub value: Id<Node> }
+
+/// A field in a struct literal. Without a value, a variable with its name is
+/// the value.
+pub struct FieldValue { pub name: Name, pub value: Option<Id<Node>> }
+
+pub struct Block {
+    pub statements: List<Id<Node>>,
+    /// The expression at the end without a `;`, which is the value.
+    pub value: Option<Id<Node>>,
+}
+
+@derive(Plain, Eq, Debug)
+pub enum UnaryOperator { Negate, Not }
+
+@derive(Plain, Eq, Debug)
+pub enum BinaryOperator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Remainder,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    And,
+    Or,
+}
+
+impl BinaryOperator {
+    /// As it is written.
+    pub fn symbol(self) -> Str => match self {
+        .Add => "+",
+        .Subtract => "-",
+        .Multiply => "*",
+        .Divide => "/",
+        .Remainder => "%",
+        .Equal => "==",
+        .NotEqual => "!=",
+        .Less => "<",
+        .LessEqual => "<=",
+        .Greater => ">",
+        .GreaterEqual => ">=",
+        .And => "&&",
+        .Or => "||",
+    };
+}
+
+// The parser gives a node its kind only when all its parts are there. So the
+// functions below look for parts by their kind, and a missing one is a mistake
+// of the compiler.
+impl Tree {
+    /// Where a node is.
+    pub fn at(self, n: Id<Node>) -> Span => self.nodes[n].at;
+
+    /// The declarations of the file.
+    pub fn items(self) -> List<Item> => self.children(self.root).map(fn(n) => self.item(n));
+
+    fn item(self, n: Id<Node>) -> Item {
+        val inside = self.children(n);
+        match self.nodes[n].kind {
+            .Function => {
+                val needs = inside.find(fn(c) => self.nodes[c].kind == .With);
+                val before_body = inside.slice(1..inside.len() - 1);
+                .Function(FunctionItem {
+                    name: self.name(n),
+                    params: self.children(inside[0]).map(
+                        fn(p) => ParamItem {
+                            name: self.name(p),
+                            owned: self.has(p, .Own),
+                            form: self.child(p, 0),
+                        },
+                    ),
+                    result: before_body.find(fn(c) => self.nodes[c].kind != .With),
+                    needs: if needs is some(w) { self.names(w) } else { [] },
+                    body: inside[inside.len() - 1],
+                })
+            }
+            .Struct => .Struct(StructItem {
+                name: self.name(n),
+                fields: self.children(inside[0]).map(
+                    fn(f) => FieldItem { name: self.name(f), form: self.child(f, 0) },
+                ),
+            }),
+            _ => .Wrong,
+        }
+    }
+
+    pub fn type_form(self, n: Id<Node>) -> TypeForm => match self.nodes[n].kind {
+        .NamedType => .Name(self.name(n)),
+        .UnitType => .Unit,
+        _ => .Wrong,
+    };
+
+    pub fn statement(self, n: Id<Node>) -> Statement {
+        val inside = self.children(n);
+        match self.nodes[n].kind {
+            .Let => .Let(
+                name: self.name(n),
+                changes: self.has(n, .Mut),
+                form: if inside.len() == 2 { some(inside[0]) } else { none },
+                value: inside[inside.len() - 1],
+            ),
+            .Assign => {
+                val operator = self.token(n, fn(k) => ASSIGNING.any(fn(a) => a.0 == k));
+                val found = ASSIGNING.find(fn(a) => a.0 == operator.kind);
+                .Assign(
+                    to: inside[0],
+                    operator: if found is some((_, first)) { first } else { none },
+                    at: operator.at,
+                    value: inside[1],
+                )
+            }
+            .ExpressionStatement => .Expression(inside[0]),
+            _ => .Wrong,
+        }
+    }
+
+    pub fn expr(self, n: Id<Node>) -> Expr {
+        val inside = self.children(n);
+        match self.nodes[n].kind {
+            .Name => .Name(self.name(n)),
+            .Number => .Number(self.source.slice(self.at(n))),
+            .Bool => .Bool(self.has(n, .True)),
+            .Unit => .Unit,
+            .Group => .Group(inside[0]),
+            .Unary => .Unary(if self.has(n, .Not) { .Not } else { .Negate }, inside[0]),
+            .Binary => {
+                val written = self.token(n, fn(k) => BINARY.any(fn(b) => b.0 == k));
+                val known = BINARY.find(fn(b) => b.0 == written.kind);
+                val (_, _, operator) = known ?? panic("an operator of the table");
+                .Binary(left: inside[0], operator, at: written.at, right: inside[1])
+            }
+            .Call => .Call(
+                inside[0],
+                self.children(inside[1]).map(
+                    fn(a) => Argument {
+                        name: if self.has(a, .Colon) { some(self.name(a)) } else { none },
+                        value: self.child(a, 0),
+                    },
+                ),
+            ),
+            .Member => .Member(inside[0], self.name(n)),
+            .Literal => .Literal(
+                self.name(n),
+                self.children(inside[0]).map(
+                    fn(v) => FieldValue { name: self.name(v), value: self.children(v).first() },
+                ),
+            ),
+            .If => .If(condition: inside[0], then: inside[1], other: inside.get(2)),
+            .Block => .Block(self.block(inside)),
+            .Return => .Return(inside.first()),
+            _ => .Wrong,
+        }
+    }
+
+    /// The last part of a block is its value when it is an expression.
+    fn block(self, parts: List<Id<Node>>) -> Block {
+        val value = parts.last().filter(
+            fn(n) => match self.nodes[n].kind {
+                .Let | .Assign | .ExpressionStatement | .Wrong => false,
+                _ => true,
+            },
+        );
+        val count = if value.is_some() { parts.len() - 1 } else { parts.len() };
+        Block { statements: parts.slice(0..count), value }
+    }
+
+    // ---- Parts -------------------------------------------------------------------
+
+    fn children(self, n: Id<Node>) -> List<Id<Node>> => self.nodes[n].parts.filter_map(
+        fn(p) => match p {
+            .Node(c) => some(c),
+            .Token(_) => none,
+        },
+    );
+
+    fn child(self, n: Id<Node>, i: Int) -> Id<Node> => self.children(n)[i];
+
+    fn tokens_of(self, n: Id<Node>) -> List<Token> => self.nodes[n].parts.filter_map(
+        fn(p) => match p {
+            .Token(t) => some(self.tokens[t]),
+            .Node(_) => none,
+        },
+    );
+
+    /// The first token of the node itself that `fits` accepts.
+    fn token(self, n: Id<Node>, fits: fn(TokenKind) -> Bool) -> Token {
+        self.tokens_of(n).find(fn(t) => fits(t.kind)) ?? panic("the parser required this token")
+    }
+
+    fn has(self, n: Id<Node>, kind: TokenKind) -> Bool {
+        self.tokens_of(n).any(fn(t) => t.kind == kind)
+    }
+
+    fn names(self, n: Id<Node>) -> List<Name> {
+        val all = self.tokens_of(n).filter(fn(t) => t.kind == .Name);
+        all.map(fn(t) => Name { text: self.source.slice(t.at), at: t.at })
+    }
+
+    fn name(self, n: Id<Node>) -> Name => self.names(n)[0].copy();
+}

@@ -1,0 +1,103 @@
+//! What the names outside functions mean.
+//!
+//! The declarations of a file can stand in any order (R1202). So this stage
+//! collects all of them before the next one looks at a type or a body.
+//!
+//! ```text
+//! struct Point { … }     Point    →   Struct(#0)
+//! fn main() { … }        main     →   Function(#0)
+//!                        println  →   Known(.Println), from the prelude
+//! ```
+//!
+//! The variables of a function aren't here: what they mean depends on the place
+//! in the body, so `check` keeps them.
+
+import ~/base.{Id, Table};
+import ~/diag.{Diagnostic};
+import ~/syntax.{FunctionItem, Name, StructItem, Tree};
+
+/// The declarations of a program.
+pub struct Names {
+    pub functions: Table<FunctionItem>,
+    pub structs: Table<StructItem>,
+    meanings: Map<Str, Meaning>,
+}
+
+/// What a name stands for.
+@derive(Plain, Eq, Debug)
+pub enum Meaning {
+    Function(Id<FunctionItem>),
+    Struct(Id<StructItem>),
+    /// Something of the prelude that the compiler knows.
+    Known(Known),
+}
+
+/// What the compiler knows by its name.
+///
+/// This is the only place with such names. Everything else asks for a variant.
+@derive(Plain, Eq, Debug)
+pub enum Known { Int, Bool, Println, Stdio }
+
+/// The names of the prelude. They hold unless the program declares the same
+/// name (R0138).
+val PRELUDE: List<(Str, Known)> = [
+    ("Int", .Int),
+    ("Bool", .Bool),
+    ("println", .Println),
+    ("Stdio", .Stdio),
+];
+
+impl Names {
+    /// What a name means outside a function.
+    pub fn find(self, name: Str) -> Option<Meaning> => self.meanings.get(name);
+
+    /// The function `main`, where the program starts.
+    pub fn main(self) -> Option<Id<FunctionItem>> => match self.find("main") {
+        some(.Function(f)) => some(f),
+        _ => none,
+    };
+}
+
+/// Collects the declarations of a file.
+pub fn collect_names(tree: Tree) -> (Names, List<Diagnostic>) {
+    mut names = Names { functions: Table.new(), structs: Table.new(), meanings: [:] };
+    mut problems: List<Diagnostic> = [];
+    mut declared: Map<Str, Name> = [:];
+    for item in own tree.items() {
+        val (name, meaning) = match item {
+            .Function(f) => {
+                val name = f.name.copy();
+                (name, Meaning.Function(names.functions.add(f)))
+            }
+            .Struct(s) => {
+                problems.extend(twice(s.fields.map(fn(f) => f.name.copy()), "R0503", s.name.text));
+                val name = s.name.copy();
+                (name, Meaning.Struct(names.structs.add(s)))
+            }
+            .Wrong => continue,
+        };
+        if declared.get(name.text) is some(other) {
+            problems.push(declared_twice(name, other, "R1203", "module `~`"));
+            continue;
+        }
+        names.meanings[name.text.copy()] = meaning;
+        declared[name.text.copy()] = name;
+    }
+    for (name, known) in PRELUDE { names.meanings.or_insert(name.copy(), .Known(known)); }
+    (names, problems)
+}
+
+/// The names that stand for a second time in a list.
+fn twice(all: List<Name>, rule: Str, inside: Str) -> List<Diagnostic> {
+    all.enumerate().filter_map(fn((i, name)) {
+        val other = all.slice(0..i).find(fn(o) => o.text == name.text);
+        other.map(fn(o) => declared_twice(name, o, rule, "`{inside}`"))
+    })
+}
+
+fn declared_twice(name: Name, other: Name, rule: Str, inside: Str) -> Diagnostic {
+    Diagnostic.error("E1210", rule, name.at, "`{name.text}` is declared twice in {inside}").note(
+        other.at,
+        "the other declaration",
+    )
+}

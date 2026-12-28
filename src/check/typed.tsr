@@ -1,0 +1,127 @@
+import ~/base.{Id, Span, Table};
+import ~/names.{Known};
+import ~/syntax.{FunctionItem, StructItem};
+import ~/types.{Type};
+
+/// The body of a function after checking: the typed tree.
+///
+/// Nothing in it needs the syntax again. Names are replaced by what they mean,
+/// arguments by the parameters that get them, and every expression has a type.
+pub struct Body {
+    pub locals: Table<Local>,
+    pub exprs: Table<Expr>,
+    /// What the function gives.
+    pub value: Id<Expr>,
+}
+
+/// A variable or a parameter.
+pub struct Local { pub name: Str, pub at: Span, pub ty: Id<Type>, pub kind: LocalKind }
+
+@derive(Plain, Eq, Debug)
+pub enum LocalKind {
+    /// `val x`
+    Val,
+    /// `mut x`
+    Mut,
+    /// A parameter, which the function only borrows.
+    Borrowed,
+    /// `own x`
+    Owned,
+}
+
+impl LocalKind {
+    /// Whether it can be assigned (R0123, R0124).
+    pub fn can_change(self) -> Bool => match self {
+        .Mut | .Owned => true,
+        .Val | .Borrowed => false,
+    };
+}
+
+pub struct Expr { pub kind: ExprKind, pub ty: Id<Type>, pub at: Span }
+
+pub enum ExprKind {
+    Unit,
+    Number(Int),
+    Bool(Bool),
+    Local(Id<Local>),
+    /// A field, by its position in the struct.
+    Field(Id<Expr>, Int),
+    /// A struct literal: the values in the order in which they are computed,
+    /// each with the position of its field.
+    Struct(Id<StructItem>, List<(Int, Id<Expr>)>),
+    /// `-x`. The operator stands at the span.
+    Negate(Id<Expr>, Span),
+    Not(Id<Expr>),
+    /// The operator stands at `at`. When the result doesn't fit, a panic names
+    /// this place.
+    Arithmetic(left: Id<Expr>, operator: Arithmetic, at: Span, right: Id<Expr>),
+    /// Both sides have the same type.
+    Compare(left: Id<Expr>, comparison: Comparison, right: Id<Expr>),
+    /// `a && b`: the right side is computed only if the left one is true.
+    Both(Id<Expr>, Id<Expr>),
+    /// `a || b`: the right side is computed only if the left one is false.
+    Either(Id<Expr>, Id<Expr>),
+    /// The arguments in the order in which they are computed, each with the
+    /// position of its parameter. The name of the function stands at `at`.
+    Call(function: Id<FunctionItem>, at: Span, arguments: List<(Int, Id<Expr>)>),
+    /// Something that the compiler provides, such as `println`.
+    CallKnown(known: Known, at: Span, argument: Id<Expr>),
+    If(condition: Id<Expr>, then: Id<Expr>, other: Option<Id<Expr>>),
+    Block(List<Statement>, Option<Id<Expr>>),
+    Return(Option<Id<Expr>>),
+    /// Something that was reported.
+    Wrong,
+}
+
+pub enum Statement {
+    /// A new variable gets its value.
+    Let(Id<Local>, Id<Expr>),
+    /// `to` is a variable or a part of one.
+    Assign(to: Id<Expr>, value: Id<Expr>),
+    /// `to += value`, with the operator at `at`.
+    Change(to: Id<Expr>, operator: Arithmetic, at: Span, value: Id<Expr>),
+    Expression(Id<Expr>),
+}
+
+/// The operators that compute a number, and panic when it doesn't fit (R2123).
+@derive(Plain, Eq, Debug)
+pub enum Arithmetic { Add, Subtract, Multiply, Divide, Remainder }
+
+@derive(Plain, Eq, Debug)
+pub enum Comparison { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+
+impl Expr {
+    /// The expressions directly in this one, in the order in which they are
+    /// computed. A pass that looks for something in a whole body needs nothing
+    /// else.
+    pub fn parts(self) -> List<Id<Expr>> => match self.kind {
+        .Unit | .Number(_) | .Bool(_) | .Local(_) | .Wrong => [],
+        .Field(of, _) => [of],
+        .Struct(_, values) => values.map(fn(v) => v.1),
+        .Negate(of, _) | .Not(of) => [of],
+        .Arithmetic(left, _, _, right) => [left, right],
+        .Compare(left, _, right) => [left, right],
+        .Both(left, right) | .Either(left, right) => [left, right],
+        .Call(_, _, arguments) => arguments.map(fn(a) => a.1),
+        .CallKnown(_, _, argument) => [argument],
+        .If(condition, then, other) => and([condition, then], other),
+        .Block(statements, value) => and(statements.flat_map(fn(s) => s.parts()), value),
+        .Return(value) => and([], value),
+    };
+}
+
+impl Statement {
+    fn parts(self) -> List<Id<Expr>> => match self {
+        .Let(_, value) => [value],
+        .Assign(to, value) => [to, value],
+        .Change(to, _, _, value) => [to, value],
+        .Expression(e) => [e],
+    };
+}
+
+/// The list with one more expression, if there is one.
+fn and(own all: List<Id<Expr>>, last: Option<Id<Expr>>) -> List<Id<Expr>> {
+    mut out = all;
+    if last is some(e) { out.push(e); }
+    out
+}
