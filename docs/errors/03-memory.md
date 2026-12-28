@@ -10,9 +10,9 @@ A variable is used after its value was moved, and its type doesn't implement `Co
 error[E0301]: `file` was moved on line 3
 ```
 
-Move the value at its last use, or let both uses borrow it.
+Move the value at its last use, or let both uses borrow it. The other use can be in the same call.
 
-- Rules: R0323, R0324, R0325, R0330, R0333, R0942, R1725
+- Rules: R0323, R0324, R0325, R0330, R0333, R0379, R0942, R1725
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#moves-implicit-on-last-use)
 
 ### E0302

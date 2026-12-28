@@ -284,7 +284,7 @@ One that isn't built yet is an error, too.
 
 ### R2946 What `unread-variable` reports
 
-It is about variables of `val` and `mut`. Assigning isn't reading. A name with `_` at the start isn't reported, nor a variable whose type has `Drop`.
+It is about variables of `val` and `mut`. Assigning isn't reading. A read counts even where it can never run, as after a `return`. A name with `_` at the start isn't reported, nor a variable whose type has `Drop`.
 
 - Lint: `unread-variable`
 

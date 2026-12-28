@@ -309,7 +309,7 @@ It can't be kept in a variable that outlives it, in the field of a struct, in a 
 
 A call borrows its arguments until it returns. So a value that isn't copied implicitly can't be the argument of an `own` parameter and of another parameter of the same call.
 
-- Error: E0302
+- Error: E0302, or E0301 for a type without `Copy`
 
 ## Projections
 
