@@ -170,7 +170,7 @@ It comes from the types of the arguments, or is written like a type argument: `G
 
 ### R2330 What can be written as a length
 
-It is an integer literal, a constant of type `Int`, a length, or a `comptime` parameter of type `Int`. The value `[0; comptime 1 + 1]` can also have a `comptime` expression, but a type can't. In system code, it can also be `sys.size_of<T>()` and the like ([memory layout](https://github.com/tsootr/reference/blob/main/system-layer.md#memory-layout)).
+It is an integer literal, a constant of type `Int`, a length, or a `comptime` parameter of type `Int`. The value `[0; comptime 1 + 1]` can also have a `comptime` expression, but a type can't. In system code, it can also be `sys.size_of<T>()` and the like ([memory layout](19-system-layer.md#layout)).
 
 - Error: E0410
 

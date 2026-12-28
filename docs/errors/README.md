@@ -13,8 +13,10 @@ The first two digits are the concern, as in the numbers of the rules. A code is 
 | `E04xx` | functions | [04-functions.md](04-functions.md) |
 | `E06xx` | traits and generics | [06-traits.md](06-traits.md) |
 | `E07xx` | failing functions | [07-errors.md](07-errors.md) |
+| `E09xx` | tasks | [09-tasks.md](09-tasks.md) |
 | `E10xx` | capabilities | [10-capabilities.md](10-capabilities.md) |
 | `E12xx` | modules and packages | [12-modules.md](12-modules.md) |
+| `E13xx` | compile-time code and attributes | [13-compile-time.md](13-compile-time.md) |
+| `E14xx`, `E15xx`, `E16xx` | texts of HTML, wire formats and regular expressions | [14-formats.md](14-formats.md) |
 | `E17xx` | contracts | [17-contracts.md](17-contracts.md) |
-
-The other codes are still in [diagnostics](https://github.com/tsootr/reference/blob/main/diagnostics.md). They move here together with their rules.
+| `E19xx` | system code and calls of C | [19-system-layer.md](19-system-layer.md) |

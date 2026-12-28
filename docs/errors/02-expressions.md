@@ -12,7 +12,7 @@ error[E0201]: expected `Float`, found an integer literal
 
 Write the value in the expected type (`3.0`) or convert it (`Float(n)`, `Path.from(name)`). Only a literal takes its type from context.
 
-- Rules: R0107, R0139, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R0702, R0703, R0706, R0721, R0722, R0724, R0725, R0752, R1701, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335
+- Rules: R0107, R0139, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R0702, R0703, R0706, R0721, R0722, R0724, R0725, R0752, R0956, R0978, R1308, R1330, R1363, R1701, R1948, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335, R2416, R2422
 - Example: [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#bindings), [chapter 5](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#newtypes)
 
 ### E0202
@@ -34,7 +34,7 @@ The arguments of a call don't fit the parameters: one is missing, there is one t
 error[E0203]: missing argument `name` in the call of `User.new`
 ```
 
-- Rules: R0414, R0416, R0463
+- Rules: R0414, R0416, R0463, R0973
 
 ### E0204
 
@@ -45,7 +45,7 @@ error[E0204]: no field `nmae` on `User`
   help: did you mean `name`?
 ```
 
-- Rules: R0139, R0446, R0515, R0518, R0531, R0532, R0630, R0631, R0636, R0648, R0657, R2320
+- Rules: R0139, R0446, R0515, R0518, R0531, R0532, R0630, R0631, R0636, R0648, R0657, R1332, R1948, R2320
 
 ### E0205
 
@@ -78,7 +78,7 @@ error[E0207]: `return` can't leave a `comptime` expression
 error[E0207]: an error can't leave a `defer`
 ```
 
-- Rules: R0257, R0262, R0266, R1715, R2022
+- Rules: R0257, R0262, R0266, R0911, R0969, R1715, R2022
 
 ### E0208
 
@@ -89,7 +89,7 @@ error[E0208]: `val` needs a pattern that matches every value; `some(x)` doesn't 
   help: use `guard … is some(x) else { … }` or `match`
 ```
 
-- Rules: R0122, R0238
+- Rules: R0122, R0238, R0977
 
 ### E0209
 
@@ -103,7 +103,7 @@ error[E0209]: `r` is bound in one alternative of the pattern but not in the othe
 
 ### E0210
 
-A struct literal leaves out a field that has no default, or gives a field twice. Or a struct or variant pattern without `..` leaves out a field, or has a different number of positional fields than the variant. Or a value of a struct whose fields [share their place](https://github.com/tsootr/reference/blob/main/system-layer.md#memory-layout) isn't written with exactly one field.
+A struct literal leaves out a field that has no default, or gives a field twice. Or a struct or variant pattern without `..` leaves out a field, or has a different number of positional fields than the variant. Or a value of a struct whose fields [share their place](../rules/19-system-layer.md#layout) isn't written with exactly one field.
 
 ```text
 error[E0210]: missing field `email` in the literal of `User`
@@ -111,7 +111,7 @@ error[E0210]: missing field `y` in the pattern of `Point`
   help: add `..` to skip the other fields
 ```
 
-- Rules: R0231, R0378, R0505
+- Rules: R0231, R0378, R0505, R1942
 
 ### E0211
 
@@ -233,4 +233,4 @@ error[E0222]: the result of `begin` must be used
   = help: write `_ = …;` if you really don't need it
 ```
 
-- Rules without a number yet: [attributes read by the compiler](https://github.com/tsootr/reference/blob/main/attributes.md#attributes-read-by-the-compiler)
+- Rules: R1349

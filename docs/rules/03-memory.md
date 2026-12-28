@@ -18,7 +18,7 @@ Assigning, passing or returning a value never makes two variables refer to the s
 
 ### R0302 A value has no address
 
-A program can't take the address of a value, and there is no arithmetic with addresses. Only [system code](https://github.com/tsootr/reference/blob/main/system-layer.md) has addresses.
+A program can't take the address of a value, and there is no arithmetic with addresses. Only [system code](19-system-layer.md) has addresses.
 
 - Error: E0211, E0002
 

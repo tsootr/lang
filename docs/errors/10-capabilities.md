@@ -27,7 +27,7 @@ error[E1001]: `load` can't use `SystemFs`: only `main` and `@integration` tests 
   help: call `Fs`, which is what the caller provides
 ```
 
-- Rules: R0435, R1002, R1006, R1007, R1008, R1021, R1022, R1031, R1034, R1035, R1036, R1038, R1039, R1040, R1042
+- Rules: R0435, R0952, R0966, R1002, R1006, R1007, R1008, R1021, R1022, R1031, R1034, R1035, R1036, R1038, R1039, R1040, R1042, R1303, R2613
 - Example: [chapter 12](https://github.com/tsootr/book/blob/main/12-capabilities.md#rules)
 
 ### E1002
@@ -52,5 +52,4 @@ error[E1003]: only an `@integration` test can hold a capability
 ```
 
 - Rules: R1032
-- Rules without a number yet: [test declarations](https://github.com/tsootr/reference/blob/main/testing.md#test-declarations)
 - Example: [chapter 11](https://github.com/tsootr/book/blob/main/11-testing.md#http-and-integration-tests)

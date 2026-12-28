@@ -64,7 +64,7 @@ error[E1204]: unknown field `editon` in `[package]`
   help: did you mean `edition`?
 ```
 
-- Rules: R1238, R1240, R1241
+- Rules: R1238, R1240, R1241, R1903, R2514, R2603
 - Rules without a number yet: [tsootrtoml](https://github.com/tsootr/reference/blob/main/cli.md#tsootrtoml)
 
 ### E1205
@@ -138,8 +138,7 @@ error[E1210]: `User` is declared twice in module `~/users`
   note: the other declaration is at src/users/user.tsr:5:12
 ```
 
-- Rules: R0359, R0405, R0503, R0519, R0522, R0536, R0538, R0603, R1203, R1221, R2302
-- Rules without a number yet: [test declarations](https://github.com/tsootr/reference/blob/main/testing.md#test-declarations)
+- Rules: R0359, R0405, R0503, R0519, R0522, R0536, R0538, R0603, R1203, R1221, R2302, R2406
 
 ### E1211
 

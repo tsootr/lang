@@ -10,7 +10,7 @@ A call to a failing function is neither marked with `try` nor handled with `catc
 error[E0701]: unhandled failure: `parse_port` fails with `ParseError`
 ```
 
-- Rules: R0462, R0715, R0720, R0734
+- Rules: R0462, R0715, R0720, R0734, R0908, R0941, R0959, R0965
 - Example: [chapter 8](https://github.com/tsootr/book/blob/main/08-errors.md#propagating-with-try)
 
 ### E0702
@@ -23,7 +23,7 @@ error[E0702]: `ParseError` isn't in the error set of `load_config`
   help: add it to the `fails` clause, or implement `From<ParseError>` for `IoError`
 ```
 
-- Rules: R0429, R0710, R0711, R0713, R0719, R0729, R0751
+- Rules: R0429, R0710, R0711, R0713, R0719, R0729, R0751, R0936, R0937
 
 ### E0703
 

@@ -13,7 +13,7 @@ error[E0120]: `Account.LIMIT` is a constant, so it can't be changed
 
 Declare the variable with `mut`.
 
-- Rules: R0123, R0125, R0127, R0129, R0217, R0218, R0244, R0247, R0249, R0251, R0277, R0336, R0339, R0345, R0356, R0362, R0363, R0433, R0439, R2027, R2036, R2058
+- Rules: R0123, R0125, R0127, R0129, R0217, R0218, R0244, R0247, R0249, R0251, R0277, R0336, R0339, R0345, R0356, R0362, R0363, R0433, R0439, R0974, R1310, R2027, R2036, R2058
 - Example: [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#bindings)
 
 ### E0121
@@ -63,7 +63,7 @@ error[E0124]: no type `Usr` in scope
   help: did you mean `User`?
 ```
 
-- Rules: R0117, R0143, R0144, R0216, R0259, R0406, R0407, R0442, R0530, R0535, R0624, R0632, R0650, R0656, R1003, R1011, R1721, R1722, R2305, R2309
+- Rules: R0117, R0143, R0144, R0216, R0259, R0406, R0407, R0442, R0530, R0535, R0624, R0632, R0650, R0656, R1003, R1011, R1326, R1358, R1721, R1722, R2305, R2309, R2404, R2410, R2415
 
 ### E0125
 
@@ -76,7 +76,7 @@ error[E0125]: `main` can't return a value
 
 To end a program with an exit code, call `os.exit(code)`.
 
-- Rules: R0146, R0148, R0149, R0151
+- Rules: R0146, R0148, R0149, R0151, R2604
 
 ### E0126
 

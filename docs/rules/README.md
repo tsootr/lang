@@ -15,13 +15,19 @@ The first two digits of a number are its concern. Where a concern has error code
 | `R05xx` | structs, enums, methods, and the layout of a type | [05-types.md](05-types.md) |
 | `R06xx` | traits: implementations, the choice of a method, traits as types | [06-traits.md](06-traits.md) |
 | `R07xx` | errors: optional values, `fails`, `try`, `catch`, `Result`, panics | [07-errors.md](07-errors.md) |
+| `R09xx` | tasks: scopes, what a task uses, `Send`, cancelling, channels, parallel loops | [09-tasks.md](09-tasks.md) |
 | `R10xx` | capabilities: requiring and providing them, the rights of a program | [10-capabilities.md](10-capabilities.md) |
 | `R12xx` | modules, imports, visibility and packages | [12-modules.md](12-modules.md) |
+| `R13xx` | compile-time code, reflection, derives, attributes, template literals | [13-compile-time.md](13-compile-time.md) |
 | `R17xx` | contracts: conditions, invariants, checking, the report | [17-contracts.md](17-contracts.md) |
+| `R19xx` | the system layer: marks, addresses, layouts, the order of accesses | [19-system-layer.md](19-system-layer.md) |
 | `R20xx` | memory: the life of a value, from its destruction to shared values and functions that don't allocate | [20-life-of-a-value.md](20-life-of-a-value.md) |
 | `R21xx` | literals, numbers and operators | [21-numbers-and-operators.md](21-numbers-and-operators.md) |
 | `R22xx` | built-in types: what they implement, how they are shown, derives | [22-built-in-types.md](22-built-in-types.md) |
 | `R23xx` | generics: type parameters, associated types, lengths | [23-generics.md](23-generics.md) |
+| `R24xx` | tests: assertions, tables, properties, snapshots | [24-tests.md](24-tests.md) |
+| `R25xx` | calling C | [25-calling-c.md](25-calling-c.md) |
+| `R26xx` | programs without an operating system | [26-programs-without-a-system.md](26-programs-without-a-system.md) |
 
 The other concerns are still in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), without numbers. They move here one after the other.
 

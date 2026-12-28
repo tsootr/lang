@@ -212,7 +212,7 @@ It matches every value. It never compares with a variable or a constant that exi
 
 ### R0237 A pattern that tests doesn't have the name of a constant
 
-In `match`, `catch`, `is` and the [assertions](https://github.com/tsootr/reference/blob/main/testing.md#assertions), a name in a pattern can't be the one of a constant that the file declares or imports. To compare with a constant, write a guard: `n if n == LOW`.
+In `match`, `catch`, `is` and the [assertions](24-tests.md#assertions), a name in a pattern can't be the one of a constant that the file declares or imports. To compare with a constant, write a guard: `n if n == LOW`.
 
 - Error: E0221
 - Why: `LOW => …` looks like a comparison, but would match everything.
