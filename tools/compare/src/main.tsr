@@ -1,0 +1,146 @@
+//! Compares this compiler with `bootstrap`: every program in a folder has to
+//! mean the same for both.
+//!
+//! What a user can see is compared: whether the program is accepted, the code
+//! and the place of each error, and what the program writes and its exit code.
+//! The words of a message may differ.
+//!
+//! `not-yet.txt`, beside the folder, lists the programs that differ, each with a
+//! reason. One that differs and isn't listed is a failure, and so is one that is
+//! listed and doesn't differ.
+
+import std/cli;
+import std/fs;
+import std/fs.{Fs, Path};
+import std/io.{Read};
+import std/os;
+import std/os.{Command, Env, Output, Programs};
+import std/os/env;
+
+/// Compares two compilers.
+@derive(Cli, Eq, Debug)
+pub struct Args {
+    /// The compiler that is right.
+    @cli(positional) old: Path,
+    /// The compiler that is tested.
+    @cli(positional) new: Path,
+    /// The folder with the programs.
+    @cli(positional) programs: Path,
+    /// A folder where both compilers write what they build. It isn't part of a
+    /// package, because a compiler refuses a single file there.
+    @cli(positional) work: Path,
+}
+
+/// What a compiler makes of a program.
+@derive(Eq, Debug, Copy)
+struct Outcome {
+    /// Code and place of each error, in the order of the places. After an error
+    /// of syntax only the first one counts, because it depends on the parser
+    /// where it goes on.
+    errors: List<Str>,
+    /// What the program does, if it has a `main` and no errors.
+    run: Option<Output>,
+}
+
+fn main() -> () fails Error {
+    val args = cli.parse_or_exit<Args>();
+    val files = (try fs.read_dir(args.programs)).map(fn(e) => e.path.copy()).filter(
+        fn(p) => p.extension() == some("tsr"),
+    );
+    val names = files.map(fn(p) => p.stem()).sorted();
+    val listed = try read_list(args.programs / "../not-yet.txt");
+    mut wrong = 0;
+    for name in listed.map(fn(l) => l.0.copy()).filter(fn(l) => !names.contains(l)) {
+        println("{name} is listed, and there is no such program");
+        wrong += 1;
+    }
+    for name in names {
+        val difference = try compare(args, name);
+        val known = listed.any(fn(l) => l.0 == name);
+        if difference.is_some() == known { continue; }
+        wrong += 1;
+        match difference {
+            some(d) => println("{name} differs\n{d}"),
+            none => println("{name} is listed in not-yet.txt, but doesn't differ"),
+        }
+    }
+    println("{names.len()} programs, {listed.len()} known differences, {wrong} problems");
+    if wrong > 0 { os.exit(1); }
+}
+
+/// The lines `name: reason`.
+fn read_list(p: Path) -> List<(Str, Str)> fails Error with Fs {
+    val text = try fs.read_to_str(p);
+    val lines = text.lines().filter(fn(l) => !l.trim().is_empty() && !l.starts_with("#"));
+    lines.map(fn(l) => l.split_once(": ") ?? panic("not-yet.txt has a line without a reason: {l}"))
+}
+
+/// Asks both compilers at the same time, and gives what differs.
+fn compare(args: Args, name: Str) -> Option<Str> fails Error with Env, Fs, Programs {
+    val file = args.programs / "{name}.tsr";
+    val (old, new) = try scope {
+        val a = spawn { try outcome(args.old, file, args.work / "old/{name}") };
+        val b = spawn { try outcome(args.new, file, args.work / "new/{name}") };
+        (try a.join(), try b.join())
+    };
+    if old == new { return none; }
+    some("  old: {old.show()}\n  new: {new.show()}")
+}
+
+/// Builds the program in a folder of its own, and runs it.
+fn outcome(compiler: Path, file: Path, folder: Path) -> Outcome fails Error with Env, Fs, Programs {
+    try fs.create_dir_all(folder);
+    val text = try fs.read(file);
+    try fs.write(folder / "program.tsr", text);
+    val checked = try run(compiler, ["check", "program.tsr"], folder);
+    val errors = errors_in("{checked.stdout_str()}{checked.stderr_str()}");
+    // A compiler that breaks down isn't one that finds an error.
+    if checked.status != 0 && (checked.status != 1 || errors.is_empty()) {
+        return Outcome { errors, run: some(checked) };
+    }
+    if !errors.is_empty() { return Outcome { errors, run: none }; }
+    val built = try run(compiler, ["build", "program.tsr"], folder);
+    if built.status != 0 { return Outcome { errors, run: some(built) }; }
+    Outcome { errors, run: some(try run(folder / "target/debug/program", [], folder)) }
+}
+
+/// Runs a program to its end, whatever its exit code is. Its path is made
+/// absolute, because it starts in another directory than this one.
+fn run(program: Path, args: List<Str>, folder: Path) -> Output fails Error with Env, Programs {
+    val path = if program.is_absolute() { program.copy() } else { env.cwd() / program.to_str() };
+    mut child = try Command.new(path.to_str()).args(args).dir(folder).spawn ();
+    val stdout = try child.stdout.read_all();
+    val stderr = try child.stderr.read_all();
+    Output { status: child.wait(), stdout, stderr }
+}
+
+/// The code and the place of each error in what a compiler has written:
+///
+/// ```text
+/// error[E0301]: `p` was moved
+///   --> program.tsr:3:9
+/// ```
+fn errors_in(text: Str) -> List<Str> {
+    val lines = text.lines();
+    mut found: List<(Int, Int, Str)> = [];
+    for i, line in lines.enumerate() {
+        val rest = line.strip_prefix("error[") ?? continue;
+        val (code, _) = rest.split_once("]") ?? continue;
+        if i + 1 == lines.len() { continue; }
+        val (_, place) = lines[i + 1].split_once("--> ") ?? continue;
+        val parts = place.split(":");
+        found.push((number(parts[1]), number(parts[2]), code));
+    }
+    found.sort();
+    val all = found.map(fn((line, column, code)) => "{code} at {line}:{column}");
+    if found.any(fn(f) => f.2 == "E0002") { all.slice(0..1) } else { all }
+}
+
+fn number(s: Str) -> Int => Int.parse(s) catch { _ => panic("a place has no number: {s}") };
+
+impl Outcome {
+    fn show(self) -> Str => match self.run {
+        none => self.errors.join(", "),
+        some(o) => "exit code {o.status}, {o.stdout_str():?}, {o.stderr_str():?}",
+    };
+}
