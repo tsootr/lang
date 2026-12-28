@@ -311,6 +311,12 @@ A call as a statement is an error, also with `try` or `catch`. `_ = f();` says t
 - Why: a program never does something else than it says.
 - Planned: `@kernel`, `@tile_kernel`, `@tune`, `@multiversion` and `@secret`.
 
+### R1364 A function for a GPU has a mark
+
+`@kernel` marks one that runs once for each thread of a launch, and `@tile_kernel` one that works on parts of a tensor.
+
+- Planned: both, with the rules about what such a function can do.
+
 ## Attributes of derives
 
 ### R1353 A derive names its attributes in `attrs`

@@ -175,6 +175,8 @@ error[E0217]: the format specifier `.2` doesn't work on `Int`
 
 The specifiers and their types: [str](https://github.com/tsootr/std-docs/blob/main/str.md#interpolation-and-formatting).
 
+- Rules: R2713
+
 ### E0218
 
 Nothing in the function says what a type is: that of a variable or a value, or a type argument of a call. In `Page.count()`, it can be the one of `Page`: `Page<Int>.count()` says it. The type of a value before `.name`, `?.name`, `+` or `[…]`, of one that is called, that a `for` goes through or that a pattern takes apart, must be known at that place: in `val f = fn(x) => x.name;` the closure has to say it, `fn(x: User) => …`. A declaration without a value needs a type: `val x: Int;`. Or `.Red` stands where no type is expected, so nothing says which enum it belongs to.
@@ -191,7 +193,7 @@ Each `_` is a part that isn't known. Later uses count too: after `mut xs = [];`,
 
 ### E0219
 
-A whole number literal is too large or too small for its type, which it takes from its context, or which is `Int` when the context gives none.
+A number or a duration is too large or too small for its type. A number takes its type from the context; without one, it is an `Int` or a `Float`.
 
 ```text
 error[E0219]: 300 doesn't fit `Int8`

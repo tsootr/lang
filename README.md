@@ -8,8 +8,6 @@ The place for a compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
 | [docs/reference/](docs/reference/) | the explanation of the rules, with examples and tables |
 
-These pages have every rule except those about the grammar, the runtime, the tool `tsootr` and versions. These are still in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), and move here one after the other.
-
 ## Licence
 
 [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose.

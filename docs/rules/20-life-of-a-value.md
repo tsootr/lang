@@ -14,6 +14,10 @@ This holds for a variable that still owns its value at the end of its scope.
 
 The last variable that was declared is destroyed first.
 
+### R2059 A pattern in a declaration counts as one variable
+
+After `val (a, b) = pair();`, the parts that weren't moved are destroyed together, in their order inside the value. This holds for `val _` as well.
+
 ### R2004 `defer` takes part in the order
 
 The deferred actions of a scope and its variables have one order: what comes last in the source is undone first.
@@ -24,11 +28,19 @@ The deferred actions of a scope and its variables have one order: what comes las
 
 Its `drop` method runs first, if it has one. Then its fields are destroyed in the order of their declaration.
 
+### R2060 A variant is destroyed before its fields
+
+The `drop` of the enum runs first, if it has one. Then the fields of the variant are destroyed in the order of their declaration.
+
 ### R2006 A list is destroyed from front to back
+
+### R2061 Sets and maps are destroyed in the order of iteration
+
+A `Map` destroys its keys first, then its values.
 
 ### R2007 A temporary value is destroyed after the call that uses it
 
-A value that isn't stored in a variable is destroyed after the call or the operator that uses it. In `print_name(load_user())`, the user is destroyed when `print_name` returns.
+A value that isn't stored in a variable is destroyed after the call or the operator that uses it. In `print_name(load_user())`, the user is destroyed when `print_name` returns, and in `load_user().name.len()`, when `len` does.
 
 - Except: R2008
 

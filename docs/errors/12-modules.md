@@ -57,15 +57,14 @@ error[E1203]: `@open` struct `Range` declares an invariant
 
 ### E1204
 
-`tsootr.toml` isn't valid: it isn't valid TOML, a required field is missing, a value has the wrong type or form, a section, a field or a [lint](https://github.com/tsootr/reference/blob/main/cli.md#lints) is unknown, a `[[bin]]` names a `main` file that doesn't exist or doesn't declare `main`, or two of them have the same name.
+`tsootr.toml` isn't valid: it isn't valid TOML, a required field is missing, a value has the wrong type or form, a section, a field or a [lint](../rules/29-tool.md#lints) is unknown, a `[[bin]]` names a `main` file that doesn't exist or doesn't declare `main`, or two of them have the same name.
 
 ```text
 error[E1204]: unknown field `editon` in `[package]`
   help: did you mean `edition`?
 ```
 
-- Rules: R1238, R1240, R1241, R1903, R2514, R2603
-- Rules without a number yet: [tsootrtoml](https://github.com/tsootr/reference/blob/main/cli.md#tsootrtoml)
+- Rules: R1238, R1240, R1241, R1903, R2514, R2603, R2901, R2902, R2903, R2904, R2935, R2945
 
 ### E1205
 

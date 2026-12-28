@@ -1,6 +1,6 @@
 # Names: files, statements, variables and scopes
 
-How the text of a program is divided into statements, how things are named, and where a name can be used. The [reference](../reference/names.md) explains these rules with examples. Which tokens and forms exist is in the [grammar](https://github.com/tsootr/reference/blob/main/grammar.md).
+How the text of a program is divided into statements, how things are named, and where a name can be used. The [reference](../reference/names.md) explains these rules with examples. Which tokens and forms exist is in the [grammar](../reference/grammar.md).
 
 ## Source files
 
@@ -103,10 +103,9 @@ It declares nothing, and it can't be read.
 
 ### R0118 A reserved word isn't an identifier
 
-The words are listed in [keywords](https://github.com/tsootr/reference/blob/main/keywords.md).
-
 - Error: E0002
 - Except: R0119
+- See: R2735
 
 ### R0119 A reserved word can name a function, a method or a field
 

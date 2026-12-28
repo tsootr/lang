@@ -28,8 +28,10 @@ The first two digits of a number are its concern. Where a concern has error code
 | `R24xx` | tests: assertions, tables, properties, snapshots | [24-tests.md](24-tests.md) |
 | `R25xx` | calling C | [25-calling-c.md](25-calling-c.md) |
 | `R26xx` | programs without an operating system | [26-programs-without-a-system.md](26-programs-without-a-system.md) |
-
-The other concerns are still in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), without numbers. They move here one after the other.
+| `R27xx` | grammar: comments, literals, words, forms with two meanings | [27-grammar.md](27-grammar.md) |
+| `R28xx` | the runtime: tasks, and the end of a program | [28-runtime.md](28-runtime.md) |
+| `R29xx` | the tool `tsootr`: `tsootr.toml`, building, checking, lints | [29-tool.md](29-tool.md) |
+| `R30xx` | versions, and what they promise | [30-versions.md](30-versions.md) |
 
 ## An entry
 
@@ -61,7 +63,7 @@ Moving out of something borrowed is an error.
 1. A number is never used again. A rule that is removed keeps its entry, which says since when it doesn't hold.
 2. A new rule gets the next free number of its concern, and stands in the section where a reader looks for it. So the order of the numbers means nothing.
 3. A concern that has used its 100 numbers gets a second range.
-4. When the text of a rule changes, its meaning may change only as [versions and stability](https://github.com/tsootr/reference/blob/main/versions.md#changes-of-the-core) allows.
+4. When the text of a rule changes, its meaning may change only as [versions and stability](30-versions.md#changes-of-the-core) allows.
 
 ## Tests
 

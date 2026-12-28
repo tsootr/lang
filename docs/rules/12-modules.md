@@ -238,7 +238,7 @@ Its errors are.
 
 ### R1246 The `edition` of a package fixes its syntax
 
-It also decides which lints are errors by default. A lint that only warns can come with any [version](https://github.com/tsootr/reference/blob/main/versions.md#changes-of-the-core).
+It also decides which lints are errors by default. A lint that only warns can come with any [version](30-versions.md#changes-of-the-core).
 
 ### R1247 A compiler knows every edition
 
