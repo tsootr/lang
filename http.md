@@ -70,7 +70,7 @@ Guide, with the full error-to-response pattern: [14 — Standard library for web
 |---|---|
 | `Server.bind(addr: Str) -> Server fails NetError with Net` | `":8080"` |
 | `Server.bind(addr: Str, tls: tls.ServerConfig) -> Server fails NetError with Net` | HTTPS |
-| `fn serve(own self, own r: Router) -> () fails NetError with Clock, Process, Stdio` | runs until shutdown, and fails when the system gives no more connections; writes the errors of the server to the standard error stream |
+| `fn serve(own self, own r: Router) -> () fails NetError with Clock, Process, Rand, Stdio` | runs until shutdown, and fails when the system gives no more connections; writes the errors of the server to the standard error stream |
 | `fn local_addr(self) -> SocketAddr` | the address the server listens on; the actual port when bound to `:0` |
 | `fn max_body(own self, bytes: Int) -> Server` | default 1 MB; larger bodies get `413` |
 | `fn request_timeout(own self, d: Duration) -> Server` | default 30s; the deadline of each request scope. A request that takes longer is cancelled and gets `503` |
@@ -180,7 +180,7 @@ The server writes `Date`, `Content-Length`, `Transfer-Encoding` and `Connection`
 An error that a handler fails with becomes an `application/problem+json` body (RFC 9457), when it has `@derive(Problem)` ([08](https://github.com/tsootr/book/blob/main/08-errors.md#http-responses-deriveproblem)). The router adds two members that the error doesn't know:
 
 1. `type` is the text given to `problem_base`, followed by the error's code. Nothing is put between them, so the text ends with `/` or `#`. Without `problem_base`, and for a problem without a code such as that of `Response.problem`, `type` is `"about:blank"`.
-2. `request_id` is in the answer to an error with a status of `500` or above, and to a panic. The server writes the same id to its log, next to the error. It is the header `X-Request-Id` of the request, if that has at most 128 letters, digits, `-`, `_` and `.` of ASCII. Otherwise it is new and random.
+2. `request_id` is in the answer to an error with a status of `500` or above, and to a panic. The server writes the same id to its log, next to the error. It is the header `X-Request-Id` of the request, if that has at most 128 letters, digits, `-`, `_` and `.` of ASCII. Otherwise it is new: 32 random hexadecimal digits from `Rand` in a server. A `TestClient` counts instead, so that a test gets the same ids each time: the first one is `00000000000000000000000000000001`.
 
 ```tsootr
 import std/http.{Problem, Request, Response, Router, TestClient};
