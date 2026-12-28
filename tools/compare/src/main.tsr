@@ -2,7 +2,8 @@
 //! mean the same for both.
 //!
 //! What a user can see is compared: whether the program is accepted, the code
-//! and the place of each error, and what the program writes and its exit code.
+//! and the place of each error and warning, and what the program writes and its
+//! exit code.
 //! The words of a message may differ.
 //!
 //! `not-yet.txt`, beside the folder, lists the programs that differ, each with a
@@ -16,6 +17,9 @@ import std/io.{Read};
 import std/os;
 import std/os.{Command, Env, Output, Programs};
 import std/os/env;
+
+/// The lints that this compiler has. `bootstrap` has more, which don't count.
+val LINTS: List<Str> = ["unread-variable"];
 
 /// Compares two compilers.
 @derive(Cli, Eq, Debug)
@@ -38,6 +42,8 @@ struct Outcome {
     /// of syntax only the first one counts, because it depends on the parser
     /// where it goes on.
     errors: List<Str>,
+    /// The same for each warning, if there is no error.
+    warnings: List<Str>,
     /// What the program does, if it has a `main` and no errors.
     run: Option<Output>,
 }
@@ -93,15 +99,19 @@ fn outcome(compiler: Path, file: Path, folder: Path) -> Outcome fails Error with
     val text = try fs.read(file);
     try fs.write(folder / "program.tsr", text);
     val checked = try run(compiler, ["check", "program.tsr"], folder);
-    val errors = errors_in("{checked.stdout_str()}{checked.stderr_str()}");
+    val said = "{checked.stdout_str()}{checked.stderr_str()}";
+    val errors = first_of_syntax(reported(said, "error"));
     // A compiler that breaks down isn't one that finds an error.
     if checked.status != 0 && (checked.status != 1 || errors.is_empty()) {
-        return Outcome { errors, run: some(checked) };
+        return Outcome { errors, warnings: [], run: some(checked) };
     }
-    if !errors.is_empty() { return Outcome { errors, run: none }; }
+    if !errors.is_empty() { return Outcome { errors, warnings: [], run: none }; }
+    val warnings = reported(said, "warning").filter(
+        fn(w) => LINTS.any(fn(l) => w.starts_with("{l} ")),
+    );
     val built = try run(compiler, ["build", "program.tsr"], folder);
-    if built.status != 0 { return Outcome { errors, run: some(built) }; }
-    Outcome { errors, run: some(try run(folder / "target/debug/program", [], folder)) }
+    if built.status != 0 { return Outcome { errors, warnings, run: some(built) }; }
+    Outcome { errors, warnings, run: some(try run(folder / "target/debug/program", [], folder)) }
 }
 
 /// Runs a program to its end, whatever its exit code is. Its path is made
@@ -114,17 +124,20 @@ fn run(program: Path, args: List<Str>, folder: Path) -> Output fails Error with 
     Output { status: child.wait(), stdout, stderr }
 }
 
-/// The code and the place of each error in what a compiler has written:
+/// The code and the place of each error or warning in what a compiler has
+/// written, in the order of the places:
 ///
 /// ```text
 /// error[E0301]: `p` was moved
-///   --> program.tsr:3:9
+///  --> program.tsr:4:9
 /// ```
-fn errors_in(text: Str) -> List<Str> {
+///
+/// `level` is the word before the code.
+fn reported(text: Str, level: Str) -> List<Str> {
     val lines = text.lines();
     mut found: List<(Int, Int, Str)> = [];
     for i, line in lines.enumerate() {
-        val rest = line.strip_prefix("error[") ?? continue;
+        val rest = line.strip_prefix("{level}[") ?? continue;
         val (code, _) = rest.split_once("]") ?? continue;
         if i + 1 == lines.len() { continue; }
         val (_, place) = lines[i + 1].split_once("--> ") ?? continue;
@@ -132,8 +145,12 @@ fn errors_in(text: Str) -> List<Str> {
         found.push((number(parts[1]), number(parts[2]), code));
     }
     found.sort();
-    val all = found.map(fn((line, column, code)) => "{code} at {line}:{column}");
-    if found.any(fn(f) => f.2 == "E0002") { all.slice(0..1) } else { all }
+    found.map(fn((line, column, code)) => "{code} at {line}:{column}")
+}
+
+/// Only the first error, if one of them is an error of syntax.
+fn first_of_syntax(errors: List<Str>) -> List<Str> {
+    if errors.any(fn(e) => e.starts_with("E0002 ")) { errors.slice(0..1) } else { errors.copy() }
 }
 
 fn number(s: Str) -> Int => Int.parse(s) catch { _ => panic("a place has no number: {s}") };
@@ -141,6 +158,9 @@ fn number(s: Str) -> Int => Int.parse(s) catch { _ => panic("a place has no numb
 impl Outcome {
     fn show(self) -> Str => match self.run {
         none => self.errors.join(", "),
-        some(o) => "exit code {o.status}, {o.stdout_str():?}, {o.stderr_str():?}",
+        some(o) => {
+            val said = self.warnings.map(fn(w) => "{w}, ").join("");
+            "{said}exit code {o.status}, {o.stdout_str():?}, {o.stderr_str():?}"
+        }
     };
 }
