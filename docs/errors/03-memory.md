@@ -26,7 +26,7 @@ error[E0302]: `names` is used later (line 4)
 
 The other use can be in the same call. The message is then `` `names` is also lent to this call ``.
 
-- Rules: R0313, R0319, R0322, R0324, R0379
+- Rules: R0313, R0319, R0322, R0324, R0379, R0440, R0453
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#moves-implicit-on-last-use)
 
 ### E0303
@@ -38,7 +38,7 @@ error[E0303]: cannot move out of `user`: it is borrowed
   help: write `user.copy()`, or declare the parameter as `own user`
 ```
 
-- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R2037
+- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R2037
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#only-an-owner-can-give-a-value-away)
 
 ### E0304
@@ -62,7 +62,8 @@ error[E0305]: this closure outlives the call, so it can't change `total`
 
 Return the value from the closure, or share it with `Rc<Cell<T>>`. In a chain of iterators, write a `for` loop or use `fold`. A task returns the value to its `join()`.
 
-- Rules without a number yet: [captures](https://github.com/tsootr/reference/blob/main/functions.md#captures), [chains](https://github.com/tsootr/reference/blob/main/functions.md#closures-in-a-chain), [captures of tasks](https://github.com/tsootr/reference/blob/main/concurrency.md#captures)
+- Rules: R0441, R0452
+- Rules without a number yet: [captures of tasks](https://github.com/tsootr/reference/blob/main/concurrency.md#captures)
 - Example: [chapter 4](https://github.com/tsootr/book/blob/main/04-functions.md#capture)
 
 ### E0310
@@ -73,7 +74,7 @@ A value is mutated while it is borrowed, for example a list changed inside a `fo
 error[E0310]: cannot mutate `xs` while it is borrowed by the `for` loop (line 2)
 ```
 
-- Rules: R0310, R0321, R0354, R0370, R0371, R0374
+- Rules: R0219, R0243, R0310, R0321, R0354, R0370, R0371, R0374, R0438, R0451
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#the-law-of-exclusivity)
 
 ### E0311

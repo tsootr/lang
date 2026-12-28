@@ -6,6 +6,10 @@ The first two digits are the concern, as in the numbers of the rules. A code is 
 
 | Codes | Concern | Page |
 |---|---|---|
+| `E00xx` | the text of a program | [00-general.md](00-general.md) |
+| `E01xx` | names | [01-names.md](01-names.md) |
+| `E02xx` | types, expressions and patterns | [02-expressions.md](02-expressions.md) |
 | `E03xx` | memory | [03-memory.md](03-memory.md) |
+| `E04xx` | functions | [04-functions.md](04-functions.md) |
 
 The other codes are still in [diagnostics](https://github.com/tsootr/reference/blob/main/diagnostics.md). They move here together with their rules.

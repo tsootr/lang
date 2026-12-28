@@ -6,9 +6,9 @@ The place for a compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/
 |---|---|
 | [docs/rules/](docs/rules/README.md) | every rule of the language, with a number |
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
-| [docs/reference/](docs/reference/memory.md) | the explanation of the rules, with examples and tables |
+| [docs/reference/](docs/reference/) | the explanation of the rules, with examples and tables |
 
-So far, these pages have only the rules about memory. The others are in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), and move here one after the other.
+So far, these pages have the rules about names, expressions, numbers and operators, memory, and functions. The others are in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), and move here one after the other.
 
 ## Licence
 
