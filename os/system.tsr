@@ -1,15 +1,27 @@
 //! The environment and the process of the system.
 
 import std/fs.{OpenOptions, SystemFs};
-import std/io.{Read};
+import std/io;
+import std/io.{io_error, IoError, Read, Reader, Write};
 import std/runtime.{
     argument,
     arguments,
+    await_other,
     await_signal,
+    close_socket,
     current_dir,
     end_process,
+    error_text,
+    Failed,
+    kill_other,
+    read_pipe,
+    sleep_for,
+    start_other,
+    Started,
+    text_of,
     variable,
     variable_named,
+    write_pipe,
 };
 
 /// What the process was started with.
@@ -109,5 +121,218 @@ impl Rand for SystemRand {
         val from = Path.new("/dev/urandom");
         mut file = SystemFs.open(from, OpenOptions.new().read()) catch { e => panic("{e}") };
         file.read_exact(n) catch { e => panic("{e}") }
+    }
+}
+
+/// The programs of the computer.
+pub struct SystemPrograms;
+
+impl Programs for SystemPrograms {
+    fn start(self, c: Command, streams: Streams) -> Child fails ProcessError {
+        if c.directory is some(dir) {
+            val found = SystemFs.metadata(dir) catch {
+                e => fail .Spawn(program: c.program.copy(), detail: "{e}"),
+            };
+            if found.kind != .Dir {
+                fail .Spawn(program: c.program.copy(), detail: "{dir}: not a directory");
+            }
+        }
+        if !c.variables.all(fn(v) => !v.0.is_empty() && !v.0.contains("=")) {
+            fail .Spawn(program: c.program.copy(), detail: "a variable has a wrong name");
+        }
+        mut problem: Option<Failed> = none;
+        for path in places_of(c.program) {
+            val s = SystemPrograms.launch(path, c, streams) catch {
+                e => {
+                    // As a shell does: a program that nobody may start is
+                    // better than none, but others are tried first.
+                    match e.number {
+                        2 | 20 => {}
+                        13 => { problem = some(e); }
+                        _ => fail not_started(c, e),
+                    }
+                    continue;
+                }
+            };
+            return Child.over(
+                SystemChild { number: s.child, code: none },
+                stdin: if s.input == 0 {
+                    ChildInput.closed()
+                } else {
+                    ChildInput.over(SystemPipe { number: s.input })
+                },
+                stdout: output_of(s.out),
+                stderr: output_of(s.err),
+            );
+        }
+        match problem {
+            some(e) => fail not_started(c, e),
+            none => fail .NotFound(program: c.program.copy()),
+        }
+    }
+}
+
+impl SystemPrograms {
+    /// Starts the program at `path` as `c` says.
+    @builtin
+    fn launch(path: Str, c: Command, streams: Streams) -> Started fails Failed {
+        mut args = [c.program.copy()];
+        args.extend(c.arguments.copy());
+        mut pause = 1ms;
+        loop {
+            return start_other(
+                path,
+                args,
+                c.variables,
+                clears: c.clears_env,
+                dir: if c.directory is some(d) { d.to_str() } else { "" },
+                shares_input: streams == .Shared,
+                shares_output: streams != .Piped,
+            ) catch {
+                e => {
+                    // Somebody has the program open to write it. That can be a
+                    // process that another task is starting right now: until it
+                    // is another program, it has every file that this one had.
+                    if e.number != 26 || pause > 100ms { fail e; }
+                    // Safety: 0 is the clock that every task has.
+                    @system { sleep_for(pause, line: 0); }
+                    pause = pause * 2;
+                    continue;
+                }
+            };
+        }
+    }
+}
+
+fn not_started(c: Command, e: Failed) -> ProcessError => ProcessError.Spawn(
+    program: c.program.copy(),
+    detail: error_text(e.number),
+);
+
+/// Where the program `name` can be. All of these paths start at the root,
+/// because the program can get another directory.
+fn places_of(name: Str) -> List<Str> {
+    if name.is_empty() { return []; }
+    if name.starts_with("/") { return [name.copy()]; }
+    val here = SystemEnv.start_dir();
+    if name.contains("/") { return ["{here}/{name}"]; }
+    val path = SystemEnv.var("PATH") ?? "/bin:/usr/bin";
+    // An empty part is the current directory.
+    path.split(":").map(
+        fn(dir) => if dir.starts_with("/") { "{dir}/{name}" } else { "{here}/{dir}/{name}" },
+    )
+}
+
+fn output_of(number: UInt) -> Reader {
+    if number == 0 { io.empty() } else { Reader.new(SystemPipe { number }) }
+}
+
+/// This side of a pipe to another program.
+struct SystemPipe { number: UInt }
+
+impl SystemPipe {
+    @builtin
+    fn receive(self, max: Int) -> Bytes fails Failed {
+        // Safety: the pipe is open until it is dropped.
+        @system { try read_pipe(self.number, max) }
+    }
+
+    @builtin
+    fn send(self, data: Bytes) -> Int fails Failed {
+        // Safety: as for `receive`, and `data` keeps the bytes.
+        @system { try write_pipe(self.number, text_of(data)) }
+    }
+
+    /// Safety: `self` isn't used afterwards.
+    @builtin
+    @system
+    fn close(self) -> () {
+        // Safety: the caller answers for it.
+        @system { close_socket(self.number); }
+    }
+}
+
+impl Read for SystemPipe {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val data = self.receive(max) catch { e => fail io_error(e.number) };
+        buf.write(data);
+        data.len()
+    }
+}
+
+impl Write for SystemPipe {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        mut left = data;
+        while !left.is_empty() {
+            val n = self.send(left) catch { e => fail io_error(e.number) };
+            left = left.slice(n..left.len());
+        }
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+impl Drop for SystemPipe {
+    fn drop(mut self) -> () {
+        // Safety: nothing uses the value after `drop`.
+        @system { self.close(); }
+    }
+}
+
+/// Another program that this one started.
+struct SystemChild {
+    number: UInt,
+    /// Its code, once it has ended and somebody asked.
+    code: Option<Int>,
+}
+
+impl SystemChild {
+    /// Safety: it has no code yet.
+    @builtin
+    @system
+    fn await_end(self) -> Int {
+        // Safety: the caller answers for it.
+        @system { await_other(self.number) }
+    }
+
+    @builtin
+    fn end(self) -> () {
+        // Safety: the process stays open until it is dropped.
+        @system { kill_other(self.number); }
+    }
+
+    /// Safety: `self` isn't used afterwards.
+    @builtin
+    @system
+    fn close(self) -> () {
+        // Safety: the caller answers for it.
+        @system { close_socket(self.number); }
+    }
+}
+
+impl ChildHandle for SystemChild {
+    fn wait(mut self) -> Int {
+        if self.code is some(n) { return n; }
+        // Safety: it has no code.
+        val n = @system { self.await_end() };
+        self.code = some(n);
+        n
+    }
+
+    fn kill(mut self) -> () {
+        self.end();
+    }
+}
+
+impl Drop for SystemChild {
+    fn drop(mut self) -> () {
+        // Nobody else would ask for its code, and the system keeps it until
+        // then.
+        if self.code.is_none() {
+            self.kill();
+            _ = self.wait();
+        }
+        // Safety: nothing uses the value after `drop`.
+        @system { self.close(); }
     }
 }

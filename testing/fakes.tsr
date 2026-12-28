@@ -1,7 +1,9 @@
 //! Stand-ins for the standard capabilities (`https://github.com/tsootr/std-docs/blob/main/testing.md`, fakes).
 
 import std/fs.{DirEntry, File, FileHandle, FileKind, FsError, Metadata, OpenOptions};
+import std/io;
 import std/io.{IoError};
+import std/os.{Child, ChildHandle, ChildInput, Command, Output, ProcessError, Programs, Streams};
 import std/prelude.{Timeline};
 import std/sync.{Mutex};
 import std/term.{ColorSupport, Stream, TermSize, with_marks};
@@ -9,12 +11,12 @@ import std/term.{ColorSupport, Stream, TermSize, with_marks};
 /// Standard input from a text, and what the program writes. A copy is the
 /// same streams.
 pub struct CaptureStdio {
-    streams: Arc<Mutex<Streams>>,
+    streams: Arc<Mutex<Captured>>,
     terminal: Option<TermSize>,
     colors: ColorSupport,
 }
 
-struct Streams { input: Bytes, out: Bytes, err: Bytes }
+struct Captured { input: Bytes, out: Bytes, err: Bytes }
 
 impl CaptureStdio {
     /// Streams whose input is `stdin`. With `terminal`, each of them is a
@@ -24,7 +26,7 @@ impl CaptureStdio {
         terminal: Option<TermSize> = none,
         colors: ColorSupport = .None,
     ) -> CaptureStdio {
-        val s = Streams { input: stdin.to_bytes(), out: b"", err: b"" };
+        val s = Captured { input: stdin.to_bytes(), out: b"", err: b"" };
         CaptureStdio {
             streams: Arc.new(Mutex.new(s)),
             terminal: terminal.copy(),
@@ -143,7 +145,7 @@ struct Disk {
 @derive(Copy)
 enum Node { Dir(modified: Time), File(Arc<Mutex<Content>>) }
 
-struct Content { data: Bytes, created: Time, modified: Time }
+struct Content { data: Bytes, created: Time, modified: Time, executable: Bool }
 
 fn other(p: Path, detail: Str) -> FsError => FsError.Other(path: p.copy(), detail: detail);
 
@@ -197,7 +199,7 @@ fn is_top(key: Path) -> Bool => key == "." || key == "/";
 fn above(key: Path) -> Path => (key.parent() ?? Path.new("")).normalize();
 
 fn content(data: Bytes, now: Time) -> Arc<Mutex<Content>> {
-    Arc.new(Mutex.new(Content { data: data, created: now, modified: now }))
+    Arc.new(Mutex.new(Content { data: data, created: now, modified: now, executable: false }))
 }
 
 impl Fs for MemFs {
@@ -308,6 +310,14 @@ impl Fs for MemFs {
             d.nodes[p.normalize()] = .Dir(modified: now);
         });
     }
+
+    fn set_executable(self, p: Path, on: Bool) -> () fails FsError {
+        try self.check_writable(p);
+        match try self.disk.lock(fn(mut d) => try d.get(p)) {
+            .File(c) => c.lock(fn(mut held) => { held.executable = on; }),
+            .Dir(..) => fail .IsDir(p.copy()),
+        }
+    }
 }
 
 fn describe(file: Mutex<Content>, read_only: Bool) -> Metadata => file.lock(
@@ -317,6 +327,7 @@ fn describe(file: Mutex<Content>, read_only: Bool) -> Metadata => file.lock(
         modified: c.modified,
         created: some(c.created),
         read_only: read_only,
+        executable: c.executable,
     },
 );
 
@@ -535,3 +546,59 @@ impl Rand for SeededRand {
 
 /// The random numbers of a documentation example.
 fn example_rand() -> SeededRand => SeededRand.new(0);
+
+/// Programs that don't exist, for `Command`. A copy is the same programs.
+pub struct FakePrograms { state: Arc<Mutex<Known>> }
+
+struct Known { programs: Map<Str, Arc<Answer>>, started: List<List<Str>> }
+
+/// What a program does with its arguments.
+struct Answer { run: fn(List<Str>) -> Output }
+
+impl FakePrograms {
+    /// Without any program.
+    pub fn new() -> FakePrograms => FakePrograms {
+        state: Arc.new(Mutex.new(Known { programs: [:], started: [] })),
+    };
+
+    /// What `program` does when it gets some arguments.
+    pub fn on(own self, program: Str, own run: fn(List<Str>) -> Output) -> FakePrograms {
+        val answer = Arc.new(Answer { run });
+        self.state.lock(fn(mut s) => { discard(s.programs.insert(program.copy(), answer)); });
+        self
+    }
+
+    /// Every command that was started, in order: the program and its arguments.
+    pub fn commands(self) -> List<List<Str>> => self.state.lock(fn(mut s) => s.started.copy());
+}
+
+impl Copy for FakePrograms {
+    fn copy(self) -> Self => FakePrograms { state: self.state };
+}
+
+impl Programs for FakePrograms {
+    fn start(self, c: Command, streams: Streams) -> Child fails ProcessError {
+        val found = self.state.lock(fn(mut s) {
+            mut all = [c.program.copy()];
+            all.extend(c.arguments.copy());
+            s.started.push(all);
+            s.programs.get(c.program)
+        });
+        val answer = found ?? fail .NotFound(program: c.program.copy());
+        val out = (answer.run)(c.arguments);
+        Child.over(
+            FakeChild { code: out.status },
+            stdin: ChildInput.over(io.sink()),
+            stdout: io.from_bytes(out.stdout),
+            stderr: io.from_bytes(out.stderr),
+        )
+    }
+}
+
+/// A program that has done its work already.
+struct FakeChild { code: Int }
+
+impl ChildHandle for FakeChild {
+    fn wait(mut self) -> Int => self.code;
+    fn kill(mut self) -> () {}
+}
