@@ -53,7 +53,7 @@ In tests, the `expect…` functions are also in scope ([testing](testing.md#asse
 | `Rand` | `rand` | [os](os.md#randomness-rand-capability-rand) |
 | `Log` | `log` | [log](log.md) |
 | `Stdio` | (use `println`, `io.stdin()`) | [io](io.md) |
-| `Process` | (use `Command`, `os.signals`) | [os](os.md) |
+| `Process` | (use `os.next_signal`, `exit`) | [os](os.md) |
 | `Metrics` | (use metric definitions) | [metrics](metrics.md) |
 | `Std` | all of the above | [12](https://github.com/tsootr/book/blob/main/12-capabilities.md#standard-capabilities) |
 

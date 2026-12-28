@@ -32,7 +32,7 @@ The goal of the standard library is that a production web service (HTTP, JSON, a
 | `std/cli` | [cli](cli.md) | `Env` | subcommands, options and arguments into typed values, generated help, shell completions |
 | `std/term` | [term](term.md) | `Stdio` | colours and styles, `term"…"`, tables, progress bars, prompts |
 | `std/tui` | [tui](tui.md) | `Stdio` | full-screen terminal interfaces: events, layout, widgets |
-| `std/os` | [os](os.md) | `Env`, `Rand`, `Process` | environment, arguments, randomness, subprocesses, signals |
+| `std/os` | [os](os.md) | `Env`, `Rand`, `Process`, `Programs` | environment, arguments, randomness, other programs, signals |
 | `std/net` | [net](net.md) | `Net` | TCP, UDP, DNS, addresses |
 | `std/tls` | [tls](tls.md) | `Net` | TLS client and server configuration |
 | `std/http` | [http](http.md) | `Net` | server, router, middleware, sessions, CSRF protection, Server-Sent Events, WebSockets, client, test client |

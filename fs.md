@@ -51,6 +51,7 @@ For files that fit in memory, these are all you need.
 | `fs.remove_all(p: Path) -> () fails FsError with Fs` | a file, or a directory and everything in it; a link is removed, not followed |
 | `fs.create_dir(p: Path) -> () fails FsError with Fs` | one directory; fails if the parent is missing or `p` exists |
 | `fs.create_dir_all(p: Path) -> () fails FsError with Fs` | with missing parents |
+| `fs.set_executable(p: Path, on: Bool) -> () fails FsError with Fs` | allows that a file is started as a program, for everybody who may read it, or for nobody |
 | `fs.read_dir(p: Path) -> List<DirEntry> fails FsError with Fs` | sorted by name |
 | `fs.walk(p: Path) -> List<DirEntry> fails FsError with Fs` | everything below `p`; a directory comes before what is in it, and links aren't followed |
 | `fs.glob(pattern: Str) -> List<Path> fails FsError with Fs` | `"migrations/*.sql"` |
@@ -126,7 +127,14 @@ The separator is `/` on every system.
 
 ```tsootr fragment
 // declared in std/fs
-struct Metadata { size: Int, kind: FileKind, modified: Time, created: Option<Time>, read_only: Bool }
+struct Metadata {
+    size: Int,
+    kind: FileKind,
+    modified: Time,
+    created: Option<Time>,
+    read_only: Bool,
+    executable: Bool = false,       // whether it can be started as a program
+}
 enum FileKind { File, Dir, Symlink }
 struct DirEntry { path: Path, kind: FileKind }
 ```
@@ -171,6 +179,7 @@ Another file system implements these methods. The trait builds the other functio
 | `fn rename(self, from: Path, to: Path) -> () fails FsError` | replaces the file `to` |
 | `fn remove(self, p: Path) -> () fails FsError` | a file, a link or an empty directory |
 | `fn create_dir(self, p: Path) -> () fails FsError` | one directory |
+| `fn set_executable(self, p: Path, on: Bool) -> () fails FsError` | whether a file can be started as a program; without it, this always fails |
 
 The `File` that `open` returns is made with `File.over(h)`, where `h` implements `FileHandle`:
 

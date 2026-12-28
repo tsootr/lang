@@ -1,6 +1,6 @@
 # The operating system: `std/os`
 
-Environment variables, command-line arguments, subprocesses, signals and exiting. Each area goes through a capability (`Env`, `Process`, `Rand`), so tests replace them.
+Environment variables, command-line arguments, other programs, signals and exiting. Each area goes through a capability (`Env`, `Process`, `Programs`, `Rand`), so tests replace them.
 
 ```tsootr
 import std/os;
@@ -54,38 +54,54 @@ The real implementation uses the operating system's cryptographically secure gen
 | `rand.shuffle(mut xs: List<T>) -> () with Rand` | puts the items in a random order, each order equally likely |
 | `rand.uuid() -> Uuid with Rand` (*planned*) | version 4, the same as `Uuid.v4()` ([uuid](uuid.md)); for tokens, see [crypto](crypto.md) |
 
-## Subprocesses: `Command` (capability `Process`)
+## Other programs: `Command` (capability `Programs`)
 
-Arguments are passed as a list, never through a shell, so user input can't inject extra commands. The `shell"…"` template builds the list from a string safely ([14](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md#sql)). `Command` and `FakeProcess` aren't built yet (*planned*).
+Arguments are passed as a list, never through a shell, so user input can't inject extra commands. `Programs` isn't in the prelude: import it from `std/os` to name it in a `with` clause.
 
 ```tsootr
-import std/testing.{FakeProcess};
+import std/os.{Command, Output, ProcessError, Programs};
+import std/testing.{FakePrograms};
 
-fn current_commit(repo: Path) -> Str fails ProcessError with Process {
+fn current_commit(repo: Path) -> Str fails ProcessError with Programs {
     val out = try Command.new("git").args(["log", "-1", "--format=%H"]).dir(repo).output();
     out.stdout_str().trim()
 }
 
-using Process = FakeProcess.new().on("git", fn(args) => Output.ok("abc123\n")) {
+using Programs = FakePrograms.new().on("git", fn(args) => Output.ok("abc123\n")) {
     println(try current_commit("/srv/app"));
 }
 // Output: abc123
 ```
 
-Doc examples can't start real programs, so this one uses `FakeProcess`.
+Doc examples can't start real programs, so this one uses `FakePrograms`.
 
 | Signature | Description |
 |---|---|
-| `Command.new(program: Str) -> Command` | a command that runs `program`, found on the `PATH` unless it contains a `/` |
+| `Command.new(program: Str) -> Command` | a command that runs `program`, found on the `PATH` of this program unless it contains a `/` |
 | `fn arg(own self, a: Str) -> Command` / `fn args(own self, a: List<Str>) -> Command` | adds one argument; adds several |
-| `fn env(own self, name: Str, value: Str) -> Command` / `fn clear_env(own self) -> Command` | the child's environment |
-| `fn dir(own self, p: Path) -> Command` | working directory |
-| `fn stdin(own self, data: Bytes) -> Command` | data given to the child's standard input |
-| `fn output(own self) -> Output fails ProcessError with Process` | runs to completion; fails if the program can't start or exits with a non-zero code |
-| `fn status(own self) -> Int fails ProcessError with Process` | runs, returns the exit code without failing on non-zero |
-| `fn spawn(own self) -> Child fails ProcessError with Process` | runs in the background |
+| `fn env(own self, name: Str, value: Str) -> Command` / `fn clear_env(own self) -> Command` | adds a variable to those of this program; starts without any |
+| `fn dir(own self, p: Path) -> Command` | working directory. A `program` such as `./tool` is still searched from the directory of this program |
+| `fn stdin(own self, data: Bytes) -> Command` | data given to its standard input |
+| `fn output(own self) -> Output fails ProcessError with Programs` | runs to completion; fails if the program can't start or exits with a non-zero code. Without `stdin`, its input is empty |
+| `fn status(own self) -> Int fails ProcessError with Programs` | runs, returns the exit code without failing on non-zero. It writes where this program does, and reads there too without `stdin` |
+| `fn spawn(own self) -> Child fails ProcessError with Programs` | runs in the background |
+| <code>shell"…"</code> (*planned*) | builds the list from a string safely |
 
-`Output` has `status: Int`, `stdout: Bytes`, `stderr: Bytes`, and `stdout_str()` / `stderr_str()`. A `Child` has `fn wait(mut self) -> Int fails ProcessError`, `fn kill(mut self) -> ()`, and `stdin` / `stdout` streams ([io](io.md)); dropping a running `Child` kills it.
+`Output` has `status: Int`, `stdout: Bytes`, `stderr: Bytes`, and `stdout_str()` / `stderr_str()`. A program that a signal ended has the code 128 plus the number of the signal, as in a shell.
+
+A `Child` is a program that runs:
+
+| Signature | Description |
+|---|---|
+| `child.stdin: ChildInput` | implements `Write` ([io](io.md)); `close()` ends the input |
+| `child.stdout: Reader` / `child.stderr: Reader` | what the program writes ([io](io.md)). Read both when it writes much: it waits while nobody does |
+| `fn wait(mut self) -> Int` | closes its input, waits for its end and returns its code |
+| `fn kill(mut self) -> ()` | ends it at once |
+
+1. A `Child` that is dropped ends its program. So does a task that is cancelled or runs out of time in `output`, `status` or `wait`.
+2. The capabilities of this program don't limit the ones that it starts. That is why `Programs` is a capability of its own.
+3. A started program gets the three standard streams and no other open file. It handles signals as if it was started by the system.
+4. This needs Linux 5.4 or newer.
 
 ## Signals
 
@@ -141,6 +157,9 @@ enum ProcessError {
 
     @{ msg: "could not start {program}: {detail}" }
     Spawn(program: Str, detail: Str),
+
+    @{ msg: "could not read what {program} writes: {detail}" }
+    Broken(program: Str, detail: Str),
 }
 ```
 
@@ -150,7 +169,7 @@ enum ProcessError {
 |---|---|
 | `Env` | `MapEnv.new(vars: ["PORT": "9000"], args: ["--verbose"])` |
 | `Rand` | `SeededRand.new(42)` |
-| `Process` | `FakeProcess.new().on("git", fn(args) => Output.ok("abc123\n"))`, which records every command run |
+| `Programs` | `FakePrograms.new().on("git", fn(args) => Output.ok("abc123\n"))`; `commands()` lists every command that was started. `Output.failed(2, "no such branch")` is a program that fails |
 
 ```tsootr
 import std/testing.{SeededRand};
@@ -169,12 +188,13 @@ test "shuffling keeps every item" {
 
 - [config](config.md) for typed configuration from the environment and files.
 - [cli](cli.md) for parsing command-line arguments.
-- [testing](testing.md#fakes) for `MapEnv`, `SeededRand` and `FakeProcess`.
+- [testing](testing.md#fakes) for `MapEnv`, `SeededRand` and `FakePrograms`.
 - [crypto](crypto.md) for tokens and keys.
 
 ## Design rationale
 
 - **No shell.** Building a command line as one string invites injection as soon as part of it comes from a user. Arguments are a list, and `shell"…"` splits a template safely when a string is more readable.
+- **A capability for programs alone.** A started program can do everything that the user can. A web service needs `Process` to shut down cleanly, and shouldn't be able to start programs because of that.
 - **Read-only environment.** Environment variables are shared by every task; changing them at run time would be hidden global state, so configuration is passed explicitly.
 - **`exit` is a last resort.** It skips `defer` and `Drop`, so files may stay unflushed; returning from `main` runs them and gives the same exit codes.
 - **Secure randomness by default.** The real `Rand` uses the operating system's secure generator, so a value meant to be unpredictable is never generated by a weak one by mistake; tests pick a seed instead.
