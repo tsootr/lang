@@ -1,0 +1,183 @@
+//! LIR: a function that knows only words and memory.
+//!
+//! ```text
+//! v3 = O { v2, v0 }        →   [slot 4] = 16 bytes of [slot 2]
+//!                              [slot 4 + 16] = w0
+//! ```
+//!
+//! Structs, borrows and moves are gone. What is left is what a processor can do:
+//! numbers of 64 bits, addresses, and steps between them. Which processor it is
+//! doesn't matter yet.
+//!
+//! # The data
+//!
+//! - A **word** is a number of 64 bits, made by one step. `Bool` is 0 or 1, and
+//!   `()` is 0. A word can also be an address.
+//! - A **slot** is memory in the frame of the function, with a size.
+//! - An **address** is a slot or a word, and a number of bytes to add.
+//!
+//! # Where a struct is
+//!
+//! A struct is never a word. A value of SIR that is one becomes the address
+//! where it already lies, and nothing is copied until it is stored. This is
+//! right because SIR uses such a value directly (see `sir`): nothing can have
+//! changed the memory in between.
+//!
+//! - An **argument** that is a struct is its address, borrowed or not. The
+//!   caller doesn't look at an owned one again, so the function can change it
+//!   there.
+//! - A **result** that is a struct is written by the called function. The
+//!   address for it is an additional argument, before the others.
+//!
+//! # What always holds
+//!
+//! `check.tsr` checks it after the translation, in every debug build: a word is
+//! made once, before all its uses, and nothing is read or written outside a
+//! slot.
+
+import ~/base.{Id, Span, Table};
+import ~/check.{Arithmetic, Comparison};
+import ~/lower.{Functions};
+import ~/syntax.{FunctionItem};
+import ~/types.{Program};
+
+pub struct Function {
+    pub name: Str,
+    /// How many arguments it gets, with the address for the result.
+    pub arguments: Int,
+    /// The size of each slot, in bytes.
+    pub slots: Table<Slot>,
+    pub words: Table<Word>,
+    /// The first one is where the function begins.
+    pub blocks: Table<Block>,
+}
+
+pub struct Slot { pub size: Int }
+
+/// A word has no properties. It has a table so that its number has a type.
+pub struct Word {}
+
+pub struct Block { pub steps: List<Step>, pub end: End }
+
+pub enum Step {
+    Number(to: Id<Word>, value: Int),
+    /// The argument with this position.
+    Argument(to: Id<Word>, position: Int),
+    /// The address itself, as a word.
+    AddressOf(to: Id<Word>, address: Address),
+    Load(to: Id<Word>, from: Address, width: Width),
+    Store(to: Address, from: Id<Word>, width: Width),
+    /// The two places are the same, or have nothing in common.
+    Copy(to: Address, from: Address, size: Int),
+    /// 1 becomes 0, and 0 becomes 1.
+    Flip(to: Id<Word>, of: Id<Word>),
+    /// Panics at `at` if the result doesn't fit.
+    Negate(to: Id<Word>, of: Id<Word>, at: Span),
+    /// Panics at `at` if the result doesn't fit, or with a division by 0.
+    Arithmetic(to: Id<Word>, left: Id<Word>, operator: Arithmetic, right: Id<Word>, at: Span),
+    /// Compares two numbers with a sign.
+    Compare(to: Id<Word>, left: Id<Word>, comparison: Comparison, right: Id<Word>),
+    /// `to` has no meaning if the function writes its result into memory.
+    Call(to: Id<Word>, callee: Callee, arguments: List<Id<Word>>, at: Span),
+}
+
+@derive(Plain, Eq, Debug)
+pub enum Callee {
+    Function(Id<FunctionItem>),
+    /// Prints a number, and a new line.
+    PrintInt,
+    /// Prints `true` or `false`, and a new line.
+    PrintBool,
+}
+
+pub enum End {
+    Goto(Id<Block>),
+    /// Goes to `then` unless the word is 0.
+    If(Id<Word>, then: Id<Block>, other: Id<Block>),
+    Return(Id<Word>),
+    /// The block isn't finished. Only while it is made.
+    Missing,
+}
+
+/// How much of a word is in memory. What is missing is 0.
+@derive(Plain, Eq, Debug)
+pub enum Width { Byte, Word }
+
+@derive(Plain)
+pub struct Address { pub base: Base, pub offset: Int }
+
+@derive(Plain)
+pub enum Base {
+    Slot(Id<Slot>),
+    /// The word is an address.
+    Word(Id<Word>),
+}
+
+impl Address {
+    /// The address some bytes further.
+    pub fn plus(self, bytes: Int) -> Address => Address { offset: self.offset + bytes, ..self };
+}
+
+impl Width {
+    /// In bytes.
+    pub fn size(self) -> Int => match self {
+        .Byte => 1,
+        .Word => 8,
+    };
+}
+
+impl Step {
+    /// The word that it makes.
+    pub fn makes(self) -> Option<Id<Word>> => match self {
+        .Number(to, _) | .Argument(to, _) | .AddressOf(to, _) | .Load(to, _, _) | .Flip(
+            to,
+            _,
+        ) | .Negate(to, _, _) | .Arithmetic(to, _, _, _, _) | .Compare(to, _, _, _) | .Call(
+            to,
+            _,
+            _,
+            _,
+        ) => some(to),
+        .Store(_, _, _) | .Copy(_, _, _) => none,
+    };
+
+    /// The words that it needs.
+    pub fn uses(self) -> List<Id<Word>> => match self {
+        .Number(_, _) | .Argument(_, _) => [],
+        .AddressOf(_, address) | .Load(_, address, _) => address.uses(),
+        .Store(to, from, _) => [to.uses(), [from]].flat_map(fn(x) => x.copy()),
+        .Copy(to, from, _) => [to.uses(), from.uses()].flat_map(fn(x) => x.copy()),
+        .Flip(_, of) | .Negate(_, of, _) => [of],
+        .Arithmetic(_, left, _, right, _) => [left, right],
+        .Compare(_, left, _, right) => [left, right],
+        .Call(_, _, arguments, _) => arguments.copy(),
+    };
+}
+
+impl Address {
+    fn uses(self) -> List<Id<Word>> => match self.base {
+        .Slot(_) => [],
+        .Word(w) => [w],
+    };
+}
+
+impl End {
+    pub fn uses(self) -> List<Id<Word>> => match self {
+        .If(w, _, _) | .Return(w) => [w],
+        .Goto(_) | .Missing => [],
+    };
+
+    /// The blocks that can come next.
+    pub fn next(self) -> List<Id<Block>> => match self {
+        .Goto(b) => [b],
+        .If(_, then, other) => [then, other],
+        .Return(_) | .Missing => [],
+    };
+}
+
+/// Translates the functions that the program uses.
+pub fn translate(p: Program, functions: Functions, used: List<Id<FunctionItem>>) -> List<
+    (Id<FunctionItem>, Function),
+> {
+    used.map(fn(id) => (id, translate_function(p, functions[id])))
+}

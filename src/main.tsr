@@ -1,44 +1,106 @@
+//! The commands of the compiler, and the way of a program through it.
+
 import std/fs;
 import std/fs.{Path};
 import std/os;
 
-import ~/base.{Source};
+import ~/base.{Id, Source};
 import ~/check.{check_bodies};
-import ~/diag.{has_errors};
-import ~/lower.{lower_bodies};
+import ~/collect.{collect_functions};
+import ~/diag.{Diagnostic, has_errors};
+import ~/link.{link};
+import ~/lir.{translate};
+import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names};
 import ~/own.{check_ownership};
 import ~/rules.{check_rules};
-import ~/sir.{check_function};
-import ~/syntax.{parse};
-import ~/types.{declare_types};
+import ~/syntax.{FunctionItem, parse};
+import ~/types.{declare_types, Program};
+import ~/x64.{compile, runtime};
+
+val USAGE: Str = """
+    usage: tsootr <command> <file>
+
+    commands:
+      check       report the errors of a program
+      build       write its executable to target/debug
+      dump sir    print the steps of its functions, for working on the compiler
+      dump lir    print them as words and memory
+    """;
 
 fn main(args: List<Str>) -> () fails Error {
-    val source = Source.new(
-        args[args.len() - 1],
-        try fs.read_to_str(Path.new(args[args.len() - 1])),
-    );
-    val shown = Source.new(args[args.len() - 1], source.text);
-    val (tree, problems) = parse(source);
-    mut all = problems;
-    if !has_errors(all) {
-        val (names, found) = collect_names(tree);
-        all.extend(found);
-        val (program, more) = declare_types(tree, names);
-        all.extend(more);
-        val (bodies, rest) = check_bodies(program);
-        all.extend(rest);
-        all.extend(check_rules(program, bodies));
-        if !has_errors(all) && (args[0] == "x" || args[0] == "check") {
-            val before = lower_bodies(program, bodies);
-            val (fs, moved) = check_ownership(program, before);
-            all.extend(moved);
-            for id in program.names.functions.ids() {
-                if args[0] == "x" { println(fs[id].show(program)); }
-                for w in check_function(program, fs[id]) { println("WRONG {w}"); }
+    val command = args.slice(0..(args.len() - 1).max(0)).join(" ");
+    if !["check", "build", "dump sir", "dump lir"].contains(command) {
+        eprintln(USAGE);
+        os.exit(2);
+    }
+    val name = args[args.len() - 1];
+    val text = fs.read_to_str(Path.new(name)) catch e {
+        eprintln("error: cannot read `{name}`: {e}");
+        os.exit(2)
+    };
+    val source = Source.new(name, text);
+    val (checked, problems) = check(source.copy());
+    for d in problems { eprintln(d.render(source)); }
+    val (program, functions) = checked ?? os.exit(1);
+    match command {
+        "check" => println("no errors"),
+        "dump sir" => {
+            for id in program.names.functions.ids() { println(functions[id].show(program)); }
+        }
+        _ => {
+            val main = program.names.main()
+                ?? {
+                    eprintln("error: the program has no `main` function");
+                    os.exit(1)
+                };
+            if command == "dump lir" {
+                val used = collect_functions(functions, main);
+                for (_, f) in translate(program, functions, used) { println(f.show(program)); }
+                return;
             }
+            val out = Path.new("target/debug/{Path.new(name).stem()}");
+            try fs.create_dir_all(Path.new("target/debug"));
+            try fs.write(out, build(program, functions, main, source));
+            try fs.set_executable(out, true);
+            println("built {out}");
         }
     }
-    for d in all { println(d.render(shown)); }
-    if has_errors(all) { os.exit(1); }
+}
+
+/// Everything that can find an error. The functions are `none` if there is one.
+///
+/// A stage needs a program without errors from the stage before. Only the names
+/// and types of a program are collected to the end, so that one wrong name
+/// doesn't hide the errors in all bodies.
+fn check(own source: Source) -> (Option<(Program, Functions)>, List<Diagnostic>) {
+    val (tree, syntax) = parse(source);
+    if has_errors(syntax) { return (none, syntax); }
+    val (names, twice) = collect_names(tree);
+    val (program, declared) = declare_types(tree, names);
+    val (bodies, typed) = check_bodies(program);
+    mut problems = twice;
+    problems.extend(declared);
+    problems.extend(typed);
+    problems.extend(check_rules(program, bodies));
+    if has_errors(problems) { return (none, problems); }
+    val (functions, moves) = check_ownership(program, lower_bodies(program, bodies));
+    problems.extend(moves);
+    if has_errors(problems) { return (none, problems); }
+    (some((program, functions)), problems)
+}
+
+/// The executable of a program without errors.
+fn build(p: Program, functions: Functions, main: Id<FunctionItem>, source: Source) -> Bytes {
+    val used = collect_functions(functions, main);
+    mut pieces = runtime(main);
+    for (id, f) in translate(p, functions, used) { pieces.push((.Function(id), compile(f))); }
+    link(
+        pieces,
+        source,
+        fn(symbol) => match symbol {
+            .Function(f) => p.functions[f].name.text.copy(),
+            _ => "the runtime",
+        },
+    )
 }

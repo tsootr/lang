@@ -1,0 +1,144 @@
+//! Puts the pieces of a program together, as a file that Linux can start.
+//!
+//! ```text
+//! header of the file          64 bytes
+//! two entries for the system  56 bytes each
+//! Start                       the runtime
+//! PrintInt …
+//! main                        the functions
+//! f …
+//! Sites                       the table for panics, and its lines
+//! ```
+//!
+//! The whole file is loaded to one address, `BASE`, so a distance inside the
+//! file is also the distance in memory. Every address in the code is such a
+//! distance. So nothing in the program has to be changed when it is loaded.
+//!
+//! No other program takes part: there is no linker, and no library.
+//!
+//! # The table of sites
+//!
+//! A panic knows only addresses, and has to show places in the source. So the
+//! table has an entry for each call. It begins with the number of entries, and
+//! each entry has three numbers of four bytes: the distance from the entry to
+//! where the call returns, the distance to its line of text, and the length of
+//! this line. The lines follow.
+
+import ~/base.{Source};
+import ~/x64.{Piece, Symbol, with_distances};
+
+/// Where the program is loaded. This is the usual address on x86-64.
+val BASE: Int = 0x400000;
+
+/// The sizes of the header of the file, and of an entry after it.
+val HEADER: Int = 64;
+val ENTRY: Int = 56;
+
+/// Links a program. The first piece is where it starts. `name_of` gives the name
+/// that a panic shows for a piece.
+pub fn link(pieces: List<(Symbol, Piece)>, source: Source, name_of: fn(Symbol) -> Str) -> Bytes {
+    val first = HEADER + 2 * ENTRY;
+    mut starts: List<(Symbol, Int)> = [];
+    mut end = first;
+    for (symbol, piece) in pieces {
+        starts.push((symbol, end));
+        end += piece.bytes.len();
+    }
+    starts.push((.Sites, end));
+    val table = sites(pieces, starts, end, source, name_of);
+
+    mut out = BytesBuilder.new();
+    out.write(headers(size: end + table.len(), start: first));
+    for (symbol, piece) in pieces {
+        val here = start_of(starts, symbol);
+        out.write(with_distances(
+            piece.bytes,
+            piece.links.map(fn(l) => (l.at, start_of(starts, l.to) - (here + l.at + 4))),
+        ));
+    }
+    out.write(table);
+    out.finish()
+}
+
+/// Where a piece begins in the file.
+fn start_of(starts: List<(Symbol, Int)>, symbol: Symbol) -> Int {
+    val found = starts.find(fn(s) => s.0 == symbol)
+        ?? panic("{symbol:?} isn't part of the program");
+    found.1
+}
+
+/// The table of sites, which begins at `start`.
+fn sites(
+    pieces: List<(Symbol, Piece)>,
+    starts: List<(Symbol, Int)>,
+    start: Int,
+    source: Source,
+    name_of: fn(Symbol) -> Str,
+) -> Bytes {
+    mut lines: List<(Int, Str)> = [];
+    for (symbol, piece) in pieces {
+        for s in piece.sites {
+            val at = source.position(s.source.start);
+            val line = "  at {source.name}:{at.line}:{at.column} in `{name_of(symbol)}`\n";
+            lines.push((start_of(starts, symbol) + s.after, line));
+        }
+    }
+    mut table = BytesBuilder.new();
+    mut texts = BytesBuilder.new();
+    table.put_i32_le(Int32(lines.len()));
+    val first_text = start + 4 + 12 * lines.len();
+    for (after, line) in lines {
+        val entry = start + table.len();
+        table.put_i32_le(Int32(after - entry));
+        table.put_i32_le(Int32(first_text + texts.len() - entry));
+        table.put_i32_le(Int32(line.len()));
+        texts.write(line.to_bytes());
+    }
+    table.write(texts.finish());
+    table.finish()
+}
+
+/// What the system reads before it starts the program: the header of an ELF
+/// file, and two entries that say how to load it.
+fn headers(size: Int, start: Int) -> Bytes {
+    mut h = BytesBuilder.new();
+    // An ELF file for 64 bits, little endian, version 1.
+    h.write(b"\x7FELF\x02\x01\x01");
+    for _ in 0..9 { h.write_byte(0); }
+    h.put_u16_le(2);             // a program with a fixed address
+    h.put_u16_le(62);            // x86-64
+    h.put_u32_le(1);             // version
+    h.put_i64_le(BASE + start);  // where it starts
+    h.put_i64_le(HEADER);        // where the entries are
+    h.put_i64_le(0);             // there are no sections
+    h.put_u32_le(0);             // flags
+    h.put_i16_le(Int16(HEADER));
+    h.put_i16_le(Int16(ENTRY));
+    h.put_u16_le(2);  // the number of entries
+    h.put_u16_le(0);  // the size, number and names of sections
+    h.put_u16_le(0);
+    h.put_u16_le(0);
+
+    // The whole file, which can be read and executed.
+    h.put_u32_le(1);  // something to load
+    h.put_u32_le(READ | EXECUTE);
+    h.put_i64_le(0);     // from the start of the file
+    h.put_i64_le(BASE);  // to this address
+    h.put_i64_le(BASE);
+    h.put_i64_le(size);    // as many bytes of the file
+    h.put_i64_le(size);    // as in memory
+    h.put_i64_le(0x1000);  // the size of a page
+
+    // Why: without this entry, the system would allow a program to execute
+    // what is on its stack.
+    h.put_u32_le(0x6474E551);  // about the stack
+    h.put_u32_le(READ | WRITE);
+    for _ in 0..5 { h.put_i64_le(0); }
+    h.put_i64_le(16);
+    h.finish()
+}
+
+/// What a program may do with a part of its memory.
+val EXECUTE: UInt32 = 1;
+val WRITE: UInt32 = 2;
+val READ: UInt32 = 4;

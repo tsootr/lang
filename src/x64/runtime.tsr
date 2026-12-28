@@ -1,0 +1,172 @@
+import ~/base.{Id};
+import ~/syntax.{FunctionItem};
+
+// What every program contains. It is written instruction by instruction,
+// because the language of the skeleton can't express it. In H6, the runtime of
+// `std` takes its place, and this file goes away.
+
+/// The numbers of the system calls of Linux.
+val WRITE: Int = 1;
+val EXIT: Int = 60;
+
+/// The exit code after a panic.
+val PANICKED: Int = 101;
+
+/// All pieces of the runtime. The first one is where the program starts.
+pub fn runtime(main: Id<FunctionItem>) -> List<(Symbol, Piece)> {
+    mut out: List<(Symbol, Piece)> = [
+        (.Start, start(main)),
+        (.PrintInt, print_int()),
+        (.PrintBool, print_bool()),
+        (.Write, write()),
+        (.Panic, panicked()),
+        (.True, Piece.text("true\n")),
+        (.False, Piece.text("false\n")),
+    ];
+    for f in Failure.all() { out.push((.Message(f), Piece.text(f.message()))); }
+    out
+}
+
+fn start(main: Id<FunctionItem>) -> Piece {
+    mut a = Assembler.new();
+    a.call(.Function(main));
+    a.number(.Rdi, 0);
+    a.number(.Rax, EXIT);
+    a.system_call();
+    a.finish()
+}
+
+/// Writes `rdx` bytes from `rsi` on to the file with the number `rdi`. The
+/// system may write a part only, and then the rest follows. An error ends it,
+/// because there is nobody to tell.
+fn write() -> Piece {
+    mut a = Assembler.new();
+    val (again, done) = (a.label(), a.label());
+    a.place(again);
+    a.number(.Rax, WRITE);
+    a.system_call();
+    a.number(.Rcx, 0);
+    a.compare(.Rax, .Rcx);
+    a.jump_if(.LessEqual, done);
+    a.add(.Rsi, .Rax);
+    a.subtract(.Rdx, .Rax);
+    a.jump_if(.NotEqual, again);
+    a.place(done);
+    a.give_back();
+    a.finish()
+}
+
+/// Prints the number in its argument, and a new line.
+///
+/// The digits are found from the last one to the first one, so they are
+/// written backwards into the frame. A number below 0 is made positive first.
+/// For the smallest `Int` this changes nothing, but its bits are the right ones
+/// if they are read without a sign.
+fn print_int() -> Piece {
+    mut a = Assembler.new();
+    val (positive, digit, done) = (a.label(), a.label(), a.label());
+    a.enter(size: 32);
+    a.load(.Rax, base: .Rbp, offset: 16);
+    a.address(.Rsi, base: .Rbp, offset: -1);
+    a.number(.Rbx, Int(b'\n'));
+    a.store_byte(base: .Rsi, offset: 0, from: .Rbx);
+    a.number(.Rbx, 0);
+    a.compare(.Rax, .Rbx);
+    a.jump_if(.GreaterEqual, positive);
+    a.negate(.Rax);
+    a.place(positive);
+    a.number(.Rcx, 10);
+    a.place(digit);
+    a.number(.Rdx, 0);
+    a.divide_unsigned(by: .Rcx);
+    a.address(.Rdx, base: .Rdx, offset: Int(b'0'));
+    a.address(.Rsi, base: .Rsi, offset: -1);
+    a.store_byte(base: .Rsi, offset: 0, from: .Rdx);
+    a.compare(.Rax, .Rbx);
+    a.jump_if(.NotEqual, digit);
+    a.load(.Rax, base: .Rbp, offset: 16);
+    a.compare(.Rax, .Rbx);
+    a.jump_if(.GreaterEqual, done);
+    a.number(.Rdx, Int(b'-'));
+    a.address(.Rsi, base: .Rsi, offset: -1);
+    a.store_byte(base: .Rsi, offset: 0, from: .Rdx);
+    a.place(done);
+    a.move(to: .Rdx, from: .Rbp);
+    a.subtract(.Rdx, .Rsi);
+    a.number(.Rdi, 1);
+    a.call(.Write);
+    a.leave();
+    a.finish()
+}
+
+/// Prints `true` or `false`, and a new line.
+fn print_bool() -> Piece {
+    mut a = Assembler.new();
+    val (yes, both) = (a.label(), a.label());
+    a.enter(size: 0);
+    a.load(.Rax, base: .Rbp, offset: 16);
+    a.number(.Rcx, 0);
+    a.compare(.Rax, .Rcx);
+    a.jump_if(.NotEqual, yes);
+    a.address_of(.Rsi, .False);
+    a.number(.Rdx, "false\n".len());
+    a.jump(both);
+    a.place(yes);
+    a.address_of(.Rsi, .True);
+    a.number(.Rdx, "true\n".len());
+    a.place(both);
+    a.number(.Rdi, 1);
+    a.call(.Write);
+    a.leave();
+    a.finish()
+}
+
+/// Writes the message (`rdx` bytes from `rsi` on) and a line for each function
+/// that hasn't returned, and ends the program.
+///
+/// It goes from frame to frame. For each one, `r12` is where the program would
+/// go on in it, and `rbp` is its frame. The table `Sites` has the line for each
+/// such place; `link` describes it. The start of the program isn't in the table,
+/// so the search ends there.
+fn panicked() -> Piece {
+    mut a = Assembler.new();
+    val (frame, entry, found, end) = (a.label(), a.label(), a.label(), a.label());
+    a.load(.R12, base: .Rsp, offset: 0);
+    a.number(.Rdi, 2);
+    a.call(.Write);
+
+    a.place(frame);
+    a.address_of(.Rbx, .Sites);
+    // The number of entries that are left.
+    a.load_four(.Rcx, base: .Rbx, offset: 0);
+    a.address(.Rbx, base: .Rbx, offset: 4);
+
+    a.place(entry);
+    a.number(.Rax, 0);
+    a.compare(.Rcx, .Rax);
+    a.jump_if(.Equal, end);
+    // Each address in the table is a distance from the entry.
+    a.load_four(.Rax, base: .Rbx, offset: 0);
+    a.add(.Rax, .Rbx);
+    a.compare(.Rax, .R12);
+    a.jump_if(.Equal, found);
+    a.address(.Rbx, base: .Rbx, offset: 12);
+    a.address(.Rcx, base: .Rcx, offset: -1);
+    a.jump(entry);
+
+    a.place(found);
+    a.load_four(.Rsi, base: .Rbx, offset: 4);
+    a.add(.Rsi, .Rbx);
+    a.load_four(.Rdx, base: .Rbx, offset: 8);
+    a.number(.Rdi, 2);
+    a.call(.Write);
+    a.load(.R12, base: .Rbp, offset: 8);
+    a.load(.Rbp, base: .Rbp, offset: 0);
+    a.jump(frame);
+
+    a.place(end);
+    a.number(.Rdi, PANICKED);
+    a.number(.Rax, EXIT);
+    a.system_call();
+    a.finish()
+}

@@ -1,0 +1,281 @@
+import ~/base.{Id, Span, Table};
+
+/// The registers that the compiler uses.
+///
+/// Why not all sixteen: nothing needs more so far.
+@derive(Plain, Eq)
+enum Register { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R12 }
+
+/// What a comparison or a computation has found out.
+@derive(Plain, Eq)
+enum Condition { Overflow, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+
+/// A place in the code of a piece that a jump can lead to.
+struct Label {
+    /// Set by `Assembler.place`.
+    at: Option<Int>,
+}
+
+/// Writes the instructions of one piece, one after the other. Each method is
+/// one instruction, for 64 bits unless its name says something else.
+///
+/// The encodings are in volume 2 of the "Intel 64 and IA-32 Architectures
+/// Software Developer's Manual".
+struct Assembler {
+    code: BytesBuilder,
+    labels: Table<Label>,
+    /// Four bytes that will be the distance to a label.
+    jumps: List<(Int, Id<Label>)>,
+    links: List<Link>,
+    sites: List<Site>,
+}
+
+impl Assembler {
+    fn new() -> Assembler => Assembler {
+        code: BytesBuilder.new(),
+        labels: Table.new(),
+        jumps: [],
+        links: [],
+        sites: [],
+    };
+
+    /// The finished piece. Every label was placed.
+    fn finish(own self) -> Piece {
+        val patches = self.jumps.map(fn((at, label)) {
+            val target = self.labels[label].at ?? panic("a jump leads to a label without a place");
+            (at, target - (at + 4))
+        });
+        Piece {
+            bytes: with_distances(self.code.finish(), patches),
+            links: self.links,
+            sites: self.sites,
+        }
+    }
+
+    // ---- Bytes -------------------------------------------------------------------
+
+    fn bytes(mut self, all: List<Int>) -> () {
+        for b in all { self.code.write_byte(Byte(b)); }
+    }
+
+    /// A number with a sign, in four bytes.
+    fn four(mut self, n: Int) -> () {
+        self.code.put_i32_le(Int32(n));
+    }
+
+    /// An instruction for two registers. `reg` and `rm` are the names of the
+    /// manual for the two places in the encoding.
+    fn registers(mut self, opcode: List<Int>, reg: Int, rm: Register) -> () {
+        self.bytes([0x48 | reg / 8 * 4 | rm.number() / 8]);
+        self.bytes(opcode);
+        self.bytes([0xC0 | reg % 8 * 8 | rm.number() % 8]);
+    }
+
+    /// An instruction for a register and the memory at `[base + offset]`.
+    fn memory(mut self, opcode: List<Int>, reg: Register, base: Register, offset: Int) -> () {
+        self.bytes([0x48 | reg.number() / 8 * 4 | base.number() / 8]);
+        self.bytes(opcode);
+        self.bytes([0x80 | reg.number() % 8 * 8 | base.number() % 8]);
+        // `rsp` and `r12` need one more byte here, which says that no other
+        // register is added.
+        if base.number() % 8 == 4 { self.bytes([0x24]); }
+        self.four(offset);
+    }
+
+    // ---- Moving ------------------------------------------------------------------
+
+    fn load(mut self, to: Register, base: Register, offset: Int) -> () {
+        self.memory([0x8B], to, base, offset);
+    }
+
+    /// Loads one byte. The rest of the register is 0.
+    fn load_byte(mut self, to: Register, base: Register, offset: Int) -> () {
+        self.memory([0x0F, 0xB6], to, base, offset);
+    }
+
+    /// Loads four bytes as a number with a sign.
+    fn load_four(mut self, to: Register, base: Register, offset: Int) -> () {
+        self.memory([0x63], to, base, offset);
+    }
+
+    fn store(mut self, base: Register, offset: Int, from: Register) -> () {
+        self.memory([0x89], from, base, offset);
+    }
+
+    /// Stores the lowest byte.
+    fn store_byte(mut self, base: Register, offset: Int, from: Register) -> () {
+        self.memory([0x88], from, base, offset);
+    }
+
+    /// `to = base + offset`, which never overflows.
+    fn address(mut self, to: Register, base: Register, offset: Int) -> () {
+        self.memory([0x8D], to, base, offset);
+    }
+
+    fn number(mut self, to: Register, n: Int) -> () {
+        self.bytes([0x48 | to.number() / 8, 0xB8 + to.number() % 8]);
+        self.code.put_i64_le(n);
+    }
+
+    fn move(mut self, to: Register, from: Register) -> () {
+        self.registers([0x89], from.number(), to);
+    }
+
+    fn push(mut self, r: Register) -> () {
+        self.bytes([0x40 | r.number() / 8, 0x50 + r.number() % 8]);
+    }
+
+    // ---- Computing ---------------------------------------------------------------
+
+    fn add(mut self, to: Register, r: Register) -> () {
+        self.registers([0x01], r.number(), to);
+    }
+
+    fn subtract(mut self, to: Register, r: Register) -> () {
+        self.registers([0x29], r.number(), to);
+    }
+
+    fn multiply(mut self, to: Register, r: Register) -> () {
+        self.registers([0x0F, 0xAF], to.number(), r);
+    }
+
+    fn negate(mut self, r: Register) -> () {
+        self.registers([0xF7], reg: 3, rm: r);
+    }
+
+    /// Divides `rax` by `by`, with signs: the quotient is in `rax`, and the
+    /// remainder in `rdx`.
+    fn divide(mut self, by: Register) -> () {
+        // The dividend is `rdx` and `rax` together, so the sign goes into `rdx`.
+        self.bytes([0x48, 0x99]);
+        self.registers([0xF7], reg: 7, rm: by);
+    }
+
+    /// The same without signs. The caller sets `rdx` to 0.
+    fn divide_unsigned(mut self, by: Register) -> () {
+        self.registers([0xF7], reg: 6, rm: by);
+    }
+
+    /// Compares two registers for a `Condition`.
+    fn compare(mut self, left: Register, right: Register) -> () {
+        self.registers([0x39], right.number(), left);
+    }
+
+    /// Sets a register to 1 if the condition holds, and to 0 otherwise.
+    fn set(mut self, to: Register, c: Condition) -> () {
+        // The first instruction changes only the lowest byte, and the second one
+        // clears the others.
+        self.bytes([0x40 | to.number() / 8, 0x0F, 0x90 + c.number(), 0xC0 | to.number() % 8]);
+        self.registers([0x0F, 0xB6], to.number(), to);
+    }
+
+    // ---- Jumping -----------------------------------------------------------------
+
+    fn label(mut self) -> Id<Label> => self.labels.add(Label { at: none });
+
+    /// The next instruction is where the label leads.
+    fn place(mut self, label: Id<Label>) -> () {
+        self.labels[label].at = some(self.code.len());
+    }
+
+    fn jump(mut self, to: Id<Label>) -> () {
+        self.bytes([0xE9]);
+        self.jumps.push((self.code.len(), to));
+        self.four(0);
+    }
+
+    fn jump_if(mut self, c: Condition, to: Id<Label>) -> () {
+        self.bytes([0x0F, 0x80 + c.number()]);
+        self.jumps.push((self.code.len(), to));
+        self.four(0);
+    }
+
+    fn call(mut self, to: Symbol) -> () {
+        self.bytes([0xE8]);
+        self.link(to);
+    }
+
+    /// A call that a panic can name.
+    fn call_from(mut self, to: Symbol, source: Span) -> () {
+        self.call(to);
+        self.sites.push(Site { after: self.code.len(), source });
+    }
+
+    /// The address of another piece.
+    fn address_of(mut self, to: Register, of: Symbol) -> () {
+        self.bytes([0x48 | to.number() / 8 * 4, 0x8D, 0x05 | to.number() % 8 * 8]);
+        self.link(of);
+    }
+
+    /// Four bytes that `link` fills.
+    fn link(mut self, to: Symbol) -> () {
+        self.links.push(Link { at: self.code.len(), to });
+        self.four(0);
+    }
+
+    fn system_call(mut self) -> () {
+        self.bytes([0x0F, 0x05]);
+    }
+
+    /// Begins a function: a new frame with this many bytes.
+    fn enter(mut self, size: Int) -> () {
+        self.push(.Rbp);
+        self.move(to: .Rbp, from: .Rsp);
+        self.address(to: .Rsp, base: .Rsp, offset: -size);
+    }
+
+    /// Gives the frame back, and returns.
+    fn leave(mut self) -> () {
+        self.bytes([0xC9, 0xC3]);
+    }
+
+    /// Returns from a function that has no frame.
+    fn give_back(mut self) -> () {
+        self.bytes([0xC3]);
+    }
+}
+
+impl Register {
+    /// The number in the encoding.
+    fn number(self) -> Int => match self {
+        .Rax => 0,
+        .Rcx => 1,
+        .Rdx => 2,
+        .Rbx => 3,
+        .Rsp => 4,
+        .Rbp => 5,
+        .Rsi => 6,
+        .Rdi => 7,
+        .R12 => 12,
+    };
+}
+
+impl Condition {
+    /// The number in the encoding.
+    fn number(self) -> Int => match self {
+        .Overflow => 0x0,
+        .Equal => 0x4,
+        .NotEqual => 0x5,
+        .Less => 0xC,
+        .GreaterEqual => 0xD,
+        .LessEqual => 0xE,
+        .Greater => 0xF,
+    };
+}
+
+/// The bytes with a number in place of the four bytes at each position. The
+/// positions grow.
+///
+/// Why: `BytesBuilder` can only add bytes, so the code is copied from one of
+/// these places to the next.
+pub fn with_distances(code: Bytes, all: List<(Int, Int)>) -> Bytes {
+    mut out = BytesBuilder.with_capacity(code.len());
+    mut done = 0;
+    for (at, distance) in all {
+        out.write(code.slice(done..at));
+        out.put_i32_le(Int32(distance));
+        done = at + 4;
+    }
+    out.write(code.slice(done..code.len()));
+    out.finish()
+}

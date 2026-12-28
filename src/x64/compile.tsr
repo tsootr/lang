@@ -1,0 +1,242 @@
+import ~/base.{Along, Id, Span};
+import ~/check.{Arithmetic, Comparison};
+import ~/lir.{Address, Block, Callee, End, Function, round_up, Slot, Step, Width, Word};
+
+/// The machine code of one function.
+pub fn compile(f: Function) -> Piece {
+    val words = f.words.len() * 8;
+    mut below = words;
+    val slots = Along.new(f.slots, fn(_, s) {
+        below += round_up(s.size, 8);
+        -below
+    });
+    mut a = Assembler.new();
+    val blocks = Along.new(f.blocks, fn(_, _) => a.label());
+    mut c = Compiler { a, slots, blocks, failures: [] };
+    c.a.enter(size: below + most_arguments(f) * 8);
+    for b in f.blocks.ids() {
+        c.a.place(c.blocks[b]);
+        for s in f.blocks[b].steps { c.step(s); }
+        c.end(f.blocks[b].end);
+    }
+    c.panics();
+    c.a.finish()
+}
+
+/// How many arguments the function passes at most. Their memory is part of the
+/// frame.
+fn most_arguments(f: Function) -> Int {
+    val counts = f.blocks.ids().flat_map(
+        fn(b) => f.blocks[b].steps.map(
+            fn(s) => match s {
+                .Call(_, _, arguments, _) => arguments.len(),
+                _ => 0,
+            },
+        ),
+    );
+    counts.max() ?? 0
+}
+
+struct Compiler {
+    a: Assembler,
+    /// Where each slot begins, counted from `rbp`.
+    slots: Along<Slot, Int>,
+    blocks: Along<Block, Id<Label>>,
+    /// The panics of this function. Their code stands at its end, so that the
+    /// normal way has no jumps.
+    failures: List<(Id<Label>, Failure, Span)>,
+}
+
+/// Where a word lies, counted from `rbp`.
+fn place_of(w: Id<Word>) -> Int => -8 * (w.index() + 1);
+
+impl Compiler {
+    fn get(mut self, to: Register, w: Id<Word>) -> () {
+        self.a.load(to, .Rbp, place_of(w));
+    }
+
+    fn set(mut self, w: Id<Word>, from: Register) -> () {
+        self.a.store(.Rbp, place_of(w), from);
+    }
+
+    /// The register and the offset with which an address is reached. It uses
+    /// `through` if the address is in a word.
+    fn reach(mut self, address: Address, through: Register) -> (Register, Int) {
+        match address.base {
+            .Slot(s) => (.Rbp, self.slots[s] + address.offset),
+            .Word(w) => {
+                self.get(through, w);
+                (through, address.offset)
+            }
+        }
+    }
+
+    fn step(mut self, s: Step) -> () {
+        match s {
+            .Number(to, value) => {
+                self.a.number(.Rax, value);
+                self.set(to, .Rax);
+            }
+            .Argument(to, position) => {
+                self.a.load(.Rax, base: .Rbp, offset: 16 + 8 * position);
+                self.set(to, .Rax);
+            }
+            .AddressOf(to, address) => {
+                val (base, offset) = self.reach(address, .Rcx);
+                self.a.address(.Rax, base, offset);
+                self.set(to, .Rax);
+            }
+            .Load(to, from, width) => {
+                val (base, offset) = self.reach(from, .Rcx);
+                self.load(.Rax, base, offset, width);
+                self.set(to, .Rax);
+            }
+            .Store(to, from, width) => {
+                val (base, offset) = self.reach(to, .Rcx);
+                self.get(.Rax, from);
+                self.store(base, offset, .Rax, width);
+            }
+            .Copy(to, from, size) => self.copy_bytes(to, from, size),
+            .Flip(to, of) => {
+                self.get(.Rcx, of);
+                self.a.number(.Rax, 1);
+                self.a.subtract(.Rax, .Rcx);
+                self.set(to, .Rax);
+            }
+            .Negate(to, of, at) => {
+                self.get(.Rax, of);
+                self.a.negate(.Rax);
+                self.fail_if(.Overflow, .Overflow(.Subtract), at);
+                self.set(to, .Rax);
+            }
+            .Arithmetic(to, left, operator, right, at) => {
+                self.get(.Rax, left);
+                self.get(.Rcx, right);
+                self.arithmetic(operator, at);
+                self.set(to, .Rax);
+            }
+            .Compare(to, left, comparison, right) => {
+                self.get(.Rax, left);
+                self.get(.Rcx, right);
+                self.a.compare(.Rax, .Rcx);
+                self.a.set(.Rax, condition(comparison));
+                self.set(to, .Rax);
+            }
+            .Call(to, callee, arguments, at) => {
+                for i, w in arguments.enumerate() {
+                    self.get(.Rax, w);
+                    self.a.store(base: .Rsp, offset: 8 * i, from: .Rax);
+                }
+                self.a.call_from(symbol(callee), at);
+                self.set(to, .Rax);
+            }
+        }
+    }
+
+    fn end(mut self, e: End) -> () {
+        match e {
+            .Goto(b) => self.a.jump(self.blocks[b]),
+            .If(w, then, other) => {
+                self.get(.Rax, w);
+                self.a.number(.Rcx, 0);
+                self.a.compare(.Rax, .Rcx);
+                self.a.jump_if(.NotEqual, self.blocks[then]);
+                self.a.jump(self.blocks[other]);
+            }
+            .Return(w) => {
+                self.get(.Rax, w);
+                self.a.leave();
+            }
+            .Missing => panic("`lir` checks that every block has an end"),
+        }
+    }
+
+    fn load(mut self, to: Register, base: Register, offset: Int, width: Width) -> () {
+        match width {
+            .Word => self.a.load(to, base, offset),
+            .Byte => self.a.load_byte(to, base, offset),
+        }
+    }
+
+    fn store(mut self, base: Register, offset: Int, from: Register, width: Width) -> () {
+        match width {
+            .Word => self.a.store(base, offset, from),
+            .Byte => self.a.store_byte(base, offset, from),
+        }
+    }
+
+    /// Copies memory, eight bytes at a time as long as there are so many.
+    fn copy_bytes(mut self, to: Address, from: Address, size: Int) -> () {
+        val (to_base, to_offset) = self.reach(to, .Rdx);
+        val (from_base, from_offset) = self.reach(from, .Rcx);
+        mut done = 0;
+        while done < size {
+            val width: Width = if size - done >= 8 { .Word } else { .Byte };
+            self.load(.Rax, from_base, from_offset + done, width);
+            self.store(to_base, to_offset + done, .Rax, width);
+            done += width.size();
+        }
+    }
+
+    /// Computes `rax` with `rcx`, and leaves the result in `rax`.
+    fn arithmetic(mut self, operator: Arithmetic, at: Span) -> () {
+        match operator {
+            .Add => self.a.add(.Rax, .Rcx),
+            .Subtract => self.a.subtract(.Rax, .Rcx),
+            .Multiply => self.a.multiply(.Rax, .Rcx),
+            .Divide | .Remainder => return self.division(operator, at),
+        }
+        self.fail_if(.Overflow, .Overflow(operator), at);
+    }
+
+    /// The processor stops the program when it divides by 0, or the smallest
+    /// `Int` by -1. So both are looked for before.
+    fn division(mut self, operator: Arithmetic, at: Span) -> () {
+        self.a.number(.Rdx, 0);
+        self.a.compare(.Rcx, .Rdx);
+        self.fail_if(.Equal, .DivisionByZero, at);
+        val fits = self.a.label();
+        self.a.number(.Rdx, -1);
+        self.a.compare(.Rcx, .Rdx);
+        self.a.jump_if(.NotEqual, fits);
+        self.a.number(.Rdx, Int.MIN);
+        self.a.compare(.Rax, .Rdx);
+        self.fail_if(.Equal, .Overflow(operator), at);
+        self.a.place(fits);
+        self.a.divide(by: .Rcx);
+        if operator == .Remainder { self.a.move(to: .Rax, from: .Rdx); }
+    }
+
+    // ---- Panics ------------------------------------------------------------------
+
+    fn fail_if(mut self, c: Condition, failure: Failure, at: Span) -> () {
+        val label = self.a.label();
+        self.a.jump_if(c, label);
+        self.failures.push((label, failure, at));
+    }
+
+    /// The code that `fail_if` jumps to. `Panic` doesn't come back.
+    fn panics(mut self) -> () {
+        for (label, failure, at) in self.failures.copy() {
+            self.a.place(label);
+            self.a.address_of(.Rsi, .Message(failure));
+            self.a.number(.Rdx, failure.message().len());
+            self.a.call_from(.Panic, at);
+        }
+    }
+}
+
+fn symbol(c: Callee) -> Symbol => match c {
+    .Function(f) => .Function(f),
+    .PrintInt => .PrintInt,
+    .PrintBool => .PrintBool,
+};
+
+fn condition(c: Comparison) -> Condition => match c {
+    .Equal => .Equal,
+    .NotEqual => .NotEqual,
+    .Less => .Less,
+    .LessEqual => .LessEqual,
+    .Greater => .Greater,
+    .GreaterEqual => .GreaterEqual,
+};

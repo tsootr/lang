@@ -1,0 +1,287 @@
+import ~/base.{Along, Id, Table};
+import ~/sir;
+import ~/sir.{Op, Place};
+import ~/types.{Program, Type};
+
+/// Where a local lies.
+@derive(Plain)
+enum Home {
+    In(Id<Slot>),
+    /// The slot has the address of the local. This is so for a parameter that
+    /// is a struct.
+    Behind(Id<Slot>),
+}
+
+/// What a value of SIR has become.
+@derive(Plain)
+enum Held {
+    Word(Id<Word>),
+    /// A struct, or something borrowed, that lies here.
+    At(Address),
+}
+
+struct Translator {
+    slots: Table<Slot>,
+    words: Table<Word>,
+    /// The steps of the current block.
+    steps: List<Step>,
+    homes: Along<sir.Local, Home>,
+    /// `none` for a value that isn't made yet.
+    values: Along<sir.Value, Option<Held>>,
+    /// Where the address for the result is, if the function writes it into
+    /// memory.
+    result: Option<Id<Slot>>,
+}
+
+fn translate_function(p: Program, f: sir.Function) -> Function
+    ensures is_right(p, result)
+{
+    mut slots: Table<Slot> = Table.new();
+    val homes = Along.new(f.locals, fn(id, l) {
+        val behind = f.params.contains(id) && !p.is_plain(l.ty);
+        val size = if behind { Width.Word.size() } else { layout(p, l.ty).size };
+        val slot = slots.add(Slot { size });
+        if behind { Home.Behind(slot) } else { Home.In(slot) }
+    });
+    val writes = !p.is_plain(f.result);
+    val result = if writes { some(slots.add(Slot { size: Width.Word.size() })) } else { none };
+    mut t = Translator {
+        slots,
+        words: Table.new(),
+        steps: [],
+        homes,
+        values: Along.new(f.values, fn(_, _) => none),
+        result,
+    };
+    t.take_arguments(p, f);
+    // Both have the same blocks in the same order, so that this is the number
+    // of a block here.
+    mut blocks: Table<Block> = Table.new();
+    val same: Along<sir.Block, Id<Block>> = Along.new(
+        f.blocks,
+        fn(_, _) => blocks.add(Block { steps: [], end: .Missing }),
+    );
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps { t.step(p, f, s); }
+        val end: End = match f.blocks[b].end {
+            .Goto(next) => .Goto(same[next]),
+            .If(v, then, other) => .If(t.word(v), then: same[then], other: same[other]),
+            .Return(v) => .Return(t.give_back(p, f, v)),
+            .Missing => panic("`sir` checks that every block has an end"),
+        };
+        blocks[same[b]] = Block { steps: t.steps, end };
+        t.steps = [];
+    }
+    Function {
+        name: f.name.copy(),
+        arguments: f.params.len() + (if writes { 1 } else { 0 }),
+        slots: t.slots,
+        words: t.words,
+        blocks,
+    }
+}
+
+impl Translator {
+    fn new_word(mut self) -> Id<Word> => self.words.add(Word {});
+
+    fn new_slot(mut self, size: Int) -> Id<Slot> => self.slots.add(Slot { size });
+
+    /// Puts the arguments where the locals are.
+    fn take_arguments(mut self, p: Program, f: sir.Function) -> () {
+        mut position = 0;
+        if self.result is some(slot) {
+            self.take_argument(position, slot, .Word);
+            position += 1;
+        }
+        for l in f.params {
+            val (slot, width) = match self.homes[l] {
+                .Behind(slot) => (slot, some(Width.Word)),
+                .In(slot) => (slot, width_of(p, f.locals[l].ty)),
+            };
+            if width is some(w) { self.take_argument(position, slot, w); }
+            position += 1;
+        }
+    }
+
+    fn take_argument(mut self, position: Int, slot: Id<Slot>, width: Width) -> () {
+        val w = self.new_word();
+        self.steps.push(.Argument(to: w, position));
+        self.steps.push(.Store(to: Address { base: .Slot(slot), offset: 0 }, from: w, width));
+    }
+
+    fn step(mut self, p: Program, f: sir.Function, s: sir.Step) -> () {
+        match s.kind {
+            .Let(v, op) => {
+                val held = self.op(p, f, op, s);
+                self.values[v] = some(held);
+            }
+            .Store(place, v) => {
+                val to = self.address(p, f, place);
+                self.store(p, to, v, sir.type_of_place(p, f, place));
+            }
+            // The memory of a local is there for the whole function.
+            .End(_) => {}
+            // No type of the skeleton does anything when it is destroyed.
+            .Drop(_) => {}
+        }
+    }
+
+    fn op(mut self, p: Program, f: sir.Function, op: Op, s: sir.Step) -> Held {
+        match op {
+            .Unit => .Word(self.number(0)),
+            .Number(n) => .Word(self.number(n)),
+            .Bool(b) => .Word(self.number(if b { 1 } else { 0 })),
+            .Copy(place) => {
+                val from = self.address(p, f, place);
+                val width = width_of(p, sir.type_of_place(p, f, place))
+                    ?? { return .Word(self.number(0)); };
+                val to = self.new_word();
+                self.steps.push(.Load(to, from, width));
+                .Word(to)
+            }
+            .Move(place) | .Borrow(place) => .At(self.address(p, f, place)),
+            .Struct(id, values) => {
+                val whole = layout(p, p.structs[id].ty);
+                val slot = self.new_slot(whole.size);
+                for i, v in values.enumerate() {
+                    val to = Address { base: .Slot(slot), offset: whole.fields[i] };
+                    self.store(p, to, v, p.structs[id].fields[i].ty);
+                }
+                .At(Address { base: .Slot(slot), offset: 0 })
+            }
+            .Negate(v) => {
+                val of = self.word(v);
+                val to = self.new_word();
+                self.steps.push(.Negate(to, of, at: s.at));
+                .Word(to)
+            }
+            .Not(v) => {
+                val of = self.word(v);
+                val to = self.new_word();
+                self.steps.push(.Flip(to, of));
+                .Word(to)
+            }
+            .Arithmetic(l, operator, r) => {
+                val (left, right) = (self.word(l), self.word(r));
+                val to = self.new_word();
+                self.steps.push(.Arithmetic(to, left, operator, right, at: s.at));
+                .Word(to)
+            }
+            .Compare(l, comparison, r) => {
+                val (left, right) = (self.word(l), self.word(r));
+                val to = self.new_word();
+                self.steps.push(.Compare(to, left, comparison, right));
+                .Word(to)
+            }
+            .Call(g, values) => {
+                val result = p.functions[g].result;
+                mut arguments: List<Id<Word>> = [];
+                mut given: Option<Address> = none;
+                if !p.is_plain(result) {
+                    val slot = self.new_slot(layout(p, result).size);
+                    val address = Address { base: .Slot(slot), offset: 0 };
+                    given = some(address);
+                    arguments.push(self.address_word(address));
+                }
+                for v in values { arguments.push(self.argument(v)); }
+                val to = self.new_word();
+                self.steps.push(.Call(to, callee: .Function(g), arguments, at: s.at));
+                match given {
+                    some(a) => .At(a),
+                    none => .Word(to),
+                }
+            }
+            .Print(v) => {
+                val callee: Callee = match p.types[f.values[v].ty] {
+                    .Int => .PrintInt,
+                    .Bool => .PrintBool,
+                    .Unit | .Struct(_) | .Never | .Wrong => panic(
+                        "`check` allows only `Int` and `Bool`",
+                    ),
+                };
+                val to = self.new_word();
+                self.steps.push(.Call(to, callee, arguments: [self.word(v)], at: s.at));
+                .Word(to)
+            }
+        }
+    }
+
+    fn number(mut self, value: Int) -> Id<Word> {
+        val to = self.new_word();
+        self.steps.push(.Number(to, value));
+        to
+    }
+
+    /// The address as a word.
+    fn address_word(mut self, address: Address) -> Id<Word> {
+        val to = self.new_word();
+        self.steps.push(.AddressOf(to, address));
+        to
+    }
+
+    /// What a value has become.
+    fn held(self, v: Id<sir.Value>) -> Held {
+        self.values[v] ?? panic("`sir` checks that a value is made before it is used")
+    }
+
+    /// A value that is plain.
+    fn word(self, v: Id<sir.Value>) -> Id<Word> => match self.held(v) {
+        .Word(w) => w,
+        .At(_) => panic("a struct isn't a word"),
+    };
+
+    /// A value as the argument of a call.
+    fn argument(mut self, v: Id<sir.Value>) -> Id<Word> => match self.held(v) {
+        .Word(w) => w,
+        .At(address) => self.address_word(address),
+    };
+
+    /// Writes a value into memory.
+    fn store(mut self, p: Program, to: Address, v: Id<sir.Value>, ty: Id<Type>) -> () {
+        match self.held(v) {
+            .Word(from) => {
+                if width_of(p, ty) is some(width) { self.steps.push(.Store(to, from, width)); }
+            }
+            .At(from) => self.steps.push(.Copy(to, from, size: layout(p, ty).size)),
+        }
+    }
+
+    /// Where a place lies.
+    fn address(mut self, p: Program, f: sir.Function, place: Place) -> Address {
+        mut offset = 0;
+        mut ty = f.locals[place.local].ty;
+        for position in place.fields {
+            offset += layout(p, ty).fields[position];
+            ty = (p.field(ty, position) ?? panic("a place names a field that doesn't exist")).1;
+        }
+        match self.homes[place.local] {
+            .In(slot) => Address { base: .Slot(slot), offset },
+            .Behind(slot) => Address { base: .Word(self.load_address(slot)), offset },
+        }
+    }
+
+    /// The address that a slot has.
+    fn load_address(mut self, slot: Id<Slot>) -> Id<Word> {
+        val to = self.new_word();
+        val from = Address { base: .Slot(slot), offset: 0 };
+        self.steps.push(.Load(to, from, .Word));
+        to
+    }
+
+    /// The word that a `return` gives. A struct is written where the caller
+    /// wants it.
+    fn give_back(mut self, p: Program, f: sir.Function, v: Id<sir.Value>) -> Id<Word> {
+        val slot = self.result ?? return self.word(v);
+        val to = self.load_address(slot);
+        self.store(p, Address { base: .Word(to), offset: 0 }, v, f.result);
+        to
+    }
+}
+
+/// How much memory a plain value takes. `none` for `()`, which takes nothing.
+fn width_of(p: Program, ty: Id<Type>) -> Option<Width> => match p.types[ty] {
+    .Int => some(.Word),
+    .Bool => some(.Byte),
+    .Unit => none,
+    .Struct(_) | .Never | .Wrong => panic("`{p.show(ty)}` isn't plain"),
+};

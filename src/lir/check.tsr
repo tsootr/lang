@@ -1,0 +1,78 @@
+import ~/base.{Along, flow, Id};
+import ~/types.{Program};
+
+/// The function is as `lir.tsr` describes it.
+pub contract is_right(p: Program, f: Function) = mistakes(p, f).is_empty() else (
+    "{mistakes(p, f).join("\n")}\n{f.show(p)}"
+);
+
+/// What is wrong with the function, as `lir.tsr` describes it. Every entry is a
+/// mistake of the compiler, never one of the program.
+fn mistakes(p: Program, f: Function) -> List<Str> {
+    mut wrong: List<Str> = [];
+    val made = made_before(f);
+    for b in f.blocks.ids() {
+        mut known = made[b].copy()
+            ?? {
+                wrong.push("block {b.index()} is never reached");
+                continue;
+            };
+        for s in f.blocks[b].steps {
+            val text = s.show(p);
+            wrong.extend(unknown(s.uses(), known, text));
+            wrong.extend(outside(f, s).map(
+                fn(slot) => "`{text}` goes over the end of slot {slot.index()}",
+            ));
+            if s is .Call(_, .Function(g), arguments, _) {
+                val hidden = if p.is_plain(p.functions[g].result) { 0 } else { 1 };
+                val needed = p.functions[g].params.len() + hidden;
+                if arguments.len() != needed { wrong.push("`{text}` needs {needed} arguments"); }
+            }
+            if s.makes() is some(w) {
+                if known.contains(w) { wrong.push("{word(w)} is made twice"); }
+                known.push(w);
+            }
+        }
+        wrong.extend(unknown(f.blocks[b].end.uses(), known, f.blocks[b].end.show()));
+        if f.blocks[b].end is .Missing { wrong.push("block {b.index()} has no end"); }
+    }
+    wrong
+}
+
+/// The words that every way to a block has made.
+fn made_before(f: Function) -> Along<Block, Option<List<Id<Word>>>> {
+    val start: List<Id<Word>> = [];
+    flow(
+        f.blocks,
+        start,
+        next: fn(b) => b.end.next(),
+        through: fn(b, before) {
+            mut out = before.copy();
+            for s in b.steps { if s.makes() is some(w) && !out.contains(w) { out.push(w); } }
+            out
+        },
+        both: fn(a, b) => a.filter(fn(w) => b.contains(w)),
+    )
+}
+
+fn unknown(needed: List<Id<Word>>, known: List<Id<Word>>, step: Str) -> List<Str> {
+    needed.filter(fn(w) => !known.contains(w)).map(
+        fn(w) => "`{step}` uses {word(w)}, which isn't always made before",
+    )
+}
+
+/// The slots over whose end the step reads or writes.
+fn outside(f: Function, s: Step) -> List<Id<Slot>> {
+    val touched: List<(Address, Int)> = match s {
+        .Load(_, from, width) => [(from, width.size())],
+        .Store(to, _, width) => [(to, width.size())],
+        .Copy(to, from, size) => [(to, size), (from, size)],
+        _ => [],
+    };
+    touched.filter_map(
+        fn((address, size)) => match address.base {
+            .Slot(slot) if address.offset + size > f.slots[slot].size => some(slot),
+            .Slot(_) | .Word(_) => none,
+        },
+    )
+}
