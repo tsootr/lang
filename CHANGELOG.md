@@ -7,6 +7,8 @@ What changed in the language, the standard library and the compiler, for each [v
 ### Added
 
 - `tsootr build --release` makes a [release build](docs/reference/tool.md#building), which checks no [contract](docs/rules/17-contracts.md#checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.
+- The capability `Programs` of [std/os](https://github.com/tsootr/std-docs/blob/main/os.md#other-programs-command-capability-programs) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
+- `fs.set_executable`, and `executable` in `Metadata`.
 
 ## 0.0.1
 

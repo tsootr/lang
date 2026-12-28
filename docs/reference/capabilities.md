@@ -21,7 +21,8 @@ fn total(prices: List<Int>) -> Int {
 | `Env` | arguments and environment variables |
 | `Clock` | the time |
 | `Rand` | random numbers |
-| `Process` | the process itself |
+| `Process` | the process itself: signals and its end |
+| `Programs` | other programs, which have all rights of the user (R1048) |
 | `Log`, `Metrics`, `Gpu` | not finished (R1005) |
 
 ## Providing another implementation

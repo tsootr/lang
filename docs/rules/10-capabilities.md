@@ -22,7 +22,7 @@ Another name after `with` or `using` is an error.
 
 ### R1004 `Std` stands for every standard capability
 
-They are `Clock`, `Net`, `Fs`, `Env`, `Rand`, `Log`, `Stdio`, `Process`, `Metrics` and `Gpu`.
+They are `Clock`, `Net`, `Fs`, `Env`, `Rand`, `Log`, `Stdio`, `Process`, `Programs`, `Metrics` and `Gpu`. `Programs` is in `std/os`, and the others are in the prelude.
 
 ### R1005 `Gpu`, `Log` and `Metrics` aren't finished
 
@@ -213,7 +213,7 @@ This holds for a call and for `main` as a value.
 
 ### R1040 The implementations of the system are named only where the capability is real
 
-They are `SystemClock`, `SystemNet`, `SystemFs`, `SystemEnv`, `SystemRand`, `SystemStdio` and `SystemProcess`. Only the body of `main` and of an `@integration` test can name them, each for the capabilities that it holds.
+They are `SystemClock`, `SystemNet`, `SystemFs`, `SystemEnv`, `SystemRand`, `SystemStdio`, `SystemProcess` and `SystemPrograms`. Only the body of `main` and of an `@integration` test can name them, each for the capabilities that it holds.
 
 - Error: E1001
 - Except: R1041
@@ -238,6 +238,12 @@ It gets its arguments, reports a panic, and shows the error with which it fails.
 ### R1044 System code and C aren't checked
 
 They can reach the system without a capability. `tsootr audit --caps` lists the packages that contain any.
+
+### R1048 A program that is started isn't limited
+
+It has the rights that the operating system gives it, whatever capabilities the program has that starts it.
+
+- Why: this is why `Programs` is a capability of its own, and not a part of `Process`.
 
 ### R1045 Capabilities are checked only during compilation
 
