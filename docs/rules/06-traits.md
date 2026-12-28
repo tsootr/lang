@@ -6,7 +6,7 @@ What a trait declares, how a type implements it, which method a call runs, and t
 
 ### R0601 What a trait declares
 
-It declares methods, associated types, constants and [contracts](https://github.com/tsootr/reference/blob/main/contracts.md). It has no fields.
+It declares methods, associated types, constants and [contracts](17-contracts.md). It has no fields.
 
 - Error: E0002
 

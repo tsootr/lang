@@ -291,7 +291,7 @@ It has no type parameters, and isn't a `comptime fn`.
 
 These are the ones that its `with` clause names, or every standard one when it has no such clause.
 
-- See: [the rights of a program](https://github.com/tsootr/reference/blob/main/capabilities.md#the-rights-of-a-program)
+- See: [the rights of a program](10-capabilities.md#the-rights-of-a-program)
 
 ### R0151 `main` names only standard capabilities
 

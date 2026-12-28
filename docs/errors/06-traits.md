@@ -47,7 +47,7 @@ Text for users needs choices a derive can't make.
 
 ### E0604
 
-A type doesn't implement a trait that is required of it: by a bound of a generic function or type, by an operator, by `for`, or by string interpolation. Or an associated type isn't the one that a bound gives, such as `Item = Int` in `I: Iterator<Item = Int>`. A trait used as a type, such as `a: Ord`, doesn't satisfy a bound whose methods can't be called on its values, such as `Ord` itself; a note names the method, and the help suggests a type parameter (R0652). `@derive` requires traits too: of each field, `Eq` of a type that derives `Ord` or `Hash`, and `Debug` of a type that derives `Error` (R2227, R2230). So does an `impl`: of the type, the traits that its trait requires, and of each associated type, the bounds that the trait declares (R0604, R0605). A `fails` clause requires `Error` of the types that it names ([errors](https://github.com/tsootr/reference/blob/main/errors.md#error-types)).
+A type doesn't implement a trait that is required of it: by a bound of a generic function or type, by an operator, by `for`, or by string interpolation. Or an associated type isn't the one that a bound gives, such as `Item = Int` in `I: Iterator<Item = Int>`. A trait used as a type, such as `a: Ord`, doesn't satisfy a bound whose methods can't be called on its values, such as `Ord` itself; a note names the method, and the help suggests a type parameter (R0652). `@derive` requires traits too: of each field, `Eq` of a type that derives `Ord` or `Hash`, and `Debug` of a type that derives `Error` (R2227, R2230). So does an `impl`: of the type, the traits that its trait requires, and of each associated type, the bounds that the trait declares (R0604, R0605). A `fails` clause requires `Error` of the types that it names (R0738).
 
 ```text
 error[E0604]: `Money` doesn't implement `Ord`
@@ -67,7 +67,7 @@ error[E0604]: `I.Item` doesn't implement `Debug`
 
 Implement the trait (`impl Ord for Money { … }`), or derive it when a derive exists.
 
-- Rules: R0241, R0242, R0250, R0267, R0269, R0273, R0304, R0307, R0313, R0314, R0355, R0604, R0605, R0608, R0639, R0649, R0652, R0653, R2029, R2030, R2058, R2122, R2134, R2157, R2213, R2215, R2216, R2218, R2227, R2229, R2230, R2231, R2232, R2320, R2321, R2322, R2323, R2324
+- Rules: R0241, R0242, R0250, R0267, R0269, R0273, R0304, R0307, R0313, R0314, R0355, R0604, R0605, R0608, R0639, R0649, R0652, R0653, R0735, R0736, R0738, R0739, R0742, R0744, R0746, R1010, R1704, R2029, R2030, R2058, R2122, R2134, R2157, R2213, R2215, R2216, R2218, R2227, R2229, R2230, R2231, R2232, R2320, R2321, R2322, R2323, R2324
 
 ### E0605
 
@@ -84,7 +84,7 @@ error[E0605]: the parameter `times` can't have a default value in the `impl` of 
   help: a call uses the default value that the trait declares: write it there
 ```
 
-- Rules: R0419, R0456, R0609, R0610, R0611, R0613, R2016, R2158, R2212, R2315
+- Rules: R0419, R0456, R0609, R0610, R0611, R0613, R1027, R2016, R2158, R2212, R2315
 
 ### E0606
 
@@ -122,7 +122,7 @@ error[E0608]: `next` can't be called on `Iterator`: the type doesn't say what `I
 
 ### E0609
 
-`@derive(Plain)` on a type with a field that isn't plain, such as a `Str` or a `List`; or on a type whose values keep an implementation of a capability ([capabilities](https://github.com/tsootr/reference/blob/main/capabilities.md#implementations-that-need-capabilities)); or `Plain` implemented by hand. A plain value is copied bit by bit, so it can't own memory. Also `Send` implemented by hand: the compiler finds out from the fields which types are `Send`. Only [system code](https://github.com/tsootr/reference/blob/main/system-layer.md#addresses-and-tasks) can write `@system impl Send`, for every type with that name, and when everything but its addresses is `Send`.
+`@derive(Plain)` on a type with a field that isn't plain, such as a `Str` or a `List`; or on a type whose values keep an implementation of a capability (R0306); or `Plain` implemented by hand. A plain value is copied bit by bit, so it can't own memory. Also `Send` implemented by hand: the compiler finds out from the fields which types are `Send`. Only [system code](https://github.com/tsootr/reference/blob/main/system-layer.md#addresses-and-tasks) can write `@system impl Send`, for every type with that name, and when everything but its addresses is `Send`.
 
 ```text
 error[E0609]: `@derive(Plain)` requires every field to be plain; `name: Str` is not

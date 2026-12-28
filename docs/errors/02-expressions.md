@@ -12,7 +12,7 @@ error[E0201]: expected `Float`, found an integer literal
 
 Write the value in the expected type (`3.0`) or convert it (`Float(n)`, `Path.from(name)`). Only a literal takes its type from context.
 
-- Rules: R0107, R0139, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335
+- Rules: R0107, R0139, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R0702, R0703, R0706, R0721, R0722, R0724, R0725, R0752, R1701, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335
 - Example: [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#bindings), [chapter 5](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#newtypes)
 
 ### E0202
@@ -24,7 +24,7 @@ error[E0202]: this `match` doesn't cover `.Square(_)`
   help: add an arm for it, or `_ => …` for every remaining case
 ```
 
-- Rules: R0223, R0224
+- Rules: R0223, R0224, R0726, R0730
 
 ### E0203
 
@@ -78,7 +78,7 @@ error[E0207]: `return` can't leave a `comptime` expression
 error[E0207]: an error can't leave a `defer`
 ```
 
-- Rules: R0257, R0262, R0266, R2022
+- Rules: R0257, R0262, R0266, R1715, R2022
 
 ### E0208
 
@@ -211,7 +211,7 @@ error[E0220]: this arm can never run
   help: the arms before it match all of its values: remove it or move it up
 ```
 
-- Rules: R0225
+- Rules: R0225, R0727
 
 ### E0221
 

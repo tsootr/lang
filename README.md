@@ -8,7 +8,7 @@ The place for a compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
 | [docs/reference/](docs/reference/) | the explanation of the rules, with examples and tables |
 
-So far, these pages have the rules about names, expressions, numbers and operators, memory, functions, types, traits and generics. The others are in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), and move here one after the other.
+So far, these pages have the rules about names, expressions, numbers and operators, memory, functions, types, traits, generics, errors, capabilities, modules and contracts. The others are in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), and move here one after the other.
 
 ## Licence
 

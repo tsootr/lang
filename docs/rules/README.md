@@ -14,6 +14,10 @@ The first two digits of a number are its concern. Where a concern has error code
 | `R04xx` | functions: declarations, arguments, closures, function types | [04-functions.md](04-functions.md) |
 | `R05xx` | structs, enums, methods, and the layout of a type | [05-types.md](05-types.md) |
 | `R06xx` | traits: implementations, the choice of a method, traits as types | [06-traits.md](06-traits.md) |
+| `R07xx` | errors: optional values, `fails`, `try`, `catch`, `Result`, panics | [07-errors.md](07-errors.md) |
+| `R10xx` | capabilities: requiring and providing them, the rights of a program | [10-capabilities.md](10-capabilities.md) |
+| `R12xx` | modules, imports, visibility and packages | [12-modules.md](12-modules.md) |
+| `R17xx` | contracts: conditions, invariants, checking, the report | [17-contracts.md](17-contracts.md) |
 | `R20xx` | memory: the life of a value, from its destruction to shared values and functions that don't allocate | [20-life-of-a-value.md](20-life-of-a-value.md) |
 | `R21xx` | literals, numbers and operators | [21-numbers-and-operators.md](21-numbers-and-operators.md) |
 | `R22xx` | built-in types: what they implement, how they are shown, derives | [22-built-in-types.md](22-built-in-types.md) |

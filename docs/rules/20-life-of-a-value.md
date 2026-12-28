@@ -78,7 +78,7 @@ Its signature is `drop(mut self) -> ()`.
 
 ### R2017 A `drop` that needs a capability names it on the block
 
-In `impl Drop for T with Fs`, the value keeps the implementation of `Fs` that it was created with ([capabilities](https://github.com/tsootr/reference/blob/main/capabilities.md#implementations-that-need-capabilities)).
+In `impl Drop for T with Fs`, the value keeps the implementation of `Fs` that it was created with ([capabilities](10-capabilities.md#implementations-with-capabilities)).
 
 ### R2018 `drop` runs exactly once for each value
 

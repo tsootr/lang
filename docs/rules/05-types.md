@@ -20,7 +20,7 @@ In `name: Type = expr`, `expr` is evaluated each time a literal leaves the field
 
 ### R0504 A field is private to its module
 
-Outside the module, a private field can't be read, set or named. `pub` and `pub(pkg)` make a field visible ([visibility](https://github.com/tsootr/reference/blob/main/modules.md#visibility)).
+Outside the module, a private field can't be read, set or named. `pub` and `pub(pkg)` make a field visible ([visibility](12-modules.md#visibility)).
 
 - Error: E1202
 - Except: R0513

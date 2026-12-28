@@ -12,7 +12,7 @@ error[E0301]: `file` was moved on line 3
 
 Move the value at its last use, or let both uses borrow it.
 
-- Rules: R0323, R0324, R0325, R0330, R0333
+- Rules: R0323, R0324, R0325, R0330, R0333, R1725
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#moves-implicit-on-last-use)
 
 ### E0302
@@ -38,7 +38,7 @@ error[E0303]: cannot move out of `user`: it is borrowed
   help: write `user.copy()`, or declare the parameter as `own user`
 ```
 
-- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R2037
+- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R1713, R1723, R2037
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#only-an-owner-can-give-a-value-away)
 
 ### E0304
