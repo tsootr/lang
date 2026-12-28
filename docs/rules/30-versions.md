@@ -14,7 +14,7 @@ Every published version raises it.
 
 ### R3003 The change log names each change
 
-The [change log](https://github.com/tsootr/reference/blob/main/CHANGELOG.md) has them as *Added*, *Corrected*, *Broken* or *Standard library*. A change under *Broken* says why, and how to change a program.
+The [change log](../../CHANGELOG.md) has them as *Added*, *Corrected*, *Broken* or *Standard library*. A change under *Broken* says why, and how to change a program.
 
 ### R3004 From 1.0.0 on, a program keeps working
 

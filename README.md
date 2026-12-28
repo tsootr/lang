@@ -6,7 +6,10 @@ The place for a compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/
 |---|---|
 | [docs/rules/](docs/rules/README.md) | every rule of the language, with a number |
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
-| [docs/reference/](docs/reference/) | the explanation of the rules, with examples and tables |
+| [docs/reference/](docs/reference/README.md) | the explanation of the rules, with examples and tables |
+| [tools/docs/](tools/docs/) | the program that checks these documents |
+
+The [change log](CHANGELOG.md) says what each version changed.
 
 ## Licence
 

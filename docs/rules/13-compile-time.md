@@ -308,8 +308,8 @@ A call as a statement is an error, also with `try` or `catch`. `_ = f();` says t
 ### R1352 An attribute that isn't built yet is an error
 
 - Error: E0003
-- Why: a program never does something else than it says.
 - Planned: `@kernel`, `@tile_kernel`, `@tune`, `@multiversion` and `@secret`.
+- Why: a program never does something else than it says.
 
 ### R1364 A function for a GPU has a mark
 

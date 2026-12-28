@@ -67,4 +67,4 @@ Moving out of something borrowed is an error.
 
 ## Tests
 
-Every rule has an entry in the repository [tests](https://github.com/tsootr/tests), under its number, or a reason there why no test can show it.
+Every rule has an entry in the repository [tests](https://github.com/tsootr/tests), under its number, or a reason there why no test can show it. The word after the title there is made from the text of the rule. When a rule changes, `docs check` asks for a look at its tests, and prints the new word.
