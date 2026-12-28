@@ -10,7 +10,7 @@ A function writes the types of its parameters and what it returns (R0401). The s
 |---|---|
 | `fails E` | which [errors](https://github.com/tsootr/reference/blob/main/errors.md) the function gives |
 | `with C` | which [capabilities](https://github.com/tsootr/reference/blob/main/capabilities.md) it uses |
-| `where …` | what its [type parameters](https://github.com/tsootr/reference/blob/main/types.md#generics) can do |
+| `where …` | what its [type parameters](generics.md) can do |
 | `requires …`, `ensures …` | its [contracts](https://github.com/tsootr/reference/blob/main/contracts.md) |
 
 One name means one function (R0405). A function inside another one sees the names of the file, but not the variables around it (R0407). A closure sees them.

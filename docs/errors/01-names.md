@@ -63,7 +63,7 @@ error[E0124]: no type `Usr` in scope
   help: did you mean `User`?
 ```
 
-- Rules: R0117, R0143, R0144, R0216, R0259, R0406, R0407, R0442
+- Rules: R0117, R0143, R0144, R0216, R0259, R0406, R0407, R0442, R0530, R0535, R0624, R0632, R0650, R0656, R2305, R2309
 
 ### E0125
 

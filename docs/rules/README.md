@@ -12,8 +12,12 @@ The first two digits of a number are its concern. Where a concern has error code
 | `R02xx` | expressions and control flow: order, conditions, patterns, loops, indexing | [02-expressions.md](02-expressions.md) |
 | `R03xx` | memory: owning, copying, moving and borrowing values | [03-memory.md](03-memory.md) |
 | `R04xx` | functions: declarations, arguments, closures, function types | [04-functions.md](04-functions.md) |
+| `R05xx` | structs, enums, methods, and the layout of a type | [05-types.md](05-types.md) |
+| `R06xx` | traits: implementations, the choice of a method, traits as types | [06-traits.md](06-traits.md) |
 | `R20xx` | memory: the life of a value, from its destruction to shared values and functions that don't allocate | [20-life-of-a-value.md](20-life-of-a-value.md) |
 | `R21xx` | literals, numbers and operators | [21-numbers-and-operators.md](21-numbers-and-operators.md) |
+| `R22xx` | built-in types: what they implement, how they are shown, derives | [22-built-in-types.md](22-built-in-types.md) |
+| `R23xx` | generics: type parameters, associated types, lengths | [23-generics.md](23-generics.md) |
 
 The other concerns are still in the [language reference](https://github.com/tsootr/reference/blob/main/README.md), without numbers. They move here one after the other.
 

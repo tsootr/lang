@@ -12,7 +12,7 @@ error[E0410]: `n` is not known at compile time
 
 Pass a literal, a module-level `val`, a constant such as `Account.LIMIT` or another `comptime` parameter. A larger expression of those needs `comptime`: `f(comptime LIMIT + 1)`.
 
-- Rules: R0268, R0422
+- Rules: R0268, R0422, R2330, R2331, R2332, R2336
 - Example: [chapter 4](https://github.com/tsootr/book/blob/main/04-functions.md#compile-time-parameters)
 
 ### E0411
@@ -24,7 +24,7 @@ error[E0411]: a `comptime` parameter can't have type `Str`
   help: use `Int`, `Bool`, an enum without data, or a fixed-size array of those
 ```
 
-- Rules: R0423
+- Rules: R0423, R2326, R2327
 
 ### E0412
 

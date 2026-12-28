@@ -1,10 +1,10 @@
 # Errors about types, expressions and patterns
 
-Most of the rules are in [expressions](../rules/02-expressions.md), [functions](../rules/04-functions.md) and [literals, numbers and operators](../rules/21-numbers-and-operators.md).
+Most of the rules are in [expressions](../rules/02-expressions.md), [functions](../rules/04-functions.md), [structs, enums and methods](../rules/05-types.md), [literals, numbers and operators](../rules/21-numbers-and-operators.md) and [generics](../rules/23-generics.md).
 
 ### E0201
 
-A value of one type where another is expected, with no implicit conversion between them: an integer literal where a `Float` is expected, an `Int` where a newtype such as `UserId` is expected, or arguments that don't match explicit type arguments. Also a type argument of the wrong kind: a type where a [length](https://github.com/tsootr/reference/blob/main/types.md#length-parameters) is expected, or a length where a type is.
+A value of one type where another is expected, with no implicit conversion between them: an integer literal where a `Float` is expected, an `Int` where a newtype such as `UserId` is expected, or arguments that don't match explicit type arguments. Also a type argument of the wrong kind: a type where a [length](../rules/23-generics.md#lengths) is expected, or a length where a type is.
 
 ```text
 error[E0201]: expected `Float`, found an integer literal
@@ -12,8 +12,7 @@ error[E0201]: expected `Float`, found an integer literal
 
 Write the value in the expected type (`3.0`) or convert it (`Float(n)`, `Path.from(name)`). Only a literal takes its type from context.
 
-- Rules: R0107, R0139, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160
-- Rules without a number yet: [structs](https://github.com/tsootr/reference/blob/main/types.md#structs)
+- Rules: R0107, R0139, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335
 - Example: [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#bindings), [chapter 5](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#newtypes)
 
 ### E0202
@@ -46,8 +45,7 @@ error[E0204]: no field `nmae` on `User`
   help: did you mean `name`?
 ```
 
-- Rules: R0139, R0446
-- Rules without a number yet: [structs](https://github.com/tsootr/reference/blob/main/types.md#structs), [enums](https://github.com/tsootr/reference/blob/main/types.md#enums), [method resolution](https://github.com/tsootr/reference/blob/main/types.md#method-resolution)
+- Rules: R0139, R0446, R0515, R0518, R0531, R0532, R0630, R0631, R0636, R0648, R0657, R2320
 
 ### E0205
 
@@ -113,8 +111,7 @@ error[E0210]: missing field `y` in the pattern of `Point`
   help: add `..` to skip the other fields
 ```
 
-- Rules: R0231, R0378
-- Rules without a number yet: [structs](https://github.com/tsootr/reference/blob/main/types.md#structs)
+- Rules: R0231, R0378, R0505
 
 ### E0211
 
@@ -164,7 +161,7 @@ error[E0216]: the associated type `Out` needs itself
 
 Use a struct or an enum for a recursive type: `enum Tree { Leaf, Node(Box<Tree>, Box<Tree>) }`. In a recursive type, `Box` or a collection holds the inner values.
 
-- Rules without a number yet: [type aliases](https://github.com/tsootr/reference/blob/main/types.md#type-aliases), [enums](https://github.com/tsootr/reference/blob/main/types.md#enums)
+- Rules: R0525, R0527, R0549, R0615
 
 ### E0217
 
@@ -190,7 +187,7 @@ error[E0218]: nothing says which enum `.Red` belongs to
 
 Each `_` is a part that isn't known. Later uses count too: after `mut xs = [];`, the call `xs.push(1)` says that `xs` is a `List<Int>`.
 
-- Rules: R0121, R0132, R0133, R0429, R0430
+- Rules: R0121, R0132, R0133, R0429, R0430, R0517, R2316
 
 ### E0219
 

@@ -26,7 +26,7 @@ error[E0302]: `names` is used later (line 4)
 
 The other use can be in the same call. The message is then `` `names` is also lent to this call ``.
 
-- Rules: R0313, R0319, R0322, R0324, R0379, R0440, R0453
+- Rules: R0313, R0319, R0322, R0324, R0379, R0440, R0453, R0507, R2205
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#moves-implicit-on-last-use)
 
 ### E0303

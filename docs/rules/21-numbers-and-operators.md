@@ -1,6 +1,6 @@
 # Literals, numbers and operators
 
-What a literal is, how numbers are converted and computed, and what each operator does. The [reference](../reference/operators.md) explains these rules with examples and tables. The number types and their sizes are in [built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md).
+What a literal is, how numbers are converted and computed, and what each operator does. The [reference](../reference/operators.md) explains these rules with examples and tables. The number types and their sizes are in [built-in types](22-built-in-types.md).
 
 ## Literals
 
@@ -306,7 +306,7 @@ The place `x` is evaluated only once. The operators are `+=` `-=` `*=` `/=` `%=`
 
 ### R2157 A type gets an operator by implementing its trait
 
-This holds for `+ - * / %`, `-` before an operand, `==`, the comparisons, `[]` and `in`. The traits are listed in [built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#core-traits).
+This holds for `+ - * / %`, `-` before an operand, `==`, the comparisons, `[]` and `in`. The traits are listed in [built-in types](22-built-in-types.md#core-traits).
 
 - Error: E0604
 

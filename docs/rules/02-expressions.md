@@ -387,7 +387,7 @@ It can't leave a `comptime` expression, a contract or another clause, or the val
 
 ### R0268 The count is a length
 
-It is known during compilation, and isn't negative ([length parameters](https://github.com/tsootr/reference/blob/main/types.md#length-parameters)).
+It is known during compilation, and isn't negative ([lengths](23-generics.md#lengths)).
 
 - Error: E0410
 
