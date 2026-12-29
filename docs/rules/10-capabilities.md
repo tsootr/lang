@@ -185,7 +185,9 @@ The implementation is let go where the variable ends.
 
 ### R1033 An `@integration` test holds the real implementations
 
-It holds those in its `with` clause.
+It holds those in its `with` clause. A capability that the program declares itself has none.
+
+- Error: E0125
 
 ### R1034 A closure keeps the implementations that it needs
 

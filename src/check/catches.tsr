@@ -1,7 +1,7 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
-import ~/syntax.{Arm as ArmForm, Handler, Name, Node, Pattern as Form};
+import ~/syntax.{Arm as ArmForm, Handler, Name, Node, Pattern as Form, TypeArgument};
 import ~/types.{Program, Type};
 
 // `catch`, which gets the errors of the calls before it. Its arms are patterns, and each of them
@@ -138,9 +138,7 @@ impl Checker {
         val before = self.problems.len();
         val pattern = match self.error_of(p, n, form, set) {
             some(t) => match form {
-                .Name(name) if self.named_error(p, name, set) is some(_) => {
-                    self.matches(.Any, t, at)
-                }
+                _ if self.names_an_error(p, n, set) => self.matches(.Any, t, at),
                 .Bound(name, of) if self.names_an_error(p, of, set) => {
                     val part = self.matches(.Any, t, p[self.here.file].at(of));
                     match self.pattern_name(p, name, t, naming) {
@@ -149,6 +147,10 @@ impl Checker {
                     }
                 }
                 _ => self.pattern(p, n, t, naming),
+            }
+            // `Result<Int, Str>` has another type than an error, with its own patterns.
+            none if set.len() == 1 && form is .Literal(_) | .Range(_, _, _) | .Tuple(_) => {
+                self.pattern(p, n, set[0], naming)
             }
             none => {
                 if self.problems.len() == before { self.no_such_error(p, form, set, at); }
@@ -194,17 +196,33 @@ impl Checker {
         self.here.file,
     ].pattern(n) {
         .Name(name) => self.named_error(p, name, set).is_some(),
+        .Path(path, none) => self.meant_in_pattern(p, path) is .Type(_, _),
         _ => false,
     };
 
-    /// The error of a set with this name.
-    fn named_error(self, p: Program, name: Name, set: List<Id<Type>>) -> Option<Id<Type>> {
-        // The name can be another one for it in this file.
-        val meant = match p.names.find(p.packages, self.here.file, name.text) {
-            some(.Item(d)) => some(d),
+    /// What the path of a pattern means. Its mistakes are reported when the pattern is checked.
+    fn meant_in_pattern(mut self, p: Program, n: Id<Node>) -> Meant => match p[
+        self.here.file,
+    ].type_form(n) {
+        .Named(path, written) => self.meant_quietly(p, path, written),
+        _ => .Wrong,
+    };
+
+    /// What a path means, without a report of its mistakes.
+    fn meant_quietly(mut self, p: Program, path: List<Name>, written: List<TypeArgument>) -> Meant {
+        val before = self.problems.len();
+        val meant = self.meant_by_path(p, path, written, path[0].at);
+        self.problems.truncate(before);
+        meant
+    }
+
+    /// The error of a set with this name, or the one that the name means in this file.
+    fn named_error(mut self, p: Program, name: Name, set: List<Id<Type>>) -> Option<Id<Type>> {
+        val meant = match self.meant_quietly(p, [name.copy()], []) {
+            .Type(t, _) => set.find(fn(other) => self.fits(t, other)),
             _ => none,
         };
-        set.find(fn(t) => meant.is_some() && self.declaration_of(t) == meant).or(set.find(
+        meant.or(set.find(
             fn(t) => self.declaration_of(t).map_or(
                 false,
                 fn(d) => p.names.declared[d].name.text == name.text,
@@ -238,17 +256,20 @@ impl Checker {
 
     /// The error of a set that a path leads to: `Low`, `io.Low`, `Bad<Int>` or `Db.NotFound`.
     fn error_by_path(mut self, p: Program, n: Id<Node>, set: List<Id<Type>>) -> Option<Id<Type>> {
-        val (path, written) = match p[self.here.file].type_form(n) {
-            .Named(path, written) => (path, written),
-            _ => return none,
-        };
-        // Its mistakes are reported when the pattern is checked.
-        val before = self.problems.len();
-        val meant = self.meant_by_path(p, path, written, p[self.here.file].at(n));
-        self.problems.truncate(before);
-        match meant {
+        match self.meant_in_pattern(p, n) {
             .Type(t, _) | .Variant(t, _) => set.find(fn(other) => self.fits(t, other)),
-            _ => self.named_error(p, path[0], set),
+            _ => {
+                // `Low.Nope`: the pattern is for `Low`, and its mistake is another one.
+                val path = match p[self.here.file].type_form(n) {
+                    .Named(path, _) => path,
+                    _ => return none,
+                };
+                if path.len() == 1 { return self.named_error(p, path[0], set); }
+                match self.meant_quietly(p, path.slice(0..path.len() - 1), []) {
+                    .Type(t, _) => set.find(fn(other) => self.fits(t, other)),
+                    _ => none,
+                }
+            }
         }
     }
 

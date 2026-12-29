@@ -67,7 +67,7 @@ error[E0124]: no type `Usr` in scope
 
 ### E0125
 
-`main` has a form that a program can't start with: it returns a value (`()` and `Never` have none), it has type parameters, it is a `comptime fn`, it takes something else than the arguments of the command line, or its `with` clause names a capability that the program declares itself, which no system provides.
+`main` has a form that a program can't start with: it returns a value (`()` and `Never` have none), it has type parameters, it is a `comptime fn`, it takes something else than the arguments of the command line, or its `with` clause names a capability that the program declares itself, which no system provides. The clause of an `@integration` test can't name such a capability either.
 
 ```text
 error[E0125]: `main` can't return a value
@@ -76,7 +76,7 @@ error[E0125]: `main` can't return a value
 
 To end a program with an exit code, call `os.exit(code)`.
 
-- Rules: R0146, R0148, R0149, R0151, R2604
+- Rules: R0146, R0148, R0149, R0151, R1033, R2604
 
 ### E0126
 

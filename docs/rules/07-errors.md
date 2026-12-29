@@ -153,6 +153,7 @@ Its arms work like those of `match` (R0223). They match the errors that `e` can 
 | `Low { missing }` | errors of the type `Low`, and binds its fields |
 | `Low` | every error of the type `Low` |
 | `e @ Low` | the same, and binds the error |
+| `io.Low`, `io.Low { missing }` | the same for an error of another module |
 | `.NotFound` | the variant of the one type in the set that has it; `Db.NotFound` when several do |
 | `Bad<Int> { value }` | errors of this type, when the set has `Bad` with several type arguments |
 | `e`, `_` | every remaining error; `e` has the type that R0722 says |

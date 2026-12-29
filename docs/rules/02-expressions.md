@@ -223,7 +223,7 @@ In `match`, `catch`, `is` and the [assertions](24-tests.md#assertions), a name i
 
 ### R0238 Some places need a pattern that always matches
 
-`val`, `mut`, `for` and the parameter of a closure accept only a pattern that every value of the type matches. `is`, `match` and `catch` accept every pattern.
+`val`, `mut`, `for`, also behind the name of a test, and the parameter of a closure accept only a pattern that every value of the type matches. `is`, `match` and `catch` accept every pattern.
 
 - Error: E0208
 

@@ -6,13 +6,17 @@ How a package tests itself: `test`, assertions, tables, properties and snapshots
 
 ### R2401 `test "name" { … }` declares a test
 
-It stands in any file, and sees the private items of its module.
+It stands in any file, and sees the private items of its module. Its name isn't empty.
+
+- Error: E0002
 
 ### R2402 A program doesn't contain its tests
 
 ### R2403 `test group "name" { … }` holds tests
 
-It can also have functions and other groups.
+It can also have functions and other groups, but nothing else.
+
+- Error: E0002
 
 ### R2404 The functions of a group are visible only in it
 
@@ -155,6 +159,8 @@ They depend only on its full name and on the seed. The seed is 0, or that of `--
 ## Attributes of tests
 
 ### R2434 The value of an attribute of a test is a literal
+
+A number and a duration in it are greater than 0.
 
 - Error: E1301
 

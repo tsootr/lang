@@ -43,7 +43,6 @@ What changed in the language, the standard library and the compiler, for each [v
 - Two texts in a `match` that are written differently, such as `"a"` and `"\u{61}"`, are the same pattern.
 - A `match` with a range for every value of a type, such as `0..=99` and `100..=255` for `UInt8`, needs no `_`.
 - A `match` on a list, whose arms look at the start and at the end, could be accepted although a longer list had no arm.
-
 - Some mistakes with errors are found, which were accepted before:
   - `try` on an `Option` in a function that doesn't return an `Option` ([R0706](docs/rules/07-errors.md#r0706-try-on-an-option-returns-none));
   - an error that leaves a default value ([R0716](docs/rules/07-errors.md#r0716-try-passes-the-error-on));
@@ -53,6 +52,7 @@ What changed in the language, the standard library and the compiler, for each [v
   - a change through `?.` of a value that is shared, as in `m?.add()` for an `Option<Rc<T>>` ([R2027](docs/rules/20-life-of-a-value.md#r2027-a-shared-value-cant-change)).
 - An error whose `source` isn't its only field gets no `From` from it. Before, a program that used it was accepted and stopped. `source: 0` gives one, too ([R0741](docs/rules/07-errors.md#r0741-deriveerror-writes-error-and-show-from-attributes)).
 - `err(e) => fail e` works where a `Result` has several errors and the function fails with all of them.
+- An arm of `catch` can name an error with its module, as in `stats.EmptyInput`, and by another name from an import ([R0724](docs/rules/07-errors.md#r0724-what-an-arm-of-catch-can-name)).
 - `(-0.0).abs()` is `0.0`.
 - Some capabilities and tasks that had no clear meaning are errors:
   - a capability with type parameters or associated types ([R1001](docs/rules/10-capabilities.md#r1001-a-capability-is-a-trait-with-capability-before-it));
@@ -65,6 +65,12 @@ What changed in the language, the standard library and the compiler, for each [v
 - A function inside a function can have bounds of its own and default values, and its attributes are checked. It is there from its declaration to the end of the block ([R0406](docs/rules/04-functions.md#r0406-functions-can-be-declared-inside-functions)), and it doesn't see the type parameters and the `Self` around it ([R0407](docs/rules/04-functions.md#r0407-a-nested-function-doesnt-see-the-variables-around-it)): a program that used them was accepted, but didn't work.
 - The default value of a contract's parameter is checked, and can be used ([R1707](docs/rules/17-contracts.md#r1707-a-contract-is-also-a-function)).
 - A contract without a condition, `contract a() { }`, is an error ([R1702](docs/rules/17-contracts.md#r1702-a-contract-can-have-several-clauses)).
+- Some mistakes in tests are errors:
+  - a test without a name, `test "" { }` ([R2401](docs/rules/24-tests.md#r2401-test-name----declares-a-test));
+  - something else than tests, functions and groups in a group, and an attribute on a group ([R2403](docs/rules/24-tests.md#r2403-test-group-name----holds-tests), [R2436](docs/rules/24-tests.md#r2436-an-attribute-of-a-test-is-only-for-tests)), which were ignored;
+  - a mistake in the signature of a function in a group;
+  - `for some(x) in …` behind the name of a test ([R0238](docs/rules/02-expressions.md#r0238-some-places-need-a-pattern-that-always-matches)), which stopped the test runner at a row that didn't match;
+  - an `@integration` test with a capability that the program declares itself ([R1033](docs/rules/10-capabilities.md#r1033-an-integration-test-holds-the-real-implementations)).
 - Before `val x: T;` has its value, only an assignment of the whole value is accepted, not `x.n = 1` or `f(&x)` ([R0125](docs/rules/01-names.md#r0125-nothing-inside-a-val-changes)).
 - Tasks can no longer change an implementation of a capability at the same time: a capability requires `Send`, and none of its methods has `mut self` ([R1049](docs/rules/10-capabilities.md#r1049-tasks-can-share-what-a-capability-stands-for)).
 - In `fn f() -> fn() -> () with Stdio`, the `with` belongs to `f` ([R0465](docs/rules/04-functions.md#r0465-behind-a-function-type-as-a-result-with-belongs-to-the-function)).

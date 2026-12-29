@@ -53,6 +53,7 @@ import ~/syntax.{
     Node,
     StructItem,
     SubscriptItem,
+    TestItem,
     TraitItem,
     Visibility,
 };
@@ -63,6 +64,8 @@ pub struct Names {
     /// All functions, those in `impl` blocks and traits included.
     pub functions: Table<DeclaredFunction>,
     pub blocks: Table<Block>,
+    pub tests: Table<DeclaredTest>,
+    pub groups: Table<Group>,
     /// The functions that are declared inside functions and values (R0406), by the statement.
     functions_in_code: Map<(Id<File>, Id<Node>), Id<DeclaredFunction>>,
     /// Where the compiler finds what it needs of the standard library.
@@ -118,6 +121,28 @@ pub struct DeclaredFunction {
     pub attributes: List<Attribute>,
     /// Where the whole declaration is.
     pub at: Span,
+    /// Whether it is in a test or a group, where the assertions can be used (R2410).
+    pub in_test: Bool,
+}
+
+/// A `test`. Nothing can name it.
+pub struct DeclaredTest {
+    pub item: TestItem,
+    /// Its name behind those of the groups around it (R2405).
+    pub full_name: Str,
+    pub group: Option<Id<Group>>,
+    pub file: Id<File>,
+    pub attributes: List<Attribute>,
+}
+
+/// A `test group`.
+pub struct Group {
+    /// Its name behind those of the groups around it.
+    pub full_name: Str,
+    pub around: Option<Id<Group>>,
+    pub functions: List<Id<DeclaredFunction>>,
+    pub file: Id<File>,
+    pub attributes: List<Attribute>,
 }
 
 /// What a function belongs to.
@@ -126,6 +151,7 @@ pub enum Owner {
     Module,
     Trait(Id<Declared>),
     Block(Id<Block>),
+    Group(Id<Group>),
     /// It is declared in the body of another function, or in a value. What it sees doesn't
     /// depend on that one (R0407).
     Inside,
@@ -133,7 +159,12 @@ pub enum Owner {
 
 /// The declaration that something is written in. Its bounds hold there.
 @derive(Plain, Eq, Debug)
-pub enum Place { Declared(Id<Declared>), Block(Id<Block>), Function(Id<DeclaredFunction>) }
+pub enum Place {
+    Declared(Id<Declared>),
+    Block(Id<Block>),
+    Function(Id<DeclaredFunction>),
+    Test(Id<DeclaredTest>),
+}
 
 /// Code that isn't the body of a function, with the declaration that it is in.
 @derive(Copy)
@@ -264,6 +295,26 @@ impl Names {
         .Module(_) | .NoModule(_) | .Wrong => none,
     };
 
+    /// The functions that a group and those around it have (R2404), the outermost first.
+    pub fn functions_of_group(self, g: Id<Group>) -> List<Id<DeclaredFunction>> {
+        mut all = match self.groups[g].around {
+            some(outer) => self.functions_of_group(outer),
+            none => [],
+        };
+        all.extend(self.groups[g].functions.copy());
+        all
+    }
+
+    /// The assertion with this name, a function of the library that only tests see (R2410).
+    pub fn assertion(self, p: Packages, name: Str) -> Option<Id<DeclaredFunction>> {
+        if !ASSERTIONS.contains(name) { return none; }
+        val d = try self.modules[try p.module(p.library, "prelude")].get(name);
+        match self.declared[d].item {
+            .Function(f) => some(f),
+            _ => none,
+        }
+    }
+
     /// All names that mean something in a file, for "did you mean".
     pub fn visible(self, p: Packages, file: Id<File>) -> List<Str> {
         mut all = self.modules[p.files[file].module].keys().map(fn(n) => n.copy()).collect();
@@ -300,6 +351,7 @@ impl Names {
         p,
         self.declared,
         self.blocks,
+        self.tests,
     );
 
     /// The names of the associated types that a trait declares itself.
@@ -366,9 +418,14 @@ impl DeclaredItem {
 }
 
 /// The code of the program that is neither the body of a function nor the default value of a
-/// parameter: the values of constants, the default values of fields, invariants, and the body of
-/// each `subscript`.
-fn outer_values(p: Packages, declared: Table<Declared>, blocks: Table<Block>) -> List<OuterValue> {
+/// parameter: the values of constants, the default values of fields, invariants, the body of
+/// each `subscript`, and tests.
+fn outer_values(
+    p: Packages,
+    declared: Table<Declared>,
+    blocks: Table<Block>,
+    tests: Table<DeclaredTest>,
+) -> List<OuterValue> {
     mut found: List<OuterValue> = [];
     for d in declared.ids() {
         val file = declared[d].file;
@@ -396,6 +453,16 @@ fn outer_values(p: Packages, declared: Table<Declared>, blocks: Table<Block>) ->
             }
         }
     }
+    for t in tests.ids() {
+        val file = tests[t].file;
+        mut code = [tests[t].item.body];
+        if tests[t].item.cases is some(c) {
+            // The pattern of a property test has types (R2422).
+            code.extend([c.pattern, c.values]);
+            if c.condition is some(n) { code.push(n); }
+        }
+        for node in code { found.push(OuterValue { file, node, place: .Test(t) }); }
+    }
     found
 }
 
@@ -412,6 +479,8 @@ pub fn collect_names(p: Packages) -> (Names, List<Diagnostic>) {
         declared: Table.new(),
         functions: Table.new(),
         blocks: Table.new(),
+        tests: Table.new(),
+        groups: Table.new(),
         functions_in_code: [:],
         derives: [:],
         problems: [],
@@ -424,6 +493,8 @@ pub fn collect_names(p: Packages) -> (Names, List<Diagnostic>) {
         declared: c.declared,
         functions: c.functions,
         blocks: c.blocks,
+        tests: c.tests,
+        groups: c.groups,
         functions_in_code: c.functions_in_code,
         known: [:],
         modules,
@@ -449,6 +520,8 @@ struct Collector {
     declared: Table<Declared>,
     functions: Table<DeclaredFunction>,
     blocks: Table<Block>,
+    tests: Table<DeclaredTest>,
+    groups: Table<Group>,
     functions_in_code: Map<(Id<File>, Id<Node>), Id<DeclaredFunction>>,
     derives: Map<Id<Module>, Map<Str, Id<Declared>>>,
     problems: List<Diagnostic>,
@@ -519,6 +592,7 @@ impl Collector {
                     visibility,
                     attributes: attributes.copy(),
                     at,
+                    in_test: false,
                 };
                 (name, .Function(self.functions.add(new)))
             }
@@ -539,20 +613,92 @@ impl Collector {
                 _ = self.blocks.add(Block { item, members, attributes, file, at });
                 return none;
             }
-            .Test(_) | .TestGroup(_, _) | .Bench(_, _) | .Fuzz(_, _, _) => {
-                val is_library = p.packages[p.package_of(file)].origin == .Library;
-                if !is_library { self.problems.push(Diagnostic.not_yet(at, "tests")); }
+            .Test(t) => {
+                if p.package_of(file) != p.library { self.test(file, none, t, attributes); }
                 return none;
             }
+            .TestGroup(name, members) => {
+                if p.package_of(file) != p.library {
+                    self.group(file, none, name, members, attributes);
+                }
+                return none;
+            }
+            // `tsootr bench` and `tsootr fuzz` are planned, and nothing looks at these until then.
+            .Bench(_, _) | .Fuzz(_, _, _) => return none,
             // These two stand only in a trait or an `impl`.
             .Associated(_) | .Subscript(_) | .Wrong => return none,
         };
         some(self.declared.add(Declared { name, visibility, attributes, file, at, item }))
     }
 
+    /// Adds a test. `around` is the group that it is in.
+    fn test(
+        mut self,
+        file: Id<File>,
+        around: Option<Id<Group>>,
+        own item: TestItem,
+        own attributes: List<Attribute>,
+    ) -> () {
+        val full_name = self.full_name(around, item.name.text);
+        _ = self.tests.add(DeclaredTest { item, full_name, group: around, file, attributes });
+    }
+
+    /// Adds a group with everything in it.
+    fn group(
+        mut self,
+        file: Id<File>,
+        around: Option<Id<Group>>,
+        name: Str,
+        own members: List<Declaration>,
+        own of_group: List<Attribute>,
+    ) -> () {
+        val full_name = self.full_name(around, name);
+        val id = self.groups.add(Group {
+            full_name,
+            around,
+            functions: [],
+            file,
+            attributes: of_group,
+        });
+        for d in own members {
+            val (visibility, attributes, at) = (d.visibility, d.attributes, d.at);
+            match d.item {
+                .Function(f) => {
+                    val new = self.functions.add(DeclaredFunction {
+                        item: f,
+                        file,
+                        owner: .Group(id),
+                        visibility,
+                        attributes,
+                        at,
+                        in_test: true,
+                    });
+                    self.groups[id].functions.push(new);
+                }
+                .Test(t) => self.test(file, some(id), t, attributes),
+                .TestGroup(inner, all) => self.group(file, some(id), inner, all, attributes),
+                .Wrong => {}
+                _ => {
+                    val message = "a `test group` has only tests, functions and other groups";
+                    self.problems.push(Diagnostic.error("E0002", "R2403", at, message).with_help(
+                        "declare it outside of the group",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The name of something in a group (R2405).
+    fn full_name(self, around: Option<Id<Group>>, name: Str) -> Str => match around {
+        some(g) => "{self.groups[g].full_name} / {name}",
+        none => name.copy(),
+    };
+
     /// The functions that are declared inside functions and values, however deep.
     fn functions_inside(mut self, p: Packages) -> () {
-        for v in outer_values(p, self.declared, self.blocks) { self.inside(p, v.file, v.node); }
+        for v in outer_values(p, self.declared, self.blocks, self.tests) {
+            self.inside(p, v.file, v.node, in_test: v.place is .Test(_));
+        }
         mut done = 0;
         // Each of them can have more, which are added behind it.
         while done < self.functions.len() {
@@ -562,12 +708,13 @@ impl Collector {
             if p.package_of(file) == p.library { continue; }
             mut code = self.functions[id].item.params.filter_map(fn(q) => q.default);
             code.extend(self.functions[id].item.code());
-            for n in code { self.inside(p, file, n); }
+            val in_test = self.functions[id].in_test;
+            for n in code { self.inside(p, file, n, in_test: in_test); }
         }
     }
 
     /// The functions that are declared in some code, without those in one of them.
-    fn inside(mut self, p: Packages, file: Id<File>, code: Id<Node>) -> () {
+    fn inside(mut self, p: Packages, file: Id<File>, code: Id<Node>, in_test: Bool) -> () {
         for n in p.files[file].tree.declarations_inside(code) {
             val d = p.files[file].tree.declaration(n);
             val f = match d.item {
@@ -582,6 +729,7 @@ impl Collector {
                 visibility: d.visibility,
                 attributes: d.attributes,
                 at: d.at,
+                in_test,
             });
         }
     }
@@ -599,6 +747,7 @@ impl Collector {
                     visibility,
                     attributes: attributes.copy(),
                     at,
+                    in_test: false,
                 })),
                 .Associated(a) => .Type(a),
                 .Constant(c) => .Constant(c),

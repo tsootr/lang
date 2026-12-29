@@ -1,0 +1,208 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction, DeclaredTest};
+import ~/syntax.{Argument, Cases, Node};
+import ~/types.{not_found, Program, Type};
+
+/// The assertions whose arguments can be calls that fail (R0717). The two with a pattern take
+/// them as well.
+val CAPTURING: List<Str> = ["expect_eq", "expect_ne", "expect_ok"];
+
+// Tests, and the assertions that only they see.
+impl Checker {
+    /// Checks a test. Its body is that of a function `-> () fails Error` (R2407).
+    fn test_body(mut self, p: Program, t: Id<DeclaredTest>) -> () {
+        self.begin(p, p.names.tests[t].file, .Test(t));
+        self.here.functions = match p.names.tests[t].group {
+            some(g) => p.names.functions_of_group(g),
+            none => [],
+        };
+        val unit = self.solver.types.known.unit;
+        val context = Context {
+            wanted: .Type(unit),
+            result: some(unit),
+            exit: .Function(self.any_error(p)),
+            reads: false,
+        };
+        val body = p.names.tests[t].item.body;
+        val value = match p.names.tests[t].item.cases {
+            some(c) => self.rows(p, c, body, context),
+            none => self.expr(p, body, context),
+        };
+        _ = self.finish(p, .Test(t), value);
+    }
+
+    /// The body of a test that runs for each value of a table (R2417), or for made-up ones
+    /// (R2422, R2424).
+    fn rows(mut self, p: Program, cases: Cases, body: Id<Node>, context: Context) -> Id<Expr> {
+        val place = p[self.here.file].at(cases.values);
+        val (inputs, input) = if p.text(place) == "any" {
+            (Inputs.Any, self.solver.open.fresh(&self.solver.types, .Any))
+        } else {
+            val e = self.expr(p, cases.values, context.wants(.Any));
+            match self.arguments_of_known(p, self.known_type(p, e), .Gen) {
+                some(inside) => (.Generator(e), inside[0]),
+                none => {
+                    val whole = self.unwrapped(p, e);
+                    val (item, source) = self.items_of(p, whole, place);
+                    (.Table(whole, source), item)
+                }
+            }
+        };
+        // The parentheses of `(x: Int)` only hold the type.
+        val written = match p[self.here.file].pattern(cases.pattern) {
+            .Tuple(parts) if inputs.are_made_up() && parts.len() == 1 => parts[0],
+            _ => cases.pattern,
+        };
+        val outside = self.here.visible.len();
+        val pattern = self.declared_by(p, written, input, .Each);
+        if inputs is .Any {
+            self.can_be_made_up(p, input, outside, self.here.patterns[pattern].at);
+        }
+        val bool = self.solver.types.known.bool;
+        val condition = cases.condition.map(fn(c) => self.expr(p, c, context.wants(.Type(bool))));
+        val value = self.expr(p, body, context);
+        self.leave(outside);
+        val at = self.here.exprs[value].at;
+        self.here.exprs.add(Expr {
+            kind: .Rows(Rows { pattern, inputs, condition, body: value }),
+            ty: self.solver.types.known.unit,
+            at,
+        })
+    }
+
+    /// R2422, R2423: each variable of a property test has a type with `Arbitrary`. They are those
+    /// that are visible since there were `outside` of them.
+    fn can_be_made_up(mut self, p: Program, input: Id<Type>, outside: Int, at: Span) -> () {
+        val all = self.declared_since(outside);
+        for l in all {
+            val (ty, name) = (self.here.locals[l].ty, self.here.locals[l].name.copy());
+            val place = self.here.locals[l].at;
+            if self.is_unknown(self.now(p, ty)) {
+                val message = "`{name}` needs a type, which says what to make up";
+                self.problems.push(Diagnostic.error("E0201", "R2422", place, message).with_help(
+                    "write it after the name: `({name}: Int)`",
+                ));
+                self.give_up(ty);
+                continue;
+            }
+            self.needs(p, ty, .Arbitrary, place, "R2423");
+        }
+        // The types of the variables say more than that of a tuple of them.
+        if all.is_empty() { self.needs(p, input, .Arbitrary, at, "R2423"); }
+    }
+
+    // ---- Assertions --------------------------------------------------------------
+
+    /// Whether the code is in a test, where the assertions can be used (R2410).
+    fn in_test(self, p: Program) -> Bool => match self.here.place {
+        .Test(_) => true,
+        .Function(f) => p.names.functions[f].in_test,
+        .Declared(_) | .Block(_) => false,
+    };
+
+    /// The assertion that a name means here. Something else with this name goes before it.
+    fn assertion(self, p: Program, name: Str) -> Option<Id<DeclaredFunction>> {
+        if self.in_test(p) { p.names.assertion(p.packages, name) } else { none }
+    }
+
+    /// `expect_match(value, pattern)` and `expect_err(value, pattern)`, whose second argument is
+    /// a pattern (R2415). `none` for every other call.
+    fn expects_pattern(
+        mut self,
+        p: Program,
+        callee: Id<Node>,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Option<Id<Expr>> {
+        val name = match p[self.here.file].expr(callee) {
+            .Name(name) if name.text == "expect_match" || name.text == "expect_err" => name,
+            _ => return none,
+        };
+        val is_other = self.variable(name.text).is_some()
+            || self.function_here(p, name.text).is_some()
+            || p.names.find(p.packages, self.here.file, name.text).is_some();
+        val is_complete = arguments.len() == 2
+            && arguments[0].name.is_none()
+            && arguments[1].is_pattern;
+        if !is_complete || is_other || !self.in_test(p) {
+            // The parser doesn't know what the name means.
+            if is_other && !arguments.any(fn(a) => a.is_pattern) { return none; }
+            if arguments.first() is some(a) && !a.is_pattern {
+                _ = self.captured(p, a.value, context.wants(.Any));
+            }
+            if is_other {
+                val message = "the second argument after the name `{name.text}` is a pattern";
+                self.wrong_argument("R2415", name.at, message);
+            } else if self.in_test(p) {
+                val message = "`{name.text}` takes a value and a pattern";
+                self.wrong_argument("R2415", name.at, message);
+            } else {
+                self.problems.push(not_found(name, "value"));
+            }
+            return some(self.silent(p, at));
+        }
+        val e = self.captured(p, arguments[0].value, context.wants(.Any));
+        val (n, outside) = (arguments[1].value, self.here.visible.len());
+        val kind: ExprKind = if name.text == "expect_match" {
+            val naming = Naming { kind: .Part, with_mut: .Mut, tests: true, before: [] };
+            .ExpectMatch(e, self.pattern(p, n, self.known_type(p, e), naming))
+        } else {
+            .ExpectError(e, self.expected_error(p, e, n))
+        };
+        // They were never visible elsewhere (R2415).
+        self.here.visible.truncate(outside);
+        some(self.made(p, kind, self.solver.types.known.unit, at, context))
+    }
+
+    /// The pattern of `expect_err`, which is for the error of a `Result` (R2416).
+    fn expected_error(mut self, p: Program, e: Id<Expr>, n: Id<Node>) -> List<ErrorPattern> {
+        val ty = self.known_type(p, e);
+        if self.arguments_of_known(p, ty, .Result) is some(inside) {
+            return self.error_patterns(p, n, inside[1]);
+        }
+        if !self.fits_everywhere(ty) {
+            val message = "this can't fail: its type is {self.shown(p, ty)}";
+            val at = self.here.exprs[e].at;
+            self.problems.push(Diagnostic.error("E0201", "R2416", at, message).with_help(
+                "`expect_err` takes a call that can fail, or a `Result`",
+            ));
+        }
+        []
+    }
+
+    /// An argument of an assertion: the `Result` of a call that can fail, and otherwise the value
+    /// (R0717).
+    fn captured(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
+        val callee = match p[self.here.file].expr(n) {
+            .Call(callee, _) => callee,
+            _ => return self.expr(p, n, context),
+        };
+        // These make a value.
+        if ["ok", "err", "some"].contains(p.text(p[self.here.file].at(callee))) {
+            return self.expr(p, n, context);
+        }
+        // The call gives what is inside the `Result`.
+        val inside = context
+            .hint()
+            .map(
+                fn(t) => match self.arguments_of_known(p, t, .Result) {
+                    some(those) => those[0],
+                    none => t,
+                },
+            )
+            .filter(fn(t) => !self.is_unknown(t));
+        val (e, calls) = self.with_failing(
+            p,
+            n,
+            context.wants(inside.map_or(.Any, fn(t) => .Likely(t))),
+        );
+        if calls.is_empty() { return self.given(p, e, context); }
+        val errors = self.solver.types.errors(p.names, calls.map(fn(c) => c.errors));
+        val d = p.names.known.get(.Result) ?? return e;
+        val ty = self.solver.types.add(.Declared(d, [self.type_of(e), errors]));
+        val at = self.here.exprs[e].at;
+        self.made(p, .Captured(e), ty, at, context)
+    }
+}

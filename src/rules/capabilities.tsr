@@ -18,9 +18,14 @@ fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
             name: who_has(p, bodies.all[b].of),
             is_condition: conditions_named(p, bodies.all[b].of).is_some(),
             function: f,
-            real: f.filter(fn(g) => p.names.is_main(g)).map(fn(g) => required_by(p, g)),
+            real: known_real_ones(p, bodies.all[b].of),
         };
-        h.look(p, system, bodies.all[b], bodies.all[b].value, held_by(p, f), &out);
+        val held = match bodies.all[b].of {
+            // R1031, R1033
+            .Test(t) => p.tests[t].copy(),
+            _ => held_by(p, f),
+        };
+        h.look(p, system, bodies.all[b], bodies.all[b].value, held, &out);
     }
     out
 }
@@ -28,15 +33,34 @@ fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
 /// How messages name what has a body.
 fn who_has(p: Program, of: BodyOf) -> Str => conditions_named(p, of)
     ?? match of {
-        .Function(f) | .Default(f) => p.functions[f].name.text.copy(),
+        .Function(f) | .Default(f) => "`{p.functions[f].name.text}`",
         .Before(_) | .After(_) | .Invariants(_) => panic("conditions have a name"),
-        .Subscript(_, _) => "subscript",
+        .Subscript(_, _) => "this `subscript`",
+        .Test(_) => TEST,
         .Constant(_) | .BlockConstant(_, _) | .TraitConstant(_, _) => VALUE,
         .Field | .Message(_, _) => VALUE,
     };
 
 /// How messages name a value that stands outside of functions.
 val VALUE: Str = "this value";
+
+/// How they name a test.
+val TEST: Str = "this test";
+
+/// The implementations of the system that some code can name (R1040, R1041).
+fn known_real_ones(p: Program, of: BodyOf) -> List<Id<Declared>> {
+    // The clock of a test is virtual, also for the functions beside it.
+    match of {
+        .Function(f) if p.names.is_main(f) => required_by(p, f),
+        .Function(f) if p.packages.files[p.functions[f].file].for_tests => clock(p),
+        .Test(t) => {
+            mut all = p.tests[t].copy();
+            all.extend(clock(p));
+            all
+        }
+        _ => [],
+    }
+}
 
 /// The types of the library that implement a capability with the system (R1040), each with the
 /// capability.
@@ -57,8 +81,8 @@ struct Holder {
     is_condition: Bool,
     /// The function that the code stands in.
     function: Option<Id<DeclaredFunction>>,
-    /// Those that are the ones of the system, which only `main` knows (R1040).
-    real: Option<List<Id<Declared>>>,
+    /// Those that are the ones of the system.
+    real: List<Id<Declared>>,
 }
 
 impl Holder {
@@ -147,7 +171,7 @@ impl Holder {
                 out.push(Diagnostic.error("E1701", "R1709", at, message));
                 continue;
             }
-            val message = "`{self.name}` requires capability `{name}`";
+            val message = "{self.name} requires capability `{name}`";
             out.push(Diagnostic.error("E1001", rule, at, message).note(
                 at,
                 "`{callee}` uses `{name}`",
@@ -211,18 +235,18 @@ impl Holder {
         mut out: List<Diagnostic>,
     ) -> () {
         val needed = p.names.declared[c].name.text.copy();
-        val (why, help) = match self.real {
-            some(real) if real.contains(c) => return,
-            some(_) => (
-                "its `with` clause doesn't name `{needed}`",
-                "add `{needed}` to the clause",
-            ),
-            none => (
-                "only `main` and `@integration` tests hold the real `{needed}`",
-                "call `{needed}`, which is what the caller provides",
-            ),
+        if self.real.contains(c) { return; }
+        val (why, help) = if self.function.map_or(false, fn(f) => p.names.is_main(f)) {
+            ("its `with` clause doesn't name `{needed}`", "add `{needed}` to the clause")
+        } else {
+            val help = if self.name == TEST {
+                "provide a fake with `using {needed} = … \{ … \}`"
+            } else {
+                "call `{needed}`, which is what the caller provides"
+            };
+            ("only `main` and `@integration` tests hold the real `{needed}`", help)
         };
-        val message = "`{self.name}` can't use `{name}`: {why}";
+        val message = "{self.name} can't use `{name}`: {why}";
         out.push(Diagnostic.error("E1001", "R1040", at, message).with_help(help));
     }
 
@@ -235,6 +259,7 @@ impl Holder {
             none if self.name == VALUE => {
                 return "give the value where it is used, instead of here";
             }
+            none if self.name == TEST => return "{provide}, or mark the test with `@integration`",
             none => {
                 return "a `subscript` can't have a `with` clause: do this in a method, or {provide}";
             }
@@ -250,7 +275,7 @@ impl Holder {
                 if !keeps { return provide; }
                 "write `impl {p.show(of)} for {p.show(t)} with {name} \{ … \}`"
             }
-            _ => "add `with {name}` to the signature of `{self.name}`",
+            _ => "add `with {name}` to the signature of {self.name}",
         }
     }
 }
