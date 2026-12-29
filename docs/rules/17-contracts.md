@@ -12,7 +12,7 @@ What has to be true when a function is called, when it returns, and for every va
 
 ### R1702 A contract can have several clauses
 
-In `contract name(params) { a; b; }`, each clause is a `Bool`, and the contract holds when all of them do. The block contains no other statements.
+In `contract name(params) { a; b; }`, each clause is a `Bool`, and the contract holds when all of them do. The block contains at least one, and no other statements.
 
 - Error: E0002
 
@@ -105,7 +105,9 @@ It exists in `ensures`.
 
 ### R1720 `old(e)` is the value from the start of the function
 
-`e` is evaluated before the body. It exists in `ensures`.
+`e` is evaluated before the body. `old` exists in `ensures`, and takes one expression.
+
+- Error: E0203
 
 ### R1721 `old(e)` uses only parameters
 

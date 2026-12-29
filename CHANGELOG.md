@@ -63,6 +63,8 @@ What changed in the language, the standard library and the compiler, for each [v
 - `_ = spawn f();` is accepted, and so is a `race` whose tasks give the same type where a trait type is wanted.
 - A `return` in a `parallel for` or a `timeout` doesn't leave the scope around it, so a `join` behind it still counts ([R0935](docs/rules/09-tasks.md#r0935-when-a-task-is-surely-joined)).
 - A function inside a function can have bounds of its own and default values, and its attributes are checked. It is there from its declaration to the end of the block ([R0406](docs/rules/04-functions.md#r0406-functions-can-be-declared-inside-functions)), and it doesn't see the type parameters and the `Self` around it ([R0407](docs/rules/04-functions.md#r0407-a-nested-function-doesnt-see-the-variables-around-it)): a program that used them was accepted, but didn't work.
+- The default value of a contract's parameter is checked, and can be used ([R1707](docs/rules/17-contracts.md#r1707-a-contract-is-also-a-function)).
+- A contract without a condition, `contract a() { }`, is an error ([R1702](docs/rules/17-contracts.md#r1702-a-contract-can-have-several-clauses)).
 - Before `val x: T;` has its value, only an assignment of the whole value is accepted, not `x.n = 1` or `f(&x)` ([R0125](docs/rules/01-names.md#r0125-nothing-inside-a-val-changes)).
 - Tasks can no longer change an implementation of a capability at the same time: a capability requires `Send`, and none of its methods has `mut self` ([R1049](docs/rules/10-capabilities.md#r1049-tasks-can-share-what-a-capability-stands-for)).
 - In `fn f() -> fn() -> () with Stdio`, the `with` belongs to `f` ([R0465](docs/rules/04-functions.md#r0465-behind-a-function-type-as-a-result-with-belongs-to-the-function)).

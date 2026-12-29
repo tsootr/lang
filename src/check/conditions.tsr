@@ -1,0 +1,173 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, DeclaredFunction};
+import ~/syntax.{Argument, Condition, Name, Node};
+import ~/types.{Program};
+
+/// What `old` can use at a place.
+@derive(Copy)
+enum OldValues {
+    /// It is an ordinary name, because it exists only in `ensures` (R1720).
+    None,
+    /// So many of the variables and functions that are visible: those from before the function
+    /// (R1721).
+    First(variables: Int, functions: Int),
+    /// Nothing, in such a part of an `ensures` (R1722).
+    NotIn(Str),
+}
+
+/// How messages name the conditions in a tree. `none` if it has other code.
+pub fn conditions_named(p: Program, of: BodyOf) -> Option<Str> => match of {
+    .Function(f) if p.names.functions[f].item.is_contract() => some(
+        "the contract `{p.functions[f].name.text}`",
+    ),
+    .Before(_) => some("a `requires` clause"),
+    .After(_) => some("an `ensures` clause"),
+    .Invariants(d) => some("the invariant of `{p.names.declared[d].name.text}`"),
+    _ => none,
+};
+
+// Conditions: those of contracts, the clauses of functions, and invariants. All conditions of a
+// kind are one tree, whose value says whether they hold (R1702, R1718).
+//
+// They can only look (R1709 to R1711). What a call in them requires is checked with all
+// capabilities, in `rules`.
+impl Checker {
+    /// Checks the conditions of a function. `known` are the functions that are declared around
+    /// it.
+    fn conditions(
+        mut self,
+        p: Program,
+        id: Id<DeclaredFunction>,
+        known: List<Id<DeclaredFunction>>,
+    ) -> () {
+        val own_ones = p.names.functions[id].item.conditions.copy() ?? [];
+        self.clauses(p, id, .Function(id), own_ones, known);
+        self.clauses(p, id, .Before(id), p.names.functions[id].item.before, known);
+        self.clauses(p, id, .After(id), p.names.functions[id].item.after, known);
+    }
+
+    /// Checks the conditions of one kind, which see the parameters.
+    fn clauses(
+        mut self,
+        p: Program,
+        id: Id<DeclaredFunction>,
+        of: BodyOf,
+        all: List<Condition>,
+        known: List<Id<DeclaredFunction>>,
+    ) -> () {
+        val first = all.first() ?? return;
+        self.begin_function(p, id, known, only_reads: true);
+        if of is .After(_) {
+            self.here.old = .First(
+                variables: self.here.visible.len(),
+                functions: self.here.functions.len(),
+            );
+            // R1719
+            val name = Name { text: "result", at: first.at };
+            val ty = self.instance(p, p.functions[id].result, TypeArguments.of([]), first.at);
+            _ = self.declare(p, name, ty, .Fixed);
+        }
+        self.all_hold(p, of, all);
+    }
+
+    /// Checks the invariants of all structs. They see `self` and its fields (R1728).
+    fn invariants(mut self, p: Program) -> () {
+        for d in p.names.declared.ids() {
+            if p.names.is_library(p.packages, d) { continue; }
+            val all = match p.names.declared[d].item {
+                .Struct(s) if !s.invariants.is_empty() => s.invariants.copy(),
+                _ => continue,
+            };
+            self.begin(p, p.names.declared[d].file, .Declared(d));
+            val at = p.names.declared[d].name.at;
+            val ty = self.solver.types.add(
+                .Declared(d, p.params[d].map(fn(q) => self.solver.types.add(.Param(q)))),
+            );
+            _ = self.declare(p, Name { text: "self", at }, ty, .Fixed);
+            if p.items[d] is .Struct(_, fields) {
+                for f in fields { _ = self.declare(p, f.name, f.ty, .Fixed); }
+            }
+            self.all_hold(p, .Invariants(d), all);
+        }
+    }
+
+    /// Checks conditions, whose variables are declared, and finishes their tree.
+    fn all_hold(mut self, p: Program, of: BodyOf, all: List<Condition>) -> () {
+        self.here.body = .Condition;
+        self.here.conditions = conditions_named(p, of);
+        val context = Context { wanted: .Any, result: none, exit: .Nowhere, reads: false };
+        val (bool, str) = (self.solver.types.known.bool, self.type_known(p, .Str));
+        mut clauses: List<Clause> = [];
+        for c in all {
+            val outside = self.here.visible.len();
+            val value = self.expr(p, c.condition, context.wants(.Type(bool)));
+            self.leave(outside);
+            val message = match c.message {
+                some(n) => some(self.expr(p, n, context.wants(.Type(str)))),
+                none => none,
+            };
+            clauses.push(Clause { value, message });
+        }
+        val at = Span { end: all[all.len() - 1].at.end, ..all[0].at };
+        val whole = self.here.exprs.add(Expr { kind: .AllHold(clauses), ty: bool, at });
+        _ = self.finish(p, of, whole);
+    }
+
+    /// `old(value)`: the value from the start of the function. `none` if `old` is an ordinary
+    /// name at this place.
+    fn old_value(
+        mut self,
+        p: Program,
+        callee: Id<Node>,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Option<Id<Expr>> {
+        val is_old = p[self.here.file].expr(callee) is .Name(name) && name.text == "old";
+        if !is_old || self.variable("old").is_some() || self.function_here(p, "old").is_some() {
+            return none;
+        }
+        val place = p[self.here.file].at(callee);
+        val (variables, functions) = match self.here.old {
+            .None => return none,
+            .First(variables, functions) => (variables, functions),
+            .NotIn(what) => {
+                val message = "`old` can't stand in {what}";
+                return some(self.wrong(p, at, Diagnostic.error("E0124", "R1722", place, message)));
+            }
+        };
+        if arguments.len() != 1 {
+            self.only_check(p, arguments, context);
+            val message = "`old` takes one expression";
+            return some(self.wrong(p, at, Diagnostic.error("E0203", "R1720", place, message)));
+        }
+        val (visible, known, old) = (
+            self.here.visible.copy(),
+            self.here.functions.copy(),
+            self.here.old.copy(),
+        );
+        // The variables of the clause don't exist yet.
+        self.here.visible.truncate(variables);
+        self.here.functions.truncate(functions);
+        self.here.old = .None;
+        val value = self.expr(p, arguments[0].value, context.probably());
+        self.here.visible = visible;
+        self.here.functions = known;
+        self.here.old = old;
+        some(self.made(p, .Old(value), self.type_of(value), at, context))
+    }
+
+    /// Reports something that conditions can't do, as "uses `try`" (R1710). `check` looks at the
+    /// parts, about which nothing of this kind is reported again. The result says whether there
+    /// are conditions around the place.
+    fn refused(mut self, what: Str, at: Span, check: fn(mut Checker) -> ()) -> Bool {
+        val conditions = self.here.conditions.copy() ?? return false;
+        val message = "{conditions} {what}";
+        self.problems.push(Diagnostic.error("E1701", "R1710", at, message));
+        self.here.conditions = none;
+        check(&self);
+        self.here.conditions = some(conditions);
+        true
+    }
+}

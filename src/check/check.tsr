@@ -31,7 +31,7 @@ import ~/base.{Id, Span, Table};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, DeclaredFunction, Place};
 import ~/package.{File};
-import ~/syntax.{Convention, FunctionItem, Name, Node};
+import ~/syntax.{Convention, Name, Node};
 import ~/traits.{Implementations, OpenTypes, Solver};
 import ~/types.{already_declared, Parameter, Program, Type, Types};
 
@@ -55,7 +55,7 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
     };
     for id in p.names.functions.ids() {
         // Bodies of the library are its own matter, and a trait can leave one out.
-        if !p.is_own(id) || p.is_required(id) { continue; }
+        if !p.is_own(id) { continue; }
         // One in another body is checked there: it depends on what is declared before it.
         if p.names.functions[id].owner == .Inside { continue; }
         c.function(p, id, [], []);
@@ -70,6 +70,7 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
         );
         for i, body in bodies.enumerate() { c.subscript_body(p, b, i, body); }
     }
+    c.invariants(p);
     c.values(p);
     c.messages(p);
     (c.bodies, c.solver.types, c.problems)
@@ -152,6 +153,11 @@ struct Here {
     around_defer: List<Name>,
     /// What `return` ends at this place.
     body: OwnBody,
+    /// How messages name the conditions that the place is in. `none` in other code, and in
+    /// something that conditions can't have, which was reported.
+    conditions: Option<Str>,
+    /// What `old` can use here.
+    old: OldValues,
     /// The scopes around the place, the innermost last.
     scopes: List<OpenScope>,
     /// How many of them are outside of the body that the place is in, so that a `spawn` alone
@@ -210,6 +216,8 @@ impl Here {
         left: [],
         around_defer: [],
         body: .Function,
+        conditions: none,
+        old: .None,
         scopes: [],
         scopes_outside: 0,
         of_others: [],
@@ -250,6 +258,8 @@ impl Here {
             left: self.left.copy(),
             around_defer: self.around_defer.copy(),
             body: self.body,
+            conditions: self.conditions.copy(),
+            old: self.old.copy(),
             scopes: self.scopes.copy(),
             scopes_outside: self.scopes_outside,
             of_others: self.of_others.copy(),
@@ -325,8 +335,9 @@ impl Context {
 }
 
 impl Checker {
-    /// Checks a function: its body, and the default values of its parameters. `known` are the
-    /// functions that are declared around it, and `left` the labels of the loops there.
+    /// Checks a function: its body, its conditions, and the default values of its parameters.
+    /// `known` are the functions that are declared around it, and `left` the labels of the loops
+    /// there.
     fn function(
         mut self,
         p: Program,
@@ -334,37 +345,55 @@ impl Checker {
         known: List<Id<DeclaredFunction>>,
         left: List<Str>,
     ) -> () {
-        match later(p, p.names.functions[id]) {
-            some((at, what)) => self.problems.push(Diagnostic.not_yet(at, what)),
-            none => self.body(p, id, p.names.functions[id].item, known, left),
+        val waits = if p.is_required(id) { none } else { later(p, p.names.functions[id]) };
+        if waits is some((at, what)) {
+            self.problems.push(Diagnostic.not_yet(at, what));
+        } else {
+            if p.names.functions[id].item.body is some(n) { self.body(p, id, n, known, left); }
+            self.conditions(p, id, known);
         }
         self.default_values(p, id, known);
     }
 
-    /// Checks the body of a function on its own. `self` and the parameters are its first
-    /// variables.
+    /// Begins an empty tree for code of a function, with `self` and the parameters as its first
+    /// variables. A condition `only_reads` them.
+    fn begin_function(
+        mut self,
+        p: Program,
+        id: Id<DeclaredFunction>,
+        known: List<Id<DeclaredFunction>>,
+        only_reads: Bool,
+    ) -> () {
+        self.begin(p, p.functions[id].file, .Function(id));
+        self.here.functions = known.copy();
+        if p.names.functions[id].item.params.find(fn(q) => q.name.text == "self") is some(q) {
+            // One at a wrong place is reported there (R0530).
+            val ty = self.here.self_type ?? self.solver.types.known.wrong;
+            val kind = kind_of_param(p.functions[id].receiver ?? .Borrow);
+            self.add_param("self", q.name.at, ty, if only_reads { LocalKind.Fixed } else { kind });
+        }
+        for param in p.functions[id].params {
+            val ty = self.instance(p, param.ty, TypeArguments.of([]), param.name.at);
+            // Two parameters with one name were reported with the signature. For a condition, the
+            // names are looked at with the body.
+            val is_new = self.variable(param.name.text).is_none();
+            if is_new && !only_reads { self.is_new_name(p, param.name); }
+            val kind = if only_reads { LocalKind.Fixed } else { kind_of_param(param.convention) };
+            self.add_param(param.name.text, param.name.at, ty, kind);
+        }
+    }
+
+    /// Checks the body of a function on its own.
     fn body(
         mut self,
         p: Program,
         id: Id<DeclaredFunction>,
-        f: FunctionItem,
+        n: Id<Node>,
         known: List<Id<DeclaredFunction>>,
         left: List<Str>,
     ) -> () {
-        self.begin(p, p.functions[id].file, .Function(id));
+        self.begin_function(p, id, known, only_reads: false);
         self.here.left = left.copy();
-        self.here.functions = known.copy();
-        if f.params.find(fn(q) => q.name.text == "self") is some(q) {
-            // One at a wrong place is reported there (R0530).
-            val ty = self.here.self_type ?? self.solver.types.known.wrong;
-            self.add_param("self", q.name.at, ty, p.functions[id].receiver ?? .Borrow);
-        }
-        for param in p.functions[id].params {
-            val ty = self.instance(p, param.ty, TypeArguments.of([]), param.name.at);
-            // Two parameters with one name were reported with the signature.
-            if self.variable(param.name.text).is_none() { self.is_new_name(p, param.name); }
-            self.add_param(param.name.text, param.name.at, ty, param.convention);
-        }
         val result = self.instance(
             p,
             p.functions[id].result,
@@ -377,10 +406,9 @@ impl Checker {
             TypeArguments.of([]),
             p.functions[id].name.at,
         );
-        val body = f.body ?? panic("`later` lets only functions with a body through");
         val value = self.expr(
             p,
-            body,
+            n,
             Context {
                 wanted: .Type(result),
                 result: some(result),

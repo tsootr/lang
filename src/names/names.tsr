@@ -44,7 +44,6 @@ import ~/syntax.{
     AssociatedItem,
     Attribute,
     ConstantItem,
-    ContractItem,
     Declaration,
     DeriveItem,
     EnumItem,
@@ -100,13 +99,13 @@ pub struct Declared {
 
 /// What it is.
 pub enum DeclaredItem {
+    /// A function or a contract.
     Function(Id<DeclaredFunction>),
     Struct(StructItem),
     Enum(EnumItem),
     Trait(TraitItem, List<Member>),
     Alias(AliasItem),
     Constant(ConstantItem),
-    Contract(ContractItem),
     Derive(DeriveItem),
 }
 
@@ -159,11 +158,11 @@ pub struct Member {
 
 /// What it is.
 pub enum MemberItem {
+    /// A function or a contract.
     Function(Id<DeclaredFunction>),
     Type(AssociatedItem),
     Constant(ConstantItem),
     Subscript(SubscriptItem),
-    Contract(ContractItem),
 }
 
 /// A name that an import binds.
@@ -187,10 +186,7 @@ impl Names {
         Option<Diagnostic>,
     ) {
         match self.visible_in(p, m, name.text, file) {
-            some(d) => (
-                .Item(d),
-                hidden(p, self.declared[d], self.declared[d].item.describe(), name, file),
-            ),
+            some(d) => (.Item(d), hidden(p, self.declared[d], self.describe(d), name, file)),
             none => {
                 val shown = p.show_module(m, p.package_of(file));
                 val message = "no item `{name.text}` in module `{shown}`";
@@ -233,7 +229,7 @@ impl Names {
     pub fn main(self, m: Id<Module>) -> Option<Id<DeclaredFunction>> {
         val d = try self.modules[m].get("main");
         match self.declared[d].item {
-            .Function(f) => some(f),
+            .Function(f) if !self.functions[f].item.is_contract() => some(f),
             _ => none,
         }
     }
@@ -244,9 +240,17 @@ impl Names {
             ?? panic("every function in a body is in the table")
     }
 
+    /// The word for a declaration in messages.
+    pub fn describe(self, d: Id<Declared>) -> Str => match self.declared[d].item {
+        .Function(f) => self.functions[f].item.describe(),
+        item => item.describe(),
+    };
+
     /// Whether a function is the `main` of its module.
     pub fn is_main(self, f: Id<DeclaredFunction>) -> Bool {
-        self.functions[f].owner == .Module && self.functions[f].item.name.text == "main"
+        self.functions[f].owner == .Module
+            && self.functions[f].item.name.text == "main"
+            && !self.functions[f].item.is_contract()
     }
 
     /// The declaration of a module with this name, wherever it can be seen.
@@ -316,7 +320,7 @@ impl Names {
         .Enum(e) => e.generics.len(),
         .Alias(a) => a.generics.len(),
         .Trait(t, _) => t.generics.count(fn(g) => g.default.is_none()),
-        .Function(_) | .Constant(_) | .Contract(_) | .Derive(_) => 0,
+        .Function(_) | .Constant(_) | .Derive(_) => 0,
     };
 
     /// Whether the standard library declares it.
@@ -347,14 +351,13 @@ impl Declared {
 
 impl DeclaredItem {
     /// The word for messages.
-    pub fn describe(self) -> Str => match self {
+    fn describe(self) -> Str => match self {
         .Function(_) => "function",
         .Struct(_) => "struct",
         .Enum(_) => "enum",
         .Trait(_, _) => "trait",
         .Alias(_) => "type alias",
         .Constant(_) => "constant",
-        .Contract(_) => "contract",
         .Derive(_) => "derive",
     };
 
@@ -363,8 +366,8 @@ impl DeclaredItem {
 }
 
 /// The code of the program that is neither the body of a function nor the default value of a
-/// parameter: the values of constants, the default values of fields, and the body of each
-/// `subscript`.
+/// parameter: the values of constants, the default values of fields, invariants, and the body of
+/// each `subscript`.
 fn outer_values(p: Packages, declared: Table<Declared>, blocks: Table<Block>) -> List<OuterValue> {
     mut found: List<OuterValue> = [];
     for d in declared.ids() {
@@ -372,7 +375,11 @@ fn outer_values(p: Packages, declared: Table<Declared>, blocks: Table<Block>) ->
         if p.package_of(file) == p.library { continue; }
         val values = match declared[d].item {
             .Constant(c) => [c.value],
-            .Struct(s) => s.fields.map(fn(x) => x.default),
+            .Struct(s) => {
+                mut code = s.fields.map(fn(x) => x.default);
+                code.extend(s.invariants.flat_map(fn(c) => c.code().map(fn(n) => some(n))));
+                code
+            }
             .Trait(_, members) => members.map(code_of_member),
             _ => continue,
         };
@@ -503,7 +510,7 @@ impl Collector {
     > {
         val (visibility, attributes, at) = (d.visibility, d.attributes, d.at);
         val (name, item): (Name, DeclaredItem) = match d.item {
-            .Function(f) => {
+            .Function(f) | .Contract(f) => {
                 val name = f.name.copy();
                 val new = DeclaredFunction {
                     item: f,
@@ -524,7 +531,6 @@ impl Collector {
             }
             .Alias(a) => (a.name.copy(), .Alias(a)),
             .Constant(c) => (c.name.copy(), .Constant(c)),
-            .Contract(c) => (c.name.copy(), .Contract(c)),
             .Derive(x) => (x.name.copy(), .Derive(x)),
             .Impl(i) => {
                 val id = self.blocks.next();
@@ -555,7 +561,7 @@ impl Collector {
             val file = self.functions[id].file;
             if p.package_of(file) == p.library { continue; }
             mut code = self.functions[id].item.params.filter_map(fn(q) => q.default);
-            if self.functions[id].item.body is some(body) { code.push(body); }
+            code.extend(self.functions[id].item.code());
             for n in code { self.inside(p, file, n); }
         }
     }
@@ -586,7 +592,7 @@ impl Collector {
         for d in own all {
             val (visibility, attributes, at) = (d.visibility, d.attributes, d.at);
             val item: MemberItem = match d.item {
-                .Function(f) => .Function(self.functions.add(DeclaredFunction {
+                .Function(f) | .Contract(f) => .Function(self.functions.add(DeclaredFunction {
                     item: f,
                     file,
                     owner,
@@ -597,7 +603,6 @@ impl Collector {
                 .Associated(a) => .Type(a),
                 .Constant(c) => .Constant(c),
                 .Subscript(s) => .Subscript(s),
-                .Contract(c) => .Contract(c),
                 .Struct(_)
                     | .Enum(_)
                     | .Trait(_)

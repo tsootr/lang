@@ -3,7 +3,6 @@ import ~/diag.{Diagnostic};
 import ~/names.{Block, Declared, DeclaredFunction, Known, Member, Names};
 import ~/package.{File, Packages};
 import ~/syntax.{
-    ContractItem,
     Convention,
     FunctionItem,
     GenericItem,
@@ -39,7 +38,6 @@ pub enum ItemType {
     Alias(Generics, Id<Type>),
     /// `none` if its type isn't written: it is the one of its value.
     Constant(Option<Id<Type>>),
-    Contract(Signature),
     Derive,
 }
 
@@ -81,7 +79,6 @@ pub struct Members {
     pub constants: List<ConstantType>,
     pub functions: List<Id<DeclaredFunction>>,
     pub subscripts: List<Signature>,
-    pub contracts: List<Signature>,
 }
 
 /// `type Item: bounds = ty;`
@@ -276,7 +273,15 @@ impl Writer {
         // A bound after `where` can say what a type before it is.
         val generics = self.generics(p, names, &inside, params, f.generics, f.requirements);
         val (receiver, all) = self.params(p, names, &inside, f.params, is_method);
-        val result = self.kept(p, names, inside, f.result, "returned");
+        val result = match f.result {
+            some(form) => self.kept(p, names, inside, form, "returned"),
+            // R1703: a contract says whether something is true.
+            none => self.types.known.bool,
+        };
+        if f.is_contract() && f.params.any(fn(q) => q.convention != .Borrow) {
+            val message = "a contract's parameters can't be `mut` or `own`";
+            self.problems.push(Diagnostic.error("E1702", "R1712", f.name.at, message));
+        }
         val errors = self.errors_at(p, names, inside, f.errors);
         Signature {
             name: f.name.copy(),
@@ -287,7 +292,7 @@ impl Writer {
             result,
             errors,
             needs: self.needs(p, names, inside, f.needs),
-            has_body: f.body.is_some(),
+            has_body: f.body.is_some() || f.is_contract(),
         }
     }
 
@@ -397,36 +402,6 @@ impl Writer {
         _ => false,
     };
 
-    /// A contract: a function that gives a `Bool` (R1701).
-    fn contract(
-        mut self,
-        p: Packages,
-        names: Names,
-        around: Scope,
-        c: ContractItem,
-        is_method: Bool,
-    ) -> Signature {
-        mut inside = around.copy();
-        val params = self.types.add_parameters(c.generics);
-        val generics = self.generics(p, names, &inside, params, c.generics, []);
-        val (receiver, all) = self.params(p, names, &inside, c.params, is_method);
-        if c.params.any(fn(q) => q.convention != .Borrow) {
-            val message = "a contract's parameters can't be `mut` or `own`";
-            self.problems.push(Diagnostic.error("E1702", "R1712", c.name.at, message));
-        }
-        Signature {
-            name: c.name.copy(),
-            file: around.file,
-            generics,
-            receiver,
-            params: all,
-            result: self.types.known.bool,
-            errors: self.types.known.never,
-            needs: [],
-            has_body: true,
-        }
-    }
-
     /// `subscript (self, i: Int) -> T`
     fn subscript_type(
         mut self,
@@ -514,7 +489,6 @@ impl Writer {
                     none => none,
                 },
             ),
-            .Contract(c) => .Contract(self.contract(p, names, around, c, is_method: false)),
             .Trait(t, inside) => {
                 around.self_type = some(self.types.add(.SelfType));
                 val generics = self.generics(p, names, &around, params, t.generics, []);
@@ -626,13 +600,7 @@ impl Writer {
 
     /// What stands in a trait or a block. The signatures of functions come later.
     fn members(mut self, p: Packages, names: Names, around: Scope, all: List<Member>) -> Members {
-        mut out = Members {
-            types: [],
-            constants: [],
-            functions: [],
-            subscripts: [],
-            contracts: [],
-        };
+        mut out = Members { types: [], constants: [], functions: [], subscripts: [] };
         for m in all {
             match m.item {
                 .Function(f) => out.functions.push(f),
@@ -659,9 +627,6 @@ impl Writer {
                 }),
                 .Subscript(s) => {
                     out.subscripts.push(self.subscript_type(p, names, around, s, m.at));
-                }
-                .Contract(c) => {
-                    out.contracts.push(self.contract(p, names, around, c, is_method: true));
                 }
             }
         }
