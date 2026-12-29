@@ -1,0 +1,677 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/syntax.{LiteralForm, Name, Node, Pattern as Form, PatternField, PatternFields, Tree};
+import ~/types.{already_declared, Field as FieldType, Program, Type};
+
+/// How the names of a pattern are declared.
+@derive(Copy)
+struct Naming {
+    kind: LocalKind,
+    /// Whether it tests a value, so that no name in it is the one of a constant (R0237).
+    tests: Bool,
+    /// The names of the alternatives before, which stand for the same variables (R0239).
+    before: List<Id<Local>>,
+}
+
+impl Naming {
+    /// For a pattern that every value matches.
+    fn always(kind: LocalKind) -> Naming => Naming { kind, tests: false, before: [] };
+}
+
+/// A field that a pattern can name. One of a variant can have no name.
+@derive(Copy)
+struct FieldSlot { name: Option<Name>, ty: Id<Type> }
+
+// Patterns: whether one fits the type of its value, and what its names stand for (R0230). A
+// pass of `rules` finds out which values are covered.
+impl Checker {
+    /// Checks a pattern for a value of this type, and declares its names.
+    fn pattern(mut self, p: Program, n: Id<Node>, t: Id<Type>, naming: Naming) -> Id<Pattern> {
+        val file = self.here.file;
+        val at = p[file].at(n);
+        val form = p[file].pattern(n);
+        val ty = self.type_to_match(p, t);
+        // R2033, R2034: a name alone matches the wrapper, and all else is read through it.
+        if self.wrapped(p, ty) is some(inside) && self.looks_inside(p, form, inside) {
+            val of = self.pattern(p, n, inside, naming);
+            return self.matches(.Inside(of), ty, at);
+        }
+        match form {
+            .Any | .Rest => self.matches(.Any, ty, at),
+            .Name(name) => {
+                val i = self.variants(p, ty).position(fn(v) => v.name.text == name.text)
+                    ?? return self.name_pattern(p, name, ty, naming, at);
+                if !self.variants(p, ty)[i].fields.is_empty() {
+                    val message = "variant `{name.text}` has fields: write `{name.text}(…)`";
+                    return self.wrong_pattern(Diagnostic.error("E0201", "R0230", at, message), at);
+                }
+                self.matches(.Variant(i, []), ty, at)
+            }
+            .Changing(name) => {
+                self.name_pattern(p, name, ty, Naming { kind: .Mut, ..naming.copy() }, at)
+            }
+            .Typed(name, written) => {
+                val wanted = self.written(p, written);
+                if !self.fits(wanted, ty) {
+                    self.give_up(wanted);
+                    return self.no_match(p, self.shown(p, wanted), ty, at);
+                }
+                self.name_pattern(p, name, wanted, naming, at)
+            }
+            .Bound(name, of) => {
+                val variable = self.pattern_name(p, name, ty, naming);
+                val part = self.pattern(p, of, ty, naming);
+                match variable {
+                    some(l) => self.matches(.Bound(l, part), ty, at),
+                    none => part,
+                }
+            }
+            .Literal(literal) => match self.pattern_literal(p, literal, ty, at) {
+                some(e) => self.matches(.Literal(e), ty, at),
+                none => self.matches(.Wrong, ty, at),
+            }
+            .Range(from, to, closed) => {
+                val first = self.pattern_literal(p, from, ty, at)
+                    ?? return self.matches(.Wrong, ty, at);
+                val last = self.pattern_literal(p, to, ty, at)
+                    ?? return self.matches(.Wrong, ty, at);
+                if !self.has_ranges(first) {
+                    val message = "a range in a pattern has numbers or characters";
+                    return self.wrong_pattern(Diagnostic.error("E0201", "R0230", at, message), at);
+                }
+                self.matches(.Range(from: first, to: last, closed), ty, at)
+            }
+            .Variant(name, fields) => self.variant_by_name(p, name, fields, ty, naming, at),
+            .Path(path, fields) => self.path_pattern(p, path, fields, ty, naming, at),
+            .Struct(path, fields) => self.struct_pattern(p, path, fields, ty, naming, at),
+            .Tuple(parts) => self.tuple_pattern(p, parts, ty, naming, at),
+            .List(items) => self.list_pattern(p, items, ty, naming, at),
+            .Either(all) => self.either_pattern(p, all, ty, naming, at),
+            .Wrong => self.matches(.Wrong, ty, at),
+        }
+    }
+
+    /// The type of the value, with all that is known by now. What was reported, and what has
+    /// no value, matches everything.
+    fn type_to_match(mut self, p: Program, t: Id<Type>) -> Id<Type> {
+        if self.is_unknown(t) { self.ask_again(p); }
+        val ty = self.solver.open.outer(self.solver.types, t);
+        if self.fits_everywhere(ty) { self.solver.types.known.wrong } else { ty }
+    }
+
+    /// Whether a pattern takes the value in a wrapper apart, and doesn't only name the wrapper.
+    fn looks_inside(mut self, p: Program, form: Form, inside: Id<Type>) -> Bool => match form {
+        .Name(name) => {
+            mut ty = inside;
+            while self.wrapped(p, ty) is some(t) { ty = t; }
+            self.variants(p, ty).any(fn(v) => v.name.text == name.text)
+        }
+        .Literal(_) | .Range(_, _, _) | .Variant(_, _) | .Path(_, _) | .Struct(_, _) => true,
+        .Tuple(_) | .List(_) => true,
+        .Changing(_) | .Typed(_, _) | .Bound(_, _) | .Any | .Rest | .Either(_) | .Wrong => false,
+    };
+
+    /// Adds a pattern to the tree.
+    fn matches(mut self, own kind: PatternKind, ty: Id<Type>, at: Span) -> Id<Pattern> {
+        self.here.patterns.add(Pattern { kind, ty, at })
+    }
+
+    /// Reports a mistake in a pattern, which then matches everything.
+    fn wrong_pattern(mut self, own problem: Diagnostic, at: Span) -> Id<Pattern> {
+        self.problems.push(problem);
+        self.matches(.Wrong, self.solver.types.known.wrong, at)
+    }
+
+    /// The error for a pattern of another type (R0230).
+    fn no_match(mut self, p: Program, what: Str, ty: Id<Type>, at: Span) -> Id<Pattern> {
+        val message = "this pattern matches {what}, not {self.shown(p, ty)}";
+        self.wrong_pattern(Diagnostic.error("E0201", "R0230", at, message), at)
+    }
+
+    /// The error for a value that is taken apart before its type is known (R0133).
+    fn unknown_value(mut self, p: Program, ty: Id<Type>, at: Span) -> Id<Pattern> {
+        _ = self.not_known(p, ty, "the value that this pattern takes apart", at, at);
+        self.matches(.Wrong, self.solver.types.known.wrong, at)
+    }
+
+    // ---- Names -------------------------------------------------------------------
+
+    /// `x`: any value, which has this name then (R0236).
+    fn name_pattern(mut self, p: Program, name: Name, ty: Id<Type>, naming: Naming, at: Span) -> Id<
+        Pattern,
+    > {
+        match self.pattern_name(p, name, ty, naming) {
+            some(l) => self.matches(.Name(l), ty, at),
+            none => self.matches(.Any, ty, at),
+        }
+    }
+
+    /// The variable for a name of a pattern. `none` for the name of a constant, which is
+    /// reported (R0237).
+    fn pattern_name(mut self, p: Program, name: Name, ty: Id<Type>, naming: Naming) -> Option<
+        Id<Local>,
+    > {
+        if naming.tests && self.is_constant(p, name.text) {
+            val message = "`{name.text}` is a constant, and a name in a pattern is a new variable";
+            self.problems.push(Diagnostic.error("E0221", "R0237", name.at, message).with_help(
+                "write `n if n == {name.text}` to compare with it, or choose another name",
+            ));
+            return none;
+        }
+        val same = naming.before.find(fn(l) => self.here.locals[l].name == name.text);
+        if same is some(l) {
+            if !self.fits(ty, self.here.locals[l].ty) {
+                val message = "`{name.text}` has a different type in each alternative of the pattern";
+                self.problems.push(Diagnostic.error("E0209", "R0239", name.at, message));
+            }
+            return some(l);
+        }
+        some(self.declare(name, ty, naming.kind))
+    }
+
+    /// Whether the file declares or imports a constant with this name.
+    fn is_constant(self, p: Program, name: Str) -> Bool => match p.names.find(
+        p.packages,
+        self.here.file,
+        name,
+    ) {
+        some(.Item(d)) => p.names.declared[d].item is .Constant(_),
+        _ => false,
+    };
+
+    /// `a | b`: each alternative has the same names (R0239).
+    fn either_pattern(
+        mut self,
+        p: Program,
+        all: List<Id<Node>>,
+        ty: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        val first = self.pattern(p, all[0], ty, naming);
+        val names = self.names_in(first);
+        mut before = naming.before.copy();
+        before.extend(names.copy());
+        mut found = [first];
+        for n in all.slice(1..all.len()) {
+            val next = self.pattern(p, n, ty, Naming { before: before.copy(), ..naming });
+            val others = self.names_in(next);
+            for l in names {
+                if !others.contains(l) { self.only_once(l, p[self.here.file].at(n)); }
+            }
+            for i, l in others.enumerate() {
+                val place = self.here.locals[l].at;
+                if !names.contains(l) { self.only_once(l, place); }
+                if others.position(fn(x) => x == l) != some(i) {
+                    val text = self.here.locals[l].name.copy();
+                    val name = Name { text, at: p[self.here.file].at(n) };
+                    self.problems.push(already_declared(name, place));
+                }
+            }
+            found.push(next);
+        }
+        self.matches(.Either(found), ty, at)
+    }
+
+    /// Reports a name that an alternative doesn't have (R0239).
+    fn only_once(mut self, l: Id<Local>, at: Span) -> () {
+        val name = self.here.locals[l].name.copy();
+        val message = "`{name}` is in one alternative of the pattern but not in the other";
+        self.problems.push(Diagnostic.error("E0209", "R0239", at, message));
+    }
+
+    /// The variables of a pattern, in the order of the text. One that stands in several
+    /// alternatives comes once.
+    fn names_in(self, q: Id<Pattern>) -> List<Id<Local>> {
+        mut found = match self.here.patterns[q].kind {
+            .Name(l) | .Bound(l, _) => [l],
+            _ => [],
+        };
+        if self.here.patterns[q].kind is .Either(all) {
+            for part in all {
+                for l in self.names_in(part) { if !found.contains(l) { found.push(l); } }
+            }
+            return found;
+        }
+        for part in self.here.patterns[q].parts() { found.extend(self.names_in(part)); }
+        found
+    }
+
+    // ---- Literals ----------------------------------------------------------------
+
+    /// A literal of a pattern as an expression. It never converts (R2114). `none` if it has
+    /// another type than the value, which is reported.
+    fn pattern_literal(mut self, p: Program, form: LiteralForm, ty: Id<Type>, at: Span) -> Option<
+        Id<Expr>,
+    > {
+        val context = Context { wanted: .Any, result: none, reads: false };
+        val place = p[self.here.file].at(form.value);
+        val e = if form.negative {
+            self.negative_literal(p, form.value, place, context) ?? panic("only a number has `-`")
+        } else {
+            self.expr(p, form.value, context)
+        };
+        val found = self.type_of(e);
+        if self.fits(found, ty) { return some(e); }
+        _ = self.no_match(p, self.shown(p, found), ty, at);
+        none
+    }
+
+    /// Whether a literal can be the end of a range.
+    fn has_ranges(self, e: Id<Expr>) -> Bool => self.here.exprs[e].kind is .Number(_)
+        | .Fraction(_)
+        | .Char(_)
+        | .Duration(_)
+        | .Wrong;
+
+    // ---- Tuples and lists --------------------------------------------------------
+
+    /// `(a, b)`
+    fn tuple_pattern(
+        mut self,
+        p: Program,
+        parts: List<Id<Node>>,
+        ty: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        if self.is_unknown(ty) {
+            val open = parts.map(fn(_) => ty);
+            mut types: List<Id<Type>> = [];
+            for _ in open { types.push(self.solver.open.fresh(&self.solver.types, .Any)); }
+            _ = self.fits(self.solver.types.add(.Tuple(types)), ty);
+        }
+        val now = self.solver.open.outer(self.solver.types, ty);
+        if self.solver.types[now].copy() is .Tuple(types) {
+            if types.len() == parts.len() {
+                mut found: List<(Int, Id<Pattern>)> = [];
+                for i, n in parts.enumerate() {
+                    found.push((i, self.pattern(p, n, types[i], naming)));
+                }
+                return self.matches(.Fields(found), now, at);
+            }
+            self.wrong_parts(p, parts, naming);
+            val message = "this pattern has {counted(parts.len(), "item")}, the tuple has {types.len()}";
+            return self.wrong_pattern(Diagnostic.error("E0201", "R0230", at, message), at);
+        }
+        self.wrong_parts(p, parts, naming);
+        if now == self.solver.types.known.wrong { return self.matches(.Wrong, now, at); }
+        self.no_match(p, "a tuple", now, at)
+    }
+
+    /// `[first, .., last]`
+    fn list_pattern(
+        mut self,
+        p: Program,
+        items: List<Id<Node>>,
+        ty: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        val file = self.here.file;
+        val array = self.array_parts(ty);
+        val item = match array {
+            some((item, _)) => item,
+            none => match self.arguments_of_known(p, ty, .List) {
+                some(inside) => inside[0],
+                none => {
+                    self.wrong_parts(p, items, naming);
+                    if ty == self.solver.types.known.wrong { return self.matches(.Wrong, ty, at); }
+                    if self.is_unknown(ty) { return self.unknown_value(p, ty, at); }
+                    return self.no_match(p, "a list", ty, at);
+                }
+            }
+        };
+        val rest = items.position(fn(n) => p[file].pattern(n) is .Rest);
+        mut found: List<Id<Pattern>> = [];
+        for n in items {
+            if !(p[file].pattern(n) is .Rest) { found.push(self.pattern(p, n, item, naming)); }
+        }
+        val count = found.len();
+        if array is some((_, n)) && self.solver.types[n] is .Length(length) {
+            if count > length || rest.is_none() && count < length {
+                val more = if rest.is_some() { " or more" } else { "" };
+                val message = "this pattern has {counted(count, "item")}{more}, the array has {length}";
+                val problem = Diagnostic.error("E0201", "R0235", at, message);
+                return self.wrong_pattern(
+                    if count > length {
+                        problem
+                    } else {
+                        problem.with_help("write `..` for the other items")
+                    },
+                    at,
+                );
+            }
+        }
+        val split = rest ?? count;
+        val kind: PatternKind = .Items(
+            first: found.slice(0..split),
+            last: rest.map(fn(_) => found.slice(split..count)),
+        );
+        self.matches(kind, ty, at)
+    }
+
+    /// Declares the names in parts of something that was reported.
+    fn wrong_parts(mut self, p: Program, parts: List<Id<Node>>, naming: Naming) -> () {
+        for n in parts { _ = self.pattern(p, n, self.solver.types.known.wrong, naming); }
+    }
+
+    // ---- Variants and structs ----------------------------------------------------
+
+    /// `.Circle(r)` or `some(x)`: a variant of the type of the value (R0227).
+    fn variant_by_name(
+        mut self,
+        p: Program,
+        name: Name,
+        fields: Option<PatternFields>,
+        t: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        mut ty = t;
+        // `some`, `none`, `ok` and `err` say which type an unknown value has.
+        if self.is_unknown(ty) && self.prelude_type_with(p, name.text) is some(known) {
+            _ = self.fits(known, ty);
+            ty = known;
+        }
+        val all = self.variants(p, ty);
+        if all.position(fn(v) => v.name.text == name.text) is some(i) {
+            return self.variant_pattern(p, i, fields, ty, naming, at);
+        }
+        self.wrong_fields(p, fields, naming);
+        if ty == self.solver.types.known.wrong { return self.matches(.Wrong, ty, at); }
+        if self.is_unknown(ty) { return self.unknown_value(p, ty, at); }
+        if self.is_enum(p, ty) {
+            val others = all.map(fn(v) => v.name.text.copy());
+            val place = Name { text: name.text.copy(), at };
+            return self.wrong_pattern(
+                missing_member(place, "variant", self.shown(p, ty), others),
+                at,
+            );
+        }
+        self.no_match(p, "a variant `{name.text}`", ty, at)
+    }
+
+    /// `Option` or `Result`, if it has this variant, with open types.
+    fn prelude_type_with(mut self, p: Program, name: Str) -> Option<Id<Type>> {
+        val of = if name == "none" { "some" } else { name };
+        match try self.variant_of_prelude(p, of) {
+            .Variant(t, _) => some(t),
+            _ => none,
+        }
+    }
+
+    /// Whether a type is an enum.
+    fn is_enum(self, p: Program, t: Id<Type>) -> Bool {
+        self.solver.types[t] is .Declared(d, _) && p.items[d] is .Enum(_, _)
+    }
+
+    /// A variant by its position, with patterns for its fields.
+    fn variant_pattern(
+        mut self,
+        p: Program,
+        i: Int,
+        fields: Option<PatternFields>,
+        ty: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        val v = self.variants(p, ty)[i].copy();
+        val name = v.name.text.copy();
+        if fields.is_some() && v.fields.is_empty() {
+            self.wrong_fields(p, fields, naming);
+            val message = "variant `{name}` has no fields: write it without `(…)`";
+            return self.wrong_pattern(Diagnostic.error("E0201", "R0230", at, message), at);
+        }
+        val slots = v.fields.map(fn(f) => FieldSlot { name: f.0.copy(), ty: f.1 });
+        val given = fields.copy() ?? PatternFields { fields: [], rest: false };
+        val found = self.field_patterns(p, given, slots, none, "variant `{name}`", naming, at);
+        self.matches(.Variant(i, found), ty, at)
+    }
+
+    /// `Shape.Circle(r)`, `Rgb(r, _, 0)`, or a struct without fields, `stats.Empty` (R0233).
+    fn path_pattern(
+        mut self,
+        p: Program,
+        n: Id<Node>,
+        fields: Option<PatternFields>,
+        ty: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        val (path, written) = match p[self.here.file].type_form(n) {
+            .Named(path, arguments) => (path, arguments),
+            _ => return self.matches(.Wrong, ty, at),
+        };
+        val name = path[path.len() - 1].copy();
+        if path.len() == 1 && written.is_empty() {
+            val by_prelude = self.is_unknown(ty) && ["some", "ok", "err"].contains(name.text);
+            if by_prelude || self.is_enum(p, ty) {
+                return self.variant_by_name(p, name, fields, ty, naming, at);
+            }
+        }
+        match self.meant_by_path(p, path, written, p[self.here.file].at(n)) {
+            .Variant(t, i) => {
+                if self.fits(t, ty) { return self.variant_pattern(p, i, fields, t, naming, at); }
+                self.wrong_fields(p, fields, naming);
+                self.no_match(p, self.shown(p, t), ty, at)
+            }
+            .Type(t, _) => {
+                if !self.fits(t, ty) {
+                    self.wrong_fields(p, fields, naming);
+                    return self.no_match(p, self.shown(p, t), ty, at);
+                }
+                val is_struct = fields.is_none() || self.is_positional(p, t);
+                if self.fields(p, t) is some((d, all)) && is_struct {
+                    return self.fields_of(p, t, d, all, fields, naming, at);
+                }
+                self.wrong_fields(p, fields, naming);
+                val shown = p.text(p[self.here.file].at(n));
+                val message = "`{shown}` has no fields with positions";
+                self.wrong_pattern(
+                    Diagnostic.error("E0201", "R0230", at, message).with_help(
+                        "the fields of a struct with names stand in braces: `{shown} \{ … \}`",
+                    ),
+                    at,
+                )
+            }
+            .Wrong => {
+                self.wrong_fields(p, fields, naming);
+                self.matches(.Wrong, ty, at)
+            }
+            _ => {
+                self.wrong_fields(p, fields, naming);
+                self.no_type_or_variant(p, p[self.here.file].at(n), at)
+            }
+        }
+    }
+
+    /// `User { name, age: 18..=25, .. }`
+    fn struct_pattern(
+        mut self,
+        p: Program,
+        n: Id<Node>,
+        fields: PatternFields,
+        ty: Id<Type>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        val (path, written) = match p[self.here.file].type_form(n) {
+            .Named(path, arguments) => (path, arguments),
+            _ => return self.matches(.Wrong, ty, at),
+        };
+        val name = path[path.len() - 1].text.copy();
+        if self.variants(p, ty).any(fn(v) => v.name.text == name) {
+            self.wrong_fields(p, some(fields.copy()), naming);
+            val message = "`{name}` is a variant: its fields are in parentheses";
+            val problem = Diagnostic.error("E0201", "R0230", at, message);
+            return self.wrong_pattern(problem.with_help("write `{name}(…)`"), at);
+        }
+        val t = match self.meant_by_path(p, path, written, p[self.here.file].at(n)) {
+            .Type(t, _) => t,
+            .Wrong => {
+                self.wrong_fields(p, some(fields.copy()), naming);
+                return self.matches(.Wrong, ty, at);
+            }
+            _ => {
+                self.wrong_fields(p, some(fields.copy()), naming);
+                return self.no_type_or_variant(p, p[self.here.file].at(n), at);
+            }
+        };
+        if !self.fits(t, ty) {
+            self.wrong_fields(p, some(fields.copy()), naming);
+            return self.no_match(p, self.shown(p, t), ty, at);
+        }
+        match self.fields(p, t) {
+            some((d, all)) if !all.is_empty() || self.is_marker(p, t) => {
+                self.fields_of(p, t, d, all, some(fields.copy()), naming, at)
+            }
+            _ => {
+                self.wrong_fields(p, some(fields.copy()), naming);
+                val message = "{self.shown(p, t)} isn't a struct";
+                self.wrong_pattern(Diagnostic.error("E0201", "R0230", at, message), at)
+            }
+        }
+    }
+
+    /// The error for a path in a pattern that names something else (R0144).
+    fn no_type_or_variant(mut self, p: Program, place: Span, at: Span) -> Id<Pattern> {
+        val message = "`{p.text(place)}` isn't a type or a variant";
+        self.wrong_pattern(Diagnostic.error("E0124", "R0144", place, message), at)
+    }
+
+    /// The patterns for the fields of a struct.
+    fn fields_of(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        d: Id<Declared>,
+        all: List<FieldType>,
+        given: Option<PatternFields>,
+        naming: Naming,
+        at: Span,
+    ) -> Id<Pattern> {
+        val slots = all.map(fn(f) => FieldSlot { name: some(f.name.copy()), ty: f.ty });
+        val these = given.copy() ?? PatternFields { fields: [], rest: false };
+        val shown = "`{p.names.declared[d].name.text}`";
+        val found = self.field_patterns(p, these, slots, some((d, all.copy())), shown, naming, at);
+        self.matches(.Fields(found), t, at)
+    }
+
+    /// The patterns for fields, each with its position. All fields have one, or `..` stands at
+    /// the end (R0231). `of` is the struct that declares them.
+    fn field_patterns(
+        mut self,
+        p: Program,
+        given: PatternFields,
+        slots: List<FieldSlot>,
+        of: Option<(Id<Declared>, List<FieldType>)>,
+        shown: Str,
+        naming: Naming,
+        at: Span,
+    ) -> List<(Int, Id<Pattern>)> {
+        val wrong = self.solver.types.known.wrong;
+        mut found: List<(Int, Id<Pattern>)> = [];
+        mut count = 0;
+        for f in given.fields {
+            val place = match (f.name.copy(), f.pattern) {
+                (some(name), _) => name.at,
+                (none, some(n)) => p[self.here.file].at(n),
+                (none, none) => at,
+            };
+            val i = match f.name.copy() {
+                some(name) => match slots.position(
+                    fn(s) => s.name.copy().map(fn(x) => x.text) == some(name.text),
+                ) {
+                    some(i) => i,
+                    none => {
+                        val names = slots.filter_map(fn(s) => s.name.copy()).map(fn(x) => x.text);
+                        self.problems.push(missing_member(name, "field", shown, names));
+                        _ = self.field_pattern(p, f, wrong, naming);
+                        continue;
+                    }
+                }
+                none => {
+                    count += 1;
+                    if count > slots.len() {
+                        _ = self.field_pattern(p, f, wrong, naming);
+                        continue;
+                    }
+                    count - 1
+                }
+            };
+            if of is some((d, all)) {
+                self.look_at_field(p, d, all[i], Name { text: p.text(place), at: place });
+            }
+            if found.any(fn(x) => x.0 == i) {
+                val name = slots[i].name.copy().map_or("{i}", fn(x) => x.text);
+                val message = "field `{name}` stands twice in the pattern";
+                self.problems.push(Diagnostic.error("E0210", "R0231", place, message));
+            }
+            found.push((i, self.field_pattern(p, f, slots[i].ty, naming)));
+        }
+        if count > slots.len() {
+            val message = "{shown} has {counted(slots.len(), "field")}, the pattern has {count}";
+            self.problems.push(Diagnostic.error("E0210", "R0231", at, message));
+            return found;
+        }
+        mut names: List<Str> = [];
+        for i, s in slots.enumerate() {
+            if found.any(fn(x) => x.0 == i) { continue; }
+            names.push("`{s.name.copy().map_or("{i}", fn(x) => x.text)}`");
+        }
+        if !given.rest && !names.is_empty() {
+            val word = if names.len() == 1 { "field" } else { "fields" };
+            val message = "missing {word} {names.join(", ")} in the pattern of {shown}";
+            self.problems.push(Diagnostic.error("E0210", "R0231", at, message).with_help(
+                "add `..` to skip the other fields",
+            ));
+        }
+        found
+    }
+
+    /// The pattern of one field. A name alone is the field and the variable.
+    fn field_pattern(mut self, p: Program, f: PatternField, ty: Id<Type>, naming: Naming) -> Id<
+        Pattern,
+    > {
+        if f.pattern is some(n) { return self.pattern(p, n, ty, naming); }
+        val name = f.name.copy() ?? panic("a field without a pattern has a name");
+        val kind: LocalKind = if f.changes { .Mut } else { naming.kind };
+        self.name_pattern(p, name, ty, Naming { kind, ..naming.copy() }, name.at)
+    }
+
+    /// Declares the names in the fields of something that was reported.
+    fn wrong_fields(mut self, p: Program, fields: Option<PatternFields>, naming: Naming) -> () {
+        val given = fields.copy() ?? return;
+        val wrong = self.solver.types.known.wrong;
+        for f in given.fields { _ = self.field_pattern(p, f, wrong, naming); }
+    }
+}
+
+/// The names that a pattern can declare, in the order of the text. The one of a variant can be
+/// among them, because only the type of the value tells them apart.
+fn written_names(tree: Tree, n: Id<Node>) -> List<Name> => match tree.pattern(n) {
+    .Name(name) | .Changing(name) | .Typed(name, _) => [name],
+    .Bound(name, of) => {
+        mut all = [name];
+        all.extend(written_names(tree, of));
+        all
+    }
+    .Tuple(parts) | .List(parts) | .Either(parts) => parts.flat_map(
+        fn(part) => written_names(tree, part),
+    ),
+    .Path(_, some(fields)) | .Variant(_, some(fields)) | .Struct(_, fields) => {
+        fields.fields.flat_map(
+            fn(f) => match f.pattern {
+                some(part) => written_names(tree, part),
+                none => f.name.copy().map_or([], fn(name) => [name]),
+            },
+        )
+    }
+    .Path(_, none) | .Variant(_, none) => [],
+    .Any | .Rest | .Literal(_) | .Range(_, _, _) | .Wrong => [],
+};
+
+/// `1 item` or `2 items`
+fn counted(n: Int, word: Str) -> Str => if n == 1 { "1 {word}" } else { "{n} {word}s" };

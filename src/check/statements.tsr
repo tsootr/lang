@@ -7,13 +7,10 @@ impl Checker {
     /// `{ … }`: its variables disappear at the end.
     fn block(mut self, p: Program, b: Block, at: Span, context: Context) -> Id<Expr> {
         val outside = self.here.visible.len();
-        val declared = b.statements.filter_map(
+        val declared = b.statements.flat_map(
             fn(n) => match p[self.here.file].statement(n) {
-                .Let(pattern, _, _, _) => match p[self.here.file].pattern(pattern) {
-                    .Name(name) => some(name),
-                    _ => none,
-                }
-                .Expression(_) | .Defer(_, _) | .Guard(_, _) | .Declaration(_) | .Wrong => none,
+                .Let(pattern, _, _, _) => written_names(p[self.here.file], pattern),
+                .Expression(_) | .Defer(_, _) | .Guard(_, _) | .Declaration(_) | .Wrong => [],
             },
         );
         self.here.coming.extend(declared.reversed());
@@ -56,12 +53,7 @@ impl Checker {
                         self.problems.push(Diagnostic.not_yet(p[self.here.file].at(n), what));
                         return none;
                     };
-                if p[self.here.file].pattern(pattern) is .Name(name) {
-                    return some(self.declaration(p, name, changes, form, v, context));
-                }
-                self.problems.push(Diagnostic.not_yet(p[self.here.file].at(pattern), "patterns"));
-                _ = self.expr(p, v, context.wants(.Any));
-                none
+                some(self.declaration(p, pattern, changes, form, v, context))
             }
             .Expression(e) => match p[self.here.file].expr(e) {
                 .Assign(to, none, value) if p[self.here.file].expr(to) is .Name(name)
@@ -84,11 +76,11 @@ impl Checker {
         some(.Expression(self.wrong(p, at, Diagnostic.not_yet(at, what))))
     }
 
-    /// `val` or `mut`. The variable exists only after its value (R0135).
+    /// `val` or `mut`. The variables exist only after the value (R0135).
     fn declaration(
         mut self,
         p: Program,
-        name: Name,
+        pattern: Id<Node>,
         changes: Bool,
         form: Option<Id<Node>>,
         value: Id<Node>,
@@ -100,9 +92,10 @@ impl Checker {
             none => .Any,
         };
         val e = self.expr(p, value, context.wants(wanted));
-        _ = self.here.coming.pop();
+        for _ in written_names(p[self.here.file], pattern) { _ = self.here.coming.pop(); }
         val ty = written ?? self.type_of(e);
-        .Let(self.declare(name, ty, if changes { .Mut } else { .Val }), e)
+        val naming = Naming.always(if changes { .Mut } else { .Val });
+        .Let(self.pattern(p, pattern, ty, naming), e)
     }
 
     /// `a = b`, or `a += b` with an operator.
@@ -242,9 +235,14 @@ impl Checker {
         val message = match kind {
             .Val => "`{shown}` is a `val`",
             .Each => "`{shown}` is the variable of a `for` without `mut`",
+            .Key => "`{shown}` is the key of an entry, which can't change",
             _ => "parameter `{shown}` can't be changed",
         };
-        val reason = if kind == .Each { "R0247" } else { rule };
+        val reason = match kind {
+            .Each => "R0247",
+            .Key => "R0249",
+            _ => rule,
+        };
         val problem = Diagnostic.error("E0120", reason, at, message);
         self.problems.push(problem.note(self.here.locals[l].at, "declared here"));
         false

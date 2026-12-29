@@ -11,6 +11,7 @@ pub struct Body {
     pub of: BodyOf,
     pub locals: Table<Local>,
     pub exprs: Table<Expr>,
+    pub patterns: Table<Pattern>,
     pub loops: Table<Loop>,
     /// What the type parameters of the generic things are that it uses.
     pub arguments: Table<TypeArguments>,
@@ -73,6 +74,8 @@ pub enum LocalKind {
     Mut,
     /// The variable of a `for` without `mut`.
     Each,
+    /// The key of an entry in `for mut (key, value) in map`.
+    Key,
     /// A parameter, which the function only borrows.
     Borrowed,
     /// `mut x`: the function changes the variable of its caller.
@@ -84,14 +87,60 @@ pub enum LocalKind {
 impl LocalKind {
     /// Whether `val` or `mut` declares it, and not the list of parameters.
     pub fn is_variable(self) -> Bool => match self {
-        .Val | .Mut | .Each => true,
+        .Val | .Mut | .Each | .Key => true,
         .Borrowed | .Lent | .Owned => false,
     };
 
     /// Whether it can be assigned (R0123, R0124).
     pub fn can_change(self) -> Bool => match self {
         .Mut | .Lent | .Owned => true,
-        .Val | .Each | .Borrowed => false,
+        .Val | .Each | .Key | .Borrowed => false,
+    };
+}
+
+/// A pattern, with the type of the values that it is for.
+pub struct Pattern { pub kind: PatternKind, pub ty: Id<Type>, pub at: Span }
+
+/// What a pattern matches (R0230).
+pub enum PatternKind {
+    /// Every value.
+    Any,
+    /// Every value, which the variable then stands for.
+    Name(Id<Local>),
+    /// The same for a value that the pattern matches.
+    Bound(Id<Local>, Id<Pattern>),
+    /// The value in a `Box`, an `Rc` or an `Arc` (R2034).
+    Inside(Id<Pattern>),
+    /// A value equal to the literal.
+    Literal(Id<Expr>),
+    /// The values between two literals. The last one belongs to it if it is closed.
+    Range(from: Id<Expr>, to: Id<Expr>, closed: Bool),
+    /// A variant, by its position, with the patterns of its fields, each with the position of
+    /// its field. The others can have any value.
+    Variant(Int, List<(Int, Id<Pattern>)>),
+    /// A struct or a tuple, in the same way.
+    Fields(List<(Int, Id<Pattern>)>),
+    /// The first items of a list or an array. With the last ones, there can be more between
+    /// them, and otherwise there are no others.
+    Items(first: List<Id<Pattern>>, last: Option<List<Id<Pattern>>>),
+    /// What one of them matches. Each has the same variables.
+    Either(List<Id<Pattern>>),
+    /// Something that was reported.
+    Wrong,
+}
+
+impl Pattern {
+    /// The patterns directly in this one, in the order of the positions.
+    pub fn parts(self) -> List<Id<Pattern>> => match self.kind {
+        .Any | .Name(_) | .Literal(_) | .Range(_, _, _) | .Wrong => [],
+        .Bound(_, of) | .Inside(of) => [of],
+        .Variant(_, fields) | .Fields(fields) => fields.map(fn(f) => f.1),
+        .Items(first, last) => {
+            mut all = first.copy();
+            if last is some(others) { all.extend(others.copy()); }
+            all
+        }
+        .Either(all) => all.copy(),
     };
 }
 
@@ -224,8 +273,7 @@ pub struct Closure {
     /// The variables of a capture list with their values. Without a list, it is empty, and the
     /// closure uses the variables around it.
     pub captures: List<(Id<Local>, Id<Expr>)>,
-    /// `none` for `_`.
-    pub params: List<Option<Id<Local>>>,
+    pub params: List<Id<Pattern>>,
     /// The body, which runs at each call. A `return` in it leaves only the closure.
     pub value: Id<Expr>,
 }
@@ -234,14 +282,13 @@ pub struct Closure {
 @derive(Copy)
 pub struct ForLoop {
     pub id: Id<Loop>,
-    /// `none` for `_`.
-    pub variable: Option<Id<Local>>,
+    pub pattern: Id<Pattern>,
     pub values: Id<Expr>,
     pub source: Source,
     /// `own`: the items are taken out.
     pub takes: Bool,
-    /// `mut`: the variable is the item itself in a list, an array or a map, and otherwise a
-    /// variable of its own.
+    /// `mut`: the names stand for the item itself in a list, an array or a map, and otherwise
+    /// they are variables of their own.
     pub changes: Bool,
     pub body: Id<Expr>,
 }
@@ -264,8 +311,8 @@ pub struct TextValue { pub value: Id<Expr>, pub format: Format, pub format_at: S
 
 /// The forms of a statement.
 pub enum Statement {
-    /// A new variable gets its value.
-    Let(Id<Local>, Id<Expr>),
+    /// The names of the pattern get their values.
+    Let(Id<Pattern>, Id<Expr>),
     /// `to` is a variable or a part of one.
     Assign(to: Id<Expr>, value: Id<Expr>),
     /// `map[key] = value`
