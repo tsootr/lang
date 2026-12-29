@@ -14,6 +14,8 @@ What changed in the language, the standard library and the compiler, for each [v
 ### Corrected
 
 - `tsootr fmt` keeps the code as it is when comments stand in unusual places. After a `/* … */` with several lines, it could write spaces into the middle of a line, and it could write `pub(pkg,)`.
+- `pub` before a declaration in a function is an error also behind an attribute ([R1249](docs/rules/12-modules.md#r1249-a-declaration-in-a-function-has-no-pub)).
+- `tsootr fmt` writes no space in `child.spawn()` and `fn none()`, where the name is a reserved word.
 - `tsootr fmt` ends a line before each `|` of a long pattern, as before other operators ([R3135](docs/rules/31-layout.md#r3135-a-line-begins-with-the--between-patterns)), and doesn't follow links to directories.
 - `build`, `run` and `test` show what the [lints](docs/rules/29-tool.md#lints) found, like `check`.
 - An operator whose left side leaves, as in `{ return; } == 1`, and a sum that begins with a block, as in `(if c { 1 } else { 2 }) + 3;`, are accepted.

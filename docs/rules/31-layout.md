@@ -80,7 +80,7 @@ None stands before them.
 
 ### R3117 No space stands inside `( )`, `[ ]` and `< >`
 
-There is also none before them where they belong to what is before them: `f(x)`, `xs[0]`, `List<Int>`, `fn(x) => x`.
+There is also none before them where they belong to what is before them: `f(x)`, `xs[0]`, `List<Int>`, `fn(x) => x`. This holds for a name that is a reserved word, too: `child.spawn()`.
 
 ### R3118 A space stands inside `{ }` on one line
 

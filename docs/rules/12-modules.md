@@ -148,6 +148,12 @@ So `pub` can't stand before them.
 
 - Error: E0002
 
+### R1249 A declaration in a function has no `pub`
+
+Only this function sees it.
+
+- Error: E0002
+
 ### R1225 An implementation is visible where its trait and its type are
 
 ### R1226 A private method hides nothing outside its module
