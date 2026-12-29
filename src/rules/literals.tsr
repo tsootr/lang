@@ -1,0 +1,85 @@
+import ~/base.{Id};
+import ~/check.{Bodies, Body, Expr};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/types.{Program};
+
+/// The most parameters of a function whose arguments need no names.
+val FEW_PARAMS: Int = 2;
+
+/// R0420, the lint `unnamed-literal-arg`: a `true`, a `false` or a number in a long call that
+/// doesn't say what it is for.
+fn unnamed_literals(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    bodies.all.ids().flat_map(
+        fn(b) => bodies.all[b].exprs.ids().filter_map(
+            fn(e) => match bodies.all[b].exprs[e].kind {
+                .Call(f, _, _, _, arguments) if p.functions[f].params.len() > FEW_PARAMS => {
+                    unnamed_in_call(p, bodies.all[b], f, arguments)
+                }
+                _ => none,
+            },
+        ),
+    )
+}
+
+/// The warning for one call. Each argument has the position of its parameter.
+fn unnamed_in_call(
+    p: Program,
+    body: Body,
+    f: Id<DeclaredFunction>,
+    arguments: List<(Int, Id<Expr>)>,
+) -> Option<Diagnostic> {
+    // An argument without a name can't follow one with a name.
+    val count = arguments.position(fn(a) => has_name(p, body, a.1)) ?? arguments.len();
+    val bare = arguments.slice(0..count);
+    // It would need a name too, and says enough without one.
+    if is_closure(body, (try bare.last()).1) { return none; }
+    // What a function takes first mostly follows from its name.
+    val first = try bare.enumerate().position(
+        fn((i, a)) => is_literal(p, body, a.1, with_numbers: i > 0),
+    );
+    // A name such as `x` says nothing either.
+    if p.functions[f].params[bare[first].0].name.text.chars().count() == 1 { return none; }
+    mut named: List<Str> = [];
+    for (i, e) in bare.slice(first..count) {
+        val name = p.functions[f].params[i].name.text.copy();
+        val value = p.text(body.exprs[e].at);
+        // After the first name, that of a variable is also that of the parameter.
+        named.push(if name == value && !named.is_empty() { value } else { "{name}: {value}" });
+    }
+    val at = body.exprs[bare[first].1].at;
+    val message = "nothing says what `{p.text(at)}` is for";
+    some(Diagnostic.lint("unnamed-literal-arg", "R0420", at, message).with_help(
+        "give it a name: `{named.join(", ")}`",
+    ))
+}
+
+/// Whether an argument is written with the name of its parameter.
+fn has_name(p: Program, body: Body, e: Id<Expr>) -> Bool {
+    val at = body.exprs[e].at;
+    p[p.packages.file_at(at)].word_before(at.start).map_or(false, fn(t) => t.kind == .Colon)
+}
+
+/// Whether an argument is a closure.
+fn is_closure(body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Closure(_) => true,
+    .AsFunction(of) => is_closure(body, of),
+    _ => false,
+};
+
+/// Whether an argument is `true` or `false`, or a number if those count.
+fn is_literal(p: Program, body: Body, e: Id<Expr>, with_numbers: Bool) -> Bool {
+    val written = p.text(body.exprs[e].at);
+    if ["true", "false"].contains(written) { return true; }
+    val digits = (written.strip_prefix("-") ?? written).trim_start();
+    with_numbers
+        && is_number(body, e)
+        && digits.chars().next().map_or(false, fn(c) => c >= '0' && c <= '9')
+}
+
+/// Whether an expression is a number, also one with a sign.
+fn is_number(body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Number(_) | .Fraction(_) | .Duration(_) => true,
+    .Negate(of, _) => is_number(body, of),
+    _ => false,
+};

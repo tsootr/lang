@@ -3,29 +3,52 @@ import ~/diag.{Diagnostic, Edit};
 import ~/package.{File, Module, Packages};
 import ~/syntax.{Import, Name};
 
-/// The imports that nothing in their file uses (R1216).
-fn unused_imports(p: Packages, names: Names) -> List<Diagnostic> {
+/// What a file uses.
+pub struct Uses {
+    /// The names that stand for something of the module or of an import.
+    pub names: Set<Str>,
+    /// The names of the methods that it calls.
+    pub methods: Set<Str>,
+}
+
+impl Uses {
+    /// What it can use at most: every word in it.
+    fn of_words(p: Packages, f: Id<File>) -> Uses {
+        val words = p.files[f].tree.words();
+        Uses { names: words.copy(), methods: words }
+    }
+}
+
+/// The imports that nothing in their file uses (R1216), if it uses this.
+///
+/// Before the bodies are checked, only the words in a file are known. So this runs again at the
+/// end, with what its names stand for.
+pub fn unused_imports(p: Packages, names: Names, uses_of: fn(Id<File>) -> Uses) -> List<
+    Diagnostic,
+> {
     p.files
         .ids()
-        .filter(fn(f) => p.packages[p.package_of(f)].origin != .Library)
+        .filter(fn(f) => p.is_checked(f))
         .flat_map(fn(f) {
-            val words = p.files[f].tree.words();
-            p.files[f].tree.imports().flat_map(fn(i) => unused(p, names, f, i, words))
+            val uses = uses_of(f);
+            p.files[f].tree.imports().flat_map(fn(i) => unused(p, names, f, i, uses))
         })
 }
 
 /// What isn't used of one import: the whole, or some of its items.
-fn unused(p: Packages, names: Names, f: Id<File>, i: Import, words: Set<Str>) -> List<Diagnostic> {
+fn unused(p: Packages, names: Names, f: Id<File>, i: Import, uses: Uses) -> List<Diagnostic> {
     // Without a module, the mistake is reported already.
     val m = target(p, f, i).ok() ?? return [];
     if i.names.is_none() {
         val name = i.alias.copy().or(i.path.last().map(fn(n) => n.copy())) ?? return [];
         val is_free = i.alias.is_none() && (is_in_prelude(p, m) || !is_identifier(name.text));
-        if is_free || words.contains(name.text) || calls_trait(p, m, none, words) { return []; }
+        if is_free || uses.names.contains(name.text) || calls_trait(p, m, none, uses.methods) {
+            return [];
+        }
         return [whole(i, [name])];
     }
     val all = i.names.copy() ?? [];
-    val module_unused = i.alias.copy().map_or(true, fn(a) => !words.contains(a.text));
+    val module_unused = i.alias.copy().map_or(true, fn(a) => !uses.names.contains(a.text));
     if all.is_empty() && module_unused {
         val message = "unused import: the list names nothing";
         return [
@@ -49,7 +72,9 @@ fn unused(p: Packages, names: Names, f: Id<File>, i: Import, words: Set<Str>) ->
             }
             none => false,
         };
-        is_known && !words.contains(new) && !calls_trait(p, m, some(name.text.copy()), words)
+        is_known
+            && !uses.names.contains(new)
+            && !calls_trait(p, m, some(name.text.copy()), uses.methods)
     }).map(fn((name, alias)) => alias.copy() ?? name.copy());
     if bound.len() == all.len() && !all.is_empty() && module_unused { return [whole(i, bound)]; }
     bound.map(fn(n) => Diagnostic.error("E1208", "R1216", n.at, "unused import `{n.text}`"))
@@ -64,9 +89,9 @@ fn whole(i: Import, unused: List<Name>) -> Diagnostic {
     )
 }
 
-/// Whether a file with these words may call a method of a trait of a module: the one
+/// Whether a file that calls these methods may call a method of a trait of a module: the one
 /// with this name, or any that others can see.
-fn calls_trait(p: Packages, m: Id<Module>, name: Option<Str>, words: Set<Str>) -> Bool {
+fn calls_trait(p: Packages, m: Id<Module>, name: Option<Str>, methods: Set<Str>) -> Bool {
     val files = p.modules[m].files.filter(fn(f) => !p.files[f].for_tests);
     files.flat_map(fn(f) => p.files[f].tree.declarations()).any(
         fn(d) => match d.item {
@@ -78,7 +103,7 @@ fn calls_trait(p: Packages, m: Id<Module>, name: Option<Str>, words: Set<Str>) -
                 fits
                     && t.members.any(
                         fn(member) => match member.item {
-                            .Function(method) => words.contains(method.name.text),
+                            .Function(method) => methods.contains(method.name.text),
                             _ => false,
                         },
                     )

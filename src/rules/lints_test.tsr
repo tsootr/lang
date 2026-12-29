@@ -1,0 +1,142 @@
+import ~/check.{check_bodies};
+import ~/diag.{Diagnostic, Level};
+import ~/package.{SMALL_MANIFEST};
+import ~/traits.{check_traits};
+import ~/types.{program_of_files};
+
+/// What the lint finds in a program, with its texts.
+fn found_by(lint: Str, files: Map<Str, Str>, on_ci: Bool) -> List<(Diagnostic, Str)> {
+    val (program, wrong) = program_of_files(files);
+    assert(wrong.is_empty(), "the text has a mistake in a declaration");
+    val (bodies, types, others) = check_bodies(program, check_traits(program).0);
+    assert(others.is_empty(), "the text has another mistake");
+    mut p = program;
+    p.types = types;
+    val all = check_lints(p, bodies, on_ci).filter(fn(d) => d.code == lint);
+    all.map(fn(d) => (d.copy(), p.text(d.at)))
+}
+
+/// The places that the lint reports in a file, on a computer of continuous integration.
+fn reported(lint: Str, text: Str) -> Str {
+    found_by(lint, ["a.tsr": text], on_ci: true).map(fn(x) => x.1).join(" ")
+}
+
+test "R2947: a `mut` that nothing changes" for (body, found) in [
+    ("mut a = 1; g(a);", "a"),
+    ("mut a = 1; a = 2; g(a);", ""),
+    ("mut a = 1; a += 1; g(a);", ""),
+    ("mut a = 1; h(&a); g(a);", ""),
+    ("mut a = 1; val f = fn(n: Int) => n + a; g(f(1));", "a"),
+    ("mut a = (1, 2); a.0 = 3; g(a.1);", ""),
+    ("mut a = [1]; a.push(2); g(a[0]);", ""),
+    ("mut a = [1]; a[0] = 2; g(a[0]);", ""),
+    ("mut a = [1]; for x in a \{ g(x); \}", "a"),
+    ("mut a = [1]; for mut x in a \{ x = 2; \}", ""),
+    // The variable gets its only value where a `val` could get it.
+    ("mut a: Int; a = 1; g(a);", "a"),
+    ("mut a: Int; if true \{ a = 1; \} else \{ a = 2; \} g(a);", ""),
+    ("mut a: Int; a = 1; a = 2; g(a);", ""),
+    // Another lint is about these, and a `val` would be wrong for both names.
+    ("mut a = 1;", ""),
+    ("mut _a = 1; g(_a);", ""),
+    ("mut (a, b) = (1, 2); a = 3; g(a + b);", ""),
+] {
+    val text = "fn g(n: Int) -> () \{\} fn h(mut n: Int) -> () \{ n = 1; \} fn main() -> () \{ {body} \}";
+    expect((body, reported("prefer-val", text)) == (body, found));
+}
+
+test "the change of `prefer-val` is about the word `mut`" {
+    val text = "fn main() -> () \{ mut /* one */ a = 1; _ = a + 1; \}";
+    val found = found_by("prefer-val", ["a.tsr": text], on_ci: false);
+    val fix = found[0].0.fix.copy() ?? panic("there is a change");
+    val written = fix.edits.map(fn(e) => (text.slice(e.at.start..e.at.end), e.text.copy()));
+    expect(written == [("mut", "val")]);
+}
+
+test "R0420: a literal in a long call has a name" for (call, help) in [
+    ("f(1, 2, true)", "`second: 2, on: true`"),
+    ("f(1, 2, on: true)", "`second: 2`"),
+    ("f(1, second: 2, on: true)", ""),
+    ("f(true_number(), -1, second_flag())", "`second: -1, on: second_flag()`"),
+    ("f(1, second, true)", "`on: true`"),
+    ("f(1, 2, on)", "`second: 2, on`"),
+    ("few(1, true)", ""),
+    ("short(1, 2, 3)", ""),
+    ("kept(1, 2, fn(n) => n)", ""),
+    ("kept(1, 2, true_value)", "`times: 2, run: true_value`"),
+    ("S.new().set(1, 2, true)", "`second: 2, on: true`"),
+    ("Three(1, 2, 3)", ""),
+] {
+    val declared = "fn f(first: Int, second: Int, on: Bool) -> () \{\} fn few(n: Int, on: Bool) -> () \{\} fn short(x: Int, y: Int, z: Int) -> () \{\} fn kept(name: Int, times: Int, run: fn(Int) -> Int) -> () \{\} fn true_value(n: Int) -> Int => n; fn true_number() -> Int => 1; fn second_flag() -> Bool => true; struct Three(Int, Int, Int); struct S; impl S \{ fn new() -> S => S; fn set(self, first: Int, second: Int, on: Bool) -> () \{\} \}";
+    val text = "{declared} fn main() -> () \{ val second = 1; val on = true; _ = {call}; _ = (second, on); \}";
+    val found = found_by("unnamed-literal-arg", ["a.tsr": text], on_ci: false);
+    val helps = found.map(fn(x) => (x.0.help ?? "").replace("give it a name: ", ""));
+    expect((call, helps.join(" ")) == (call, help));
+}
+
+test "R0753: a library names its errors" {
+    val text = "pub struct S; struct T; pub fn any() -> () fails Error \{\} fn inside() -> () fails Error \{\} pub(pkg) fn near() -> () fails Error \{\} pub fn never() -> () \{\} impl S \{ pub fn method(self) -> () fails Error \{\} fn own(self) -> () fails Error \{\} \} impl T \{ pub fn hidden(self) -> () fails Error \{\} \} pub trait Runs \{ fn run(self) -> () fails Error; \} impl Runs for S \{ fn run(self) -> () fails Error \{\} \}";
+    val library = ["src/lib.tsr": text, "src/more/more.tsr": ""];
+    val found = found_by("pub-error-type", library, on_ci: false).map(fn(x) => x.1);
+    expect(found.sorted() == ["any", "method", "run"]);
+    // Nobody else uses the functions of a program.
+    val program = ["src/lib.tsr": text, "src/more/more.tsr": "fn main() -> () \{\}"];
+    expect(found_by("pub-error-type", program, on_ci: false).is_empty());
+    expect(reported("pub-error-type", text) == "");
+}
+
+test "R0312: a plain type has at most 64 bytes" for (declared, size) in [
+    ("struct A \{ a: [Int; 8] \}", none),
+    ("struct A \{ a: [Int; 8], b: Bool \}", some(72)),
+    ("struct A \{ a: [Int; 7], b: Char, c: Bool \}", none),
+    ("enum A \{ One([Int; 8]), Two \}", some(72)),
+    ("enum A \{ One([Char; 15]), Two \}", none),
+    ("struct A \{ a: [(Int, Bool); 5] \}", some(80)),
+    ("struct A \{ a: [Option<Char>; 9] \}", some(72)),
+    ("struct A \{ a: [UInt128; 4], b: Char \}", some(72)),
+    ("struct A \{ a: B<[Int; 9]> \} @derive(Plain) struct B<T> \{ b: T \}", some(72)),
+    // Its size depends on `T`.
+    ("struct A<T> \{ a: [T; 99] \}", none),
+] {
+    val text = "@derive(Plain) {declared} fn main() -> () \{\}";
+    val found = found_by("large-plain", ["a.tsr": text], on_ci: false);
+    val wanted = size.map(
+        fn(n) => "`A` has {n} bytes, and a type with `@derive(Plain)` has at most 64",
+    );
+    expect((declared, found.first().map(fn(x) => x.0.message)) == (declared, wanted));
+    expect(found.all(fn(x) => x.0.level == .Error));
+}
+
+test "R2438 and R2739: blocks that don't run" {
+    val text = "@only test \"a\" \{\} test \"b\" \{\} bench \"c\" \{ nowhere(); \} fuzz \"d\" (b: Bytes) \{\} fn main() -> () \{\}";
+    expect(reported("unchecked-block", text) == "bench fuzz");
+    expect(reported("committed-only", text) == "only");
+    expect(found_by("committed-only", ["a.tsr": text], on_ci: false).is_empty());
+}
+
+test "R2943: the level of a lint" for (line, level) in [
+    ("", some(Level.Warning)),
+    ("prefer-val = \"allow\"", none),
+    ("prefer-val = \"warn\"", some(.Warning)),
+    ("prefer-val = \"deny\"", some(.Error)),
+    ("unread-variable = \"deny\"", some(.Warning)),
+] {
+    val files = [
+        "tsootr.toml": "{SMALL_MANIFEST}[lints]\n{line}\n",
+        "src/main.tsr": "fn main() -> () \{ mut a = 1; _ = a + 1; \}",
+    ];
+    val found = found_by("prefer-val", files, on_ci: true);
+    expect((line, found.first().map(fn(x) => x.0.level)) == (line, level));
+}
+
+test "R2943: a package that is only used has its own check" {
+    val used = "pub fn f() -> Int \{ mut a = 1; a \}";
+    val files = [
+        "tsootr.toml": "{SMALL_MANIFEST}[dependencies]\nb = \{ path = \"b\" \}\n",
+        "src/main.tsr": "import b; fn main() -> () \{ _ = b.f(); \}",
+        "b/tsootr.toml": SMALL_MANIFEST.replace("app", "b"),
+        "b/src/b.tsr": used.copy(),
+    ];
+    expect(found_by("prefer-val", files, on_ci: false).is_empty());
+    expect(reported("prefer-val", used) == "a");
+}

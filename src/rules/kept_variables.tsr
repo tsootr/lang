@@ -1,0 +1,112 @@
+import ~/base.{Id};
+import ~/check.{Bodies, Body, Expr, Local, LocalKind, Statement};
+import ~/diag.{Diagnostic, Edit};
+import ~/types.{Program};
+
+/// R2947, the lint `prefer-val`: a `mut` that nothing changes. One that nothing reads either is
+/// reported by `unread-variable`.
+fn kept_variables(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        val candidates = declared_alone(bodies.all[b]);
+        if candidates.is_empty() { continue; }
+        val read = variables_read(bodies.all[b]);
+        val changed = variables_changed(p, bodies.all[b]);
+        for l in candidates {
+            val name = bodies.all[b].locals[l].name.copy();
+            if name.starts_with("_") || !read.contains(l) || changed.contains(l) { continue; }
+            val at = bodies.all[b].locals[l].at;
+            val problem = Diagnostic.lint(
+                "prefer-val",
+                "R2947",
+                at,
+                "nothing changes the variable `{name}`",
+            );
+            val word = p[p.packages.file_at(at)].word_before(at.start);
+            out.push(
+                match word {
+                    some(w) => problem.with_fix(
+                        "declare it with `val`",
+                        [Edit { at: w.at, text: "val" }],
+                    ),
+                    none => problem,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// The variables of the statements that declare only one, with `mut`. A `val` in place of the
+/// word would be right for it alone. One without a value gets it later.
+fn declared_alone(body: Body) -> List<Id<Local>> => body.exprs.ids().flat_map(
+    fn(e) => match body.exprs[e].kind {
+        .Block(statements, _) => statements.filter_map(
+            fn(s) => match s {
+                .Let(q, _) => match body.patterns[q].kind {
+                    .Name(l) if body.locals[l].kind == LocalKind.Mut => some(l),
+                    _ => none,
+                }
+                .Later(l) if body.locals[l].kind == LocalKind.Mut => some(l),
+                _ => none,
+            },
+        ),
+        _ => [],
+    },
+);
+
+/// The variables that a body changes after they have a value.
+fn variables_changed(p: Program, body: Body) -> Set<Id<Local>> {
+    val first = first_values(body);
+    mut changed: Set<Id<Local>> = Set.new();
+    for place in body.changed_places(p) {
+        if !first.contains(place) && variable_of(body, place) is some(l) { _ = changed.insert(l); }
+    }
+    // The functions of an implementation can change it.
+    for e in body.exprs.ids() {
+        val all = match body.exprs[e].kind {
+            .Using(all, _) => all.copy(),
+            _ => continue,
+        };
+        for (_, value) in all { if variable_of(body, value) is some(l) { _ = changed.insert(l); } }
+    }
+    changed
+}
+
+/// The places of `x` in `mut x: T; … x = value;`, where the only value that `x` gets stands in the
+/// same block. It could be a `val`, too.
+fn first_values(body: Body) -> Set<Id<Expr>> {
+    mut found: Set<Id<Expr>> = Set.new();
+    for e in body.exprs.ids() {
+        match body.exprs[e].kind {
+            .Block(statements, _) => for s in statements {
+                if s is .Later(l) && only_value(body, statements, l) is some(place) {
+                    _ = found.insert(place);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Where these statements assign to the variable, if exactly one of them does.
+fn only_value(body: Body, statements: List<Statement>, l: Id<Local>) -> Option<Id<Expr>> {
+    val here = statements.filter_map(
+        fn(s) => match s {
+            .Assign(to, _) if body.exprs[to].kind is .Local(x) && x == l => some(to),
+            _ => none,
+        },
+    );
+    if here.len() == 1 { here.first() } else { none }
+}
+
+/// The variable that a place is in, if there is one.
+fn variable_of(body: Body, place: Id<Expr>) -> Option<Id<Local>> {
+    mut now = place;
+    loop { now = body.exprs[now].kind.part_of() ?? break; }
+    match body.exprs[now].kind {
+        .Local(l) => some(l),
+        _ => none,
+    }
+}

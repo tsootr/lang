@@ -10,7 +10,7 @@ test "the chapter shows what the compiler makes" {
     expect(chapter.contains(text));
     val (packages, wrong) = load_texts(["double.tsr": text]);
     expect(wrong == []);
-    val (program, checked, problems) = check(packages, [], with_library: false);
+    val (program, checked, problems) = check(packages, [], on_ci: false);
     expect(problems == []);
     val (functions, _, _) = checked ?? panic("the program has no error");
     val double = functions.ids()[0];
@@ -18,4 +18,67 @@ test "the chapter shows what the compiler makes" {
     for (_, f) in translate(program, functions, [double]) {
         expect(chapter.contains(f.show(program)));
     }
+}
+
+/// What is wrong with a program, as `code part of the source`, without what isn't built yet.
+fn mistakes(files: Map<Str, Str>, with_library: Bool = false) -> Str {
+    val (packages, wrong) = load_texts(files, with_library);
+    assert(wrong.is_empty(), "the text has an error of syntax");
+    val (program, _, problems) = check(packages, [], on_ci: false);
+    val found = problems.filter(fn(d) => !d.is_not_yet());
+    found.map(fn(d) => "{d.code} {program.text(d.at)}").join(", ")
+}
+
+test "R1216: an import is used by what its name means" for (names, code, error) in [
+    ("other", "other.f();", ""),
+    ("other", "f(other.A);", ""),
+    ("other", "val n: other.T = 1; f(n);", ""),
+    ("other", "f(1);", "E1208 import ~/other;"),
+    // These are something else.
+    ("other", "val other = 1; f(other);", "E1208 import ~/other;"),
+    ("other", "val h = fn(other: Int) => f(other); h(1);", "E1208 import ~/other;"),
+    ("other", "other: loop \{ break other; \}", "E1208 import ~/other;"),
+    ("other", "f(S \{ other: 1 \}.other);", "E1208 import ~/other;"),
+    ("other", "g(1, other: 2);", "E1208 import ~/other;"),
+    ("other", "println(\"other\");", "E1208 import ~/other;"),
+    ("other.\{A, T\}", "val x: T = 1; val s = \"A\"; println(s); f(x);", "E1208 A"),
+    ("other as o", "val o = 1; f(o);", "E1208 import ~/other as o;"),
+    // A trait is used by the calls of its methods.
+    ("other.\{Doubles\}", "f(1.doubled());", ""),
+    ("other", "f(1.doubled());", ""),
+    ("other.\{Doubles\}", "val doubled = 1; f(doubled);", "E1208 import ~/other.\{Doubles\};"),
+    // Another error can be why nothing seems to use it.
+    ("other", "val other = 1; f(other); f(true);", "E0201 true"),
+] {
+    val files = [
+        "src/main.tsr": "import ~/{names};\nstruct S \{ other: Int \} fn f(n: Int) -> () \{\} fn g(n: Int, other: Int) -> () \{\} fn main() -> () \{ {code} \}",
+        "src/other/other.tsr": "pub fn f() -> () \{\} pub val A = 1; pub type T = Int; pub trait Doubles \{ fn doubled(self) -> Int; \} impl Doubles for Int \{ fn doubled(self) -> Int => self * 2; \}",
+    ];
+    expect((names, code, mistakes(files)) == (names, code, error));
+}
+
+test "errors are shown beside what isn't built yet" for (code, error) in [
+    ("f(true);", "E0201 true"),
+    // The derive can give all of these.
+    ("f(A.made());", ""),
+    ("f(A \{ n: 1 \}.made());", ""),
+    ("needs(A \{ n: 1 \});", ""),
+    ("needs(1);", ""),
+    // It can't give these.
+    ("f(A \{ n: 1 \}.m);", "E0204 m"),
+    ("f(B.made());", "E0204 made"),
+] {
+    val declared = "trait Makes \{ fn make(self) -> Int; \} derive Makes(ty: Type) -> Impl \{ quote \{\} \} @derive(Makes) struct A \{ n: Int \} struct B; fn f(n: Int) -> () \{\} fn needs<T: Makes>(x: T) -> () \{\}";
+    val files = ["a.tsr": "{declared} fn main() -> () \{ {code} \}"];
+    expect((code, mistakes(files)) == (code, error));
+}
+
+test "the standard library is checked only if that is asked for" {
+    val body = "\{ val n: Int = true; \}";
+    val files = [
+        "src/main.tsr": "import std/more; fn main() -> () \{ more.f(); \}",
+        "../std/more/more.tsr": "import std/fs; pub fn f() -> () {body}",
+    ];
+    expect(mistakes(files) == "");
+    expect(mistakes(files, with_library: true).contains("E0201 true"));
 }

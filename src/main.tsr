@@ -108,7 +108,7 @@ import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names, DeclaredFunction};
 import ~/own.{check_ownership};
 import ~/package.{load, Packages};
-import ~/rules.{check_lints, check_rules};
+import ~/rules.{check_lints, check_rules, imports_without_use};
 import ~/syntax.{parse, parse_example, show_tokens};
 import ~/traits.{check_traits};
 import ~/types.{declare_types, Program};
@@ -174,7 +174,7 @@ fn main(args: List<Str>) -> () fails Error {
         report(packages.sources, mistakes, request.as_json);
         os.exit(1);
     }
-    val (program, checked, found) = check(packages, mistakes, request.with_library);
+    val (program, checked, found) = check(packages, mistakes, on_ci: env.var("CI").is_some());
     report(
         program.packages.sources,
         found.sorted_by_key(fn(d) => (d.at.file.index(), d.at.start)),
@@ -372,17 +372,14 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
 /// A stage needs a program without errors from the stage before. Only the names
 /// and types of a program are collected to the end, so that one wrong name
 /// doesn't hide the errors in all bodies.
-///
-/// A program can't correct the standard library, so its errors are only reported
-/// `with_library`.
-fn check(own packages: Packages, own mistakes: List<Diagnostic>, with_library: Bool) -> (
+fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) -> (
     Program,
     Option<(Functions, List<Diagnostic>, Int)>,
     List<Diagnostic>,
 ) {
     val (names, wrong_names) = collect_names(packages);
     mut (program, declared) = declare_types(packages, names);
-    val (implementations, known, wrong_blocks) = check_traits(program, with_library);
+    val (implementations, known, wrong_blocks) = check_traits(program);
     program.types = known;
     val (bodies, types, typed) = check_bodies(program, implementations);
     program.types = types;
@@ -390,18 +387,16 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, with_library: B
     problems.extend(wrong_names);
     problems.extend(declared);
     problems.extend(wrong_blocks);
-    problems.retain(fn(d) => with_library || !program.packages.is_library(d.at));
-    // What isn't known yet makes other names and types unknown. Their errors would blame
-    // correct code.
-    val is_known = !problems.any(fn(d) => d.is_not_yet()) && !typed.any(fn(d) => d.is_not_yet());
-    problems.extend(typed.filter(fn(d) => is_known || d.is_not_yet()));
+    problems.retain(fn(d) => program.packages.is_checked_at(d.at));
+    problems.extend(typed);
     problems.extend(check_rules(program, bodies));
     if has_errors(problems) { return (program, none, problems); }
     val (steps, waiting) = lower_bodies(program, bodies);
     val (functions, moves) = check_ownership(program, steps);
     problems.extend(moves);
     if has_errors(problems) { return (program, none, problems); }
-    problems.extend(check_lints(program, bodies));
+    problems.extend(check_lints(program, bodies, on_ci));
+    problems.extend(imports_without_use(program, bodies));
     val not_computed = bodies.not_computed(program);
     (program, some((functions, waiting, not_computed)), problems)
 }

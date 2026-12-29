@@ -1,0 +1,71 @@
+import ~/base.{Id};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/package.{Package};
+import ~/syntax.{Visibility};
+import ~/types.{Program, Type};
+
+/// R0753, the lint `pub-error-type`: a public function of a library that can fail with any error.
+/// A method that implements a trait fails as the trait says.
+fn public_errors(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    val libraries = p.packages.packages.ids().filter(fn(k) => is_library_package(p, k));
+    if libraries.is_empty() { return []; }
+    public_functions(p).filter_map(fn(f) {
+        val m = p.packages.files[p.functions[f].file].module;
+        val is_seen = p.packages.modules[m].place == .Source
+            && libraries.contains(p.packages.modules[m].package);
+        if !is_seen || !is_any_error(p, p.functions[f].errors) { return none; }
+        val name = p.functions[f].name.copy();
+        val message = "`{name.text}` is public, and its error can be anything";
+        some(Diagnostic.lint("pub-error-type", "R0753", name.at, message).with_help(
+            "name the error types after `fails`, so that callers can tell them apart",
+        ))
+    })
+}
+
+/// Whether other packages use a package: it has a `tsootr.toml`, and no program.
+fn is_library_package(p: Program, k: Id<Package>) -> Bool {
+    p.packages.packages[k].manifest.source.is_some()
+        && p.packages.packages[k].manifest.programs.is_empty()
+        && !p.packages.packages[k].modules.any(fn(m) => p.names.main(m).is_some())
+}
+
+/// The functions that everyone can use: those of modules, of public traits, and the methods of
+/// public types.
+fn public_functions(p: Program) -> List<Id<DeclaredFunction>> {
+    mut found: List<Id<DeclaredFunction>> = [];
+    for d in p.names.declared.ids() {
+        if p.names.declared[d].visibility != Visibility.Everyone { continue; }
+        match p.names.declared[d].item {
+            .Function(f) => found.push(f),
+            _ => if p.items[d] is .Trait(t) { found.extend(t.members.functions.copy()); }
+        }
+    }
+    for b in p.names.blocks.ids() {
+        val owner = match p.types[p.blocks[b].for_type] {
+            .Declared(d, _) if p.blocks[b].of.is_none() => d,
+            _ => continue,
+        };
+        if p.names.declared[owner].visibility != Visibility.Everyone { continue; }
+        found.extend(p.blocks[b].members.functions.filter(
+            fn(f) => p.names.functions[f].visibility == Visibility.Everyone,
+        ));
+    }
+    found
+}
+
+/// Whether what a function fails with is the type `Error`, alone or beside others.
+fn is_any_error(p: Program, errors: Id<Type>) -> Bool {
+    p.types.members(errors).any(
+        fn(t) => match p.types[t] {
+            .Any(parts) => parts.any(
+                fn(q) => match p.types[q.trait_type] {
+                    .Trait(d, _) => p.names.known.get(.Error) == some(d),
+                    _ => false,
+                },
+            ),
+            _ => false,
+        },
+    )
+}

@@ -1,0 +1,86 @@
+import ~/base.{Id, round_up};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/traits.{derives_of};
+import ~/types.{Program, Type, Types};
+
+/// The largest size of a type with `@derive(Plain)`, in bytes.
+val PLAIN_LIMIT: Int = 64;
+
+/// How many bytes a value takes, and of what its address is a multiple.
+@derive(Plain)
+struct Space { size: Int, align: Int }
+
+/// R0312, the lint `large-plain`: a type that is large, although it is copied without a word. The
+/// size of a type with type parameters isn't known.
+fn large_plain_types(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    mut types = p.types.copy();
+    for d in p.names.declared.ids() {
+        if !p.names.is_checked(p.packages, d) || !p.params[d].is_empty() { continue; }
+        val (_, at) = derives_of(p, d).find(fn(x) => x.0 == "Plain") ?? continue;
+        val space = space_of(p, &types, p.type_of(d)) ?? continue;
+        if space.size <= PLAIN_LIMIT { continue; }
+        val name = p.names.declared[d].name.text.copy();
+        val message = "`{name}` has {space.size} bytes, and a type with `@derive(Plain)` has at most {PLAIN_LIMIT}";
+        out.push(Diagnostic.lint("large-plain", "R0312", at, message).with_help(
+            "use `@derive(Copy)`, so that each copy is written with `.copy()`",
+        ));
+    }
+    out
+}
+
+/// The space of a plain type. `none` if it isn't plain, or if its size isn't known yet. `types`
+/// gets the types of the fields of generic ones.
+fn space_of(p: Program, mut types: Types, t: Id<Type>) -> Option<Space> => match types[t].copy() {
+    .Never => some(Space { size: 0, align: 1 }),
+    .Simple(s) => some(Space { size: s.size(), align: s.size().min(8) }),
+    .Tuple(all) => { together(p, &types, all) }
+    .Array(item, length) => {
+        val count = match types[length] {
+            .Length(n) => n,
+            _ => return none,
+        };
+        val one = try space_of(p, &types, item);
+        some(Space { size: try one.size.checked_mul(count), align: one.align })
+    }
+    .Declared(d, arguments) => {
+        val given = p.params[d].zip(arguments);
+        match p.items[d] {
+            .Struct(_, fields) => {
+                val parts = fields.map(fn(f) => types.replace(p.names, f.ty, given));
+                together(p, &types, parts)
+            }
+            .Enum(_, variants) => {
+                val tag = if variants.len() <= 0x100 {
+                    1
+                } else if variants.len() <= 0x10000 {
+                    2
+                } else {
+                    4
+                };
+                mut all = Space { size: 0, align: tag };
+                for v in variants {
+                    val parts = v.fields.map(fn(f) => types.replace(p.names, f.1, given));
+                    val one = try together(p, &types, parts);
+                    all = Space { size: all.size.max(one.size), align: all.align.max(one.align) };
+                }
+                val size = round_up(tag, all.align) + all.size;
+                some(Space { size: round_up(size, all.align), align: all.align })
+            }
+            _ => none,
+        }
+    }
+    _ => none,
+};
+
+/// The space of several values. The one with the largest alignment comes first, so that nothing is
+/// between them.
+fn together(p: Program, mut types: Types, parts: List<Id<Type>>) -> Option<Space> {
+    mut all = Space { size: 0, align: 1 };
+    for t in parts {
+        val one = try space_of(p, &types, t);
+        all = Space { size: try all.size.checked_add(one.size), align: all.align.max(one.align) };
+    }
+    some(Space { size: round_up(all.size, all.align), align: all.align })
+}
