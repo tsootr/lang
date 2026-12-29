@@ -153,7 +153,7 @@ enum ProcessError {
     NotFound(program: Str),
 
     @{ msg: "{program} exited with code {code}: {stderr}" }
-    Failed(program: Str, code: Int, stderr: Str),
+    Failed(program: Str, code: Int, stdout: Str, stderr: Str),   // with everything that it wrote
 
     @{ msg: "could not start {program}: {detail}" }
     Spawn(program: Str, detail: Str),
