@@ -12,6 +12,7 @@ The name of a source file ends in `.tsr`.
 
 The layout that `tsootr fmt` produces is the only accepted one: indentation by 4 spaces, lines of about 100 columns at most, and a comma after the last item of a list that has several lines. `tsootr fmt --check` fails on any other layout.
 
+- See: the [rules of the layout](31-layout.md)
 - Why: nobody has to discuss or learn a style, and a change shows only what changed.
 
 ## Statements

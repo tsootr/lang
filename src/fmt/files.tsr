@@ -1,0 +1,74 @@
+import std/fs;
+import std/fs.{Fs, Path};
+import std/os.{Env};
+import std/os/env;
+
+import ~/base.{Source, Sources};
+import ~/syntax.{parse};
+
+/// What `tsootr fmt` has done.
+pub struct Formatted {
+    /// The files whose layout was different.
+    pub changed: List<Path>,
+    /// What went wrong, one message for each problem.
+    pub problems: List<Str>,
+}
+
+/// Formats every source file that is given or in a directory that is given
+/// (R2928). With `check`, no file is written.
+pub fn format_files(paths: List<Path>, check: Bool) -> Formatted fails Error with Env, Fs {
+    mut files: List<Path> = [];
+    for p in paths { files.extend(try source_files(p)); }
+    mut done = Formatted { changed: [], problems: [] };
+    for path in files.sorted_by_key(fn(p) => p.to_str()) {
+        val text = fs.read_to_str(path) catch e {
+            done.problems.push("error: cannot read `{path}`: {e}");
+            continue;
+        };
+        mut sources = Sources.new();
+        val file = sources.add(Source.new(path.to_str(), text));
+        val (tree, problems) = parse(sources, file);
+        if !problems.is_empty() {
+            done.problems.extend(problems.map(fn(d) => d.render(sources)));
+            continue;
+        }
+        val new = format(tree);
+        if new == text { continue; }
+        if !check {
+            fs.write_str(path, new) catch e {
+                done.problems.push("error: cannot write `{path}`: {e}");
+            };
+        }
+        done.changed.push(path.copy());
+    }
+    done
+}
+
+/// The `.tsr` files in a directory and those in it, or the file itself. A link to a
+/// directory isn't followed, because it can lead out of the package or in a circle.
+fn source_files(path: Path) -> List<Path> fails Error with Env, Fs {
+    if (try fs.metadata(path)).kind != .Dir { return [path.copy()]; }
+    mut found: List<Path> = [];
+    for entry in try fs.read_dir(path) {
+        val name = entry.path.file_name() ?? "";
+        if entry.kind == .Dir {
+            if !name.starts_with(".") && (name != "target" || is_module(entry.path)) {
+                found.extend(try source_files(entry.path));
+            }
+        } else if name.ends_with(".tsr") {
+            found.push(entry.path.copy());
+        }
+    }
+    found
+}
+
+/// Whether a directory is a module, because it is in the `src` of a package. One
+/// with the name `target` that isn't has what `build` writes.
+fn is_module(directory: Path) -> Bool with Env, Fs {
+    mut inside = (env.cwd() / directory.to_str()).normalize();
+    while inside.parent() is some(outer) {
+        if inside.file_name() == some("src") && fs.exists(outer / "tsootr.toml") { return true; }
+        inside = outer;
+    }
+    false
+}

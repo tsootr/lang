@@ -1,0 +1,246 @@
+/// How long a line can be, in characters, where the code allows it (R3102).
+val WIDTH: Int = 100;
+
+/// The spaces of one level (R3101).
+val LEVEL: Int = 4;
+
+/// A line that is written.
+@derive(Copy)
+struct Line {
+    code: Str,
+    /// The comment behind the code. It gets its column at the end, because that
+    /// depends on the lines around it (R3112).
+    comment: Option<Str>,
+}
+
+/// Goes through the steps once, and writes the lines.
+struct Printer {
+    steps: List<Step>,
+    /// For each group, whether it has to be broken.
+    broken: List<Bool>,
+    /// The step that comes next.
+    next: Int,
+    /// Whether the groups around `next` are broken. The first one is the file.
+    modes: List<Bool>,
+    /// The spaces before a new line.
+    indentation: Int,
+    lines: List<Line>,
+    /// The line that isn't finished, and its length in characters.
+    current: Str,
+    column: Int,
+    /// A comment has ended the line, so the next text begins a new one.
+    ended: Bool,
+}
+
+/// The text for these steps.
+///
+/// This is the method of Wadler's "A prettier printer": from the outside in, a
+/// group stays on one line if it fits there.
+fn print_steps(own steps: Steps) -> Str {
+    mut p = Printer {
+        steps: steps.all,
+        broken: steps.broken,
+        next: 0,
+        modes: [true],
+        indentation: 0,
+        lines: [],
+        current: "",
+        column: 0,
+        ended: false,
+    };
+    while p.next < p.steps.len() {
+        val step = p.steps[p.next].copy();
+        p.next += 1;
+        p.step(step);
+    }
+    p.finish()
+}
+
+impl Printer {
+    /// Does one step.
+    fn step(mut self, step: Step) -> () {
+        val breaks = self.modes[self.modes.len() - 1];
+        match step {
+            .Text(text) => self.text(text),
+            .Space => self.space(),
+            .Line => { if breaks { self.end_line(0); } else { self.space(); } }
+            .Edge => { if breaks { self.end_line(0); } }
+            .Fill => {
+                if breaks && (self.ended || !self.fits(WIDTH - self.column - 1, inside: false)) {
+                    self.end_line(0);
+                } else {
+                    self.space();
+                }
+            }
+            .End(blank) => self.end_line(blank),
+            .IfBroken(text) => { if breaks { self.text(text); } }
+            .Behind(comment) => self.behind(comment),
+            .Alone(comment) => self.alone(comment),
+            .Open(g) => {
+                val column = if self.ended { self.indentation } else { self.column };
+                val stays = !breaks || !self.broken[g] && self.fits(WIDTH - column, inside: true);
+                self.modes.push(!stays);
+            }
+            .Close => { _ = self.modes.pop(); }
+            .Indent => self.indentation += LEVEL,
+            .Outdent => self.indentation -= LEVEL,
+        }
+    }
+
+    /// Whether what follows fits in `room` characters, up to the next place where
+    /// the line can end. With `inside`, a group has just begun, and the question is
+    /// whether it fits without being broken.
+    fn fits(self, room: Int, inside: Bool) -> Bool {
+        mut left = room;
+        // The groups that have begun since the start. Those in the first one stay on
+        // one line with it. Those behind it aren't decided yet, so their lines can
+        // end where they can.
+        mut deep = if inside { 1 } else { 0 };
+        mut flat = inside;
+        mut around = self.modes.len() - 1;
+        for i in self.next..self.steps.len() {
+            if left < 0 { return false; }
+            val breaks = !flat && self.modes[around];
+            match self.steps[i] {
+                .Text(text) => {
+                    if text.find("\n") is some(end) {
+                        return left >= text.slice(0..end).chars().count();
+                    }
+                    left -= text.chars().count();
+                }
+                .Space => left -= 1,
+                .Line | .Fill => {
+                    if breaks { return true; }
+                    left -= 1;
+                }
+                .Edge => { if breaks { return true; } }
+                .End(_) | .Behind(_) | .Alone(_) => return true,
+                .IfBroken(text) => { if breaks { left -= text.chars().count(); } }
+                .Open(_) => deep += 1,
+                .Close => {
+                    if deep > 0 {
+                        deep -= 1;
+                        if deep == 0 { flat = false; }
+                    } else {
+                        around -= 1;
+                    }
+                }
+                .Indent | .Outdent => {}
+            }
+        }
+        left >= 0
+    }
+
+    // ---- Writing -----------------------------------------------------------------
+
+    /// Writes a text, which can have several lines.
+    fn text(mut self, text: Str) -> () {
+        if self.ended { self.end_line(0); }
+        val parts = text.split("\n");
+        for i, part in parts.enumerate() {
+            if i > 0 {
+                self.lines.push(Line { code: self.current.copy(), comment: none });
+                self.current.clear();
+                self.column = 0;
+            }
+            self.current.push_str(part);
+            self.column += part.chars().count();
+        }
+    }
+
+    /// Writes a space, except at the start of a line that a comment has made.
+    fn space(mut self) -> () {
+        if self.ended { return; }
+        self.current.push_str(" ");
+        self.column += 1;
+    }
+
+    /// Ends the line, so that this many blank lines follow it, and indents the next
+    /// one. Blank lines that are there already count.
+    fn end_line(mut self, blank: Int) -> () {
+        self.ended = false;
+        self.trim();
+        if !self.current.is_empty() {
+            self.lines.push(Line { code: self.current.copy(), comment: none });
+        }
+        // Nothing stands before the first line.
+        if self.lines.is_empty() { return; }
+        mut there = 0;
+        while self.is_blank(self.lines.len() - 1 - there) { there += 1; }
+        for _ in there..blank { self.lines.push(Line { code: "", comment: none }); }
+        self.begin_line();
+    }
+
+    /// Whether a line that is written has nothing in it. There is always one that has
+    /// something, because the first one does.
+    fn is_blank(self, line: Int) -> Bool {
+        self.lines[line].code.is_empty() && self.lines[line].comment.is_none()
+    }
+
+    /// Begins a line with its spaces.
+    fn begin_line(mut self) -> () {
+        self.current = " ".repeat(self.indentation);
+        self.column = self.indentation;
+    }
+
+    /// Removes the spaces at the end of the line (R3103).
+    fn trim(mut self) -> () {
+        while self.current.ends_with(" ") {
+            self.current.truncate(self.current.len() - 1);
+            self.column -= 1;
+        }
+    }
+
+    /// Writes a comment behind the code of the line (R3111).
+    fn behind(mut self, comment: Str) -> () {
+        self.trim();
+        // A line has one comment: a second one would become a part of the first.
+        if self.ended || self.current.is_empty() { return self.alone(comment); }
+        self.lines.push(Line { code: self.current.copy(), comment: some(comment.copy()) });
+        self.current.clear();
+        self.column = 0;
+        self.ended = true;
+    }
+
+    /// Writes a comment on a line of its own (R3110).
+    fn alone(mut self, comment: Str) -> () {
+        self.trim();
+        if !self.current.is_empty() { self.end_line(0); }
+        self.begin_line();
+        self.current.push_str(comment);
+        self.column += comment.chars().count();
+        self.ended = true;
+    }
+
+    /// The lines as one text, with the comments in their columns: in lines that
+    /// follow each other, two spaces behind the longest code (R3112).
+    fn finish(mut self) -> Str {
+        self.end_line(0);
+        while self.lines.last() is some(last) && last.code.is_empty() && last.comment.is_none() {
+            _ = self.lines.pop();
+        }
+        mut out = "";
+        mut column = 0;
+        for i, line in self.lines.enumerate() {
+            out.push_str(line.code);
+            if line.comment is some(comment) {
+                if i == 0 || self.lines[i - 1].comment.is_none() { column = self.column_after(i); }
+                out.push_str(" ".repeat(column - line.code.chars().count()));
+                out.push_str(comment);
+            }
+            out.push_str("\n");
+        }
+        out
+    }
+
+    /// The column for the comments of this line and those after it.
+    fn column_after(self, first: Int) -> Int {
+        mut longest = 0;
+        mut i = first;
+        while i < self.lines.len() && self.lines[i].comment.is_some() {
+            longest = longest.max(self.lines[i].code.chars().count());
+            i += 1;
+        }
+        longest + 2
+    }
+}

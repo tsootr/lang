@@ -209,7 +209,9 @@ Only its brackets are balanced. It is checked when a derive gives it back.
 
 ### R1337 `{` without a space inserts a value
 
-`{ty}` stands for the value of `ty`. A `{` before a space, a line break or `}` is a brace of the code. In a text, `{ty}` stays as it is, and belongs to the text. `tsootr fmt` doesn't change what is in a `quote`.
+`{ty}` stands for the value of `ty`. A `{` before a space, a line break or `}` is a brace of the code. In a text, `{ty}` stays as it is, and belongs to the text.
+
+- See: R3148
 
 ### R1338 What an inserted value becomes
 

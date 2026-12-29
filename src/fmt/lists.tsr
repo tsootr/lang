@@ -1,0 +1,242 @@
+import ~/syntax.{NodeKind, Part};
+
+/// What stands between two commas of a list.
+@derive(Copy)
+struct Entry {
+    pieces: List<Piece>,
+    /// The comma behind it. Only its comments count, because the layout decides
+    /// whether there is one.
+    comma: Option<Piece>,
+}
+
+impl Entry {
+    /// Whether comments are in it.
+    fn has_comments(self) -> Bool {
+        self.pieces.any(fn(p) => p.has_comments()) || self.comma is some(c) && c.has_comments()
+    }
+}
+
+impl Layout {
+    /// A list with its brackets, which are the first and the last piece: on one line,
+    /// or with a line for each part (R3122).
+    fn list(mut self, kind: NodeKind, written: List<Piece>, first: Bool) -> () {
+        val ps = self.beside_their_parts(written);
+        val open = ps[0].copy();
+        val close = ps[ps.len() - 1].copy();
+        mut entries = self.entries(ps.slice(1..ps.len() - 1));
+        val has_comments = !(open.behind.is_empty() && close.before.is_empty())
+            || entries.any(fn(e) => e.has_comments());
+        self.comments(open.before, keeps_blank: false);
+        self.part(open.part, kind, first);
+        self.last = none;
+
+        if entries.is_empty() && !has_comments { return self.piece(close, kind, first: false); }
+        if kind == .ImportList && !has_comments {
+            entries.sort_by_key(fn(e) => self.name_order(e.pieces[0].part));
+        }
+        if !has_comments && kind == .Arguments && self.carries_lines(open, entries) {
+            return self.hugged(kind, entries, close);
+        }
+
+        val has_brace = self.token_kind(open.part) == some(.OpenBrace);
+        val edge: Step = if has_brace && kind != .ImportList { .Line } else { .Edge };
+        val fills = kind == .List && entries.all(fn(e) => self.is_number(e));
+        self.steps.begin();
+        self.steps.add(.Indent);
+        self.comments(open.behind, keeps_blank: false);
+        self.steps.add(edge.copy());
+        val count = entries.len();
+        for i, e in entries.enumerate() {
+            if i > 0 {
+                val after_blank = e.pieces.first().map_or(false, fn(p) => p.after_blank);
+                self.steps.add(
+                    // A blank line breaks the list (R3124).
+                    if after_blank { .End(blank: 1) } else if fills { .Fill } else { .Line },
+                );
+            }
+            self.entry(kind, e, is_last: i + 1 == count, comma: self.last_comma(kind, entries));
+            if self.is_always_broken(kind, e) { self.steps.break_groups(); }
+        }
+        if !close.before.is_empty() {
+            if count > 0 { self.steps.add(.Line); }
+            self.last = none;
+            self.comments(close.before, keeps_blank: true);
+        }
+        self.steps.add(.Outdent);
+        self.steps.add(edge);
+        self.last = none;
+        self.part(close.part, kind, first: false);
+        self.steps.end();
+        self.comments(close.behind, keeps_blank: false);
+    }
+
+    /// The pieces of a list, with each comment at the part it is about. The one in
+    /// `f(/* why */ a)` is about the `a`, and so is one that follows a comma at the
+    /// start of a line, because the comma moves up to the part before it.
+    fn beside_their_parts(self, written: List<Piece>) -> List<Piece> {
+        mut ps = written.copy();
+        for i in 0..ps.len() - 2 {
+            val is_comma = self.token_kind(ps[i].part) == some(.Comma);
+            val starts_line = is_comma
+                && (
+                    ps[i - 1].behind.any(fn(c) => c.ends_line())
+                        || ps[i].before.any(fn(c) => c.ends_line() || c.alone)
+                );
+            // A `///` before the comma comes to stand above the next part, and no blank
+            // line is behind documentation (R3108).
+            mut around = ps[i].before.copy();
+            around.extend(ps[i].behind.copy());
+            if is_comma && around.last() is some(last) && last.kind == .DocComment {
+                ps[i + 1].after_blank = false;
+            }
+            if (i == 0 || starts_line) && !ps[i].behind.any(fn(c) => c.ends_line()) {
+                mut moved = ps[i].behind.copy();
+                if !moved.is_empty() && ps[i + 1].before.is_empty() {
+                    ps[i + 1].parted = ps[i + 1].after_blank;
+                }
+                moved.extend(ps[i + 1].before.copy());
+                ps[i].behind = [];
+                ps[i + 1].before = moved;
+            }
+        }
+        ps
+    }
+
+    /// The parts of a list, without the commas between them.
+    fn entries(self, ps: List<Piece>) -> List<Entry> {
+        mut all: List<Entry> = [];
+        mut pieces: List<Piece> = [];
+        for p in ps {
+            if self.token_kind(p.part) == some(.Comma) {
+                all.push(Entry { pieces, comma: some(p.copy()) });
+                pieces = [];
+            } else {
+                pieces.push(p.copy());
+            }
+        }
+        if !pieces.is_empty() { all.push(Entry { pieces, comma: none }); }
+        all
+    }
+
+    /// One part of a list, with its comma. A comment behind it stands behind the
+    /// comma as well.
+    fn entry(mut self, kind: NodeKind, e: Entry, is_last: Bool, comma: Option<Step>) -> () {
+        self.last = none;
+        val count = e.pieces.len();
+        for k, p in e.pieces.enumerate() {
+            if k == 0 {
+                self.comments_above(p);
+            } else {
+                self.comments(p.before, keeps_blank: false);
+            }
+            self.part(p.part, kind, first: k == 0);
+            if k + 1 < count { self.comments(p.behind, keeps_blank: false); }
+        }
+        if !is_last { self.comma(); } else if comma is some(step) { self.steps.add(step.copy()); }
+        if e.pieces.last() is some(p) { self.comments(p.behind, keeps_blank: false); }
+        if e.comma is some(c) {
+            self.comments(c.before, keeps_blank: false);
+            self.comments(c.behind, keeps_blank: false);
+        }
+    }
+
+    /// A comma that the layout wants.
+    fn comma(mut self) -> () {
+        self.steps.add(.Text(","));
+        self.last = some(Written { kind: .Comma, inside: .File });
+    }
+
+    /// The comma behind the last part.
+    fn last_comma(self, kind: NodeKind, entries: List<Entry>) -> Option<Step> {
+        // `pub(pkg)` isn't a list.
+        if kind == .Visibility { return none; }
+        if entries.len() == 1 {
+            val only = entries[0].pieces.map(fn(p) => self.token_kind(p.part));
+            // `[0; 32]`, the clauses of a contract, and `[:]` have no commas.
+            if only.any(fn(k) => k == some(.Semicolon)) { return none; }
+            if only.len() == 1 && only[0] == some(.Colon) { return none; }
+            // `(a,)` is a tuple and `(a)` isn't (R3126).
+            if kind == .Parens || kind == .TupleType || kind == .TuplePattern {
+                return if entries[0].comma.is_some() { some(.Text(",")) } else { none };
+            }
+        }
+        some(.IfBroken(","))
+    }
+
+    /// Whether a part breaks its list: an invariant, or a field or a variant with
+    /// attributes (R3127).
+    fn is_always_broken(self, kind: NodeKind, e: Entry) -> Bool {
+        if kind != .Fields && kind != .Variants { return false; }
+        e.pieces.any(
+            fn(p) => match p.part {
+                .Node(n) => {
+                    self.tree.kind(n) == .Invariant
+                        || self.nodes_in(n).any(fn(c) {
+                            val inside = self.tree.kind(c);
+                            inside == .Attribute || inside == .AttributeBlock
+                        })
+                }
+                .Token(_) => false,
+            },
+        )
+    }
+
+    /// Whether it is a number or a byte, such as `-1` or `b'a'`. A list of them fills
+    /// its lines (R3123).
+    fn is_number(self, e: Entry) -> Bool => e.pieces.all(fn(p) => self.is_number_part(p.part));
+
+    /// The same for a part.
+    fn is_number_part(self, p: Part) -> Bool => match p {
+        .Token(t) => match self.tree.token_at(t).kind {
+            .Number | .Float | .Byte | .Minus => true,
+            _ => false,
+        }
+        .Node(n) => {
+            val kind = self.tree.kind(n);
+            (kind == .Constant || kind == .Unary)
+                && self.tree.parts(n).all(fn(c) => self.is_number_part(c))
+        }
+    };
+
+    // ---- The last argument -------------------------------------------------------
+
+    /// Whether the last argument has the ends of the lines, and not the list (R3125):
+    ///
+    /// ```text
+    /// items.each(fn(item) -> () {
+    ///     println(item);
+    /// });
+    /// ```
+    fn carries_lines(self, open: Piece, entries: List<Entry>) -> Bool {
+        if self.token_kind(open.part) != some(.OpenParen) { return false; }
+        val is_only = entries.len() == 1;
+        val inside = match entries[entries.len() - 1].pieces[0].part {
+            .Node(n) => self.nodes_in(n),
+            .Token(_) => return false,
+        };
+        val value = inside[inside.len() - 1];
+        match self.tree.kind(value) {
+            .Closure => {
+                val body = self.nodes_in(value).last();
+                body.map_or(false, fn(b) => self.tree.kind(b) == .Block)
+            }
+            .Text => self.tree.text(self.tree.at(value)).contains("\n"),
+            .Literal | .List | .Repeated | .Map | .Call => is_only,
+            _ => false,
+        }
+    }
+
+    /// Arguments whose last one has the ends of the lines.
+    fn hugged(mut self, kind: NodeKind, entries: List<Entry>, close: Piece) -> () {
+        for i, e in entries.enumerate() {
+            if i > 0 {
+                self.comma();
+                self.steps.add(.Space);
+            }
+            self.last = none;
+            for p in e.pieces { self.piece(p, kind, first: false); }
+        }
+        self.last = none;
+        self.piece(close, kind, first: false);
+    }
+}

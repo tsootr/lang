@@ -162,7 +162,7 @@ With `--docs`, an object is for a block, and has `file`, `line`, `status`, `time
 
 ### R2928 `tsootr fmt` writes the one layout
 
-`--check` changes nothing, and lists the files that differ.
+It takes files and directories, and without them the current directory. In a directory, hidden ones, `target` outside `src`, and links to directories are left out. `--check` changes nothing, and lists the files that differ.
 
 - See: R0102
 

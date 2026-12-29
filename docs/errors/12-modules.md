@@ -103,7 +103,7 @@ error[E1207]: no item `Usr` in module `~/users`
 
 ### E1208
 
-An import that nothing in the file uses. The import of a trait, or of a module that declares one, is used when the file calls a method with the name of one of its methods. `tsootr fmt` removes an unused import.
+An import that nothing in the file uses. The import of a trait, or of a module that declares one, is used when the file calls a method with the name of one of its methods. It is planned that `tsootr fmt` removes an unused import (R3146).
 
 ```text
 error[E1208]: unused import `json`

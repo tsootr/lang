@@ -1,0 +1,109 @@
+import ~/base.{Id};
+import ~/syntax.{Node, NodeKind};
+
+/// A part that has a line of its own, with the `,` or `;` behind it.
+@derive(Copy)
+struct Row { piece: Piece, marks: List<Piece> }
+
+impl Row {
+    /// Whether comments are in it.
+    fn has_comments(self) -> Bool {
+        self.piece.has_comments() || self.marks.any(fn(m) => m.has_comments())
+    }
+}
+
+impl Layout {
+    /// What stands between braces with a line for each part: statements, members and
+    /// arms (R3128 to R3133).
+    fn lines(mut self, n: Id<Node>, inside: NodeKind) -> () {
+        val kind = self.tree.kind(n);
+        val ps = self.pieces(n);
+        val open = ps[0].copy();
+        val close = ps[ps.len() - 1].copy();
+        val rows = self.rows(ps.slice(1..ps.len() - 1));
+        val has_comments = !(open.behind.is_empty() && close.before.is_empty())
+            || rows.any(fn(r) => r.has_comments());
+        self.part(open.part, kind, first: true);
+        if rows.is_empty() && !has_comments {
+            self.last = none;
+            return self.piece(close, kind, first: false);
+        }
+
+        val can_be_short = !has_comments && rows.len() == 1 && can_be_short(kind, inside);
+        // The branches of an `if` are in the group of the whole (R3130).
+        val has_group = can_be_short && inside != .If;
+        if has_group { self.steps.begin(); }
+        self.steps.add(.Indent);
+        self.comments(open.behind, keeps_blank: false);
+        for i, r in rows.enumerate() {
+            if can_be_short {
+                self.steps.add(.Line);
+                self.last = none;
+            } else {
+                self.new_line(if i > 0 && r.piece.after_blank { 1 } else { 0 });
+            }
+            self.one_row(kind, r, can_be_short);
+        }
+        if !close.before.is_empty() {
+            self.new_line(if close.before[0].after_blank && !rows.is_empty() { 1 } else { 0 });
+            self.comments(close.before, keeps_blank: true);
+        }
+        self.steps.add(.Outdent);
+        if can_be_short { self.steps.add(.Line); } else { self.steps.add(.End(blank: 0)); }
+        self.last = none;
+        self.part(close.part, kind, first: false);
+        if has_group { self.steps.end(); }
+        self.comments(close.behind, keeps_blank: false);
+    }
+
+    /// The parts, each with the `,` and `;` behind it.
+    fn rows(self, ps: List<Piece>) -> List<Row> {
+        mut all: List<Row> = [];
+        for p in ps {
+            val kind = self.token_kind(p.part);
+            if (kind == some(.Comma) || kind == some(.Semicolon)) && !all.is_empty() {
+                val last = all.len() - 1;
+                all[last].marks.push(p.copy());
+            } else {
+                all.push(Row { piece: p.copy(), marks: [] });
+            }
+        }
+        all
+    }
+
+    /// One part without the end of its line. An arm gets its comma here.
+    fn one_row(mut self, kind: NodeKind, r: Row, is_short: Bool) -> () {
+        self.comments_above(r.piece);
+        self.part(r.piece.part, kind, first: false);
+        for m in r.marks {
+            if self.token_kind(m.part) == some(.Semicolon) {
+                self.part(m.part, kind, first: false);
+            }
+        }
+        if (kind == .Arms || kind == .SelectArms) && !self.is_arm_with_block(r.piece) {
+            if is_short { self.steps.add(.IfBroken(",")); } else { self.comma(); }
+        }
+        self.comments(r.piece.behind, keeps_blank: false);
+        for m in r.marks {
+            self.comments(m.before, keeps_blank: false);
+            self.comments(m.behind, keeps_blank: false);
+        }
+    }
+
+    /// Whether it is an arm that has no comma, because it ends with a block (R3132).
+    fn is_arm_with_block(self, p: Piece) -> Bool => match p.part {
+        .Node(n) => self.tree.ends_with_block(n),
+        .Token(_) => false,
+    };
+}
+
+/// Whether braces can be on one line if only one part is between them. The body of
+/// a declaration never is, and neither are members and the arms of a `match`.
+fn can_be_short(kind: NodeKind, inside: NodeKind) -> Bool => match kind {
+    .Block => match inside {
+        .Body | .Subscript | .Derive | .Test | .Bench | .Fuzz => false,
+        _ => true,
+    }
+    .Arms => inside == .Catch,
+    _ => false,
+};

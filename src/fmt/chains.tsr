@@ -1,0 +1,161 @@
+import ~/base.{Id};
+import ~/syntax.{Node, NodeKind};
+
+/// A piece of a chain of calls, with the node that it is directly in.
+@derive(Copy)
+struct Link { piece: Piece, inside: NodeKind }
+
+/// How long a name can be so that its first call stays behind it (R3137).
+val SHORT_NAME: Int = 4;
+
+/// How many calls make a chain that has a line for each (R3136).
+val CHAIN: Int = 3;
+
+impl Layout {
+    // ---- Operators ---------------------------------------------------------------
+
+    /// Operators of one level, such as `a + b - c`, and the `|` between patterns. If
+    /// they don't fit, a line begins with each operator (R3134, R3135).
+    fn operators(mut self, n: Id<Node>) -> () {
+        val kind = self.tree.kind(n);
+        guard self.operands(n) is some((operands, operators)) else {
+            // A comment is between them.
+            return self.row(kind, self.pieces(n), first: true);
+        }
+        self.steps.begin();
+        self.node(operands[0], kind);
+        self.steps.add(.Indent);
+        for i, operator in operators.enumerate() {
+            self.steps.add(.Line);
+            self.steps.add(.Text(operator.copy()));
+            self.steps.add(.Space);
+            self.last = none;
+            self.node(operands[i + 1], kind);
+        }
+        self.steps.add(.Outdent);
+        self.steps.end();
+    }
+
+    /// What the operators of one level stand between, and the operators. `none` if
+    /// there is a comment between two of them.
+    fn operands(mut self, n: Id<Node>) -> Option<(List<Id<Node>>, List<Str>)> {
+        if self.is_apart(n, [n]) { return none; }
+        val inside = self.nodes_in(n);
+        if self.tree.kind(n) == .EitherPattern {
+            val between = inside.len() - 1;
+            return some((inside, List.filled("|", len: between)));
+        }
+        val (_, level) = self.tree.binary_operator(n);
+        // `a + b + c` has its chain on the left, and `a ?? b ?? c` on the right.
+        val to_right = self.is_level(inside[1], level);
+        mut operands = [if to_right { inside[0] } else { inside[1] }];
+        mut operators = [self.tree.binary_operator(n).0];
+        mut next = if to_right { inside[1] } else { inside[0] };
+        mut chain = [n];
+        while self.is_level(next, level) {
+            chain.push(next);
+            if self.is_apart(next, chain) { return none; }
+            val parts = self.nodes_in(next);
+            operands.push(if to_right { parts[0] } else { parts[1] });
+            operators.push(self.tree.binary_operator(next).0);
+            next = if to_right { parts[1] } else { parts[0] };
+        }
+        operands.push(next);
+        if to_right {
+            some((operands, operators))
+        } else {
+            some((operands.reversed(), operators.reversed()))
+        }
+    }
+
+    /// Whether a node has an operator of this level.
+    fn is_level(self, n: Id<Node>, level: Int) -> Bool {
+        self.tree.kind(n) == .Binary && self.tree.binary_operator(n).1 == level
+    }
+
+    /// Whether a comment is in a node of a `chain`, so that the chain can't be laid out
+    /// as one. All nodes of it up to this one are noted then. Otherwise each of them
+    /// would look for the comment again, and a long chain would take very long.
+    fn is_apart(mut self, n: Id<Node>, chain: List<Id<Node>>) -> Bool {
+        if !self.apart.contains(n) && !self.pieces(n).any(fn(p) => p.has_comments()) {
+            return false;
+        }
+        for c in chain { _ = self.apart.insert(c); }
+        true
+    }
+
+    // ---- Calls -------------------------------------------------------------------
+
+    /// Calls behind each other, such as `a.b().c()`. If there are at least three and
+    /// they don't fit, each has a line (R3136).
+    fn calls(mut self, n: Id<Node>) -> () {
+        val links = self.links(n)
+            ?? return self.row(self.tree.kind(n), self.pieces(n), first: true);
+        // Where a `.` or `?.` begins something new.
+        mut segments: List<List<Link>> = [[]];
+        for l in own links {
+            val kind = self.token_kind(l.piece.part);
+            if kind == some(.Dot) || kind == some(.QuestionDot) { segments.push([]); }
+            val last = segments.len() - 1;
+            segments[last].push(l);
+        }
+        // What stays on the first line: everything up to the first call, and this one
+        // too if only a short name is before it.
+        mut head = 1;
+        while head < segments.len() && !has_call(segments[head]) { head += 1; }
+        if head == 1 && segments.len() > 1 && self.is_short_name(segments[0]) { head = 2; }
+        // A field behind a call stays on its line.
+        val is_chain = segments.slice(head..segments.len()).count(fn(s) => has_call(s)) >= CHAIN;
+        if is_chain { self.steps.begin(); }
+        for i, segment in segments.enumerate() {
+            if i == head && is_chain { self.steps.add(.Indent); }
+            if i >= head && is_chain && has_call(segment) {
+                self.steps.add(.Edge);
+                self.last = none;
+            }
+            for k, l in segment.enumerate() {
+                self.piece(l.piece, l.inside, first: i == 0 && k == 0);
+            }
+        }
+        if is_chain {
+            self.steps.add(.Outdent);
+            self.steps.end();
+        }
+    }
+
+    /// The parts of a chain from its start on: `a`, `.`, `b`, `()`, `.`, `c`, `()`.
+    /// `none` if there is a comment between two of them.
+    fn links(mut self, n: Id<Node>) -> Option<List<Link>> {
+        // From the last one to the first one, because the chain nests to the left.
+        mut links: List<Link> = [];
+        mut next = n;
+        mut chain: List<Id<Node>> = [];
+        loop {
+            chain.push(next);
+            if self.is_apart(next, chain) { return none; }
+            val inside = self.tree.kind(next);
+            val ps = self.pieces(next);
+            for p in ps.slice(1..ps.len()).reversed() {
+                links.push(Link { piece: p.copy(), inside });
+            }
+            val before = self.nodes_in(next)[0];
+            if shape(self.tree.kind(before)) != .Calls {
+                links.push(Link { piece: ps[0].copy(), inside });
+                return some(links.reversed());
+            }
+            next = before;
+        }
+    }
+
+    /// Whether a chain begins with a name that is short, or that is one of a type.
+    fn is_short_name(self, start: List<Link>) -> Bool {
+        val first = start[0].piece.part;
+        if start.len() > 1 || self.node_kind(first) != some(.Name) { return false; }
+        val name = self.tree.text(self.tree.place(first));
+        name.chars().count() <= SHORT_NAME
+            || name.take(1).to_upper() == name.take(1) && name.take(1).to_lower() != name.take(1)
+    }
+}
+
+/// Whether something is called in a segment of a chain.
+fn has_call(segment: List<Link>) -> Bool => segment.any(fn(l) => l.inside == .Call);

@@ -1,0 +1,132 @@
+import ~/base.{Id};
+import ~/syntax.{Node, Part, TokenKind};
+
+/// A comment, and how it stands in the file.
+@derive(Copy)
+struct Comment {
+    text: Str,
+    kind: TokenKind,
+    /// Nothing stands before it on its line.
+    begins_line: Bool,
+    /// Nothing stands behind it either. A `/* … */` before code stays there (R3113).
+    alone: Bool,
+    /// A blank line is before it.
+    after_blank: Bool,
+}
+
+impl Comment {
+    /// Whether it ends its line, as `// …` does and `/* … */` doesn't.
+    fn ends_line(self) -> Bool => self.kind != .Comment || self.text.starts_with("//");
+}
+
+/// A part of a node, with the comments around it.
+@derive(Copy)
+struct Piece {
+    part: Part,
+    /// The comments before it.
+    before: List<Comment>,
+    /// The comments behind it on the same line.
+    behind: List<Comment>,
+    /// A blank line is before it and its comments.
+    after_blank: Bool,
+    /// A blank line is between its comments and the part itself.
+    parted: Bool,
+}
+
+impl Piece {
+    /// Whether there are comments around it.
+    fn has_comments(self) -> Bool => !(self.before.is_empty() && self.behind.is_empty());
+}
+
+impl Layout {
+    /// The parts of a node with their comments.
+    ///
+    /// A comment stands between two tokens, and belongs to the smallest node that has
+    /// both. There it belongs to the part before it if it follows on the same line, and
+    /// otherwise to the part after it. So every comment is in exactly one piece.
+    fn pieces(self, n: Id<Node>) -> List<Piece> {
+        mut all: List<Piece> = [];
+        // What is before the first word belongs to the file, and to no other node.
+        mut end = if shape(self.tree.kind(n)) == .File { 0 } else { self.tree.at(n).start };
+        for part in self.tree.parts(n) {
+            val at = self.tree.place(part);
+            val (comments, blank) = self.comments_between(end, at.start);
+            end = at.end;
+            mut before: List<Comment> = [];
+            for c in own comments {
+                if before.is_empty() && !c.begins_line && !all.is_empty() {
+                    val last = all.len() - 1;
+                    all[last].behind.push(c);
+                } else {
+                    before.push(c);
+                }
+            }
+            val has_documentation = self.join_documentation(part, &before);
+            all.push(Piece {
+                part,
+                after_blank: before.first().map(fn(c) => c.after_blank) ?? blank,
+                parted: blank && !before.is_empty() && !has_documentation,
+                before,
+                behind: [],
+            });
+        }
+        all
+    }
+
+    /// The comments between two places, and whether a blank line stands before the
+    /// second place.
+    fn comments_between(self, start: Int, end: Int) -> (List<Comment>, Bool) {
+        mut found: List<Comment> = [];
+        if start == end { return (found, false); }
+        // The line ends since the last token that isn't a space. Before the first
+        // token, a line begins.
+        mut lines = 0;
+        mut begins = start == 0;
+        val tokens = self.tree.between(start, end);
+        val length = self.tree.text_length();
+        for i, t in tokens.enumerate() {
+            val text = self.tree.text(t.at);
+            if t.kind == .Space {
+                lines = text.count("\n");
+                continue;
+            }
+            val begins_line = begins || lines > 0;
+            // At the end of the file, there can be spaces without the end of a line.
+            val follows = tokens.get(i + 1);
+            val ends_line = match follows {
+                some(space) if space.kind == .Space => {
+                    space.at.end == length || self.tree.text(space.at).contains("\n")
+                }
+                some(_) => false,
+                none => t.at.end == length,
+            };
+            found.push(Comment {
+                text: text.trim_end(),
+                kind: t.kind,
+                begins_line,
+                alone: begins_line && ends_line,
+                after_blank: lines > 1,
+            });
+            lines = 0;
+            begins = false;
+        }
+        (found, lines > 1)
+    }
+
+    /// Removes the blank lines in and behind the documentation right before a
+    /// declaration, and says whether there is any (R3108).
+    fn join_documentation(self, part: Part, mut before: List<Comment>) -> Bool {
+        val takes_it = match part {
+            .Node(n) => match self.tree.kind(n) {
+                .Declaration | .Field | .Variant => true,
+                _ => false,
+            }
+            .Token(_) => false,
+        };
+        if !takes_it { return false; }
+        mut first = before.len();
+        while first > 0 && before[first - 1].kind == .DocComment { first -= 1; }
+        for i in first + 1..before.len() { before[i].after_blank = false; }
+        first < before.len()
+    }
+}

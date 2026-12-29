@@ -1,0 +1,225 @@
+import ~/base.{Id};
+import ~/syntax.{Node, NodeKind, Part, Token, TokenKind, Tree};
+
+/// Turns a tree into steps.
+struct Layout {
+    tree: Tree,
+    steps: Steps,
+    /// The token before the next one, if they are on the same line in every case.
+    last: Option<Written>,
+    /// The nodes of chains that have a comment in them, so that each part is laid out
+    /// for itself.
+    apart: Set<Id<Node>>,
+}
+
+/// How the parts of a node are laid out.
+@derive(Plain, Eq, Debug)
+enum Shape {
+    /// One behind the other. If brackets are among them, they hold a list.
+    Row,
+    /// The imports in their order, and then one part on each line.
+    File,
+    /// Between braces, one on each line.
+    Lines,
+    /// A function: its clauses can each have a line.
+    Signature,
+    /// All branches on one line, or none.
+    Branches,
+    /// The lines can end before each operator.
+    Operators,
+    /// The lines can end before each call.
+    Calls,
+    /// As it is written in the file.
+    AsWritten,
+}
+
+/// The shape of each form. A new form needs a row here, and mostly that is all.
+fn shape(kind: NodeKind) -> Shape => match kind {
+    .File | .Example => .File,
+    .Function => .Signature,
+    .Members | .Block | .Arms | .SelectArms => .Lines,
+    .If => .Branches,
+    .Binary | .EitherPattern => .Operators,
+    .Call | .Index | .Member | .MaybeMember | .WithTypes => .Calls,
+    .Text | .Quote => .AsWritten,
+
+    .Import | .Segment | .ImportList | .ImportName => .Row,
+    .Declaration | .Attribute | .AttributeBlock | .Visibility => .Row,
+    .Struct | .Enum | .Trait | .Impl | .Alias | .Associated | .ConstantItem => .Row,
+    .Subscript | .Contract | .Derive | .Test | .TestGroup | .Bench | .Fuzz => .Row,
+    .Generics | .Generic | .Bounds | .Where | .Requirement | .Params | .Param => .Row,
+    .Result | .Fails | .With | .Conditions | .Clause | .Clauses | .Body => .Row,
+    .Fields | .Field | .Invariant | .Positions | .Variants | .Variant => .Row,
+    .VariantFields | .VariantField | .DeriveAttributes | .Cases => .Row,
+    .NamedType | .TupleType | .ArrayType | .FunctionType | .TypeParams => .Row,
+    .TypeParam | .SumType | .TypeArguments | .Binding => .Row,
+    .BoundPattern | .TypedPattern | .NamePattern | .ChangingPattern | .AnyPattern => .Row,
+    .RestPattern | .LiteralPattern | .RangePattern | .VariantPattern => .Row,
+    .StructPattern | .TuplePattern | .ListPattern | .PatternFields => .Row,
+    .PatternField => .Row,
+    .Let | .AssignStatement | .ExpressionStatement | .Defer | .Guard => .Row,
+    .Name | .Constant | .Insertion | .Parens | .List | .Map | .Entry => .Row,
+    .Repeated | .ShortVariant | .Unary | .Range | .Is | .Catch | .Arguments => .Row,
+    .Argument | .PatternArgument | .Literal | .Values | .Value | .Spread => .Row,
+    .Closure | .Captures | .Capture | .ClosureParams | .ClosureParam => .Row,
+    .Assign | .Match | .Arm | .ArmGuard | .Label | .Loop | .While | .For => .Row,
+    .Scope | .Race | .Timeout | .Measure | .Select | .SelectArm => .Row,
+    .Using | .Bindings | .Provided | .System | .Comptime | .Try | .Fail => .Row,
+    .Return | .Break | .Continue | .Spawn | .Yield => .Row,
+    .Wrong => panic("a file with errors isn't formatted"),
+};
+
+impl Layout {
+    /// Lays out a node that is a part of an `inside`.
+    fn node(mut self, n: Id<Node>, inside: NodeKind) -> () {
+        val kind = self.tree.kind(n);
+        match shape(kind) {
+            .Row => self.row(kind, self.pieces(n), first: true),
+            .File => self.file(n),
+            .Lines => self.lines(n, inside),
+            .Signature => self.signature(n),
+            .Branches => {
+                // `else if` belongs to the `if` before it (R3130).
+                val is_whole = inside != .If;
+                if is_whole { self.steps.begin(); }
+                self.row(kind, self.pieces(n), first: true);
+                if is_whole { self.steps.end(); }
+            }
+            .Operators => self.operators(n),
+            .Calls => self.calls(n),
+            .AsWritten => self.as_written(n),
+        }
+    }
+
+    /// Pieces one behind the other. `first` says that they begin their node.
+    fn row(mut self, kind: NodeKind, ps: List<Piece>, first: Bool) -> () {
+        mut i = 0;
+        while i < ps.len() {
+            if self.list_end(kind, ps, i) is some(end) {
+                self.list(kind, ps.slice(i..end + 1), first: first && i == 0);
+                i = end + 1;
+                continue;
+            }
+            self.piece(ps[i], kind, first: first && i == 0);
+            // Attributes stand on lines of their own (R3141).
+            val part = self.node_kind(ps[i].part);
+            if part == some(.AttributeBlock) || kind == .Declaration && part == some(.Attribute) {
+                self.new_line(0);
+            }
+            i += 1;
+        }
+    }
+
+    /// Where the brackets end that open at the piece `i`. `none` if none do.
+    fn list_end(self, kind: NodeKind, ps: List<Piece>, i: Int) -> Option<Int> {
+        val open = try self.token_kind(ps[i].part);
+        val close: TokenKind = match open {
+            .OpenParen => .CloseParen,
+            .OpenBracket => .CloseBracket,
+            .OpenBrace => .CloseBrace,
+            .Less if in_angles(kind) => .Greater,
+            _ => return none,
+        };
+        // A node has at most one pair of brackets, so the last one closes it.
+        (i..ps.len()).rev().find(fn(k) => self.token_kind(ps[k].part) == some(close))
+    }
+
+    /// A piece with its comments.
+    fn piece(mut self, p: Piece, inside: NodeKind, first: Bool) -> () {
+        self.comments(p.before, keeps_blank: false);
+        self.part(p.part, inside, first);
+        self.comments(p.behind, keeps_blank: false);
+    }
+
+    /// A token or a node.
+    fn part(mut self, p: Part, inside: NodeKind, first: Bool) -> () {
+        match p {
+            .Node(n) => self.node(n, inside),
+            .Token(t) => {
+                val token = self.tree.token_at(t);
+                self.written(self.tree.text(token.at), Written { kind: token.kind, inside }, first);
+            }
+        }
+    }
+
+    /// A text that begins and ends like the token `as_token`, with the space before it.
+    fn written(mut self, text: Str, as_token: Written, first: Bool) -> () {
+        if self.last is some(before) && has_space(before, as_token, first) {
+            self.steps.add(.Space);
+        }
+        self.steps.add(.Text(text.copy()));
+        self.last = some(as_token);
+    }
+
+    /// Texts and the code in a `quote`, which are never changed (R3147, R3148).
+    fn as_written(mut self, n: Id<Node>) -> () {
+        val kind = self.tree.kind(n);
+        val begins = match self.tree.parts(n)[0] {
+            .Token(t) => self.tree.token_at(t).kind,
+            .Node(_) => panic("a text and a `quote` begin with a token"),
+        };
+        self.written(
+            self.tree.text(self.tree.at(n)),
+            Written { kind: begins, inside: kind },
+            first: true,
+        );
+        val ends: TokenKind = if kind == .Quote { .CloseBrace } else { .Text };
+        self.last = some(Written { kind: ends, inside: kind });
+    }
+
+    // ---- Comments ----------------------------------------------------------------
+
+    /// Comments one after the other. With `keeps_blank`, a blank line between two of
+    /// them stays.
+    fn comments(mut self, all: List<Comment>, keeps_blank: Bool) -> () {
+        for i, c in all.enumerate() {
+            if keeps_blank && i > 0 && c.after_blank { self.new_line(1); }
+            if c.alone {
+                self.steps.add(.Alone(c.text.copy()));
+                self.last = none;
+            } else if c.ends_line() {
+                self.steps.add(.Behind(c.text.copy()));
+                self.last = none;
+            } else {
+                // `a /* why */ + b`
+                if self.last.is_some() { self.steps.add(.Space); }
+                self.steps.add(.Text(c.text.copy()));
+                self.last = some(Written { kind: .Comment, inside: .File });
+            }
+        }
+    }
+
+    /// The comments before a piece that begins a line, with their blank lines.
+    fn comments_above(mut self, p: Piece) -> () {
+        self.comments(p.before, keeps_blank: true);
+        if p.parted { self.new_line(1); }
+    }
+
+    /// Ends the line in every case.
+    fn new_line(mut self, blank: Int) -> () {
+        self.steps.add(.End(blank));
+        self.last = none;
+    }
+
+    // ---- Questions about parts ---------------------------------------------------
+
+    /// The kind of a part that is a token.
+    fn token_kind(self, p: Part) -> Option<TokenKind> => match p {
+        .Token(t) => some(self.tree.token_at(t).kind),
+        .Node(_) => none,
+    };
+
+    /// The kind of a part that is a node.
+    fn node_kind(self, p: Part) -> Option<NodeKind> => match p {
+        .Node(n) => some(self.tree.kind(n)),
+        .Token(_) => none,
+    };
+
+    /// The nodes directly in a node.
+    fn nodes_in(self, n: Id<Node>) -> List<Id<Node>> => self.tree.parts(n).filter_map(
+        fn(p) => match p {
+            .Node(c) => some(c),
+            .Token(_) => none,
+        },
+    );
+}

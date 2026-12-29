@@ -32,6 +32,7 @@ The first two digits of a number are its concern. Where a concern has error code
 | `R28xx` | the runtime: tasks, and the end of a program | [28-runtime.md](28-runtime.md) |
 | `R29xx` | the tool `tsootr`: `tsootr.toml`, building, checking, lints | [29-tool.md](29-tool.md) |
 | `R30xx` | versions, and what they promise | [30-versions.md](30-versions.md) |
+| `R31xx` | the layout that `tsootr fmt` writes | [31-layout.md](31-layout.md) |
 
 ## An entry
 
