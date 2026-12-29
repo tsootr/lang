@@ -1,0 +1,317 @@
+import ~/base.{Id, Source, Span, Table};
+import ~/diag.{Diagnostic};
+
+/// Cuts a text into tokens. `text.tsr` has the part for texts and characters.
+///
+/// A mistake never stops it: it is reported, and becomes a part of a token. The
+/// parser says nothing more about it.
+struct Lexer {
+    source: Source,
+    /// The text of the source.
+    text: Bytes,
+    file: Id<Source>,
+    /// The next byte.
+    next: Int,
+    tokens: Table<Token>,
+    /// The last token that isn't a space or a comment. Before the first one, it is
+    /// an `End`.
+    last: Token,
+    /// The texts around the next byte whose `{…}` isn't closed yet, the innermost
+    /// one last.
+    values: List<OpenValue>,
+    problems: List<Diagnostic>,
+}
+
+/// A `{` in a text, with a value behind it.
+///
+/// Why it counts brackets: in `"{f({ 1 })}"` only the last `}` goes on with the
+/// text. A `:` begins the format only outside of brackets, too.
+@derive(Plain)
+struct OpenValue {
+    quotes: Quotes,
+    /// The brackets that were opened in the value and aren't closed yet.
+    depth: Int,
+}
+
+/// The tokens of a file, of which the last one is `End`, and what is wrong with
+/// them.
+fn tokens(source: Source, file: Id<Source>) -> (Table<Token>, List<Diagnostic>) {
+    mut l = Lexer {
+        source: source.copy(),
+        text: source.text.to_bytes(),
+        file,
+        next: 0,
+        tokens: Table.new(),
+        last: Token { kind: .End, at: Span { file, start: 0, end: 0 } },
+        values: [],
+        problems: [],
+    };
+    while l.next < l.text.len() {
+        val start = l.next;
+        val kind = l.token();
+        l.add(kind, start);
+    }
+    if !l.values.is_empty() { l.wrong("R2712", l.next, "the `\{` of a value is never closed"); }
+    l.add(.End, l.next);
+    (l.tokens, l.problems)
+}
+
+impl Lexer {
+    /// Adds the token from `start` up to the next byte.
+    fn add(mut self, kind: TokenKind, start: Int) -> () {
+        val token = Token { kind, at: self.since(start) };
+        if !kind.is_space() { self.last = token; }
+        _ = self.tokens.add(token);
+    }
+
+    /// Goes behind the token that begins at the next byte.
+    fn token(mut self) -> TokenKind {
+        val first = self.peek(0);
+        if self.next == 0 && self.take("\u{feff}") { return .Space; }
+        if is_space(first) {
+            self.skip(is_space);
+            return .Space;
+        }
+        if self.is_at("//") { return self.line_comment(); }
+        if self.is_at("/*") { return self.block_comment(); }
+        if self.is_at("r\"") {
+            self.next += 1;
+            return self.raw_text();
+        }
+        if self.is_at("b\"") { return self.byte_text(); }
+        if self.is_at("b'") {
+            self.next += 1;
+            self.character(bytes: true);
+            return .Byte;
+        }
+        if first == b'"' {
+            // `re"…"` is read like `r"…"` (R2717).
+            val tag = if self.last.at.end == self.next {
+                self.written(self.last.at.start)
+            } else {
+                ""
+            };
+            return if tag == "re" { self.raw_text() } else { self.quoted_text() };
+        }
+        if first == b'\'' {
+            self.character(bytes: false);
+            return .Char;
+        }
+        if is_digit(first) { return self.number(); }
+        if is_word(first) { return self.word(); }
+        self.symbol()
+    }
+
+    // ---- Moving ------------------------------------------------------------------
+
+    /// The byte `n` places after the next one. Behind the end, it is 0.
+    fn peek(self, n: Int) -> Byte => self.text.get(self.next + n) ?? 0;
+
+    /// Whether this is what comes next.
+    fn is_at(self, part: Str) -> Bool {
+        val end = self.next + part.len();
+        end <= self.text.len() && self.text.slice(self.next..end) == part.to_bytes()
+    }
+
+    /// Goes behind `part`, if it comes next.
+    fn take(mut self, part: Str) -> Bool {
+        val found = self.is_at(part);
+        if found { self.next += part.len(); }
+        found
+    }
+
+    /// Goes behind all bytes that `belongs` accepts.
+    fn skip(mut self, belongs: fn(Byte) -> Bool) -> () {
+        while self.next < self.text.len() && belongs(self.peek(0)) { self.next += 1; }
+    }
+
+    /// Goes behind one character, which can have several bytes.
+    fn skip_character(mut self) -> () {
+        self.next += 1;
+        // The bytes after the first one of a character are 0x80 to 0xBF.
+        self.skip(fn(b) => b >= 0x80 && b < 0xC0);
+    }
+
+    fn is_at_end(self) -> Bool => self.next >= self.text.len();
+
+    /// The part from `start` up to the next byte.
+    fn since(self, start: Int) -> Span => Span { file: self.file, start, end: self.next };
+
+    fn written(self, start: Int) -> Str => self.source.text.slice(start..self.next);
+
+    /// Reports what stands from `start` up to the next byte.
+    fn wrong(mut self, rule: Str, start: Int, message: Str) -> () {
+        self.problems.push(Diagnostic.error("E0002", rule, self.since(start), message));
+    }
+
+    // ---- Comments ----------------------------------------------------------------
+
+    fn line_comment(mut self) -> TokenKind {
+        val kind: TokenKind = if self.is_at("//!") {
+            .ModuleComment
+        } else if self.is_at("///") && !self.is_at("////") {
+            .DocComment
+        } else {
+            .Comment
+        };
+        self.skip(fn(b) => b != b'\n');
+        kind
+    }
+
+    /// `/* … */`, which can contain others (R2704).
+    fn block_comment(mut self) -> TokenKind {
+        val start = self.next;
+        self.next += 2;
+        mut depth = 1;
+        while depth > 0 {
+            if self.is_at_end() {
+                val at = Span { end: start + 2, ..self.since(start) };
+                val message = "this comment has no `*/`";
+                self.problems.push(Diagnostic.error("E0002", "R2704", at, message));
+                return .Comment;
+            }
+            if self.take("/*") {
+                depth += 1;
+            } else if self.take("*/") {
+                depth -= 1;
+            } else {
+                self.next += 1;
+            }
+        }
+        .Comment
+    }
+
+    // ---- Words and symbols -------------------------------------------------------
+
+    fn word(mut self) -> TokenKind {
+        val start = self.next;
+        self.skip(is_word);
+        val word = self.written(start);
+        if word == "_" { .Underscore } else { WORDS.get(word) ?? .Name }
+    }
+
+    fn symbol(mut self) -> TokenKind {
+        if self.values.last() is some(v) && v.depth == 0 {
+            if self.take("\}") {
+                _ = self.values.pop();
+                return self.text_part(v.quotes, self.next - 1, more: .TextMiddle, end: .TextEnd);
+            }
+            if self.is_at(":") {
+                self.skip(fn(b) => b != b'}' && b != b'"' && b != b'\n');
+                return .Format;
+            }
+        }
+        for length in (1..=LONGEST_SYMBOL).rev() {
+            // `none` behind the end, and where a character would be cut.
+            val part = self.source.text.get(self.next..self.next + length) ?? continue;
+            if SYMBOLS.get(part) is some(kind) {
+                self.next += length;
+                self.count(kind);
+                return kind;
+            }
+        }
+        self.unknown()
+    }
+
+    /// Notes a bracket inside the value of a text.
+    fn count(mut self, kind: TokenKind) -> () {
+        if self.values.is_empty() { return; }
+        val last = self.values.len() - 1;
+        match kind {
+            .OpenParen | .OpenBracket | .OpenBrace => { self.values[last].depth += 1; }
+            .CloseParen | .CloseBracket | .CloseBrace => {
+                self.values[last].depth = (self.values[last].depth - 1).max(0);
+            }
+            _ => {}
+        }
+    }
+
+    /// A character that starts no token.
+    fn unknown(mut self) -> TokenKind {
+        val start = self.next;
+        self.skip_character();
+        val written = self.written(start);
+        if written.chars().all(fn(c) => c.is_alphabetic()) {
+            val message = "`{written}` can't be in a name, which has only the letters a to z and A to Z, digits and `_`";
+            self.wrong("R0112", start, message);
+        } else {
+            self.wrong("R2701", start, "no form of the language has a `{written}`");
+        }
+        .Unknown
+    }
+
+    // ---- Numbers -----------------------------------------------------------------
+
+    fn number(mut self) -> TokenKind {
+        val start = self.next;
+        val prefix = BASES.find(fn(b) => self.is_at(b.0));
+        val kind: TokenKind = if prefix is some((written, base)) {
+            self.next += written.len();
+            if !self.digits(base) {
+                self.wrong("R2706", start, "`{written}` needs a digit behind it");
+                self.skip(is_word);
+            }
+            .Number
+        } else {
+            _ = self.digits(base: 10);
+            // In `t.0.1`, the number is the name of a field and ends at the next dot.
+            if self.last.kind == .Dot { .Number } else { self.fraction() }
+        };
+        val end = self.next;
+        self.skip(is_word);
+        if self.next == end { return kind; }
+        val suffix = self.written(end);
+        if prefix.is_none() && self.last.kind != .Dot && UNITS.any(fn(u) => u.0 == suffix) {
+            return .Duration;
+        }
+        val units = UNITS.map(fn(u) => "`{u.0}`").join(", ");
+        self.wrong(
+            "R2709",
+            end,
+            match LONG_UNITS.get(suffix) {
+                some(unit) => "a number can't end with `{suffix}`: write `{unit}`",
+                none => "a number can't end with `{suffix}`: the units of a duration are {units}",
+            },
+        );
+        kind
+    }
+
+    /// What can follow the whole part of a decimal number (R2708).
+    fn fraction(mut self) -> TokenKind {
+        mut kind = TokenKind.Number;
+        if self.peek(0) == b'.' && is_digit(self.peek(1)) {
+            self.next += 1;
+            _ = self.digits(base: 10);
+            kind = .Float;
+        }
+        if self.peek(0) | 0x20 == b'e' {
+            val sign = if self.peek(1) == b'+' || self.peek(1) == b'-' { 1 } else { 0 };
+            if is_digit(self.peek(1 + sign)) {
+                self.next += 1 + sign;
+                _ = self.digits(base: 10);
+                kind = .Float;
+            }
+        }
+        kind
+    }
+
+    /// Goes behind the digits of a number, each with one `_` before it at most
+    /// (R2707). `false` if there is none.
+    fn digits(mut self, base: Int) -> Bool {
+        if digit(self.peek(0)) >= base { return false; }
+        while digit(self.peek(0)) < base || self.peek(0) == b'_' && digit(self.peek(1)) < base {
+            self.next += 1;
+        }
+        true
+    }
+}
+
+fn is_space(b: Byte) -> Bool => b == b' ' || b == b'\n' || b == b'\t' || b == b'\r';
+
+fn is_digit(b: Byte) -> Bool => b >= b'0' && b <= b'9';
+
+/// What a name or a number consists of (R0112).
+fn is_word(b: Byte) -> Bool {
+    val lower = b | 0x20;
+    is_digit(b) || lower >= b'a' && lower <= b'z' || b == b'_'
+}

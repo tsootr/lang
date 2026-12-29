@@ -93,7 +93,7 @@ import std/fs;
 import std/fs.{Path};
 import std/os;
 
-import ~/base.{Id, Source};
+import ~/base.{Id, Source, Sources};
 import ~/check.{check_bodies};
 import ~/collect.{collect_functions};
 import ~/diag.{Diagnostic, has_errors};
@@ -103,23 +103,28 @@ import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names};
 import ~/own.{check_ownership};
 import ~/rules.{check_lints, check_rules};
-import ~/syntax.{FunctionItem, parse};
+import ~/syntax.{FunctionItem, parse, show_tokens};
 import ~/types.{declare_types, Program};
 import ~/x64.{compile, runtime};
 
 val USAGE: Str = """
     usage: tsootr <command> <file>
 
+    `check --format json` writes the errors as JSON (R2921).
+
     commands:
       check       report the errors of a program
       build       write its executable to target/debug
-      dump sir    print the steps of its functions, for working on the compiler
+      dump tokens print the tokens of a file, for working on the compiler
+      dump sir    print the steps of its functions
       dump lir    print them as words and memory
     """;
 
 fn main(args: List<Str>) -> () fails Error {
-    val command = args.slice(0..(args.len() - 1).max(0)).join(" ");
-    if !["check", "build", "dump sir", "dump lir"].contains(command) {
+    val written = args.slice(0..(args.len() - 1).max(0)).join(" ");
+    val as_json = written == "check --format json";
+    val command = if as_json { "check" } else { written };
+    if !["check", "build", "dump tokens", "dump sir", "dump lir"].contains(command) {
         eprintln(USAGE);
         os.exit(2);
     }
@@ -128,12 +133,19 @@ fn main(args: List<Str>) -> () fails Error {
         eprintln("error: cannot read `{name}`: {e}");
         os.exit(2)
     };
-    val source = Source.new(name, text);
-    val (checked, problems) = check(source.copy());
-    for d in problems { eprintln(d.render(source)); }
+    mut sources = Sources.new();
+    val file = sources.add(Source.new(name, text));
+    if command == "dump tokens" {
+        print(show_tokens(sources, file));
+        return;
+    }
+    val (checked, problems) = check(sources, file);
+    for d in problems {
+        if as_json { println(d.to_json(sources)); } else { eprintln(d.render(sources)); }
+    }
     val (program, functions) = checked ?? os.exit(1);
     match command {
-        "check" => println("no errors"),
+        "check" => { if !as_json { println("no errors"); } }
         "dump sir" => {
             for id in program.names.functions.ids() { println(functions[id].show(program)); }
         }
@@ -150,7 +162,7 @@ fn main(args: List<Str>) -> () fails Error {
             }
             val out = Path.new("target/debug/{Path.new(name).stem()}");
             try fs.create_dir_all(Path.new("target/debug"));
-            try fs.write(out, build(program, functions, main, source));
+            try fs.write(out, build(program, functions, main, sources));
             try fs.set_executable(out, true);
             println("built {out}");
         }
@@ -162,8 +174,8 @@ fn main(args: List<Str>) -> () fails Error {
 /// A stage needs a program without errors from the stage before. Only the names
 /// and types of a program are collected to the end, so that one wrong name
 /// doesn't hide the errors in all bodies.
-fn check(own source: Source) -> (Option<(Program, Functions)>, List<Diagnostic>) {
-    val (tree, syntax) = parse(source);
+fn check(sources: Sources, file: Id<Source>) -> (Option<(Program, Functions)>, List<Diagnostic>) {
+    val (tree, syntax) = parse(sources, file);
     if has_errors(syntax) { return (none, syntax); }
     val (names, twice) = collect_names(tree);
     val (program, declared) = declare_types(tree, names);
@@ -181,13 +193,13 @@ fn check(own source: Source) -> (Option<(Program, Functions)>, List<Diagnostic>)
 }
 
 /// The executable of a program without errors. It has only what `main` uses.
-fn build(p: Program, functions: Functions, main: Id<FunctionItem>, source: Source) -> Bytes {
+fn build(p: Program, functions: Functions, main: Id<FunctionItem>, sources: Sources) -> Bytes {
     val used = collect_functions(functions, main);
     mut pieces = runtime(main);
     for (id, f) in translate(p, functions, used) { pieces.push((.Function(id), compile(f))); }
     link(
         pieces,
-        source,
+        sources,
         fn(symbol) => match symbol {
             .Function(f) => p.functions[f].name.text.copy(),
             _ => "the runtime",

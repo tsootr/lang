@@ -1,0 +1,278 @@
+// What a literal stands for. The lexer has reported those that are wrong. For
+// them, these functions give `none` or what is left of them.
+
+/// What begins a number that isn't decimal, and its base (R2706).
+val BASES: List<(Str, Int)> = [("0x", 16), ("0o", 8), ("0b", 2)];
+
+/// The units of a `Duration`, in nanoseconds (R2709).
+val UNITS: List<(Str, Int)> = [
+    ("ns", 1),
+    ("us", 1_000),
+    ("ms", 1_000_000),
+    ("s", 1_000_000_000),
+    ("m", 60_000_000_000),
+    ("h", 3_600_000_000_000),
+    ("d", 86_400_000_000_000),
+];
+
+/// Words that are written for a unit, and the unit.
+val LONG_UNITS: Map<Str, Str> = [
+    "nanos": "ns",
+    "nanoseconds": "ns",
+    "micros": "us",
+    "microseconds": "us",
+    "millis": "ms",
+    "milliseconds": "ms",
+    "sec": "s",
+    "secs": "s",
+    "second": "s",
+    "seconds": "s",
+    "min": "m",
+    "mins": "m",
+    "minute": "m",
+    "minutes": "m",
+    "hr": "h",
+    "hrs": "h",
+    "hour": "h",
+    "hours": "h",
+    "day": "d",
+    "days": "d",
+];
+
+/// The escapes of one letter, by the character after the `\` (R2711).
+val ESCAPES: Map<Char, Char> = [
+    'n': '\n',
+    't': '\t',
+    'r': '\r',
+    '0': '\0',
+    '\\': '\\',
+    '"': '"',
+    '\'': '\'',
+    '{': '{',
+    '}': '}',
+];
+
+// ---- Numbers ---------------------------------------------------------------------
+
+/// The value of a digit. What isn't one has a value larger than every base.
+fn digit(b: Byte) -> Int {
+    val lower = b | 0x20;
+    if b >= b'0' && b <= b'9' {
+        Int(b - b'0')
+    } else if lower >= b'a' && lower <= b'z' {
+        Int(lower - b'a') + 10
+    } else {
+        99
+    }
+}
+
+/// The value of a whole number, such as `1_000` or `0xff`. `none` if it is
+/// larger than every type of numbers.
+pub fn whole_number(written: Str) -> Option<UInt128> {
+    val (prefix, base) = BASES.find(fn(b) => written.starts_with(b.0)) ?? ("", 10);
+    mut n: UInt128 = 0;
+    for b in written.slice(prefix.len()..written.len()).bytes() {
+        if b == b'_' { continue; }
+        n = try (try n.checked_mul(UInt128(base))).checked_add(UInt128(digit(b)));
+    }
+    some(n)
+}
+
+/// The value of a number with a fraction or an exponent, such as `1_0.5e2`.
+fn float_number(written: Str) -> Option<Float> {
+    Result.of(fn() => try Float.parse(written.replace("_", ""))).ok()
+}
+
+/// The nanoseconds of a duration such as `1.5ms`, rounded (R2743). `none` if
+/// they don't fit `Int`.
+fn nanoseconds(written: Str) -> Option<Int> {
+    // `ns` ends like `s`, so the longest unit counts.
+    val (unit, size) = try UNITS.find(fn(u) => written.ends_with(u.0));
+    val number = written.slice(0..written.len() - unit.len()).replace("_", "");
+    if whole_number(number) is some(n) && number.bytes().all(fn(b) => digit(b) < 10) {
+        return Int.try_from(try n.checked_mul(UInt128(size)));
+    }
+    val n = try float_number(number);
+    Int.try_from((n * Float(size)).round())
+}
+
+// ---- Characters ------------------------------------------------------------------
+
+/// The character that an escape of one letter stands for.
+fn escaped(letter: Str) -> Option<Char> => ESCAPES.get(try letter.chars().next());
+
+/// The character with this number, in hexadecimal digits: the `1F600` of
+/// `\u{1F600}`.
+fn character_of(digits: Str) -> Option<Char> {
+    if digits.is_empty() || digits.len() > 6 { return none; }
+    Char.from_int(Int(try whole_number("0x{digits}")))
+}
+
+/// The character of `'a'` or `'\n'`, and of the byte `b'a'`.
+fn character(written: Str) -> Option<Char> {
+    val inner = written.strip_prefix("b") ?? written;
+    character_in(inner.slice(1..(inner.len() - 1).max(1)))
+}
+
+/// The character that stands between two quotes.
+fn character_in(written: Str) -> Option<Char> {
+    val all = unescaped(placed(written, 0), braces: false);
+    all.first().map(fn(p) => p.0)
+}
+
+/// The value of `b"…"`.
+fn bytes_of(written: Str) -> Bytes {
+    mut out = BytesBuilder.new();
+    mut rest = (written.strip_prefix("b\"") ?? written).to_str();
+    rest = rest.strip_suffix("\"") ?? rest;
+    while !rest.is_empty() {
+        val length = escape_length(rest);
+        val one = rest.slice(0..length);
+        if one.strip_prefix("\\x") is some(hex) {
+            out.write_byte(Byte(whole_number("0x{hex}") ?? 0));
+        } else {
+            out.write((character_in(one).map(fn(c) => "{c}") ?? "").to_bytes());
+        }
+        rest = rest.slice(length..rest.len());
+    }
+    out.finish()
+}
+
+/// How many bytes the first character of a text takes, with its escape.
+fn escape_length(text: Str) -> Int {
+    val length = if text.starts_with("\\x") {
+        4
+    } else if text.starts_with("\\u") {
+        (text.find("\}") ?? 1) + 1
+    } else if text.starts_with("\\") {
+        1 + text.skip(1).take(1).len()
+    } else {
+        text.take(1).len()
+    };
+    length.min(text.len())
+}
+
+// ---- Texts -----------------------------------------------------------------------
+
+/// A character of a text, and the byte of the file where it is written.
+///
+/// Why the place is kept: the text of `html"…"` or `re"…"` is read again at
+/// compile time, and a mistake in it has to be shown where it is.
+type Placed = (Char, Int);
+
+/// The characters of `text`, which begins at the byte `start`.
+fn placed(text: Str, start: Int) -> List<Placed> {
+    text.char_indices().map(fn((i, c)) => (c, start + i)).collect()
+}
+
+/// The characters without their places.
+fn joined(part: List<Placed>) -> Str => Str.from_chars(part.map(fn(p) => p.0));
+
+/// The characters of a text between its values: one part more than there are
+/// values. `written` has its tokens, each with the byte where it begins. A
+/// tag can make it `raw`, and so does an `r`.
+fn parts_of_text(raw: Bool, written: List<(Str, Int)>) -> List<List<Placed>> {
+    val first = written[0].0;
+    val plain = first.strip_prefix("r") ?? first;
+    val quotes = if plain.starts_with("\"\"\"") { "\"\"\"" } else { "\"" };
+    mut parts: List<List<Placed>> = [];
+    for i, (token, start) in written.enumerate() {
+        val open = if i > 0 { "\}" } else if first.starts_with("r") { "r{quotes}" } else { quotes };
+        val close = if i == written.len() - 1 { quotes } else { "\{" };
+        val inner = token.slice(open.len()..token.len());
+        val part = placed(inner.strip_suffix(close) ?? inner, start + open.len());
+        parts.push(without_returns(part));
+    }
+    if quotes.len() == 3 { parts = unindented(parts); }
+    if raw || first.starts_with("r") { return parts; }
+    parts.map(fn(p) => unescaped(p, braces: true))
+}
+
+/// A line break is `\n`, also in a file with the line ends of Windows (R2741).
+fn without_returns(text: List<Placed>) -> List<Placed> {
+    text.enumerate().filter(
+        fn((i, p)) => !(p.0 == '\r' && i + 1 < text.len() && text[i + 1].0 == '\n'),
+    ).map(fn((_, p)) => p)
+}
+
+/// A text in `"""` without the line break at its start, and without the
+/// indentation that all its lines have (R2715). It has the parts between the
+/// values.
+fn unindented(parts: List<List<Placed>>) -> List<List<Placed>> {
+    if !(parts[0].first() is some((c, _)) && c == '\n') { return parts.copy(); }
+    val common = parts.filter_map(indentation).min() ?? 0;
+    mut out = parts.map(fn(p) => without_indentation(p, common));
+    _ = out[0].remove(0);
+    out
+}
+
+/// The smallest indentation of the lines that begin in a part.
+fn indentation(part: List<Placed>) -> Option<Int> {
+    mut smallest: Option<Int> = none;
+    // The spaces since the last line break, until something else follows.
+    mut spaces: Option<Int> = none;
+    for (c, _) in part {
+        if c == '\n' {
+            // A line without anything has no indentation of its own.
+            spaces = some(0);
+        } else if spaces is some(n) {
+            if is_blank(c) {
+                spaces = some(n + 1);
+            } else {
+                smallest = some((smallest ?? n).min(n));
+                spaces = none;
+            }
+        }
+    }
+    // The line of the closing quotes counts, and one that goes on with a value.
+    if spaces is some(n) { some((smallest ?? n).min(n)) } else { smallest }
+}
+
+/// A part without the first `common` spaces of each line.
+fn without_indentation(part: List<Placed>, common: Int) -> List<Placed> {
+    mut left = 0;
+    mut out: List<Placed> = [];
+    for (c, at) in part {
+        if left > 0 && is_blank(c) {
+            left -= 1;
+            continue;
+        }
+        left = if c == '\n' { common } else { 0 };
+        out.push((c, at));
+    }
+    out
+}
+
+/// What indentation consists of. A tab counts as one character (R2745).
+fn is_blank(c: Char) -> Bool => c == ' ' || c == '\t';
+
+/// A text with the characters that its escapes stand for (R2711). With
+/// `braces`, `{{` and `}}` are one brace each (R2712).
+fn unescaped(text: List<Placed>, braces: Bool) -> List<Placed> {
+    mut out: List<Placed> = [];
+    mut i = 0;
+    while i < text.len() {
+        val (c, at) = text[i];
+        val next = if i + 1 < text.len() { some(text[i + 1].0) } else { none };
+        i += 1;
+        if braces && (c == '{' || c == '}') && next == some(c) { i += 1; }
+        if c != '\\' {
+            out.push((c, at));
+            continue;
+        }
+        i += 1;
+        // The digits of `\x41` or `\u{41}`, if it is one.
+        val end = match next {
+            some('x') => (i + 2).min(text.len()),
+            some('u') => (i..text.len()).find(fn(n) => text[n].0 == '}') ?? text.len(),
+            _ => {
+                if next is some(letter) && ESCAPES.get(letter) is some(e) { out.push((e, at)); }
+                continue;
+            }
+        };
+        val digits = (i..end).map(fn(n) => text[n].0).filter(fn(d) => d != '{').collect();
+        if character_of(Str.from_chars(digits)) is some(e) { out.push((e, at)); }
+        i = if next == some('u') { end + 1 } else { end };
+    }
+    out
+}

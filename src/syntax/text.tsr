@@ -1,0 +1,186 @@
+/// How a text is quoted.
+@derive(Plain, Eq)
+enum Quotes {
+    /// `"…"`, which ends on its line (R2710).
+    One,
+    /// `"""…"""`, which can have several lines (R2714).
+    Three,
+}
+
+impl Quotes {
+    fn written(self) -> Str => match self {
+        .One => "\"",
+        .Three => "\"\"\"",
+    };
+}
+
+impl Lexer {
+    /// The quotes at the next byte, which is a `"`. Goes behind them.
+    fn open_quotes(mut self) -> Quotes {
+        if self.take("\"\"\"") { return .Three; }
+        self.next += 1;
+        .One
+    }
+
+    /// Whether a text with these quotes can't go on: at the end of the file, or
+    /// at the end of the line. That is reported, for the text from `start` on.
+    fn breaks_off(mut self, quotes: Quotes, start: Int) -> Bool {
+        if self.is_at_end() {
+            val rule = if quotes == .One { "R2710" } else { "R2714" };
+            self.wrong(rule, start, "this text has no `{quotes.written()}` at its end");
+            return true;
+        }
+        if quotes == .Three || self.peek(0) != b'\n' { return false; }
+        self.wrong(
+            "R2710",
+            start,
+            "this text has no `\"` on its line: use `\"\"\"` for several lines",
+        );
+        true
+    }
+
+    /// `"…"` or `"""…"""`, up to the first value in it.
+    fn quoted_text(mut self) -> TokenKind {
+        val start = self.next;
+        val quotes = self.open_quotes();
+        self.text_part(quotes, start, more: .TextStart, end: .Text)
+    }
+
+    /// Goes to the end of a text, which gives `end`, or behind the `{` of the
+    /// next value in it, which gives `more`. This part of the text begins at
+    /// `start`.
+    fn text_part(
+        mut self,
+        quotes: Quotes,
+        start: Int,
+        more: TokenKind,
+        end: TokenKind,
+    ) -> TokenKind {
+        loop {
+            if self.breaks_off(quotes, start) || self.take(quotes.written()) { return end; }
+            // Written twice, a brace is a character of the text (R2712).
+            if self.take("\{\{") || self.take("\}\}") { continue; }
+            if self.take("\{") {
+                self.values.push(OpenValue { quotes, depth: 0 });
+                return more;
+            }
+            match self.peek(0) {
+                b'\\' => self.escape(quotes, bytes: false),
+                b'}' => {
+                    self.next += 1;
+                    self.wrong(
+                        "R2712",
+                        self.next - 1,
+                        "a `\}` in a text is written `\\\}` or `\}\}`",
+                    );
+                }
+                _ => self.skip_character(),
+            }
+        }
+    }
+
+    /// A text without escapes and values (R2716), from its quotes on.
+    fn raw_text(mut self) -> TokenKind {
+        val start = self.next;
+        val quotes = self.open_quotes();
+        while !(self.breaks_off(quotes, start) || self.take(quotes.written())) {
+            self.skip_character();
+        }
+        .Text
+    }
+
+    /// `b"…"`. In it, `{` and `}` are ordinary characters (R2720).
+    fn byte_text(mut self) -> TokenKind {
+        val start = self.next;
+        self.next += 2;
+        while !(self.breaks_off(.One, start) || self.take("\"")) {
+            if self.peek(0) == b'\\' {
+                self.escape(.One, bytes: true);
+                continue;
+            }
+            val from = self.next;
+            self.skip_character();
+            if self.next - from > 1 { self.not_a_byte(from); }
+        }
+        .Bytes
+    }
+
+    /// `'a'`, from its first quote on. `bytes` is for `b'a'`.
+    fn character(mut self, bytes: Bool) -> () {
+        val start = self.next;
+        self.next += 1;
+        val from = self.next;
+        val empty = self.is_at_end() || self.peek(0) == b'\'' || self.peek(0) == b'\n';
+        if self.peek(0) == b'\\' {
+            self.escape(.One, bytes);
+        } else if !empty {
+            self.skip_character();
+        }
+        if bytes && !empty && is_large(self.written(from)) { self.not_a_byte(from); }
+        if self.take("'") {
+            if empty { self.wrong("R2719", start, "there is no character between the quotes"); }
+            return;
+        }
+        // Goes on behind the other quote, if the line has one.
+        self.skip(fn(b) => b != b'\'' && b != b'\n');
+        if self.take("'") {
+            self.wrong("R2719", start, "more than one character: a text is written in `\"`");
+        } else {
+            self.wrong("R2719", start, "this character has no `'` at its end");
+        }
+    }
+
+    /// Reports a character that isn't one byte.
+    fn not_a_byte(mut self, start: Int) -> () {
+        self.wrong(
+            "R2720",
+            start,
+            "only ASCII characters are one byte: write another byte as `\\xE9`",
+        );
+    }
+
+    /// Goes behind an escape, which begins at the next byte (R2711). `\x` is
+    /// only for bytes (R2721).
+    fn escape(mut self, quotes: Quotes, bytes: Bool) -> () {
+        val start = self.next;
+        self.next += 1;
+        if self.take("u\{") {
+            val from = self.next;
+            _ = self.digits(base: 16);
+            val digits = self.written(from);
+            if !self.take("\}") || character_of(digits).is_none() {
+                self.wrong(
+                    "R2711",
+                    start,
+                    "`\\u\{…\}` needs the number of a character, in hexadecimal digits",
+                );
+            }
+            return;
+        }
+        if self.take("x") {
+            mut count = 0;
+            while count < 2 && digit(self.peek(0)) < 16 {
+                self.next += 1;
+                count += 1;
+            }
+            if !bytes {
+                self.wrong("R2721", start, "`\\x` is for bytes: write `\\u\{…\}` in a text");
+            } else if count != 2 {
+                self.wrong("R2721", start, "`\\x` needs two hexadecimal digits");
+            }
+            return;
+        }
+        // Where the text ends without its quotes, that is the mistake.
+        if self.is_at_end() || quotes == .One && self.peek(0) == b'\n' { return; }
+        self.skip_character();
+        if escaped(self.written(start + 1)).is_none() {
+            self.wrong("R2711", start, "there is no escape `{self.written(start)}`");
+        }
+    }
+}
+
+/// Whether a character, as written in `'…'`, isn't one of ASCII. `\x` always
+/// gives one byte.
+fn is_large(written: Str) -> Bool {
+    !written.starts_with("\\x") && character_in(written) is some(c) && c > '\u{7F}'
+}

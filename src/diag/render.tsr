@@ -1,0 +1,103 @@
+import ~/base.{Id, Source, Sources, Span};
+
+// The text for people:
+//
+//     error[E0301]: `p` was moved
+//       --> src/main.tsr:4:9
+//        |
+//      3 |     take(p);
+//        |          - it was moved here
+//      4 |     use(p);
+//        |         ^
+//        = help: give it a copy, as in `p.copy()`
+//        = rule: R0323
+//
+// Places in another file follow under a line of their own, which begins with
+// `:::`.
+
+/// A place that is marked in the text.
+@derive(Copy)
+struct Mark { at: Span, sign: Char, text: Str }
+
+/// How many columns a tab takes.
+val TAB: Str = "    ";
+
+impl Diagnostic {
+    /// The message with its places.
+    pub fn render(self, sources: Sources) -> Str {
+        mut marks = [Mark { at: self.at, sign: '^', text: "" }];
+        for n in self.notes { marks.push(Mark { at: n.at, sign: '-', text: n.text.copy() }); }
+        val last = marks.map(fn(m) => sources.start(m.at).line).max() ?? 0;
+        val width = "{last}".len().max(2);
+        val margin = " ".repeat(width);
+
+        mut out = "{self.level.word()}[{self.code}]: {self.message}\n";
+        mut files: List<Id<Source>> = [];
+        for m in marks {
+            if files.contains(m.at.file) { continue; }
+            files.push(m.at.file);
+            val from = sources.start(m.at);
+            val arrow = if files.len() == 1 { "-->" } else { ":::" };
+            out.push_str("{margin}{arrow} {sources[m.at.file].name}:{from.line}:{from.column}\n");
+            out.push_str("{margin} |\n");
+            out.push_str(excerpt(sources[m.at.file], marks, m.at.file, width));
+        }
+        if self.help is some(h) { out.push_str("{margin} = help: {h}\n"); }
+        if self.fix is some(f) { out.push_str("{margin} = fix: {f.describe(sources)}\n"); }
+        if !self.rule.is_empty() { out.push_str("{margin} = rule: {self.rule}\n"); }
+        out
+    }
+}
+
+/// The lines of a file that have marks, each with its marks under it.
+fn excerpt(source: Source, marks: List<Mark>, file: Id<Source>, width: Int) -> Str {
+    mut here = marks
+        .enumerate()
+        .filter(fn((_, m)) => m.at.file == file)
+        .map(fn((i, m)) => (source.position(m.at.start).line, m.at.start, i));
+    here.sort();
+    mut out = "";
+    mut shown = 0;
+    for (number, _, i) in here {
+        val line = source.line(number);
+        if number != shown {
+            out.push_str("{"{number}".pad_start(width)} | {line.replace("\t", TAB)}".trim_end());
+            out.push_str("\n");
+            shown = number;
+        }
+        val (before, length) = columns(source, marks[i].at);
+        val signs = "{marks[i].sign}".repeat(length);
+        val row = "{" ".repeat(width)} | {" ".repeat(before)}{signs} {marks[i].text}";
+        out.push_str("{row.trim_end()}\n");
+    }
+    out
+}
+
+/// How many columns stand before a place in its line, and how many it takes.
+/// What goes on in the next line isn't counted, and an empty place takes one.
+fn columns(source: Source, at: Span) -> (Int, Int) {
+    val from = source.position(at.start);
+    val line = source.line(from.line);
+    val start = line.take(from.column - 1).len();
+    val end = (start + at.end - at.start).min(line.len());
+    val width_of = fn(s: Str) => s.replace("\t", TAB).chars().count();
+    (width_of(line.slice(0..start)), width_of(line.slice(start..end)).max(1))
+}
+
+impl Fix {
+    /// What one change does. Several have the title of the repair.
+    fn describe(self, sources: Sources) -> Str {
+        if self.edits.len() != 1 { return self.title.copy(); }
+        val edit = self.edits[0].copy();
+        val old = sources.text(edit.at);
+        val from = sources.start(edit.at);
+        val place = "{from.line}:{from.column}";
+        if old.is_empty() {
+            "insert `{edit.text}` at {place}"
+        } else if edit.text.is_empty() {
+            "remove `{old}` ({place})"
+        } else {
+            "replace `{old}` ({place}) with `{edit.text}`"
+        }
+    }
+}

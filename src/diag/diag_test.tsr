@@ -1,0 +1,69 @@
+import ~/base.{Source, Sources, Span};
+
+/// Two files, and the place of a part of the first or second one.
+fn files() -> Sources {
+    mut s = Sources.new();
+    _ = s.add(Source.new("a.tsr", "fn main() -> () \{\n\ttake(é, p);\n\tuse(p);\n\}\n"));
+    _ = s.add(Source.new("b.tsr", "fn take(own p: P) -> () \{\}\r\n"));
+    s
+}
+
+/// Where `part` is written for the first time after `before`.
+fn find(s: Sources, before: Str, part: Str, file: Int) -> Span {
+    val id = s.ids()[file];
+    val text = s[id].text.copy();
+    val from = (text.find(before) ?? panic("no {before}")) + before.len();
+    val start = from + (text.slice(from..text.len()).find(part) ?? panic("no {part}"));
+    Span { file: id, start, end: start + part.len() }
+}
+
+fn moved(s: Sources) -> Diagnostic {
+    Diagnostic.error("E0301", "R0323", find(s, "use(", "p", file: 0), "`p` was moved")
+        .note(find(s, "take(", "own p", file: 1), "this takes it")
+        .note(find(s, "é, ", "p", file: 0), "moved here")
+        .with_help("give it a copy")
+        .with_fix("copy it", [Edit { at: find(s, "é, ", "p", file: 0).behind(), text: ".copy()" }])
+}
+
+test "a message shows its places in the order of the lines, file by file" {
+    val s = files();
+    expect(moved(s).render(s) == """
+            error[E0301]: `p` was moved
+              --> a.tsr:3:6
+               |
+             2 |     take(é, p);
+               |             - moved here
+             3 |     use(p);
+               |         ^
+              ::: b.tsr:1:9
+               |
+             1 | fn take(own p: P) -> () \{\}
+               |         ----- this takes it
+               = help: give it a copy
+               = fix: insert `.copy()` at 2:11
+               = rule: R0323
+            """);
+}
+
+test "R2921: a message is one line of JSON" {
+    val s = files();
+    val text = moved(s).to_json(s);
+    expect(!text.contains("\n"));
+    for part in [
+        r"""{"code":"E0301","severity":"error","message":"`p` was moved","rule":"R0323",""",
+        r""""primary":{"file":"a.tsr","line":3,"col":6,"label":""}""",
+        r""""secondary":[{"file":"b.tsr","line":1,"col":9,"label":"this takes it"},""",
+        r""""edits":[{"file":"a.tsr","range":[[2,11],[2,11]],"text":".copy()"}]""",
+        r""""docs":"https://lang.tsootr.org/errors/E0301"}""",
+    ] { expect(text.contains(part)); }
+}
+
+test "a fix says what changes" for (part, new, said) in [
+    ("use", "", "remove `use` (3:2)"),
+    ("use", "take", "replace `use` (3:2) with `take`"),
+] {
+    val s = files();
+    val at = find(s, ";\n", part, file: 0);
+    val fix = Fix { title: "", edits: [Edit { at, text: new.copy() }] };
+    expect(fix.describe(s) == said);
+}
