@@ -1,6 +1,6 @@
 import ~/base.{Id, Span, Table};
 import ~/names.{Block, Declared, DeclaredFunction, Known};
-import ~/syntax.{Name};
+import ~/syntax.{Convention, Name};
 import ~/types.{Parameter, Program, Type, WholeNumber};
 
 /// The body of a function after checking: the typed tree.
@@ -190,6 +190,15 @@ pub enum ExprKind {
         receiver: Option<Id<Expr>>,
         arguments: List<(Int, Id<Expr>)>,
     ),
+    /// A declared function as a value.
+    Function(Id<DeclaredFunction>, Id<TypeArguments>),
+    /// A tuple struct as a function, or the variant with this position.
+    Maker(Option<Int>),
+    /// A function as one of another type that it fits (R0461).
+    AsFunction(Id<Expr>),
+    /// The call of a value, with every argument and the convention of its parameter.
+    CallValue(function: Id<Expr>, arguments: List<(Convention, Id<Expr>)>),
+    Closure(Closure),
     /// Something that the compiler provides, such as `println`.
     CallKnown(known: Known, at: Span, argument: Id<Expr>),
     If(condition: Id<Expr>, then: Id<Expr>, other: Option<Id<Expr>>),
@@ -205,6 +214,18 @@ pub enum ExprKind {
     Yield(Id<Expr>),
     /// Something that was reported.
     Wrong,
+}
+
+/// `fn[captures](params) => value`
+@derive(Copy)
+pub struct Closure {
+    /// The variables of a capture list with their values. Without a list, it is empty, and the
+    /// closure uses the variables around it.
+    pub captures: List<(Id<Local>, Id<Expr>)>,
+    /// `none` for `_`.
+    pub params: List<Option<Id<Local>>>,
+    /// The body, which runs at each call. A `return` in it leaves only the closure.
+    pub value: Id<Expr>,
 }
 
 /// `for x in xs`
@@ -348,6 +369,7 @@ impl ExprKind {
         .Call(f, types, at, _, _) => some((some(f), types, some(at))),
         .BlockConstant(_, _, types) | .TraitConstant(_, _, types) => some((none, types, none)),
         .Subscript(_, _, types, _, _) => some((none, types, none)),
+        .Function(f, types) => some((some(f), types, none)),
         .Indexed(_, f, types, _) | .In(_, _, f, types) => some((some(f), types, none)),
         _ => none,
     };
@@ -365,11 +387,17 @@ impl Expr {
             | .BlockConstant(_, _, _)
             | .TraitConstant(_, _, _)
             | .Length(_) => [],
-        .Continue(_) | .Wrong => [],
+        .Continue(_) | .Function(_, _) | .Maker(_) | .Wrong => [],
         .Tuple(parts) => parts.copy(),
         .Text(_, values) => values.map(fn(v) => v.value),
         .Field(of, _) | .Inside(of) | .Order(of, _) => [of],
-        .AsList(of) | .Repeated(of) | .Yield(of) => [of],
+        .AsList(of) | .Repeated(of) | .Yield(of) | .AsFunction(of) => [of],
+        .CallValue(of, arguments) => {
+            mut all = [of];
+            all.extend(arguments.map(fn(a) => a.1));
+            all
+        }
+        .Closure(c) => and(c.captures.map(fn(x) => x.1), some(c.value)),
         .List(all) => all.copy(),
         .Map(entries) => entries.flat_map(fn(entry) => [entry.0, entry.1]),
         .Range(from, to, _) => [from, to],
@@ -433,6 +461,9 @@ impl Body {
                     for (i, a) in arguments {
                         if p.functions[f].params[i].convention == .Change { found.push(a); }
                     }
+                }
+                .CallValue(_, arguments) => {
+                    for (convention, a) in arguments { if convention == .Change { found.push(a); } }
                 }
                 .For(l) if l.changes && !l.takes => found.push(l.values),
                 .Block(statements, _) => {

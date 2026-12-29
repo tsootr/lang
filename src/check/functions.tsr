@@ -1,0 +1,385 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/syntax.{Argument, ClosureForm, ClosureParam, Convention, Name, Node};
+import ~/types.{FunctionType, Generics, Program, Type};
+
+// Functions as values, and closures.
+impl Checker {
+    /// The type, if it is one of functions.
+    fn function_type(self, t: Id<Type>) -> Option<FunctionType> => match self.solver.types[
+        self.solver.open.outer(self.solver.types, t),
+    ] {
+        .Function(f) => some(f.copy()),
+        _ => none,
+    };
+
+    // ---- Declared functions ------------------------------------------------------
+
+    /// The name of a declared function as a value (R0460). Its bounds hold where it stands.
+    fn function_value(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        if later_in_call(p, p.names.functions[f]) is some(what) {
+            return self.wrong(p, at, Diagnostic.not_yet(at, what));
+        }
+        if self.refuses_drop(p, f, at) { return self.silent(p, at); }
+        val those = self.here.arguments[types].copy();
+        val signature = p.functions[f].copy();
+        mut params: List<(Convention, Id<Type>)> = [];
+        // `Trait.name` has the value as its first parameter (R0634).
+        if signature.receiver is some(convention) && those.of_trait is some((t, _)) {
+            params.push((convention, t));
+        }
+        for q in signature.params {
+            params.push((q.convention, self.instance(p, q.ty, those, at)));
+        }
+        val result = self.instance(p, signature.result, those, at);
+        val errors = self.instance(p, signature.errors, those, at);
+        val ty = self.solver.types.add(.Function(FunctionType { params, result, errors }));
+        val e = self.made(p, .Function(f, types), ty, at, context);
+        if those.of_trait is some((t, b)) {
+            self.ask(p, Need { what: .Implements(t, b), at, of: signature.name.text.copy() });
+        }
+        if p.names.functions[f].owner is .Block(b) {
+            self.require(p, p.blocks[b].generics, those, signature.name.text, at);
+        }
+        self.require(p, signature.generics, those, signature.name.text, at);
+        e
+    }
+
+    /// A tuple struct or a variant as a function, which takes its fields (R0460). `variant` is
+    /// `none` for a struct.
+    fn maker(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        variant: Option<Int>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val fields = match variant {
+            some(i) => self.variants(p, t)[i].fields.map(fn(f) => f.1),
+            none => (self.fields(p, t).map(fn(f) => f.1) ?? []).map(fn(f) => f.ty),
+        };
+        val ty = self.solver.types.add(
+            .Function(FunctionType {
+                params: fields.map(fn(f) => (Convention.Own, f)),
+                result: t,
+                errors: self.solver.types.known.never,
+            }),
+        );
+        self.require_of_type(p, t, at);
+        self.made(p, .Maker(variant), ty, at, context)
+    }
+
+    /// A function where another function type is wanted, if it fits (R0458, R0459, R0461).
+    fn as_function(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Option<Id<Expr>> {
+        val found = try self.function_type(self.type_of(e));
+        val other = try self.function_type(wanted);
+        if found.params.len() != other.params.len() { return none; }
+        val mark = self.solver.open.mark();
+        // The function type says exactly what is given and what comes back.
+        mut fits = self.solver.open.unify(self.solver.types, found.result, other.result);
+        for (a, b) in found.params.zip(other.params) {
+            fits = fits
+                && (a.0 == b.0 || a.0 == .Borrow)
+                && self.solver.open.unify(self.solver.types, a.1, b.1);
+        }
+        if fits && self.errors_fit(p, found.errors, other.errors) {
+            val at = self.here.exprs[e].at;
+            return some(self.here.exprs.add(Expr { kind: .AsFunction(e), ty: wanted, at }));
+        }
+        self.solver.open.undo(mark);
+        none
+    }
+
+    /// Whether what a function can fail with is among the errors of a function type.
+    fn errors_fit(mut self, p: Program, found: Id<Type>, wanted: Id<Type>) -> Bool {
+        val (a, b) = (self.now(p, found), self.now(p, wanted));
+        if a == self.solver.types.known.never && !self.is_unknown(b) { return true; }
+        if self.solver.open.unify(self.solver.types, a, b) { return true; }
+        val all = self.solver.types.members(b);
+        self.solver.types.members(a).all(fn(x) => all.contains(x))
+    }
+
+    // ---- Calls -------------------------------------------------------------------
+
+    /// The call of a value of a function type. It has every argument, without names (R0463).
+    fn call_value(
+        mut self,
+        p: Program,
+        callee: Id<Expr>,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val ty = self.known_type(p, callee);
+        if ty == self.solver.types.known.wrong {
+            self.only_check(p, arguments, context);
+            return self.silent(p, at);
+        }
+        val text = p.text(place);
+        if self.is_unknown(ty) {
+            self.only_check(p, arguments, context);
+            val message = "the type of `{text}` isn't known here";
+            return self.wrong(p, at, Diagnostic.error("E0218", "R0133", place, message));
+        }
+        val f = self.function_type(ty)
+            ?? {
+                self.only_check(p, arguments, context);
+                val message = "`{text}` has type {self.shown(p, ty)}, not a function type";
+                return self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message));
+            };
+        if self.now(p, f.errors) != self.solver.types.known.never {
+            self.only_check(p, arguments, context);
+            return self.wrong(p, at, Diagnostic.not_yet(place, "`fails`"));
+        }
+        self.expect(f.result, context);
+        mut slots: List<Slot> = [];
+        for (i, (convention, t)) in f.params.enumerate() {
+            slots.push(Slot { name: "{i}", wanted: .Type(t), convention, has_default: false });
+        }
+        val given = self.arguments(p, text, slots, place, arguments, context).map(
+            fn((i, x)) => (f.params[i].0, x),
+        );
+        self.ask_again(p);
+        if context.wanted is .Nothing { self.here.unused.push(f.result); }
+        val kind: ExprKind = .CallValue(function: callee, arguments: given);
+        self.made(p, kind, f.result, at, context)
+    }
+
+    // ---- Closures ----------------------------------------------------------------
+
+    /// `fn(params) => body` (R0428 to R0434). What is wanted gives the types that are left
+    /// out.
+    fn closure(mut self, p: Program, form: ClosureForm, at: Span, context: Context) -> Id<Expr> {
+        val file = self.here.file;
+        if !form.errors.is_empty() { return self.wrong(p, at, Diagnostic.not_yet(at, "`fails`")); }
+        for q in form.params {
+            if p[file].pattern(q.pattern) is .Name(_) | .Any { continue; }
+            val place = p[file].at(q.pattern);
+            return self.wrong(p, at, Diagnostic.not_yet(place, "patterns"));
+        }
+        val wanted = self.wanted_function(p, form.params, context);
+        val visible = self.here.visible.copy();
+        val loops = self.here.loops.copy();
+        val left = self.here.left.copy();
+        val hidden = self.here.hidden.copy();
+        val lends = self.here.lends;
+        val captures = self.captures(p, form.captures, context);
+        self.here.left.extend(loops.filter_map(fn(l) => l.label.copy()).map(fn(x) => x.text));
+        self.here.loops = [];
+        self.here.lends = none;
+        mut params: List<(Convention, Id<Type>)> = [];
+        mut locals: List<Option<Id<Local>>> = [];
+        val known = wanted.copy().map(fn(f) => f.params) ?? [];
+        for (i, q) in form.params.enumerate() {
+            val by_type = known.get(i);
+            val (convention, ty, kind) = self.closure_param(p, q, by_type);
+            params.push((convention, ty));
+            locals.push(
+                match p[file].pattern(q.pattern) {
+                    .Name(name) => some(self.declare(name, ty, kind)),
+                    _ => none,
+                },
+            );
+        }
+        val result = match form.result {
+            some(n) => self.written(p, n),
+            none => wanted.copy().map(fn(f) => f.result)
+                ?? self.solver.open.fresh(&self.solver.types, .Any),
+        };
+        if form.result.is_some() { self.report_without_types(p, form.params); }
+        val value = self.expr(
+            p,
+            form.body,
+            Context { wanted: .Type(result), result: some(result), reads: false },
+        );
+        self.here.visible = visible;
+        self.here.loops = loops;
+        self.here.left = left;
+        self.here.hidden = hidden;
+        self.here.lends = lends;
+        // A closure without `fails` fits every type that has them (R0459).
+        val errors = match wanted {
+            some(f) if !self.is_unknown(self.now(p, f.errors)) => f.errors,
+            _ => self.solver.types.known.never,
+        };
+        val ty = self.solver.types.add(.Function(FunctionType { params, result, errors }));
+        val kind: ExprKind = .Closure(Closure { captures, params: locals, value });
+        self.made(p, kind, ty, at, context)
+    }
+
+    /// The function type that is wanted, if it is known. For a closure that leaves out types,
+    /// a default can say it (R2314).
+    fn wanted_function(
+        mut self,
+        p: Program,
+        params: List<ClosureParam>,
+        context: Context,
+    ) -> Option<FunctionType> {
+        val wanted = match context.wanted {
+            .Type(t) => self.solver.open.outer(self.solver.types, t),
+            .Any | .Nothing => return none,
+        };
+        if self.function_type(wanted) is some(f) { return some(f); }
+        val wrong = self.solver.types.known.wrong;
+        if wanted == wrong {
+            // It is given to something that is wrong, so nothing more is said about it.
+            val those = params.map(fn(_) => (Convention.Borrow, wrong));
+            return some(FunctionType { params: those, result: wrong, errors: wrong });
+        }
+        if !self.is_unknown(wanted) || params.all(fn(q) => q.form.is_some()) { return none; }
+        val hint = try self.here.hints.find(
+            fn(h) => self.solver.open.outer(self.solver.types, h.0) == wanted,
+        );
+        self.function_by_default(p, hint.1, params.len())
+    }
+
+    /// The functions with so many parameters that implement a trait, once its type arguments
+    /// have their defaults. `none` if there isn't exactly one implementation for them.
+    fn function_by_default(mut self, p: Program, trait_type: Id<Type>, count: Int) -> Option<
+        FunctionType,
+    > {
+        val d = match self.solver.types[trait_type] {
+            .Trait(d, _) => d,
+            _ => return none,
+        };
+        val mark = self.solver.open.mark();
+        val inside = self.solver.open.unknown_in(self.solver.types, trait_type);
+        for (t, default) in self.here.defaults.copy() {
+            val now = self.solver.open.outer(self.solver.types, t);
+            if self.solver.types[now] is .Open(n) && inside.contains(n) {
+                _ = self.fits(t, default);
+            }
+        }
+        mut found: List<Id<Type>> = [];
+        for b in self.implementations.of(d) {
+            val has_count = match self.solver.types[p.blocks[b].for_type] {
+                .Function(f) => f.params.len() == count,
+                _ => false,
+            };
+            if !has_count { continue; }
+            val open = self.solver.open.fresh(&self.solver.types, .Any);
+            val before = self.solver.open.mark();
+            if self.solver.match_block(p, b, open, trait_type).is_none() {
+                self.solver.open.undo(before);
+                continue;
+            }
+            found.push(open);
+        }
+        if found.len() == 1 && self.function_type(found[0]) is some(f) { return some(f); }
+        self.solver.open.undo(mark);
+        none
+    }
+
+    /// Notes the bounds of a function that name a type parameter with a default. They can say
+    /// which types a closure has.
+    fn expect_defaults(mut self, p: Program, generics: Generics, those: TypeArguments) -> () {
+        val with_default = generics.params.filter(fn(q) => q.1.is_some()).map(fn(q) => q.0);
+        if with_default.is_empty() { return; }
+        for (t, b) in generics.bounds {
+            val names_one = self.solver.types.any_part(
+                b,
+                fn(part) => part is .Param(q) && with_default.contains(q),
+            );
+            if names_one { self.here.hints.push((self.put(p, t, those), self.put(p, b, those))); }
+        }
+    }
+
+    /// The variables of a capture list (R0442, R0443). After it, those outside of the closure
+    /// can't be used.
+    fn captures(
+        mut self,
+        p: Program,
+        all: List<(Name, Option<Id<Node>>)>,
+        context: Context,
+    ) -> List<(Id<Local>, Id<Expr>)> {
+        mut found: List<(Id<Local>, Id<Expr>)> = [];
+        for (name, value) in all {
+            val e = match value {
+                some(n) => self.expr(p, n, context.wants(.Any)),
+                none => match self.variable(name.text) {
+                    some(l) => {
+                        val ty = self.here.locals[l].ty;
+                        self.made(p, .Local(l), ty, name.at, context.wants(.Any))
+                    }
+                    none => {
+                        val message = "no variable `{name.text}` in scope";
+                        self.wrong(p, name.at, Diagnostic.error("E0124", "R0442", name.at, message))
+                    }
+                }
+            };
+            val twice = found.find(fn(c) => self.here.locals[c.0].name == name.text);
+            if twice is some((first, _)) {
+                val message = "`{name.text}` is captured twice";
+                self.problems.push(Diagnostic.error("E0123", "R0443", name.at, message).note(
+                    self.here.locals[first].at,
+                    "captured here",
+                ));
+            }
+            val l = self.here.locals.add(Local {
+                name: name.text.copy(),
+                at: name.at,
+                ty: self.type_of(e),
+                kind: .Val,
+            });
+            found.push((l, e));
+        }
+        if !all.is_empty() {
+            self.here.hidden.extend(self.here.visible.copy());
+            self.here.visible = found.map(fn(c) => c.0);
+        }
+        found
+    }
+
+    /// The convention and the type of a parameter of a closure, and what its body can do with
+    /// it. `by_type` is what the wanted type says.
+    fn closure_param(
+        mut self,
+        p: Program,
+        q: ClosureParam,
+        by_type: Option<(Convention, Id<Type>)>,
+    ) -> (Convention, Id<Type>, LocalKind) {
+        val written = q.form.map(fn(n) => self.written(p, n));
+        val ty = match (written, by_type) {
+            (some(t), some((_, other))) => {
+                _ = self.fits(t, other);
+                t
+            }
+            (some(t), none) => t,
+            (none, some((_, t))) => t,
+            (none, none) => self.solver.open.fresh(&self.solver.types, .Any),
+        };
+        // R0432, R0433: `own` and `mut` can be left out. Without `mut`, the closure only
+        // reads.
+        val convention = match by_type {
+            some((c, _)) if q.convention == .Borrow => c,
+            _ => q.convention,
+        };
+        val kind: LocalKind = match convention {
+            .Change if q.convention != .Change => .Borrowed,
+            other => kind_of_param(other),
+        };
+        (convention, ty, kind)
+    }
+
+    /// R0429: the full form writes the types of all parameters.
+    fn report_without_types(mut self, p: Program, params: List<ClosureParam>) -> () {
+        for q in params {
+            if q.form.is_some() { continue; }
+            val at = p[self.here.file].at(q.pattern);
+            val message = "a closure with a written result writes the type of `{p.text(at)}`, too";
+            self.problems.push(Diagnostic.error("E0218", "R0429", at, message).with_help(
+                "write `{p.text(at)}: Int`, for example, or leave out the result",
+            ));
+        }
+    }
+}
