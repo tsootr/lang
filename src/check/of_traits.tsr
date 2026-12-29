@@ -1,0 +1,346 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, DeclaredFunction};
+import ~/syntax.{Name};
+import ~/traits.{declares as declares_type, not_on_any};
+import ~/types.{Program, Type};
+
+/// What a trait declares under a name.
+@derive(Plain)
+enum TraitMember {
+    Function(Id<DeclaredFunction>),
+    /// A constant, by its position in the trait.
+    Constant(Int),
+}
+
+/// What a look at the traits of a type gives.
+@derive(Plain)
+enum OfTrait {
+    /// The trait with its type arguments, and its member.
+    One(Id<Type>, TraitMember),
+    /// It was reported that there are several, or that the one can't be used.
+    Wrong,
+    Nothing,
+}
+
+// The functions and constants that a type has through a trait (R0628).
+impl Checker {
+    // ---- Looking -----------------------------------------------------------------
+
+    /// What a trait declares under a name.
+    fn declared_in(self, p: Program, d: Id<Declared>, name: Str) -> Option<TraitMember> {
+        match p.items[d] {
+            .Trait(t) => match t.members.functions.find(fn(f) => p.functions[f].name.text == name) {
+                some(f) => some(.Function(f)),
+                none => t.members.constants.position(fn(c) => c.name.text == name).map(
+                    fn(i) => TraitMember.Constant(i),
+                ),
+            }
+            _ => none,
+        }
+    }
+
+    /// The traits whose members a value of this type can use here, each with its type
+    /// arguments, or with open ones: those of its bounds, those of a trait type, and
+    /// otherwise those in scope (R0631, R0632).
+    fn usable_traits(mut self, p: Program, t: Id<Type>, name: Str) -> List<Id<Type>> {
+        match self.solver.types[t].copy() {
+            .Param(_) | .SelfType | .Associated(_, _) => {
+                val all = self.solver.traits_of(p, t);
+                return all.map(fn(b) => self.open_if_twice(p, b, all));
+            }
+            .Any(parts) => {
+                val direct = parts.map(fn(part) => part.trait_type);
+                val all = self.solver.with_required(p, direct, t);
+                if all.any(fn(b) => self.has_member(p, b, name)) { return all; }
+            }
+            _ => {}
+        }
+        val file = self.here.file;
+        val in_scope = match self.in_scope.get(file) {
+            some(all) => all,
+            none => {
+                val all = p.names.traits_in_scope(p.packages, file);
+                self.in_scope[file] = all.copy();
+                all
+            }
+        };
+        val declaring = in_scope.filter(fn(d) => self.declared_in(p, d, name).is_some());
+        declaring.map(fn(d) => self.with_open_arguments(p, d))
+    }
+
+    /// The trait with an open type for each argument.
+    fn with_open_arguments(mut self, p: Program, d: Id<Declared>) -> Id<Type> {
+        val count = p.params[d].len();
+        mut arguments: List<Id<Type>> = [];
+        for _ in 0..count { arguments.push(self.solver.open.fresh(&self.solver.types, .Any)); }
+        self.solver.types.add(.Trait(d, arguments))
+    }
+
+    /// The bound itself. If another one has the same trait, the use decides between them
+    /// (R0635), so its arguments are open.
+    fn open_if_twice(mut self, p: Program, b: Id<Type>, all: List<Id<Type>>) -> Id<Type> {
+        val d = match self.solver.types[b] {
+            .Trait(d, _) => d,
+            _ => return b,
+        };
+        val is_twice = all.any(fn(o) => o != b && self.solver.types[o] is .Trait(c, _) && c == d);
+        if is_twice { self.with_open_arguments(p, d) } else { b }
+    }
+
+    /// Whether a trait declares something with this name.
+    fn has_member(self, p: Program, trait_type: Id<Type>, name: Str) -> Bool {
+        match self.solver.types[trait_type] {
+            .Trait(d, _) => self.declared_in(p, d, name).is_some(),
+            _ => false,
+        }
+    }
+
+    /// The members with this name that a type has through traits, each with its trait. If it
+    /// isn't known whether the type has any of them, they are those that it can have.
+    fn trait_members(mut self, p: Program, t: Id<Type>, name: Str) -> List<
+        (Id<Declared>, Id<Type>, TraitMember),
+    > {
+        if !self.of_traits.contains(name) || self.is_unknown(t) || self.fits_everywhere(t) {
+            return [];
+        }
+        mut found: List<(Id<Declared>, Id<Type>, TraitMember)> = [];
+        mut possible: List<(Id<Declared>, Id<Type>, TraitMember)> = [];
+        for b in self.usable_traits(p, t, name) {
+            val d = match self.solver.types[b] {
+                .Trait(d, _) => d,
+                _ => continue,
+            };
+            val member = self.declared_in(p, d, name) ?? continue;
+            if found.any(fn(f) => f.0 == d) || possible.any(fn(f) => f.0 == d) { continue; }
+            val mark = self.solver.open.mark();
+            val answer = self.solver.implements(p, self.implementations, t, b);
+            self.solver.open.undo(mark);
+            match answer {
+                .Yes => found.push((d, b, member)),
+                // What a trait type can't do is an error of its own (R0647).
+                .No if self.solver.types[t] is .Any(_) && self.is_part_of(p, t, d) => {
+                    found.push((d, b, member));
+                }
+                .Unknown => possible.push((d, b, member)),
+                .No => {}
+            }
+        }
+        if found.is_empty() { possible } else { found }
+    }
+
+    /// The member that a type has through a trait. Several are an error (R0633, R0619).
+    fn of_trait(mut self, p: Program, t: Id<Type>, name: Name) -> OfTrait {
+        val all = self.trait_members(p, t, name.text);
+        if all.is_empty() { return .Nothing; }
+        val (d, b, member) = all[0];
+        if all.len() == 1 {
+            if member is .Function(f) && self.refuses_any(p, t, d, f, name) { return .Wrong; }
+            return .One(b, member);
+        }
+        // A number without a type is an `Int` or a `Float` first.
+        if self.solver.open.group(self.solver.types, t).is_some() {
+            self.solver.open.decide(&self.solver.types, t);
+            return self.of_trait(p, self.solver.open.outer(self.solver.types, t), name);
+        }
+        val names = all.map(fn(x) => "`{p.names.declared[x.0].name.text}.{name.text}`");
+        val message = "`{name.text}` is ambiguous: {names.join(" and ")} apply";
+        val rule = if member is .Function(_) { "R0633" } else { "R0619" };
+        val first = p.names.declared[d].name.text.copy();
+        val help = if member is .Function(_) {
+            "call it through the trait: `{first}.{name.text}(…)`"
+        } else {
+            "read it in a function `fn f<T: {first}>`, where `T` has only this trait"
+        };
+        self.problems.push(Diagnostic.error("E0601", rule, name.at, message).with_help(help));
+        .Wrong
+    }
+
+    /// Whether a trait is one of those that a trait type stands for.
+    fn is_part_of(mut self, p: Program, t: Id<Type>, d: Id<Declared>) -> Bool {
+        val direct = match self.solver.types[t] {
+            .Any(parts) => parts.map(fn(part) => part.trait_type),
+            _ => return false,
+        };
+        self.solver.with_required(p, direct, t).any(
+            fn(b) => self.solver.types[b] is .Trait(c, _) && c == d,
+        )
+    }
+
+    /// Whether a type is a trait type with this trait among its own.
+    fn has_directly(mut self, p: Program, t: Id<Type>, trait_type: Id<Type>) -> Bool {
+        val now = self.solver.open.outer(self.solver.types, t);
+        self.solver.types[trait_type] is .Trait(d, _) && self.is_part_of(p, now, d)
+    }
+
+    /// Whether a function can't be called on this trait type, which is reported (R0645,
+    /// R0647, R0651).
+    fn refuses_any(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        d: Id<Declared>,
+        f: Id<DeclaredFunction>,
+        name: Name,
+    ) -> Bool {
+        if !self.is_part_of(p, t, d) { return false; }
+        val shown = self.show(p, t);
+        if not_on_any(p, self.solver.types, f) is some(why) {
+            val message = "`{name.text}` can't be called on `{shown}`: {why}";
+            self.problems.push(Diagnostic.error("E0608", "R0647", name.at, message));
+            return true;
+        }
+        val signature = p.functions[f].copy();
+        mut parts = signature.params.map(fn(q) => q.ty);
+        parts.extend([signature.result, signature.errors]);
+        val unknown = parts.filter_map(fn(part) => self.not_given(p, t, part)).first()
+            ?? return false;
+        val message = "`{name.text}` can't be called on `{shown}`: the type doesn't say what `{unknown}` is";
+        self.problems.push(Diagnostic.error("E0608", "R0651", name.at, message).with_help(
+            "give it in the type: `{p.names.declared[d].name.text}<{unknown} = …>`",
+        ));
+        true
+    }
+
+    /// An associated type of `Self` in a type that a trait type doesn't give.
+    fn not_given(mut self, p: Program, t: Id<Type>, part: Id<Type>) -> Option<Str> {
+        if self.solver.types[part].copy() is .Associated(of, name)
+            && self.solver.types[of] == .SelfType {
+            val asked = self.solver.types.add(.Associated(of: t, name: name.copy()));
+            val now = self.solver.settled(p, self.implementations, asked, steps: 0);
+            return if now == asked { some(name) } else { none };
+        }
+        self.solver.types.parts(part).filter_map(fn(x) => self.not_given(p, t, x)).first()
+    }
+
+    // ---- Using -------------------------------------------------------------------
+
+    /// A function of a trait for the type `t`, with an open type for each of its own
+    /// parameters.
+    fn function_of_trait(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        trait_type: Id<Type>,
+        f: Id<DeclaredFunction>,
+        name: Name,
+    ) -> Id<TypeArguments> {
+        self.here.chosen.push((t, trait_type, name.copy()));
+        mut all = self.solver.arguments_of(p, trait_type);
+        all.extend(self.open_params(p, p.functions[f].generics));
+        self.here.arguments.add(TypeArguments { all, of_trait: some((t, trait_type)) })
+    }
+
+    /// `t.name`, where the constant is one of a trait.
+    fn constant_of_trait(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        trait_type: Id<Type>,
+        i: Int,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val d = match self.solver.types[trait_type] {
+            .Trait(d, _) => d,
+            _ => return self.silent(p, at),
+        };
+        val constant = match p.items[d] {
+            .Trait(x) => x.members.constants[i].copy(),
+            _ => return self.silent(p, at),
+        };
+        val those = TypeArguments {
+            all: self.solver.arguments_of(p, trait_type),
+            of_trait: some((t, trait_type)),
+        };
+        val ty = self.instance(p, constant.ty, those, at);
+        self.ask(p, Need { what: .Implements(t, trait_type), at, of: constant.name.text });
+        self.here.chosen.push((t, trait_type, Name { text: constant.name.text, at }));
+        val types = self.here.arguments.add(those);
+        self.made(p, .TraitConstant(d, i, types), ty, at, context.wants(.Any))
+    }
+
+    /// `Trait.name` (R0634): the function, where nothing says yet what `Self` is.
+    fn member_of_trait(mut self, p: Program, trait_type: Id<Type>, name: Name) -> Meant {
+        val d = match self.solver.types[trait_type] {
+            .Trait(d, _) => d,
+            _ => return .Wrong,
+        };
+        val before = p.names.declared[d].name.text.copy();
+        if p.names.is_capability(d) {
+            return self.meant_wrong(Diagnostic.not_yet(name.at, "calls of a capability"));
+        }
+        match self.declared_in(p, d, name.text) {
+            some(.Function(f)) => {
+                val open = self.solver.open.fresh(&self.solver.types, .Any);
+                val types = self.function_of_trait(p, open, trait_type, f, name);
+                if p.functions[f].receiver.is_none() {
+                    self.here.without_type.push((open, name.copy()));
+                }
+                .Function(f, types)
+            }
+            some(.Constant(_)) => {
+                val message = "`{before}.{name.text}` doesn't say whose constant it is";
+                self.meant_wrong(Diagnostic.error("E0204", "R0617", name.at, message).with_help(
+                    "write a type that implements the trait before `.{name.text}`",
+                ))
+            }
+            none => {
+                val others = match p.items[d] {
+                    .Trait(t) => t.members.functions.map(fn(f) => p.functions[f].name.text.copy()),
+                    _ => [],
+                };
+                self.no_member(name, "function", "`{before}`", others)
+            }
+        }
+    }
+
+    /// An associated type as the type that it is: `T.Item`. `none` if the type has none with
+    /// this name.
+    fn associated_type(mut self, p: Program, t: Id<Type>, name: Str) -> Option<Id<Type>> {
+        val asked = self.solver.types.add(.Associated(of: t, name: name.copy()));
+        val now = self.solver.settled(p, self.implementations, asked, steps: 0);
+        // Otherwise, nothing says what it is.
+        if !(self.solver.types[now] is .Associated(_, _)) { return some(now); }
+        val is_param = self.solver.types[t] is .Param(_) | .SelfType | .Associated(_, _);
+        val is_declared = is_param
+            && self.solver.traits_of(p, t).any(
+                fn(b) => declares_type(p, self.solver.types, b, name).is_some(),
+            );
+        if is_declared { some(asked) } else { none }
+    }
+
+    /// R2019: the compiler calls `drop`, and nobody else can.
+    fn refuses_drop(mut self, p: Program, f: Id<DeclaredFunction>, at: Span) -> Bool {
+        val drop = p.names.known.get(.Drop) ?? return false;
+        if p.names.functions[f].owner != .Trait(drop) { return false; }
+        val message = "`drop` can't be called: it runs when the value is destroyed";
+        self.problems.push(Diagnostic.error("E0602", "R2019", at, message).with_help(
+            "`discard(x)` destroys `x` here",
+        ));
+        true
+    }
+
+    /// Reports the functions of traits for which nothing says the type (R0531).
+    fn report_without_type(mut self) -> () {
+        for (t, name) in self.here.without_type.copy() {
+            if !self.is_unknown(t) { continue; }
+            val message = "nothing says for which type `{name.text}` is called";
+            self.problems.push(Diagnostic.error("E0204", "R0531", name.at, message).with_help(
+                "write a type that implements the trait before `.{name.text}`",
+            ));
+        }
+    }
+
+    /// Reports the uses that several implementations of one trait fit (R0635).
+    fn report_several(mut self, p: Program) -> () {
+        for (t, b, name) in self.here.chosen.copy() {
+            val (of, trait_type) = (self.now(p, t), self.now(p, b));
+            if self.solver.open.is_open(self.solver.types, of) { continue; }
+            if self.solver.open.unknown_in(self.solver.types, trait_type).is_empty() { continue; }
+            val shown = "`{self.show(p, of)}` implements `{self.show(p, trait_type)}`";
+            val message = "`{name.text}` is ambiguous: {shown} more than once";
+            self.problems.push(Diagnostic.error("E0601", "R0635", name.at, message));
+        }
+    }
+}

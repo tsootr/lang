@@ -1,7 +1,7 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{Known};
-import ~/syntax.{BinaryOperator, Node};
+import ~/names.{DeclaredFunction, Known};
+import ~/syntax.{BinaryOperator, Name, Node};
 import ~/traits.{Answer};
 import ~/types.{Program, Simple, Type};
 
@@ -71,35 +71,51 @@ impl Checker {
                 self.made(p, .Either(l, r), bool, at, context)
             }
             .Arithmetic(a, _) | .Whole(a) | .Shift(a) => {
-                val l = self.expr(p, left, context.wants(.Any));
-                val (r, ty) = self.computed(p, l, operator, sign, right, context)
+                val whole = self.expr(p, left, context.wants(.Any));
+                val l = self.unwrapped(p, whole);
+                val (r, ty, function) = self.computed(p, l, operator, sign, right, context)
                     ?? { return self.silent(p, at); };
-                self.made(p, .Arithmetic(left: l, operator: a, right: r), ty, at, context)
+                val kind = match function {
+                    some((f, types)) => ExprKind.Call(
+                        function: f,
+                        types,
+                        at: sign,
+                        receiver: some(l),
+                        arguments: [(0, r)],
+                    ),
+                    none => ExprKind.Arithmetic(left: l, operator: a, right: r),
+                };
+                self.made(p, kind, ty, at, context)
             }
             .Compare(c, needed) => {
-                val l = self.expr(p, left, context.wants(.Any));
+                val whole = self.expr(p, left, context.wants(.Any));
+                val l = self.unwrapped(p, whole);
                 // A left side that never has a value says nothing about the right one
                 // (R0202).
-                val wanted: Wanted = if self.type_of(l) == self.solver.types.known.never {
-                    .Any
+                val around = if self.type_of(l) == self.solver.types.known.never {
+                    context.wants(.Any)
                 } else {
-                    .Type(self.type_of(l))
+                    context.reads(self.type_of(l))
                 };
-                val r = self.expr(p, right, context.wants(wanted));
+                val r = self.expr(p, right, around);
                 // In `1 == n`, only the right side says which number it is.
                 val ty = self.type_of(l);
-                match self.has(p, ty, needed, []) {
-                    .No => {
-                        self.problems.push(lacks(self.shown(p, ty), "{needed:?}", sign));
-                        return self.silent(p, at);
-                    }
-                    _ if self.has_own_operators(p, ty) => {
-                        val what = "`{operator.symbol()}` of the type {self.shown(p, ty)}";
-                        return self.wrong(p, at, Diagnostic.not_yet(sign, what));
-                    }
-                    _ => {}
+                if self.has(p, ty, needed, []) == .No {
+                    self.problems.push(lacks(self.shown(p, ty), "{needed:?}", sign));
+                    return self.silent(p, at);
                 }
-                self.made(p, .Compare(left: l, comparison: c, right: r), bool, at, context)
+                if !self.has_own_operators(p, ty) {
+                    val kind: ExprKind = .Compare(left: l, comparison: c, right: r);
+                    return self.made(p, kind, bool, at, context);
+                }
+                val called = self.operator_call(p, l, needed, some(r), sign, at)
+                    ?? return self.silent(p, at);
+                val kind = match c {
+                    .Equal => return self.given(p, called, context),
+                    .NotEqual => ExprKind.Not(called),
+                    _ => .Order(called, c),
+                };
+                self.made(p, kind, bool, at, context)
             }
             .Later => {
                 val what = "the operator `{operator.symbol()}`";
@@ -108,7 +124,51 @@ impl Checker {
         }
     }
 
-    /// The right side of an operator that computes something, and the type of the result.
+    /// The function of a trait that an operator stands for, for a value on its left of the
+    /// type `ty`. `none` if the library is broken.
+    fn operator_function(
+        mut self,
+        p: Program,
+        ty: Id<Type>,
+        k: Known,
+        arguments: List<Id<Type>>,
+        sign: Span,
+    ) -> Option<(Id<DeclaredFunction>, Id<TypeArguments>)> {
+        val d = try p.names.known.get(k);
+        val f = match p.items[d] {
+            .Trait(t) => try t.members.functions.find(fn(f) => p.is_required(f)),
+            _ => return none,
+        };
+        val trait_type = self.solver.types.add(.Trait(d, arguments.copy()));
+        self.ask(p, Need { what: .Implements(ty, trait_type), at: sign, of: "" });
+        some((f, self.function_of_trait(p, ty, trait_type, f, Name { text: "{k:?}", at: sign })))
+    }
+
+    /// The call that an operator without type arguments stands for.
+    fn operator_call(
+        mut self,
+        p: Program,
+        left: Id<Expr>,
+        k: Known,
+        right: Option<Id<Expr>>,
+        sign: Span,
+        at: Span,
+    ) -> Option<Id<Expr>> {
+        val (f, types) = try self.operator_function(p, self.type_of(left), k, [], sign);
+        val those = self.here.arguments[types].copy();
+        val ty = self.instance(p, p.functions[f].result, those, sign);
+        val kind: ExprKind = .Call(
+            function: f,
+            types,
+            at: sign,
+            receiver: some(left),
+            arguments: right.map_or([], fn(r) => [(0, r)]),
+        );
+        some(self.here.exprs.add(Expr { kind, ty, at }))
+    }
+
+    /// The right side of an operator that computes something, the type of the result, and
+    /// the function of a trait that does it, if the compiler doesn't.
     /// `none` if the type on the left doesn't have the operator, which is reported.
     fn computed(
         mut self,
@@ -118,40 +178,51 @@ impl Checker {
         sign: Span,
         right: Id<Node>,
         context: Context,
-    ) -> Option<(Id<Expr>, Id<Type>)> {
-        val ty = self.type_of(left);
+    ) -> Option<(Id<Expr>, Id<Type>, Option<(Id<DeclaredFunction>, Id<TypeArguments>)>)> {
+        val ty = self.known_type(p, left);
         val there = p[self.here.file].at(right);
         // A left side without a value says nothing about the right one (R0202).
-        if self.fits_everywhere(ty) { return some((self.expr(p, right, context.wants(.Any)), ty)); }
+        if self.fits_everywhere(ty) {
+            return some((self.expr(p, right, context.wants(.Any)), ty, none));
+        }
+        if self.is_unknown(ty) {
+            _ = self.expr(p, right, context.wants(.Any));
+            val message = "the type of the value before `{operator.symbol()}` isn't known here";
+            val at = self.here.exprs[left].at;
+            self.problems.push(Diagnostic.error("E0218", "R0133", at, message));
+            return none;
+        }
         match meaning(operator) {
             .Whole(_) => {
                 val is_whole = self.whole(p, left, operator.symbol(), self.here.exprs[left].at);
                 val wanted: Wanted = if is_whole { .Type(ty) } else { .Any };
                 val r = self.expr(p, right, context.wants(wanted));
-                if is_whole { some((r, ty)) } else { none }
+                if is_whole { some((r, ty, none)) } else { none }
             }
             .Shift(_) => {
                 val is_whole = self.whole(p, left, operator.symbol(), self.here.exprs[left].at);
                 val int = self.solver.types.known.int;
                 val r = self.expr(p, right, context.wants(.Type(int)));
-                if is_whole { some((r, ty)) } else { none }
+                if is_whole { some((r, ty, none)) } else { none }
             }
             .Arithmetic(a, needed) => {
                 if self.is_simple(ty, .Duration) {
-                    return some(self.with_duration(p, a, ty, right, context));
+                    val (r, result) = self.with_duration(p, a, ty, right, context);
+                    return some((r, result, none));
                 }
                 if a == .Add && ty == self.type_known(p, .Str) {
-                    return some((self.expr(p, right, context.wants(.Type(ty))), ty));
+                    return some((self.expr(p, right, context.reads(ty)), ty, none));
                 }
                 // Only a whole number can be multiplied by something else (R2129).
                 if self.is_number(ty) && !(a == .Multiply && self.is_whole(ty)) {
-                    return some((self.expr(p, right, context.wants(.Type(ty))), ty));
+                    return some((self.expr(p, right, context.reads(ty)), ty, none));
                 }
-                val r = self.expr(p, right, context.wants(.Any));
+                val given = self.expr(p, right, context.wants(.Any));
+                val r = self.unwrapped(p, given);
                 val other = self.type_of(r);
                 if self.is_number(ty) {
-                    if self.is_simple(other, .Duration) { return some((r, other)); }
-                    return some((self.fitted(p, r, ty, there), ty));
+                    if self.is_simple(other, .Duration) { return some((r, other, none)); }
+                    return some((self.fitted(p, r, ty, there), ty, none));
                 }
                 if other == self.solver.types.known.wrong { return none; }
                 // The trait has the type of the right side as its argument, as in
@@ -160,11 +231,12 @@ impl Checker {
                 if self.has(p, ty, needed, [other]) == .No {
                     val trait_name = "{needed:?}<{self.show(p, other)}>";
                     self.problems.push(lacks(self.shown(p, ty), trait_name, there));
-                } else {
-                    val what = "`{operator.symbol()}` of the type {self.shown(p, ty)}";
-                    self.problems.push(Diagnostic.not_yet(sign, what));
+                    return none;
                 }
-                none
+                val (f, types) = try self.operator_function(p, ty, needed, [other], there);
+                val those = self.here.arguments[types].copy();
+                val result = self.instance(p, p.functions[f].result, those, there);
+                some((r, result, some((f, types))))
             }
             .Compare(_, _) | .Both | .Either | .Later => {
                 panic("such an operator doesn't compute a new value")
@@ -197,7 +269,8 @@ impl Checker {
     /// `-of`
     fn negation(mut self, p: Program, of: Id<Node>, at: Span, context: Context) -> Id<Expr> {
         if self.negative_literal(p, of, at, context) is some(e) { return e; }
-        val e = self.expr(p, of, context.wants(.Any));
+        val whole = self.expr(p, of, context.wants(.Any));
+        val e = self.unwrapped(p, whole);
         val ty = self.type_of(e);
         val sign = Span { end: at.start + 1, ..at };
         // Whether a type of whole numbers has a sign is seen when it is known.
@@ -207,8 +280,9 @@ impl Checker {
             return self.wrong(p, at, problem);
         }
         if self.has_own_operators(p, ty) {
-            val what = "`-` of the type {self.shown(p, ty)}";
-            return self.wrong(p, at, Diagnostic.not_yet(sign, what));
+            val called = self.operator_call(p, e, .Neg, none, sign, at)
+                ?? return self.silent(p, at);
+            return self.given(p, called, context);
         }
         self.made(p, .Negate(e, sign), ty, at, context)
     }

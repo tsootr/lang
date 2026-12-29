@@ -15,6 +15,15 @@ enum OwnMember {
     Several,
 }
 
+/// What a call of a method runs.
+@derive(Plain)
+enum Method {
+    One(Id<DeclaredFunction>, Id<TypeArguments>),
+    /// It was reported that several could be meant.
+    Wrong,
+    Nothing,
+}
+
 impl Checker {
     /// What the blocks of a type itself have under a name (R0528), without its traits.
     /// Nothing is found out about open types by that.
@@ -58,6 +67,12 @@ impl Checker {
         those
     }
 
+    /// Whether this file sees a function of a block.
+    fn sees_member(self, p: Program, f: Id<DeclaredFunction>) -> Bool {
+        val m = p.packages.files[p.functions[f].file].module;
+        is_visible(p.packages, p.names.functions[f].visibility, m, self.here.file)
+    }
+
     /// Reports the use of a function that this file doesn't see.
     fn look_at_member(mut self, p: Program, f: Id<DeclaredFunction>, name: Name) -> () {
         val m = p.packages.files[p.functions[f].file].module;
@@ -77,7 +92,7 @@ impl Checker {
             .Struct(_, fields) => fields.copy(),
             _ => return none,
         };
-        val those = p.params[d].zip(arguments);
+        val those = TypeArguments.of(p.params[d].zip(arguments));
         for mut f in all { f.ty = self.instance(p, f.ty, those, f.name.at); }
         some((d, all))
     }
@@ -86,28 +101,41 @@ impl Checker {
     fn field(mut self, p: Program, e: Id<Expr>, name: Name, at: Span, context: Context) -> Id<
         Expr,
     > {
-        val ty = self.known_type(p, e);
-        if self.fits_everywhere(ty) { return self.silent(p, at); }
-        if self.is_unknown(ty) { return self.not_known_here(p, name, at); }
-        if self.solver.types[ty].copy() is .Tuple(parts) {
-            val i = Int.parse(name.text) catch { _ => -1 };
-            if parts.get(i) is some(part) { return self.made(p, .Field(e, i), part, at, context); }
-        }
-        if self.fields(p, ty) is some((d, fields)) {
-            val is_method = self.own_member(p, ty, name.text).is_some();
-            if fields.position(fn(f) => f.name.text == name.text) is some(i) {
-                // R0539: a hidden field doesn't hide a method with its name.
-                if !is_method || self.sees_field(p, d, fields[i]) {
-                    self.look_at_field(p, d, fields[i], name);
-                    return self.made(p, .Field(e, i), fields[i].ty, at, context);
+        mut of = e;
+        loop {
+            val ty = self.known_type(p, of);
+            if self.fits_everywhere(ty) { return self.silent(p, at); }
+            if self.is_unknown(ty) { return self.not_known_here(p, name, at); }
+            if self.solver.types[ty].copy() is .Tuple(parts) {
+                val i = Int.parse(name.text) catch { _ => -1 };
+                if parts.get(i) is some(part) {
+                    return self.made(p, .Field(of, i), part, at, context);
                 }
             }
+            val wrapped = self.wrapped(p, ty);
+            if self.fields(p, ty) is some((d, fields)) {
+                val is_method = self.own_member(p, ty, name.text).is_some();
+                if fields.position(fn(f) => f.name.text == name.text) is some(i) {
+                    // R0539: a hidden field doesn't hide a method with its name.
+                    val hides = !is_method && wrapped.is_none();
+                    if hides || self.sees_field(p, d, fields[i]) {
+                        self.look_at_field(p, d, fields[i], name);
+                        return self.made(p, .Field(of, i), fields[i].ty, at, context);
+                    }
+                }
+            }
+            of = match wrapped {
+                some(t) => self.inside(of, t),
+                none => return self.no_field(p, ty, name, at),
+            };
         }
+    }
+
+    /// The error for a value of the type `ty` that has no such field.
+    fn no_field(mut self, p: Program, ty: Id<Type>, name: Name, at: Span) -> Id<Expr> {
         val shown = self.shown(p, ty);
-        if self.reads_through(p, ty) {
-            return self.wrong(p, at, Diagnostic.not_yet(name.at, "fields of {shown}"));
-        }
-        if self.own_member(p, ty, name.text).is_some() || self.of_traits.contains(name.text) {
+        if self.own_member(p, ty, name.text).is_some()
+            || !self.trait_members(p, ty, name.text).is_empty() {
             val message = "`{name.text}` is a method of {shown}, not a field";
             val problem = Diagnostic.error("E0204", "R0515", name.at, message);
             return self.wrong(p, at, problem.with_help("call it: `.{name.text}(…)`"));
@@ -115,14 +143,6 @@ impl Checker {
         val others = self.fields(p, ty).map(fn(f) => f.1.map(fn(x) => x.name.text.copy())) ?? [];
         self.wrong(p, at, missing_member(name, "field", shown, others))
     }
-
-    /// Whether a value of the type gives what is in the value that it contains (R2024), or
-    /// stands for one that has more than the type says.
-    fn reads_through(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[t] {
-        .Declared(d, _) => p.names.is_library(p.packages, d) && !p.params[d].is_empty(),
-        .Array(_, _) | .Any(_) | .Function(_) => true,
-        _ => false,
-    };
 
     /// Whether this file sees a field.
     fn sees_field(self, p: Program, d: Id<Declared>, field: FieldType) -> Bool {
@@ -148,46 +168,93 @@ impl Checker {
         p: Program,
         e: Id<Expr>,
         name: Name,
-        types: Option<List<TypeArgument>>,
+        types_written: Option<List<TypeArgument>>,
         place: Span,
         arguments: List<Argument>,
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        // The methods of a number without a type are those of `Int` or `Float`.
-        val before = self.known_type(p, e);
-        self.solver.open.decide(&self.solver.types, before);
-        val ty = self.type_of(e);
-        if self.fits_everywhere(ty) {
-            self.only_check(p, arguments, context);
-            return self.silent(p, at);
-        }
-        if self.is_unknown(ty) {
-            self.only_check(p, arguments, context);
-            return self.not_known_here(p, name, at);
-        }
-        match self.own_member(p, ty, name.text) {
-            some(.Function(b, f)) => {
-                self.look_at_member(p, f, name);
-                val those = self.block_arguments(p, b, ty);
-                val a = self.function_of(p, f, those);
-                if types is some(written)
-                    && self.with_types(p, .Function(f, a), written, name.at) is .Wrong {
+        mut of = e;
+        // R0628: the type itself, its traits, and then the value inside a wrapper.
+        loop {
+            val ty = self.known_type(p, of);
+            if self.fits_everywhere(ty) {
+                self.only_check(p, arguments, context);
+                return self.silent(p, at);
+            }
+            if self.is_unknown(ty) {
+                self.only_check(p, arguments, context);
+                return self.not_known_here(p, name, at);
+            }
+            val called = match self.method(p, ty, name) {
+                .One(f, types) => some((f, types)),
+                .Wrong => {
                     self.only_check(p, arguments, context);
                     return self.silent(p, at);
                 }
-                return self.call_on(p, f, a, e, name, place, arguments, at, context);
+                .Nothing => none,
+            };
+            if called is some((f, types)) {
+                if types_written is some(those)
+                    && self.with_types(p, .Function(f, types), those, name.at) is .Wrong {
+                    self.only_check(p, arguments, context);
+                    return self.silent(p, at);
+                }
+                return self.call_on(p, f, types, of, name, place, arguments, at, context);
+            }
+            // The methods of a number without a type are those of `Int` or `Float`.
+            if self.solver.open.group(self.solver.types, ty).is_some() {
+                self.solver.open.decide(&self.solver.types, ty);
+                continue;
+            }
+            of = match self.wrapped(p, ty) {
+                some(t) => self.inside(of, t),
+                none => return self.no_method(p, ty, name, place, arguments, at, context),
+            };
+        }
+    }
+
+    /// The function that `x.name(…)` calls for a value `x` of this type, if it isn't one of
+    /// the value inside.
+    fn method(mut self, p: Program, ty: Id<Type>, name: Name) -> Method {
+        match self.own_member(p, ty, name.text) {
+            some(.Function(b, f)) if self.sees_member(p, f) => {
+                val those = self.block_arguments(p, b, ty);
+                return .One(f, self.function_of(p, f, those));
             }
             some(.Several) => {
-                self.only_check(p, arguments, context);
-                return self.wrong(p, at, several_blocks(name, self.show(p, ty)));
+                self.problems.push(several_blocks(name, self.show(p, ty)));
+                return .Wrong;
             }
-            some(.Constant(_, _)) | none => {}
+            // One that isn't seen hides nothing.
+            some(.Function(_, _)) | some(.Constant(_, _)) | none => {}
         }
+        match self.of_trait(p, ty, name) {
+            .One(b, .Function(f)) => .One(f, self.function_of_trait(p, ty, b, f, name)),
+            .Wrong => .Wrong,
+            .One(_, .Constant(_)) | .Nothing => .Nothing,
+        }
+    }
+
+    /// The error for a call of something that a value doesn't have.
+    fn no_method(
+        mut self,
+        p: Program,
+        ty: Id<Type>,
+        name: Name,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
         self.only_check(p, arguments, context);
+        if self.own_member(p, ty, name.text) is some(.Function(_, f)) {
+            self.look_at_member(p, f, name);
+            return self.silent(p, at);
+        }
         val shown = self.shown(p, ty);
-        val of_trait = self.of_traits.contains(name.text) || self.numbered(p, ty, name.text);
-        if of_trait || self.reads_through(p, ty) {
+        val is_later = self.solver.types[ty] is .Array(_, _) | .Function(_);
+        if is_later || self.numbered(p, ty, name.text) {
             return self.wrong(p, at, Diagnostic.not_yet(name.at, "this method of {shown}"));
         }
         val fields = self.fields(p, ty).map(fn(f) => f.1) ?? [];

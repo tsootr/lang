@@ -46,6 +46,8 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
         solver: Solver.new(p),
         implementations,
         of_traits: names_in_traits(p),
+        in_scope: [:],
+        bounds: bounds_of_all(p),
         here: Here.new(p.packages.files.ids()[0], .Declared(p.names.declared.id(0))),
         constants: [:],
         bodies: Bodies { all: Table.new(), of_functions: [:] },
@@ -87,6 +89,9 @@ struct Checker {
     implementations: Implementations,
     /// The names of everything that a trait declares.
     of_traits: Set<Str>,
+    /// The traits that each file can use.
+    in_scope: Map<Id<File>, List<Id<Declared>>>,
+    bounds: Map<Id<Type>, List<Id<Type>>>,
     /// The tree that is being made.
     here: Here,
     /// The types of the constants that were needed so far.
@@ -125,6 +130,11 @@ struct Here {
     defaults: List<(Id<Type>, Id<Type>)>,
     /// The types of calls whose value nothing uses.
     unused: List<Id<Type>>,
+    /// The functions that are named through a trait and have no `self`, each with the type
+    /// that it is called for.
+    without_type: List<(Id<Type>, Name)>,
+    /// The members of traits that were used: the type, the trait and the name.
+    chosen: List<(Id<Type>, Id<Type>, Name)>,
     /// How many problems there were before this tree.
     problems_before: Int,
 }
@@ -146,6 +156,8 @@ impl Here {
         waiting: [],
         defaults: [],
         unused: [],
+        without_type: [],
+        chosen: [],
         problems_before: 0,
     };
 
@@ -166,6 +178,8 @@ impl Here {
             waiting: self.waiting.copy(),
             defaults: self.defaults.copy(),
             unused: self.unused.copy(),
+            without_type: self.without_type.copy(),
+            chosen: self.chosen.copy(),
             problems_before: self.problems_before,
         };
         self.waiting.clear();
@@ -179,6 +193,9 @@ struct Context {
     wanted: Wanted,
     /// What the function gives, for `return`. `none` outside of a function.
     result: Option<Id<Type>>,
+    /// Whether the value is only read, so that it can also be in a `Box`, an `Rc` or an `Arc`
+    /// (R2031).
+    reads: Bool,
 }
 
 /// What the code around an expression does with its value.
@@ -194,7 +211,10 @@ enum Wanted {
 
 impl Context {
     /// The same place, with something else wanted.
-    fn wants(self, wanted: Wanted) -> Context => Context { wanted, ..self };
+    fn wants(self, wanted: Wanted) -> Context => Context { wanted, reads: false, ..self };
+
+    /// The same place, where a value of the type is only read.
+    fn reads(self, t: Id<Type>) -> Context => Context { wanted: .Type(t), reads: true, ..self };
 }
 
 impl Checker {
@@ -214,28 +234,38 @@ impl Checker {
             self.here.visible.push(self.here.locals.add(Local {
                 name: param.name.text.copy(),
                 at: param.name.at,
-                ty: self.instance(p, param.ty, [], param.name.at),
+                ty: self.instance(p, param.ty, TypeArguments.of([]), param.name.at),
                 kind: kind_of_param(param.convention),
             }));
         }
-        val result = self.instance(p, p.functions[id].result, [], p.functions[id].name.at);
+        val result = self.instance(
+            p,
+            p.functions[id].result,
+            TypeArguments.of([]),
+            p.functions[id].name.at,
+        );
         val body = f.body ?? panic("`later` lets only functions with a body through");
-        val value = self.expr(p, body, Context { wanted: .Type(result), result: some(result) });
+        val value = self.expr(
+            p,
+            body,
+            Context { wanted: .Type(result), result: some(result), reads: false },
+        );
         _ = self.finish(p, .Function(id), value);
     }
 
     /// Begins an empty tree. `place` says which bounds hold there, and what `Self` is.
     fn begin(mut self, p: Program, file: Id<File>, place: Place) -> () {
         self.here = Here.new(file, place);
-        val block = match place {
+        self.here.self_type = match place {
+            .Declared(d) if p.items[d] is .Trait(_) => some(self.solver.types.add(.SelfType)),
             .Declared(_) => none,
-            .Block(b) => some(b),
+            .Block(b) => some(p.blocks[b].for_type),
             .Function(f) => match p.names.functions[f].owner {
-                .Block(b) => some(b),
-                .Module | .Trait(_) => none,
+                .Block(b) => some(p.blocks[b].for_type),
+                .Trait(_) => some(self.solver.types.add(.SelfType)),
+                .Module => none,
             }
         };
-        self.here.self_type = block.map(fn(b) => p.blocks[b].for_type);
         self.here.params = self.params_at(p, place);
         self.here.problems_before = self.problems.len();
         self.solver.at(p, place);
@@ -269,6 +299,10 @@ impl Checker {
     /// Fills in the types that were open, so the finished tree has none.
     fn close(mut self, p: Program) -> () {
         for a in self.here.arguments.ids() {
+            if self.here.arguments[a].of_trait is some((t, b)) {
+                val both = (self.closed(p, t), self.closed(p, b));
+                self.here.arguments[a].of_trait = some(both);
+            }
             for i in 0..self.here.arguments[a].all.len() {
                 val ty = self.closed(p, self.here.arguments[a].all[i].1);
                 self.here.arguments[a].all[i].1 = ty;
@@ -333,6 +367,7 @@ impl Checker {
         };
         val (ty, at) = (self.type_of(e), self.here.exprs[e].at);
         if self.fits(ty, wanted) { return e; }
+        if context.reads && self.unwrapped_to(p, e, wanted) is some(i) { return i; }
         if self.converts(p, self.here.exprs[e].kind.is_literal(), ty, wanted) {
             val what = "a value that becomes {self.shown(p, wanted)}";
             return self.wrong(p, at, Diagnostic.not_yet(at, what));

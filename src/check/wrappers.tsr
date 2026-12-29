@@ -1,0 +1,90 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/types.{Program, Type};
+
+// `Box`, `Rc` and `Arc`, which are read like the value inside (R2031).
+impl Checker {
+    /// The type of the value inside, if a type is one of the three.
+    fn wrapped(self, p: Program, t: Id<Type>) -> Option<Id<Type>> {
+        match self.solver.types[self.solver.open.outer(self.solver.types, t)] {
+            .Declared(d, inside) if [Known.Box, .Rc, .Arc].any(
+                fn(k) => p.names.known.get(k) == some(d),
+            ) => some(self.solver.open.outer(self.solver.types, inside[0])),
+            _ => none,
+        }
+    }
+
+    /// The value in a wrapper.
+    fn inside(mut self, e: Id<Expr>, ty: Id<Type>) -> Id<Expr> {
+        val at = self.here.exprs[e].at;
+        self.here.exprs.add(Expr { kind: .Inside(e), ty, at })
+    }
+
+    /// The value without all wrappers around it.
+    fn unwrapped(mut self, p: Program, e: Id<Expr>) -> Id<Expr> {
+        mut now = e;
+        while self.wrapped(p, self.type_of(now)) is some(t) { now = self.inside(now, t); }
+        now
+    }
+
+    /// The value in the first wrapper around it that has the wanted type. `none` if there is
+    /// none, or if it isn't known what is wanted (R2040).
+    fn unwrapped_to(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Option<Id<Expr>> {
+        if self.is_unknown(wanted) { return none; }
+        mut types: List<Id<Type>> = [];
+        mut last = self.type_of(e);
+        while self.wrapped(p, last) is some(t) {
+            types.push(t);
+            if self.fits(t, wanted) {
+                mut now = e;
+                for ty in types { now = self.inside(now, ty); }
+                return some(now);
+            }
+            last = t;
+        }
+        none
+    }
+
+    /// Whether a value is changed that others can see, which is reported (R2027).
+    fn changes_shared(mut self, p: Program, e: Id<Expr>, at: Span) -> Bool {
+        mut now = e;
+        loop {
+            now = match self.here.exprs[now].kind {
+                .Field(of, _) => of,
+                .Inside(of) => {
+                    val shown = self.show(p, self.type_of(of));
+                    val name = if self.is_known_type(p, self.type_of(of), .Rc) {
+                        "Rc"
+                    } else if self.is_known_type(p, self.type_of(of), .Arc) {
+                        "Arc"
+                    } else {
+                        ""
+                    };
+                    if name != "" {
+                        val text = p.text(self.here.exprs[of].at);
+                        val message = "the value in `{text}` is shared, so it can't be changed through `{shown}`";
+                        val holder = if name == "Rc" { "Cell" } else { "Mutex" };
+                        val problem = Diagnostic.error("E0120", "R2027", at, message);
+                        self.problems.push(problem.with_help("keep it in a `{holder}`"));
+                        return true;
+                    }
+                    of
+                }
+                _ => return false,
+            };
+        }
+    }
+
+    /// Whether the value in a wrapper of this type can have several owners.
+    fn is_shared(self, p: Program, t: Id<Type>) -> Bool => self.is_known_type(p, t, .Rc)
+        || self.is_known_type(p, t, .Arc);
+
+    /// Whether a type is this one of the library, with any arguments.
+    fn is_known_type(self, p: Program, t: Id<Type>, k: Known) -> Bool => match self.solver.types[
+        self.solver.open.outer(self.solver.types, t),
+    ] {
+        .Declared(d, _) => p.names.known.get(k) == some(d),
+        _ => false,
+    };
+}

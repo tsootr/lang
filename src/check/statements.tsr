@@ -94,7 +94,7 @@ impl Checker {
         value: Id<Node>,
         context: Context,
     ) -> Statement {
-        val written = form.map(fn(f) => p.written_type(self.here.file, f));
+        val written = form.map(fn(f) => self.written(p, f));
         val wanted: Wanted = match written {
             some(t) => .Type(t),
             none => .Any,
@@ -129,14 +129,21 @@ impl Checker {
             }
         };
         val sign = p[self.here.file].at(to);
-        val (e, result) = try self.computed(p, place, first, sign, value, context);
+        val inside = self.unwrapped(p, place);
+        val wanted = self.type_of(inside);
+        val (e, result, function) = try self.computed(p, inside, first, sign, value, context);
         // R2155: `x op= e` puts the result into `x`.
-        val fitting = if self.fits(result, ty) {
+        val fitting = if self.fits(result, wanted) {
             e
         } else {
-            self.mismatch(p, ty, result, "R0643", p[self.here.file].at(value))
+            self.mismatch(p, wanted, result, "R0643", p[self.here.file].at(value))
         };
-        some(.Change(to: place, operator: arithmetic, value: fitting))
+        some(
+            match function {
+                some((f, types)) => .ChangeBy(to: inside, function: f, types, value: fitting),
+                none => .Change(to: inside, operator: arithmetic, value: fitting),
+            },
+        )
     }
 
     /// The left side of an assignment: a variable that can change, or a part
@@ -159,7 +166,11 @@ impl Checker {
         val e = match p[self.here.file].expr(n) {
             .Member(of, name) => {
                 val before = self.meant(p, of, context);
-                if before is .Value(o) && self.is_place(o) && !self.must_change(p, o, "R0125", at) {
+                // What is in an `Rc` can't change, whatever `of` is. The place itself says so.
+                if before is .Value(o)
+                    && self.is_place(o)
+                    && !self.is_shared(p, self.type_of(o))
+                    && !self.must_change(p, o, "R0125", at) {
                     // A wrong name behind it is another mistake.
                     _ = self.member(p, before, name, at, context);
                     return self.silent(p, at);
@@ -179,18 +190,19 @@ impl Checker {
 
     /// Whether an expression is a variable, a constant, or a part of one.
     fn is_place(self, e: Id<Expr>) -> Bool => match self.here.exprs[e].kind {
-        .Local(_) | .Constant(_) | .BlockConstant(_, _, _) => true,
-        .Field(of, _) => self.is_place(of),
+        .Local(_) | .Constant(_) | .BlockConstant(_, _, _) | .TraitConstant(_, _, _) => true,
+        .Field(of, _) | .Inside(of) => self.is_place(of),
         _ => false,
     };
 
     /// Whether a place can change. If it can't, that is reported at `at`.
     fn must_change(mut self, p: Program, e: Id<Expr>, rule: Str, at: Span) -> Bool {
+        if self.changes_shared(p, e, at) { return false; }
         mut root = e;
-        while self.here.exprs[root].kind is .Field(of, _) { root = of; }
+        while self.here.exprs[root].kind is .Field(of, _) | .Inside(of) { root = of; }
         val l = match self.here.exprs[root].kind {
             .Local(l) => l,
-            .Constant(_) | .BlockConstant(_, _, _) => {
+            .Constant(_) | .BlockConstant(_, _, _) | .TraitConstant(_, _, _) => {
                 val message = "`{p.text(self.here.exprs[root].at)}` is a constant, so it can't be changed";
                 self.problems.push(Diagnostic.error("E0120", "R0127", at, message));
                 return false;

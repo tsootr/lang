@@ -115,7 +115,9 @@ impl Checker {
             .Variant(t, i) => self.variants(p, t)[i].fields.is_empty(),
             .Type(t, _) if self.is_marker(p, t) => match self.own_member(p, t, name.text) {
                 some(.Function(_, f)) => p.functions[f].receiver.is_some(),
-                _ => false,
+                _ => self.trait_members(p, t, name.text).any(
+                    fn(m) => m.2 is .Function(f) && p.functions[f].receiver.is_some(),
+                ),
             }
             _ => false,
         };
@@ -148,11 +150,25 @@ impl Checker {
             self.only_check(p, arguments, context);
             return self.wrong(p, at, Diagnostic.not_yet(place, what));
         }
-        val those = self.here.arguments[types].all.copy();
+        if self.refuses_drop(p, f, place) {
+            self.only_check(p, arguments, context);
+            return self.silent(p, at);
+        }
+        val those = self.here.arguments[types].copy();
         val name = p.functions[f].name.text.copy();
         val result = self.instance(p, p.functions[f].result, those, place);
         self.expect(result, context);
+        // If only one implementation fits, the arguments have its types (R0152). A trait type
+        // has its own traits, also those that it can't stand for in a bound.
+        if those.of_trait is some((t, b)) && !self.has_directly(p, t, b) {
+            self.ask(p, Need { what: .Implements(t, b), at: place, of: name.copy() });
+        }
         mut slots: List<Slot> = [];
+        // R0634: `Trait.name(x)` has the value as its first argument.
+        val first = if receiver.is_none() { p.functions[f].receiver } else { none };
+        if first is some(convention) && those.of_trait is some((t, _)) {
+            slots.push(Slot { name: "self", wanted: .Type(t), convention, has_default: false });
+        }
         for a in p.functions[f].params {
             slots.push(Slot {
                 name: a.name.text.copy(),
@@ -161,14 +177,25 @@ impl Checker {
                 has_default: a.has_default,
             });
         }
-        val given = self.arguments(p, name, slots, place, arguments, context);
+        mut given = self.arguments(p, name, slots, place, arguments, context);
+        mut value = receiver;
+        if first.is_some() {
+            value = given.find(fn(g) => g.0 == 0).map(fn(g) => g.1);
+            given = given.filter(fn(g) => g.0 > 0).map(fn(g) => (g.0 - 1, g.1));
+        }
         if p.names.functions[f].owner is .Block(b) {
             self.require(p, p.blocks[b].generics, those, name, place);
         }
         self.require(p, p.functions[f].generics, those, name, place);
         self.ask_again(p);
         if context.wanted is .Nothing { self.here.unused.push(result); }
-        val kind: ExprKind = .Call(function: f, types, at: place, receiver, arguments: given);
+        val kind: ExprKind = .Call(
+            function: f,
+            types,
+            at: place,
+            receiver: value,
+            arguments: given,
+        );
         self.made(p, kind, result, at, context)
     }
 
@@ -309,10 +336,20 @@ impl Checker {
                 val message = "parameter `{name}` isn't `mut`, so its argument has no `&`";
                 self.problems.push(Diagnostic.error("E0211", "R0340", at, message));
             }
-            return self.expr(p, inside ?? n, context.wants(wanted));
+            val around = match wanted {
+                .Type(t) if convention == .Borrow => context.reads(t),
+                _ => context.wants(wanted),
+            };
+            return self.expr(p, inside ?? n, around);
         }
         // R0341: it has exactly the type of the parameter.
-        val e = self.expr(p, inside ?? n, context.wants(.Any));
+        val whole = self.expr(p, inside ?? n, context.wants(.Any));
+        val e = match wanted {
+            .Type(t) if !self.fits(self.type_of(whole), t) => {
+                self.unwrapped_to(p, whole, t) ?? whole
+            }
+            _ => whole,
+        };
         if !self.is_place(e) && !self.fits_everywhere(self.type_of(e)) {
             val message = "parameter `{name}` is `mut`, so its argument is a variable or a part of one";
             return self.wrong(p, at, Diagnostic.error("E0211", "R0339", at, message));
