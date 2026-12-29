@@ -1,7 +1,7 @@
 import ~/base.{Id, Span, Table};
 import ~/names.{Block, Declared, DeclaredFunction, Known};
 import ~/syntax.{Name};
-import ~/types.{Type, WholeNumber};
+import ~/types.{Parameter, Type, WholeNumber};
 
 /// The body of a function after checking: the typed tree.
 ///
@@ -12,6 +12,8 @@ pub struct Body {
     pub locals: Table<Local>,
     pub exprs: Table<Expr>,
     pub loops: Table<Loop>,
+    /// What the type parameters of the generic things are that it uses.
+    pub arguments: Table<TypeArguments>,
     /// What the function gives.
     pub value: Id<Expr>,
 }
@@ -31,6 +33,10 @@ pub enum BodyOf {
 /// The trees of a program, without those that have something the compiler can't do yet. A
 /// pass that looks at all code goes through `all`.
 pub struct Bodies { pub all: Table<Body>, pub of_functions: Map<Id<DeclaredFunction>, Id<Body>> }
+
+/// What the type parameters of something are where it is used. Those of an `impl` block
+/// stand before those of the function.
+pub struct TypeArguments { pub all: List<(Id<Parameter>, Id<Type>)> }
 
 /// A loop.
 pub struct Loop {
@@ -92,17 +98,19 @@ pub enum ExprKind {
     /// A constant of a module.
     Constant(Id<Declared>),
     /// A constant of an `impl` block, by its position there.
-    BlockConstant(Id<Block>, Int),
+    BlockConstant(Id<Block>, Int, Id<TypeArguments>),
+    /// A length, which is a constant in the body (R2328).
+    Length(Id<Parameter>),
     /// `(a, b)`
     Tuple(List<Id<Expr>>),
     /// A field, by its position in the struct or the tuple.
     Field(Id<Expr>, Int),
     /// A struct: the values in the order in which they are computed, each with the
     /// position of its field. The others come from `rest` (R0507), and without one, they
-    /// have their default values.
-    Struct(Id<Type>, List<(Int, Id<Expr>)>, rest: Option<Id<Expr>>),
-    /// A variant of an enum, by its position, with its values as in a struct.
-    Variant(Id<Type>, Int, List<(Int, Id<Expr>)>),
+    /// have their default values. The type of the struct is `ty`.
+    Struct(List<(Int, Id<Expr>)>, rest: Option<Id<Expr>>),
+    /// A variant of the enum `ty`, by its position, with its values as in a struct.
+    Variant(Int, List<(Int, Id<Expr>)>),
     /// `-x`. The operator stands at the span.
     Negate(Id<Expr>, Span),
     Not(Id<Expr>),
@@ -124,6 +132,7 @@ pub enum ExprKind {
     /// their default values. The name of the function stands at `at`.
     Call(
         function: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
         at: Span,
         receiver: Option<Id<Expr>>,
         arguments: List<(Int, Id<Expr>)>,
@@ -223,24 +232,36 @@ impl ExprKind {
     };
 }
 
+impl ExprKind {
+    /// What it uses that can have type parameters: which function, if it is one, what the
+    /// parameters are, and where it is named.
+    pub fn generic(self) -> Option<
+        (Option<Id<DeclaredFunction>>, Id<TypeArguments>, Option<Span>),
+    > => match self {
+        .Call(f, types, at, _, _) => some((some(f), types, some(at))),
+        .BlockConstant(_, _, types) => some((none, types, none)),
+        _ => none,
+    };
+}
+
 impl Expr {
     /// The expressions directly in this one, in the order in which they are
     /// computed. A pass that looks for something in a whole body needs nothing
     /// else.
     pub fn parts(self) -> List<Id<Expr>> => match self.kind {
         .Unit | .Number(_) | .Fraction(_) | .Bool(_) | .Char(_) | .Duration(_) => [],
-        .Bytes(_) | .Local(_) | .Constant(_) | .BlockConstant(_, _) => [],
+        .Bytes(_) | .Local(_) | .Constant(_) | .BlockConstant(_, _, _) | .Length(_) => [],
         .Continue(_) | .Wrong => [],
         .Tuple(parts) => parts.copy(),
         .Text(_, values) => values.map(fn(v) => v.value),
         .Field(of, _) => [of],
-        .Struct(_, values, rest) => and(values.map(fn(v) => v.1), rest),
-        .Variant(_, _, values) => values.map(fn(v) => v.1),
+        .Struct(values, rest) => and(values.map(fn(v) => v.1), rest),
+        .Variant(_, values) => values.map(fn(v) => v.1),
         .Negate(of, _) | .Not(of) | .Invert(of) | .Convert(of) => [of],
         .Arithmetic(left, _, right) => [left, right],
         .Compare(left, _, right) => [left, right],
         .Both(left, right) | .Either(left, right) => [left, right],
-        .Call(_, _, receiver, arguments) => {
+        .Call(_, _, _, receiver, arguments) => {
             mut all = and([], receiver);
             all.extend(arguments.map(fn(a) => a.1));
             all

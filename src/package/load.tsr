@@ -4,7 +4,7 @@ import std/testing.{MemFs};
 
 import ~/base.{Id, Source, Sources, Table};
 import ~/diag.{Diagnostic, has_errors};
-import ~/syntax.{Import, parse};
+import ~/syntax.{Import, parse, parse_signatures};
 
 /// Why a command can't run (R2922).
 @derive(Error, Eq, Debug)
@@ -19,7 +19,13 @@ pub val PRELUDE_MODULES: List<Str> = ["prelude", "os", "fs", "hash", "net", "io"
 ///
 /// `here` is the current directory, and `library` the one of the standard library.
 /// After an error of the grammar, only such errors are returned (R2920).
-pub fn load(path: Path, here: Path, library: Path) -> (Packages, List<Diagnostic>)
+///
+/// The bodies in the library are only read `with_library`. What only they need isn't
+/// read then either.
+pub fn load(path: Path, here: Path, library: Path, with_library: Bool) -> (
+    Packages,
+    List<Diagnostic>,
+)
     fails CannotLoad
     with  Fs
 {
@@ -55,7 +61,7 @@ pub fn load(path: Path, here: Path, library: Path) -> (Packages, List<Diagnostic
             fail CannotLoad { message }
         }
     }
-    val std = try l.library(absolute(library, here));
+    val std = try l.library(absolute(library, here), with_library);
     val by_source = Map.of(l.files.ids().map(fn(f) => (l.files[f].source, f)));
     mut packages = Packages {
         readable: !has_errors(l.syntax),
@@ -199,7 +205,7 @@ impl Loader {
             is_wrong: false,
         });
         val m = self.add_module(package, .Source, "", file.parent() ?? file.copy());
-        try self.add_file(m, file);
+        try self.add_file(m, file, with_bodies: true);
     }
 
     // ---- Modules -----------------------------------------------------------------
@@ -241,8 +247,8 @@ impl Loader {
         with  Fs
     {
         val m = self.add_module(p, place, path, directory);
-        for f in files.filter(fn(f) => !is_test(f)) { try self.add_file(m, f); }
-        for f in files.filter(fn(f) => is_test(f)) { try self.add_file(m, f); }
+        for f in files.filter(fn(f) => !is_test(f)) { try self.add_file(m, f, with_bodies: true); }
+        for f in files.filter(fn(f) => is_test(f)) { try self.add_file(m, f, with_bodies: true); }
     }
 
     /// Adds a module without files.
@@ -260,7 +266,10 @@ impl Loader {
     }
 
     /// The standard library. Only what the program needs of it is read.
-    fn library(mut self, directory: Path) -> Id<Package> fails CannotLoad with Fs {
+    fn library(mut self, directory: Path, with_bodies: Bool) -> Id<Package>
+        fails CannotLoad
+        with  Fs
+    {
         val found = try modules_in(directory, "", nested: false);
         if !found.any(fn(m) => m.0 == "prelude") {
             fail CannotLoad { message: "the standard library isn't in `{directory}`" };
@@ -286,7 +295,7 @@ impl Loader {
             val m = modules.get(path) ?? continue;
             val files = found.find(fn(f) => f.0 == path).map(fn(f) => f.2.copy()) ?? [];
             for f in files.filter(fn(f) => !is_test(f)) {
-                val file = try self.add_file(m, f);
+                val file = try self.add_file(m, f, with_bodies);
                 needed.extend(self.modules_needed(file));
             }
         }
@@ -299,19 +308,28 @@ impl Loader {
     fn modules_needed(self, f: Id<File>) -> List<Str> {
         val is_library = self.packages[self.modules[self.files[f].module].package].origin
             == .Library;
-        self.files[f].tree.imports().filter_map(
-            fn(i) => if is_library && i.own_package {
+        val used = if is_library { some(self.files[f].tree.words_used()) } else { none };
+        self.files[f].tree.imports().filter_map(fn(i) {
+            if used is some(words) && !i.binds().any(fn(n) => words.contains(n)) { return none; }
+            if is_library && i.own_package {
                 some(i.path.map(fn(n) => n.text.copy()).join("/"))
             } else {
                 module_of_library(i)
-            },
-        )
+            }
+        })
     }
 
     /// Reads a file of a module, and parses it.
-    fn add_file(mut self, m: Id<Module>, path: Path) -> Id<File> fails CannotLoad with Fs {
+    fn add_file(mut self, m: Id<Module>, path: Path, with_bodies: Bool) -> Id<File>
+        fails CannotLoad
+        with  Fs
+    {
         val source = try self.read(path);
-        val (tree, problems) = parse(self.sources, source);
+        val (tree, problems) = if with_bodies {
+            parse(self.sources, source)
+        } else {
+            parse_signatures(self.sources, source)
+        };
         self.syntax.extend(problems);
         val for_tests = is_test(path) || self.modules[m].place == .Tests;
         val file = self.files.add(File { source, module: m, for_tests, tree });
@@ -483,6 +501,11 @@ pub fn load_texts(files: Map<Str, Str>) -> (Packages, List<Diagnostic>) {
     if only.is_none() { all["/app/{MANIFEST}"] = SMALL_MANIFEST.copy(); }
     for (path, text) in files { all[Path.new("/app/{path}").normalize().to_str()] = text.copy(); }
     using Fs = MemFs.with_files(all) {
-        load(Path.new(only ?? "."), Path.new("/app"), Path.new("/std")) catch e { panic("{e}") }
+        load(
+            Path.new(only ?? "."),
+            Path.new("/app"),
+            Path.new("/std"),
+            with_library: false,
+        ) catch e { panic("{e}") }
     }
 }

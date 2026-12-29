@@ -194,6 +194,13 @@ The type of a value must be known where it stands before `.name`, `?.name`, `+` 
 
 - Error: E0218
 
+### R0152 The parts of an expression are looked at from left to right
+
+What is known about a type at a part comes from the expected type and from the parts before it. So `app("abc", fn(x) => x.len())` is right, and `app(fn(x) => x.len(), "abc")` isn't, because the type of `x` isn't known yet at `x.len()`. The first item of a list decides its type.
+
+- Error: E0218, E0201
+- Why: with one simple order, the reader finds the types as the compiler does.
+
 ### R0134 Signatures and fields write their types
 
 The types of parameters, results and struct fields are always written.

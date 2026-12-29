@@ -1,0 +1,425 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, Declared, DeclaredFunction};
+import ~/syntax.{Name, TypeArgument};
+import ~/traits.{lacks as lacks_trait};
+import ~/types.{Generics, Parameter, Place, Program, Type};
+
+/// Something that has to hold for types that a body uses. If a type in it is open, the
+/// answer has to wait.
+@derive(Copy)
+struct Need {
+    what: NeedKind,
+    /// Where an error is reported.
+    at: Span,
+    /// What needs it.
+    of: Str,
+}
+
+/// What has to hold.
+@derive(Plain)
+enum NeedKind {
+    /// The first type implements the second one, a trait.
+    Implements(Id<Type>, Id<Type>),
+    /// A bound says that both are the same (R2304).
+    Same(Id<Type>, Id<Type>),
+    /// The first one stands for the second one, an associated type of an open type.
+    StandsFor(Id<Type>, Id<Type>),
+}
+
+// Type parameters: what each of them is at a place, and what is asked of it.
+//
+// A use of something generic begins with an open type for each parameter. The expected
+// type, the arguments, and what follows make them known (R0152, R2316).
+impl Checker {
+    // ---- Open types for parameters -----------------------------------------------
+
+    /// The type parameters that can be used at a place.
+    fn params_at(self, p: Program, place: Place) -> List<Id<Parameter>> {
+        val (mine, around) = match place {
+            .Declared(d) => return p.params[d].copy(),
+            .Block(b) => return p.blocks[b].generics.params.map(fn(q) => q.0),
+            .Function(f) => (
+                p.functions[f].generics.params.map(fn(q) => q.0),
+                match p.names.functions[f].owner {
+                    .Block(b) => self.params_at(p, .Block(b)),
+                    .Trait(d) => self.params_at(p, .Declared(d)),
+                    .Module => [],
+                },
+            ),
+        };
+        mut all = around;
+        all.extend(mine);
+        all
+    }
+
+    /// A new open type for each parameter of a declaration.
+    fn open_params(mut self, p: Program, g: Generics) -> List<(Id<Parameter>, Id<Type>)> {
+        val those = self.solver.fresh_for(g);
+        for (_, default), (_, t) in g.params.zip(those) {
+            if default is some(d) {
+                val meant = self.solver.types.replace(p.names, d, those);
+                self.here.defaults.push((t, meant));
+            }
+        }
+        those
+    }
+
+    /// Keeps what type parameters are, for the tree.
+    fn keep(mut self, own all: List<(Id<Parameter>, Id<Type>)>) -> Id<TypeArguments> {
+        self.here.arguments.add(TypeArguments { all })
+    }
+
+    /// The type that a declaration is, with an open type for each parameter.
+    fn type_of_item(mut self, p: Program, d: Id<Declared>) -> Meant {
+        val (generics, alias) = match p.items[d] {
+            .Alias(g, of) => (g.copy(), some(of)),
+            .Struct(g, _) | .Enum(g, _) => (g.copy(), none),
+            _ => panic("only these declare a type"),
+        };
+        val those = self.open_params(p, generics);
+        val t = match alias {
+            some(of) => self.solver.types.replace(p.names, of, those),
+            none => p.simple.get(d) ?? self.solver.types.add(.Declared(d, those.map(fn(x) => x.1))),
+        };
+        if t == self.solver.types.known.wrong { .Wrong } else { .Type(t, self.keep(those)) }
+    }
+
+    /// A function, with an open type for each of its own parameters. `around` says what
+    /// those of its block are.
+    fn function_of(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        own around: List<(Id<Parameter>, Id<Type>)>,
+    ) -> Id<TypeArguments> {
+        mut all = around;
+        all.extend(self.open_params(p, p.functions[f].generics));
+        self.keep(all)
+    }
+
+    /// A type of a declaration, as it is for these arguments. An associated type of an open
+    /// type is an open type itself until that is known.
+    fn instance(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        those: List<(Id<Parameter>, Id<Type>)>,
+        at: Span,
+    ) -> Id<Type> {
+        val written = self.solver.types.replace(p.names, t, those);
+        val now = self.solver.settled(p, self.implementations, written, steps: 0);
+        self.wait_for_parts(p, now, at)
+    }
+
+    /// The type with an open one in place of each associated type that can't be known yet.
+    fn wait_for_parts(mut self, p: Program, t: Id<Type>, at: Span) -> Id<Type> {
+        if !self.solver.types.any_part(t, fn(part) => part is .Associated(_, _)) { return t; }
+        if self.solver.types[t].copy() is .Associated(of, _) {
+            if !self.solver.open.is_open(self.solver.types, of) { return t; }
+            val open = self.solver.open.fresh(&self.solver.types, .Any);
+            self.here.waiting.push(Need { what: .StandsFor(open, t), at, of: "" });
+            return open;
+        }
+        val inside = self.solver.types.parts(t);
+        mut new: List<Id<Type>> = [];
+        for part in inside { new.push(self.wait_for_parts(p, part, at)); }
+        self.solver.types.with_parts(p.names, t, new)
+    }
+
+    /// The wanted type can say what a type is. If it is another one, that is reported where
+    /// the value is finished.
+    fn expect(mut self, t: Id<Type>, context: Context) -> () {
+        if context.wanted is .Type(wanted) { _ = self.fits(t, wanted); }
+    }
+
+    // ---- Written type arguments --------------------------------------------------
+
+    /// `before<Int, 3>`: the parameters are these (R2317).
+    fn with_types(
+        mut self,
+        p: Program,
+        before: Meant,
+        written: List<TypeArgument>,
+        at: Span,
+    ) -> Meant {
+        val (name, a, count) = match before {
+            .Type(t, a) => {
+                val name = match self.solver.types[t] {
+                    .Declared(d, _) => p.names.declared[d].name.text.copy(),
+                    _ => self.show(p, t),
+                };
+                (name, a, self.here.arguments[a].all.len())
+            }
+            .Function(f, a) => (
+                p.functions[f].name.text.copy(),
+                a,
+                p.functions[f].generics.params.len(),
+            ),
+            .Trait(_) => return self.meant_wrong(Diagnostic.not_yet(at, "functions of traits")),
+            .Variant(t, i) => {
+                val name = self.variants(p, t)[i].name.text.copy();
+                val message = "the variant `{name}` takes no type arguments";
+                val problem = Diagnostic.error("E0201", "R2319", at, message);
+                return self.meant_wrong(problem.with_help("write them behind the enum"));
+            }
+            .Value(_) => {
+                val message = "a value takes no type arguments";
+                return self.meant_wrong(Diagnostic.error("E0201", "R2319", at, message));
+            }
+            .Module(_) | .Wrong => return before,
+        };
+        val forms = written.filter_map(
+            fn(w) => match w {
+                .Form(n) | .Length(n) => some(n),
+                .Associated(_, _) => none,
+            },
+        );
+        if forms.len() != count {
+            val s = if count == 1 { "" } else { "s" };
+            val message = "`{name}` takes {count} type argument{s}, found {forms.len()}";
+            return self.meant_wrong(Diagnostic.error("E0201", "R2318", at, message));
+        }
+        // The parameters of a function stand behind those of its block.
+        val all = self.here.arguments[a].all.copy();
+        for (param, open), n in all.slice(all.len() - count..all.len()).zip(forms) {
+            val t = p.written_type(self.here.file, n);
+            val wants_length = self.solver.types.parameters[param].is_length;
+            if t != self.solver.types.known.wrong
+                && self.solver.types.is_length(t) != wants_length {
+                val place = p[self.here.file].at(n);
+                val kind = if wants_length { "length" } else { "type" };
+                val what = self.solver.types.parameters[param].name.text.copy();
+                val message = "`{name}` takes a {kind} for `{what}`, and `{p.text(place)}` isn't one";
+                self.problems.push(Diagnostic.error("E0201", "R2331", place, message));
+                _ = self.fits(open, self.solver.types.known.wrong);
+                continue;
+            }
+            _ = self.fits(open, t);
+        }
+        before
+    }
+
+    // ---- Bounds ------------------------------------------------------------------
+
+    /// These types have to meet the bounds of a declaration (R2322).
+    fn require(
+        mut self,
+        p: Program,
+        g: Generics,
+        those: List<(Id<Parameter>, Id<Type>)>,
+        of: Str,
+        at: Span,
+    ) -> () {
+        for (t, b) in g.given {
+            val left = self.solver.types.replace(p.names, t, those);
+            val right = self.solver.types.replace(p.names, b, those);
+            self.ask(p, Need { what: .Same(left, right), at, of: of.copy() });
+        }
+        for (t, b) in g.bounds {
+            val left = self.solver.types.replace(p.names, t, those);
+            val right = self.solver.types.replace(p.names, b, those);
+            self.ask(p, Need { what: .Implements(left, right), at, of: of.copy() });
+        }
+    }
+
+    /// The arguments of a type have to meet the bounds of its declaration.
+    fn require_of_type(mut self, p: Program, t: Id<Type>, at: Span) -> () {
+        val (d, arguments) = match self.solver.types[t].copy() {
+            .Declared(d, arguments) if !arguments.is_empty() => (d, arguments),
+            _ => return,
+        };
+        val generics = match p.items[d] {
+            .Struct(g, _) | .Enum(g, _) => g.copy(),
+            _ => return,
+        };
+        val those = generics.params.map(fn(q) => q.0).zip(arguments);
+        self.require(p, generics, those, p.names.declared[d].name.text, at);
+    }
+
+    /// Asks whether something holds. If that isn't known yet, it is asked again later.
+    fn ask(mut self, p: Program, own need: Need) -> () {
+        val answer = match need.what {
+            .Implements(t, b) => self.solver.implements(p, self.implementations, t, b),
+            .Same(a, b) | .StandsFor(a, b) => {
+                self.solver.is_same(p, self.implementations, a, b, steps: 0)
+            }
+        };
+        val problem = match answer {
+            .Yes => return,
+            .Unknown => {
+                self.here.waiting.push(need);
+                return;
+            }
+            // That it doesn't implement the trait is another need.
+            .No if need.what is .Same(t, _) && self.has_no_such(p, t) => return,
+            .No => self.unmet(p, need),
+        };
+        // A block often repeats the bounds of its type.
+        val is_known = self.problems.any(
+            fn(o) => o.at == problem.at && o.message == problem.message,
+        );
+        if !is_known { self.problems.push(problem); }
+    }
+
+    /// Whether it is an associated type of a type that has none with its name.
+    fn has_no_such(mut self, p: Program, t: Id<Type>) -> Bool {
+        val of = match self.solver.types[self.now(p, t)] {
+            .Associated(of, _) => of,
+            _ => return false,
+        };
+        !(self.solver.types[of] is .Param(_) | .SelfType | .Associated(_, _))
+    }
+
+    /// The error for something that doesn't hold.
+    fn unmet(mut self, p: Program, need: Need) -> Diagnostic {
+        val help = "`{need.of}` requires it of its type argument";
+        match need.what {
+            .Implements(t, b) => {
+                val of = self.now(p, t);
+                val bound = self.now(p, b);
+                lacks_trait(p, self.solver, of, bound, need.at, "R2322").with_help(help)
+            }
+            .Same(a, b) => {
+                val message = "`{self.show(p, self.now(p, a))}` isn't `{self.show(p, self.now(p, b))}`";
+                Diagnostic.error("E0604", "R2322", need.at, message).with_help(help)
+            }
+            .StandsFor(a, b) => {
+                val (found, wanted) = (self.now(p, a), self.now(p, b));
+                val message = "expected {self.shown(p, wanted)}, found {self.shown(p, found)}";
+                Diagnostic.error("E0201", "R0643", need.at, message)
+            }
+        }
+    }
+
+    /// The type with all that is known about it now.
+    fn now(mut self, p: Program, t: Id<Type>) -> Id<Type> {
+        val whole = self.solver.open.whole(&self.solver.types, p.names, t);
+        self.solver.settled(p, self.implementations, whole, steps: 0)
+    }
+
+    /// Asks everything again that couldn't be answered, as long as that helps.
+    fn ask_again(mut self, p: Program) -> () {
+        mut before = self.here.waiting.len() + 1;
+        while !self.here.waiting.is_empty() && self.here.waiting.len() < before {
+            before = self.here.waiting.len();
+            val all = self.here.waiting.copy();
+            self.here.waiting.clear();
+            for need in all { self.ask(p, need.copy()); }
+        }
+    }
+
+    /// The type of an expression at a place that needs to know it (R0133).
+    fn known_type(mut self, p: Program, e: Id<Expr>) -> Id<Type> {
+        if self.is_unknown(self.type_of(e)) { self.ask_again(p); }
+        self.type_of(e)
+    }
+
+    /// Whether nothing at all is known about a type.
+    fn is_unknown(self, t: Id<Type>) -> Bool {
+        self.solver.open.group(self.solver.types, t) == some(.Any)
+    }
+
+    /// The error for a value before `.name` whose type isn't known there (R0133).
+    fn not_known_here(mut self, p: Program, name: Name, at: Span) -> Id<Expr> {
+        val message = "the type of the value before `.{name.text}` isn't known here";
+        val problem = Diagnostic.error("E0218", "R0133", name.at, message);
+        self.wrong(
+            p,
+            at,
+            problem.with_help("write the type of the variable, such as `fn(x: Int) => …`"),
+        )
+    }
+
+    // ---- The end of a body -------------------------------------------------------
+
+    /// Finds out what the open types are that no use has decided.
+    fn decide_rest(mut self, p: Program) -> () {
+        self.ask_again(p);
+        for t in self.here.unused.copy() {
+            if self.is_unknown(t) { _ = self.fits(t, self.solver.types.known.unit); }
+        }
+        self.solver.open.decide_all(&self.solver.types);
+        self.ask_again(p);
+        // R2313
+        for (t, default) in self.here.defaults.copy() {
+            if self.is_unknown(t) {
+                _ = self.fits(t, default);
+                self.ask_again(p);
+            }
+        }
+        self.report_send(p);
+        // Another error can be the reason why a type isn't known.
+        val wrong = self.solver.types.known.wrong;
+        val is_right = self.problems.len() == self.here.problems_before
+            && !self.here.exprs.ids().any(fn(e) => self.here.exprs[e].ty == wrong);
+        if is_right { self.report_open(p); }
+    }
+
+    /// Whether a type is `Send` is something that `traits` can't say yet.
+    fn report_send(mut self, p: Program) -> () {
+        val send = p.names.known.get(.Send) ?? return;
+        for need in self.here.waiting.copy() {
+            if need.what is .Implements(t, b)
+                && self.solver.types[b] == .Trait(send, [])
+                && self.type_is_right(t) {
+                self.problems.push(Diagnostic.not_yet(need.at, "the trait `Send`"));
+            }
+        }
+    }
+
+    /// Whether nothing in a type was reported.
+    fn type_is_right(self, t: Id<Type>) -> Bool {
+        val now = self.solver.open.outer(self.solver.types, t);
+        !self.solver.types.any_part(now, fn(part) => part == .Wrong)
+    }
+
+    /// Reports each type that nothing decides once (R0132): at the variable, where it can
+    /// be written, or else where it comes from.
+    fn report_open(mut self, p: Program) -> () {
+        mut reported: List<Int> = [];
+        for l in self.here.locals.ids() {
+            val (name, at) = (self.here.locals[l].name.copy(), self.here.locals[l].at);
+            val what = "the type of `{name}`";
+            val help = "write its type: `{name}: Int`, for example";
+            self.report_if_open(p, self.here.locals[l].ty, what, at, help, &reported);
+        }
+        for e in self.here.exprs.ids() {
+            if self.here.exprs[e].kind.generic() is some((of, a, named)) {
+                val place = named ?? self.here.exprs[e].at;
+                val name = match of {
+                    some(f) => p.functions[f].name.text.copy(),
+                    none => p.text(place),
+                };
+                for (param, t) in self.here.arguments[a].all.copy() {
+                    val shown = self.solver.types.parameters[param].name.text.copy();
+                    val what = "the type parameter `{shown}` of `{name}`";
+                    val help = "write the type arguments, or give the result a type";
+                    self.report_if_open(p, t, what, place, help, &reported);
+                }
+            }
+            val (ty, at) = (self.here.exprs[e].ty, self.here.exprs[e].at);
+            val help = "put the value in a variable with a type";
+            self.report_if_open(p, ty, "the type of this value", at, help, &reported);
+        }
+    }
+
+    /// Reports a type if something in it is open that wasn't reported before.
+    fn report_if_open(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        what: Str,
+        at: Span,
+        help: Str,
+        mut reported: List<Int>,
+    ) -> () {
+        val now = self.now(p, t);
+        val open = self.solver.open.unknown_in(self.solver.types, now);
+        if open.all(fn(n) => reported.contains(n)) { return; }
+        reported.extend(open);
+        val known = if self.is_unknown(now) { "" } else { ": only `{self.show(p, now)}` is known" };
+        val message = "nothing says what {what} is{known}";
+        self.problems.push(Diagnostic.error("E0218", "R0132", at, message).with_help(help));
+    }
+}

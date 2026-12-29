@@ -11,9 +11,10 @@ enum Meant {
     /// A value. It is in the tree already.
     Value(Id<Expr>),
     Module(Id<Module>),
-    Type(Id<Type>),
+    /// The second part says what the parameters of the declaration are that is named.
+    Type(Id<Type>, Id<TypeArguments>),
     Trait(Id<Declared>),
-    Function(Id<DeclaredFunction>),
+    Function(Id<DeclaredFunction>, Id<TypeArguments>),
     /// A variant of this type, by its position.
     Variant(Id<Type>, Int),
     /// What was reported.
@@ -29,6 +30,10 @@ impl Checker {
         .Member(of, name) => {
             val before = self.meant(p, of, context);
             self.member(p, before, name, p[self.here.file].at(n), context)
+        }
+        .WithTypes(of, arguments) => {
+            val before = self.meant(p, of, context);
+            self.with_types(p, before, arguments, p[self.here.file].at(n))
         }
         _ => .Value(self.expr(p, n, context.wants(.Any))),
     };
@@ -46,9 +51,18 @@ impl Checker {
             ));
         }
         if name.text == "Self" {
-            if self.here.self_type is some(t) { return .Type(t); }
+            if self.here.self_type is some(t) { return .Type(t, self.keep([])); }
             val message = "`Self` stands only in an `impl` block or a trait";
             return self.meant_wrong(Diagnostic.error("E0124", "R0535", name.at, message));
+        }
+        if self.here.params.find(
+            fn(q) => self.solver.types.parameters[q].name.text == name.text,
+        ) is some(q) {
+            if self.solver.types.parameters[q].is_length {
+                val int = self.solver.types.known.int;
+                return .Value(self.made(p, .Length(q), int, name.at, context.wants(.Any)));
+            }
+            return .Type(self.solver.types.add(.Param(q)), self.keep([]));
         }
         match p.names.find(p.packages, self.here.file, name.text) {
             some(.Item(d)) => self.item(p, d, name.at, context),
@@ -83,12 +97,8 @@ impl Checker {
     /// What a declaration of a module stands for. Its name ends at `at`.
     fn item(mut self, p: Program, d: Id<Declared>, at: Span, context: Context) -> Meant {
         match p.names.declared[d].item {
-            .Function(f) => .Function(f),
-            .Struct(_) | .Enum(_) | .Alias(_) => match self.type_of_item(p, d) {
-                some(t) if t == self.solver.types.known.wrong => .Wrong,
-                some(t) => .Type(t),
-                none => self.meant_wrong(Diagnostic.not_yet(at, "type parameters")),
-            }
+            .Function(f) => .Function(f, self.function_of(p, f, [])),
+            .Struct(_) | .Enum(_) | .Alias(_) => self.type_of_item(p, d),
             .Trait(_, _) => .Trait(d),
             .Constant(_) => {
                 val ty = self.constant_type(p, d)
@@ -105,12 +115,6 @@ impl Checker {
             }
         }
     }
-
-    /// The type that a declaration is. `none` if it has type parameters.
-    fn type_of_item(self, p: Program, d: Id<Declared>) -> Option<Id<Type>> => match p.items[d] {
-        .Alias(generics, of) => if generics.params.is_empty() { some(of) } else { none }
-        _ => p.simple.get(d).or(self.solver.types.find(.Declared(d, []))),
-    };
 
     /// `before.name`
     fn member(
@@ -131,14 +135,14 @@ impl Checker {
                     _ => .Wrong,
                 }
             }
-            .Type(t) => self.member_of_type(p, t, name, at, context),
+            .Type(t, _) => self.member_of_type(p, t, name, at, context),
             .Trait(_) => self.meant_wrong(Diagnostic.not_yet(name.at, "functions of traits")),
             .Value(e) => .Value(self.field(p, e, name, at, context.wants(.Any))),
             .Variant(t, i) => {
                 val shown = self.variants(p, t)[i].name.text.copy();
                 self.no_member(name, "field", "`{shown}`", [])
             }
-            .Function(f) => {
+            .Function(f, _) => {
                 val shown = p.functions[f].name.text.copy();
                 self.no_member(name, "field", "the function `{shown}`", [])
             }
@@ -160,7 +164,7 @@ impl Checker {
         }
         val shown = self.show(p, t);
         match self.own_member(p, t, name.text) {
-            some(.Function(f)) if p.functions[f].receiver.is_some() => {
+            some(.Function(_, f)) if p.functions[f].receiver.is_some() => {
                 val message = "`{name.text}` is called on a value of `{shown}`, not on the type";
                 return self.meant_wrong(Diagnostic.error(
                     "E0204",
@@ -169,9 +173,10 @@ impl Checker {
                     message,
                 ).with_help("write the value before `.{name.text}`"));
             }
-            some(.Function(f)) => {
+            some(.Function(b, f)) => {
                 self.look_at_member(p, f, name);
-                return .Function(f);
+                val those = self.block_arguments(p, b, t);
+                return .Function(f, self.function_of(p, f, those));
             }
             some(.Constant(b, i)) => {
                 val constant = p.blocks[b].members.constants[i].copy();
@@ -183,10 +188,17 @@ impl Checker {
                     name,
                     "constant",
                 );
-                val kind: ExprKind = .BlockConstant(b, i);
-                return .Value(self.made(p, kind, constant.ty, at, context.wants(.Any)));
+                val those = self.block_arguments(p, b, t);
+                val ty = self.instance(p, constant.ty, those, name.at);
+                self.require(p, p.blocks[b].generics, those, name.text, at);
+                val kind: ExprKind = .BlockConstant(b, i, self.keep(those));
+                return .Value(self.made(p, kind, ty, at, context.wants(.Any)));
             }
-            some(.Later) => return self.meant_wrong(Diagnostic.not_yet(name.at, "type parameters")),
+            some(.Several) => {
+                return self.meant_wrong(several_blocks(name, shown).with_help(
+                    "write the type arguments before the dot",
+                ));
+            }
             none => {}
         }
         if self.of_traits.contains(name.text) || self.numbered(p, t, name.text) {
@@ -220,26 +232,30 @@ impl Checker {
             .Value(e) => return self.given(p, e, context),
             .Wrong => return self.silent(p, name.at),
             .Variant(t, i) if self.variants(p, t)[i].fields.is_empty() => {
-                return self.made(p, .Variant(t, i, []), t, name.at, context);
+                self.expect(t, context);
+                self.require_of_type(p, t, name.at);
+                return self.made(p, .Variant(i, []), t, name.at, context);
             }
             // An implementation of the system needs a capability (R1040).
-            .Type(t) if self.is_marker(p, t) && self.is_of_library(p, t) => {
+            .Type(t, _) if self.is_marker(p, t) && self.is_of_library(p, t) => {
                 val what = "the implementations of the system";
                 return self.wrong(p, name.at, Diagnostic.not_yet(name.at, what));
             }
-            .Type(t) if self.is_marker(p, t) => {
-                return self.made(p, .Struct(t, [], none), t, name.at, context);
+            .Type(t, _) if self.is_marker(p, t) => {
+                self.expect(t, context);
+                self.require_of_type(p, t, name.at);
+                return self.made(p, .Struct([], none), t, name.at, context);
             }
-            .Type(t) if self.is_positional(p, t) => {
+            .Type(t, _) if self.is_positional(p, t) => {
                 return self.wrong(p, name.at, Diagnostic.not_yet(name.at, "functions as values"));
             }
-            .Function(_) | .Variant(_, _) => {
+            .Function(_, _) | .Variant(_, _) => {
                 return self.wrong(p, name.at, Diagnostic.not_yet(name.at, "functions as values"));
             }
-            .Type(_) if self.wants_a_type(p, context) => {
+            .Type(_, _) if self.wants_a_type(p, context) => {
                 return self.wrong(p, name.at, Diagnostic.not_yet(name.at, "types as values"));
             }
-            .Type(_) => "a type",
+            .Type(_, _) => "a type",
             .Trait(_) => "a trait",
             .Module(_) => "a module",
         };
@@ -270,7 +286,7 @@ impl Checker {
         if arguments.is_empty() { return all; }
         val those = p.params[d].zip(arguments);
         for mut v in all {
-            for mut f in v.fields { f.1 = self.solver.types.replace(p.names, f.1, those); }
+            for mut f in v.fields { f.1 = self.instance(p, f.1, those, v.name.at); }
         }
         all
     }

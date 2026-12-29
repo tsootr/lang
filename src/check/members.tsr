@@ -1,37 +1,61 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
 import ~/names.{Block, Declared, DeclaredFunction, is_visible, show_visibility};
-import ~/syntax.{Argument, Name};
-import ~/types.{Field as FieldType, Program, Type};
+import ~/syntax.{Argument, Name, TypeArgument};
+import ~/types.{Field as FieldType, Parameter, Program, Type};
 
 /// What the `impl` blocks of a type declare under a name.
 @derive(Plain)
 enum OwnMember {
-    Function(Id<DeclaredFunction>),
+    /// The block has type parameters, too.
+    Function(Id<Block>, Id<DeclaredFunction>),
     /// A constant, by its position in the block.
     Constant(Id<Block>, Int),
-    /// One of a block with type parameters.
-    Later,
+    /// Several blocks have it, each for other type arguments, and those aren't known yet.
+    Several,
 }
 
 impl Checker {
     /// What the blocks of a type itself have under a name (R0528), without its traits.
-    fn own_member(self, p: Program, t: Id<Type>, name: Str) -> Option<OwnMember> {
+    /// Nothing is found out about open types by that.
+    fn own_member(mut self, p: Program, t: Id<Type>, name: Str) -> Option<OwnMember> {
+        mut all: List<OwnMember> = [];
         for b in self.implementations.own_blocks(self.solver.types[t]) {
             val found = match p.blocks[b].members.functions.find(
                 fn(f) => p.functions[f].name.text == name,
             ) {
-                some(f) => some(OwnMember.Function(f)),
+                some(f) => some(OwnMember.Function(b, f)),
                 none => p.blocks[b].members.constants.position(fn(c) => c.name.text == name).map(
                     fn(i) => OwnMember.Constant(b, i),
                 ),
             };
-            if found.is_none() { continue; }
-            if !p.blocks[b].generics.params.is_empty() { return some(.Later); }
             // R0537: another block can be for other arguments of the type.
-            if p.blocks[b].for_type == t { return found; }
+            if found is some(m) && self.is_block_for(p, b, t) { all.push(m); }
         }
-        none
+        if all.len() > 1 { some(.Several) } else { all.first() }
+    }
+
+    /// Whether a block without a trait can be for a type.
+    fn is_block_for(mut self, p: Program, b: Id<Block>, t: Id<Type>) -> Bool {
+        val for_type = p.blocks[b].for_type;
+        if for_type == t { return true; }
+        val mark = self.solver.open.mark();
+        val those = self.solver.fresh_for(p.blocks[b].generics);
+        val found = self.solver.types.replace(p.names, for_type, those);
+        val fits = self.solver.open.unify(self.solver.types, found, t);
+        self.solver.open.undo(mark);
+        fits
+    }
+
+    /// What the parameters of a block are for a type that it is for. This can say what open
+    /// types are.
+    fn block_arguments(mut self, p: Program, b: Id<Block>, t: Id<Type>) -> List<
+        (Id<Parameter>, Id<Type>),
+    > {
+        val those = self.solver.fresh_for(p.blocks[b].generics);
+        val found = self.solver.types.replace(p.names, p.blocks[b].for_type, those);
+        _ = self.fits(found, t);
+        those
     }
 
     /// Reports the use of a function that this file doesn't see.
@@ -54,7 +78,7 @@ impl Checker {
             _ => return none,
         };
         val those = p.params[d].zip(arguments);
-        for mut f in all { f.ty = self.solver.types.replace(p.names, f.ty, those); }
+        for mut f in all { f.ty = self.instance(p, f.ty, those, f.name.at); }
         some((d, all))
     }
 
@@ -62,8 +86,9 @@ impl Checker {
     fn field(mut self, p: Program, e: Id<Expr>, name: Name, at: Span, context: Context) -> Id<
         Expr,
     > {
-        val ty = self.type_of(e);
+        val ty = self.known_type(p, e);
         if self.fits_everywhere(ty) { return self.silent(p, at); }
+        if self.is_unknown(ty) { return self.not_known_here(p, name, at); }
         if self.solver.types[ty].copy() is .Tuple(parts) {
             val i = Int.parse(name.text) catch { _ => -1 };
             if parts.get(i) is some(part) { return self.made(p, .Field(e, i), part, at, context); }
@@ -95,7 +120,7 @@ impl Checker {
     /// stands for one that has more than the type says.
     fn reads_through(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[t] {
         .Declared(d, _) => p.names.is_library(p.packages, d) && !p.params[d].is_empty(),
-        .Array(_, _) | .Any(_) | .Function(_) | .Param(_) | .SelfType | .Associated(_, _) => true,
+        .Array(_, _) | .Any(_) | .Function(_) => true,
         _ => false,
     };
 
@@ -123,27 +148,39 @@ impl Checker {
         p: Program,
         e: Id<Expr>,
         name: Name,
+        types: Option<List<TypeArgument>>,
         place: Span,
         arguments: List<Argument>,
         at: Span,
         context: Context,
     ) -> Id<Expr> {
         // The methods of a number without a type are those of `Int` or `Float`.
-        val before = self.type_of(e);
+        val before = self.known_type(p, e);
         self.solver.open.decide(&self.solver.types, before);
         val ty = self.type_of(e);
         if self.fits_everywhere(ty) {
             self.only_check(p, arguments, context);
             return self.silent(p, at);
         }
+        if self.is_unknown(ty) {
+            self.only_check(p, arguments, context);
+            return self.not_known_here(p, name, at);
+        }
         match self.own_member(p, ty, name.text) {
-            some(.Function(f)) => {
+            some(.Function(b, f)) => {
                 self.look_at_member(p, f, name);
-                return self.call_on(p, f, e, name, place, arguments, at, context);
+                val those = self.block_arguments(p, b, ty);
+                val a = self.function_of(p, f, those);
+                if types is some(written)
+                    && self.with_types(p, .Function(f, a), written, name.at) is .Wrong {
+                    self.only_check(p, arguments, context);
+                    return self.silent(p, at);
+                }
+                return self.call_on(p, f, a, e, name, place, arguments, at, context);
             }
-            some(.Later) => {
+            some(.Several) => {
                 self.only_check(p, arguments, context);
-                return self.wrong(p, at, Diagnostic.not_yet(name.at, "type parameters"));
+                return self.wrong(p, at, several_blocks(name, self.show(p, ty)));
             }
             some(.Constant(_, _)) | none => {}
         }
@@ -172,6 +209,7 @@ impl Checker {
         mut self,
         p: Program,
         f: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
         e: Id<Expr>,
         name: Name,
         place: Span,
@@ -194,11 +232,18 @@ impl Checker {
             };
         // R0345
         if receiver == .Change { _ = self.must_change(p, e, "R0345", self.here.exprs[e].at); }
-        self.call_function(p, f, some(e), place, arguments, at, context)
+        self.call_function(p, f, types, some(e), place, arguments, at, context)
     }
 
     /// Finds the mistakes in the arguments of a call that isn't understood.
     fn only_check(mut self, p: Program, arguments: List<Argument>, context: Context) -> () {
         for a in arguments { _ = self.argument(p, a.value, .Any, .Borrow, "", context); }
     }
+}
+
+/// The error for a name that several blocks of a type have, while its arguments aren't known
+/// (R0133).
+fn several_blocks(name: Name, shown: Str) -> Diagnostic {
+    val message = "`{name.text}` depends on the type arguments of `{shown}`, which aren't known here";
+    Diagnostic.error("E0218", "R0133", name.at, message)
 }

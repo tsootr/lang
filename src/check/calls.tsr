@@ -26,36 +26,61 @@ impl Checker {
         context: Context,
     ) -> Id<Expr> {
         val place = p[self.here.file].at(callee);
-        val meant = match p[self.here.file].expr(callee) {
+        // `x.name<Int>(…)`
+        val (named, written) = match p[self.here.file].expr(callee) {
+            .WithTypes(of, those) => (of, some(those)),
+            _ => (callee, none),
+        };
+        val plain = match p[self.here.file].expr(named) {
             .Member(of, name) => {
                 val before = self.meant(p, of, context);
                 match self.receiver(p, before, name, of, context) {
                     some(e) => {
-                        return self.call_method(p, e, name, place, arguments, at, context);
+                        return self.call_method(p, e, name, written, place, arguments, at, context);
                     }
                     none => self.member(p, before, name, place, context),
                 }
             }
-            _ => self.meant(p, callee, context),
+            _ => self.meant(p, named, context),
+        };
+        val meant = match written {
+            some(those) => self.with_types(p, plain, those, place),
+            none => plain,
         };
         match meant {
-            .Function(f) if self.is_known(p, f, .Println) => {
+            .Function(f, _) if self.is_known(p, f, .Println) => {
                 self.call_println(p, place, arguments, at, context)
             }
-            .Function(f) => self.call_function(p, f, none, place, arguments, at, context),
+            .Function(f, types) => self.call_function(
+                p,
+                f,
+                types,
+                none,
+                place,
+                arguments,
+                at,
+                context,
+            ),
             .Variant(t, i) => self.call_variant(p, t, i, place, arguments, at, context),
-            .Type(t) if self.is_number(t) => self.conversion(p, t, place, arguments, at, context),
-            .Type(t) if self.is_positional(p, t) => {
+            .Type(t, _) if self.is_number(t) => self.conversion(
+                p,
+                t,
+                place,
+                arguments,
+                at,
+                context,
+            ),
+            .Type(t, _) if self.is_positional(p, t) => {
                 self.call_struct(p, t, place, arguments, at, context)
             }
             .Wrong => {
                 self.only_check(p, arguments, context);
                 self.silent(p, at)
             }
-            .Type(_) | .Trait(_) | .Module(_) => {
+            .Type(_, _) | .Trait(_) | .Module(_) => {
                 self.only_check(p, arguments, context);
                 val what = match meant {
-                    .Type(_) => "type",
+                    .Type(_, _) => "type",
                     .Trait(_) => "trait",
                     _ => "module",
                 };
@@ -88,8 +113,8 @@ impl Checker {
         val is_value = match before {
             .Value(_) => true,
             .Variant(t, i) => self.variants(p, t)[i].fields.is_empty(),
-            .Type(t) if self.is_marker(p, t) => match self.own_member(p, t, name.text) {
-                some(.Function(f)) => p.functions[f].receiver.is_some(),
+            .Type(t, _) if self.is_marker(p, t) => match self.own_member(p, t, name.text) {
+                some(.Function(_, f)) => p.functions[f].receiver.is_some(),
                 _ => false,
             }
             _ => false,
@@ -112,6 +137,7 @@ impl Checker {
         mut self,
         p: Program,
         f: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
         receiver: Option<Id<Expr>>,
         place: Span,
         arguments: List<Argument>,
@@ -122,17 +148,28 @@ impl Checker {
             self.only_check(p, arguments, context);
             return self.wrong(p, at, Diagnostic.not_yet(place, what));
         }
-        val slots = p.functions[f].params.map(
-            fn(a) => Slot {
+        val those = self.here.arguments[types].all.copy();
+        val name = p.functions[f].name.text.copy();
+        val result = self.instance(p, p.functions[f].result, those, place);
+        self.expect(result, context);
+        mut slots: List<Slot> = [];
+        for a in p.functions[f].params {
+            slots.push(Slot {
                 name: a.name.text.copy(),
-                wanted: .Type(a.ty),
+                wanted: .Type(self.instance(p, a.ty, those, place)),
                 convention: a.convention,
                 has_default: a.has_default,
-            },
-        );
-        val given = self.arguments(p, p.functions[f].name.text, slots, place, arguments, context);
-        val kind: ExprKind = .Call(function: f, at: place, receiver, arguments: given);
-        self.made(p, kind, p.functions[f].result, at, context)
+            });
+        }
+        val given = self.arguments(p, name, slots, place, arguments, context);
+        if p.names.functions[f].owner is .Block(b) {
+            self.require(p, p.blocks[b].generics, those, name, place);
+        }
+        self.require(p, p.functions[f].generics, those, name, place);
+        self.ask_again(p);
+        if context.wanted is .Nothing { self.here.unused.push(result); }
+        val kind: ExprKind = .Call(function: f, types, at: place, receiver, arguments: given);
+        self.made(p, kind, result, at, context)
     }
 
     /// `println(x)`. The argument can have any type that has a text.
@@ -170,6 +207,8 @@ impl Checker {
         // as the missing one.
         mut complete = true;
         for n in 0..arguments.len() {
+            // An earlier argument can say what a later one has to be.
+            self.ask_again(p);
             val value = arguments[n].value;
             val at = p[self.here.file].at(value);
             // R0415: behind an argument with a name, a variable stands for the parameter with
