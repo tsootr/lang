@@ -99,7 +99,7 @@ Both implement `Eq`, `Ord`, `Hash`, `Debug`, `Copy`, `Data` and `Arbitrary` when
 ## See also
 
 - [08](https://github.com/tsootr/book/blob/main/08-errors.md) for `fails`, `try` and `catch`, and when to use `Option`, an error or a panic.
-- [errors](https://github.com/tsootr/lang/blob/main/docs/reference/errors.md) for the exact rules of `??`, `?.` and `try` on optional values.
+- [errors](../reference/errors.md) for the exact rules of `??`, `?.` and `try` on optional values.
 
 ## Design rationale
 

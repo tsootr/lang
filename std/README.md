@@ -1,15 +1,7 @@
-# The standard library of Tsootr
+# The standard library
 
-The sources of the standard library, written in [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md): one folder for each module. The `tsootr` program contains them, so nobody has to install them.
-
-What each module offers is described in [std-docs](https://github.com/tsootr/std-docs/blob/main/README.md). Some of the modules described there aren't written yet.
+The sources, written in Tsootr: one folder for each module. What a module offers is described on its page in [docs/std](../docs/std/README.md). Some of the modules there aren't written yet.
 
 `runtime/` and `sys/` belong to the compiler: programs can't import them.
 
-## Tests
-
-The compiler in [bootstrap](https://github.com/tsootr/bootstrap/blob/main/README.md) tests the library, and has this repository as a submodule. There are no checks here.
-
-## Licence
-
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose.
+`TSOOTR_STD` tells a compiler to use this folder, so a change here needs no new compiler. [bootstrap](https://github.com/tsootr/bootstrap/blob/main/README.md) has the tests of the library.

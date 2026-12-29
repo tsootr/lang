@@ -365,7 +365,7 @@ In the form for a struct, `positional` alone means `positional: true`, and a fie
 `html"…"`. The tag names a type that implements `TemplateFormat`, or a module with such a type of the same name: after `import std/term;`, `term"…"` is one.
 
 - Error: E0124
-- See: [std/template](https://github.com/tsootr/std-docs/blob/main/template.md)
+- See: [std/template](../std/template.md)
 
 ### R1359 The text of a template is checked during compilation
 

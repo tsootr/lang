@@ -1,6 +1,6 @@
 # Calling C
 
-How a package calls functions of a C library. The [reference](../reference/calling-c.md) explains these rules with examples, and [std/interop](https://github.com/tsootr/std-docs/blob/main/interop.md) has the types for text and objects of C. This part isn't frozen, and can change with every version.
+How a package calls functions of a C library. The [reference](../reference/calling-c.md) explains these rules with examples, and [std/interop](../std/interop.md) has the types for text and objects of C. This part isn't frozen, and can change with every version.
 
 ## Declarations
 

@@ -82,4 +82,4 @@ R1347 lists those that the compiler reads.
 
 ## Template literals
 
-A tag before a text gives its format the text and the values separately (R1358, R1359). So `html` and `sql` escape every value, and find mistakes in the text during compilation. The result isn't a `Str` (R1363). [std/template](https://github.com/tsootr/std-docs/blob/main/template.md) says how to write a format.
+A tag before a text gives its format the text and the values separately (R1358, R1359). So `html` and `sql` escape every value, and find mistakes in the text during compilation. The result isn't a `Str` (R1363). [std/template](../std/template.md) says how to write a format.

@@ -20,7 +20,7 @@ pub fn temp_dir() -> Str with Env {
 }
 ```
 
-Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#when-c-is-still-needed). The exact rules are in [calling C](https://github.com/tsootr/lang/blob/main/docs/reference/calling-c.md).
+Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#when-c-is-still-needed). The exact rules are in [calling C](../reference/calling-c.md).
 
 ## Which type to use
 
@@ -97,11 +97,11 @@ A handle can't be copied, so exactly one struct has it, and the object is releas
 
 ## Testing
 
-The interpreter can't call C, so `tsootr test` compiles the tests of code that does ([calling C](https://github.com/tsootr/lang/blob/main/docs/rules/25-calling-c.md#running-and-testing)).
+The interpreter can't call C, so `tsootr test` compiles the tests of code that does ([calling C](../rules/25-calling-c.md#running-and-testing)).
 
 ## See also
 
-[str](str.md) for `Bytes` and `BytesBuilder` · [calling C](https://github.com/tsootr/lang/blob/main/docs/reference/calling-c.md) for the rules · [compress](compress.md) for compression without C.
+[str](str.md) for `Bytes` and `BytesBuilder` · [calling C](../reference/calling-c.md) for the rules · [compress](compress.md) for compression without C.
 
 ## Design rationale
 

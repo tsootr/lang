@@ -2,7 +2,7 @@
 
 An *iterator* produces values one at a time: each call to `next()` returns the next value, or `none` when it is finished. Iterators are **lazy**: a chain like `xs.iter().map(…).filter(…)` does no work until something consumes it (`count`, `sum`, `collect`, a `for` loop), and it builds no intermediate list.
 
-The `Iterator` and `Iterable` traits are in the prelude ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md), [built-in types](https://github.com/tsootr/lang/blob/main/docs/reference/built-in-types.md#core-traits), example [iterator.tsr](https://github.com/tsootr/examples/blob/main/traits/iterator.tsr)).
+The `Iterator` and `Iterable` traits are in the prelude ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md), [built-in types](../reference/built-in-types.md#core-traits), example [iterator.tsr](https://github.com/tsootr/examples/blob/main/traits/iterator.tsr)).
 
 ```tsootr
 # val log_lines = ["12:00 INFO: started", "12:01 ERROR: disk full", "12:02 ERROR: retrying"];
@@ -30,7 +30,7 @@ Guide: [07 — Iteration and iterators](https://github.com/tsootr/book/blob/main
 
 ## Adapters (lazy, return a new iterator)
 
-Every method below is available on every `Iterator`. An adapter runs its closure later, so the closure can't change the variables around it. In a chain that is used up in place, it can read them without a copy ([closures in a chain](https://github.com/tsootr/lang/blob/main/docs/rules/04-functions.md#closures-in-a-chain)).
+Every method below is available on every `Iterator`. An adapter runs its closure later, so the closure can't change the variables around it. In a chain that is used up in place, it can read them without a copy ([closures in a chain](../rules/04-functions.md#closures-in-a-chain)).
 
 | Signature | Description |
 |---|---|

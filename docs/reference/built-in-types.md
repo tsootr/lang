@@ -1,6 +1,6 @@
 # Built-in types
 
-What is available in every file without an import. This page gives an overview. The exact rules are in [built-in types](../rules/22-built-in-types.md) (`R22xx`), and the methods of each type in the [standard library](https://github.com/tsootr/std-docs/blob/main/README.md).
+What is available in every file without an import. This page gives an overview. The exact rules are in [built-in types](../rules/22-built-in-types.md) (`R22xx`), and the methods of each type in the [standard library](../std/README.md).
 
 ## Overview
 
@@ -9,13 +9,13 @@ What is available in every file without an import. This page gives an overview. 
 | whole numbers | `Int`, `UInt`, and `Int8` to `Int128`, `UInt8` to `UInt128`; `Byte` is `UInt8` (R2201, R2202) |
 | numbers with a fraction | `Float`, `Float32`, and smaller ones for models (R2201) |
 | other simple values | `Bool`, `Char`, `Duration`, `()`, `Never` (R2203) |
-| text and bytes | [`Str`](https://github.com/tsootr/std-docs/blob/main/str.md), `StrBuilder`, `Bytes`, `BytesBuilder` |
+| text and bytes | [`Str`](../std/str.md), `StrBuilder`, `Bytes`, `BytesBuilder` |
 | a value that may be missing | `Option<T>`: `some(x)` or `none` |
 | a stored success or failure | `Result<T, E>`: `ok(x)` or `err(e)` |
-| collections | [`List<T>`](https://github.com/tsootr/std-docs/blob/main/list.md), [`Map<K, V>`](https://github.com/tsootr/std-docs/blob/main/map.md), [`Set<T>`](https://github.com/tsootr/std-docs/blob/main/set.md), `[T; N]`, `Range<T>` |
-| owning and sharing | `Box<T>`, `Rc<T>`, `Arc<T>`, `Weak<T>`, `Cell<T>` ([std/sync](https://github.com/tsootr/std-docs/blob/main/sync.md)) |
+| collections | [`List<T>`](../std/list.md), [`Map<K, V>`](../std/map.md), [`Set<T>`](../std/set.md), `[T; N]`, `Range<T>` |
+| owning and sharing | `Box<T>`, `Rc<T>`, `Arc<T>`, `Weak<T>`, `Cell<T>` ([std/sync](../std/sync.md)) |
 | tasks | `Task`, `Spawner`, `Sender`, `Receiver` |
-| time | `Time`, `Instant`, `Duration` ([std/time](https://github.com/tsootr/std-docs/blob/main/time.md)) |
+| time | `Time`, `Instant`, `Duration` ([std/time](../std/time.md)) |
 
 There is no `T?` (R2204) and no way to take a value out of an `Option` without saying what happens when it is missing:
 

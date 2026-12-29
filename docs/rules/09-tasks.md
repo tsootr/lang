@@ -1,6 +1,6 @@
 # Tasks
 
-How parts of a program run at the same time, what they share, and how they end. The [reference](../reference/tasks.md) explains these rules with examples. The functions and types are in [std/task](https://github.com/tsootr/std-docs/blob/main/task.md) and [std/sync](https://github.com/tsootr/std-docs/blob/main/sync.md).
+How parts of a program run at the same time, what they share, and how they end. The [reference](../reference/tasks.md) explains these rules with examples. The functions and types are in [std/task](../std/task.md) and [std/sync](../std/sync.md).
 
 ## Tasks and scopes
 
@@ -393,7 +393,7 @@ It can't be changed through it.
 
 ### R0975 A shared value is changed through a lock or an `Atomic`
 
-They are in [std/sync](https://github.com/tsootr/std-docs/blob/main/sync.md).
+They are in [std/sync](../std/sync.md).
 
 ### R0976 A lock is held for one call
 

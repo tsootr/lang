@@ -144,7 +144,7 @@ Nothing can be changed through an `Rc` or an `Arc`.
 
 ### R2028 A shared value changes only through a type that guards it
 
-`Cell`, `Mutex`, `RwLock` and `Atomic` make sure, while the program runs, that only one access at a time changes the value ([std/sync](https://github.com/tsootr/std-docs/blob/main/sync.md)).
+`Cell`, `Mutex`, `RwLock` and `Atomic` make sure, while the program runs, that only one access at a time changes the value ([std/sync](../std/sync.md)).
 
 ### R2058 `make_mut` changes the value of one owner
 

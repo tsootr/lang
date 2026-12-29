@@ -170,6 +170,14 @@ It takes files and directories, and without them the current directory. In a dir
 
 It is a directory with its sources, for working on them.
 
+### R2949 The standard library is beside the compiler
+
+If the program is `tsootr/0.2.0/bin/tsootr`, the sources are in `tsootr/0.2.0/std`. So each version finds its own library, also through a link to the program.
+
+- Except: R2929
+- Planned: until then, a `tsootr` contains its library, or needs `TSOOTR_STD`.
+- Why: the sources can be read, and no version uses the library of another.
+
 ### R2930 A command that isn't built is refused
 
 ## `tsootr audit --system`

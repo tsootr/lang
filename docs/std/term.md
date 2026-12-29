@@ -62,7 +62,7 @@ A style applies to the whole text, but a colour changes only the parts that have
 
 The `term"…"` template literal builds a `Styled` from text and values. Each `{…}` can be a `Styled` value, which keeps its styles, or any `Show` value, inserted as plain text.
 
-**Text inserted into a `term"…"` literal can't control the terminal.** Control characters in inserted values (the escape character, carriage returns, backspaces) are replaced with [visible escapes](https://github.com/tsootr/lang/blob/main/docs/rules/22-built-in-types.md#how-values-are-shown), so a user name or a log message containing escape sequences can't move the cursor, change the window title or hide earlier output. Interpolating a `Styled` into an ordinary string (`"{x}"`) gives its plain text.
+**Text inserted into a `term"…"` literal can't control the terminal.** Control characters in inserted values (the escape character, carriage returns, backspaces) are replaced with [visible escapes](../rules/22-built-in-types.md#how-values-are-shown), so a user name or a log message containing escape sequences can't move the cursor, change the window title or hide earlier output. Interpolating a `Styled` into an ordinary string (`"{x}"`) gives its plain text.
 
 The same characters are made visible in a `Str` that gets a style or is printed with the functions below, except for line feeds and tabs, which stay. The text of the literal itself can't contain them at all: `term"\u{1B}[2J"` is a compile error (`E1308`).
 

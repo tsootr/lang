@@ -1,6 +1,6 @@
 # Tasks
 
-How parts of a program run at the same time. This page explains the rules and shows one example for each idea. The exact rules are in [tasks](../rules/09-tasks.md) (`R09xx`), the functions in [std/task](https://github.com/tsootr/std-docs/blob/main/task.md) and [std/sync](https://github.com/tsootr/std-docs/blob/main/sync.md). To learn the subject from the beginning, read [chapter 13](https://github.com/tsootr/book/blob/main/13-concurrency.md) of the book.
+How parts of a program run at the same time. This page explains the rules and shows one example for each idea. The exact rules are in [tasks](../rules/09-tasks.md) (`R09xx`), the functions in [std/task](../std/task.md) and [std/sync](../std/sync.md). To learn the subject from the beginning, read [chapter 13](https://github.com/tsootr/book/blob/main/13-concurrency.md) of the book.
 
 ## A scope waits for its tasks
 

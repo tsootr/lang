@@ -245,7 +245,7 @@ So its type is one that is copied implicitly (R0309, R0315, R0316), and the name
 
 ### R0242 `for` goes through an `Iterable`
 
-The type of the value after `in` implements `Iterable` ([std/iter](https://github.com/tsootr/std-docs/blob/main/iter.md)).
+The type of the value after `in` implements `Iterable` ([std/iter](../std/iter.md)).
 
 - Error: E0604
 

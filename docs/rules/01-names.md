@@ -92,7 +92,7 @@ A `val` inside a function has the style of a variable, also when its value is kn
 
 ### R0115 Four variants and the tags of templates are in lower case
 
-The variants `some`, `none`, `ok` and `err` of the standard library are in lower case. A type that implements `TemplateFormat` is the tag of a [template literal](https://github.com/tsootr/std-docs/blob/main/template.md), and its name is in `snake_case`.
+The variants `some`, `none`, `ok` and `err` of the standard library are in lower case. A type that implements `TemplateFormat` is the tag of a [template literal](../std/template.md), and its name is in `snake_case`.
 
 ### R0116 A name that starts with `_` is unused on purpose
 

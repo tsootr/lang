@@ -1,12 +1,14 @@
 # The compiler in Tsootr
 
-A compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself, and the documents that define the language.
+A compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself, the standard library, and the documents that define the language.
 
 The compiler is at its beginning. It reads every form of the language, and goes the whole way from a text to an executable for Linux on x86-64, but it can compile only a small part: functions, structs, `Int`, `Bool`, variables, `if`, `while`, operators and `println`, in packages with any number of modules. The other parts come [step by step](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr). Until then, use [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust and also builds this one.
 
 | Folder | What is in it |
 |---|---|
 | [src/](src/main.tsr) | the compiler. `main.tsr` begins with a map of it, and each module with a chapter |
+| [std/](std/README.md) | the sources of the standard library |
+| [docs/std/](docs/std/README.md) | a page for each module of it |
 | [docs/rules/](docs/rules/README.md) | every rule of the language, with a number |
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
 | [docs/reference/](docs/reference/README.md) | the explanation of the rules, with examples and tables |
@@ -15,13 +17,13 @@ The compiler is at its beginning. It reads every form of the language, and goes 
 
 ## Building and testing
 
-`tsootr` is the one of `bootstrap` here. The work folder of `compare` is outside every package.
+`tsootr` is the one of `bootstrap` here. `TSOOTR_STD` tells both compilers to use the library of this repository. The work folder of `compare` is outside every package.
 
 ```bash
+export TSOOTR_STD="$PWD/std"
+
 tsootr build                      # target/debug/tsootr
 tsootr test                       # the tests of each stage
-
-export TSOOTR_STD=…/bootstrap/std # the standard library, which isn't part of the compiler yet
 target/debug/tsootr check a.tsr   # the errors of a program
 target/debug/tsootr check .       # the errors of a package or workspace
 target/debug/tsootr build a.tsr   # target/debug/a
@@ -64,6 +66,10 @@ The example is `while`.
 6. **The comparison** gets one program that runs, and one for each kind of mistake.
 
 The [change log](CHANGELOG.md) says what each version changed.
+
+## Changing the standard library
+
+A module, its page in `docs/std` and the code of the compiler that uses it belong into one commit. The tests of the library are in [bootstrap](https://github.com/tsootr/bootstrap/blob/main/README.md#testing-another-standard-library), which can run them with this folder.
 
 ## Licence
 

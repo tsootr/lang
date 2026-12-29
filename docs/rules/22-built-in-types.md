@@ -1,6 +1,6 @@
 # Built-in types
 
-The types and traits that the language itself knows, how their values are shown, and what a derive writes. The [reference](../reference/built-in-types.md) explains these rules with examples. The methods of each type are in the [standard library](https://github.com/tsootr/std-docs/blob/main/README.md).
+The types and traits that the language itself knows, how their values are shown, and what a derive writes. The [reference](../reference/built-in-types.md) explains these rules with examples. The methods of each type are in the [standard library](../std/README.md).
 
 ## Types
 
@@ -43,7 +43,7 @@ Also when its parts are.
 
 ### R2206 The prelude needs no import
 
-The types, traits and functions of the [prelude](https://github.com/tsootr/std-docs/blob/main/prelude.md) are available in every file.
+The types, traits and functions of the [prelude](../std/prelude.md) are available in every file.
 
 - See: R0138
 
@@ -178,7 +178,7 @@ This holds for `Str` and `Char`:
 | line feed, tab, carriage return, NUL | `\n`, `\t`, `\r`, `\0` |
 | any other control character (up to U+001F, and U+007F to U+009F) | `\u{1b}`, in hexadecimal with small letters and no zeros in front |
 
-Every other character is shown as it is. `term"…"` and the formatters of the log use the same escapes for the values in their text ([term](https://github.com/tsootr/std-docs/blob/main/term.md#styles-styled-and-term)).
+Every other character is shown as it is. `term"…"` and the formatters of the log use the same escapes for the values in their text ([term](../std/term.md#styles-styled-and-term)).
 
 - Why: the result can be pasted back into code, and can't change a terminal.
 
@@ -186,7 +186,7 @@ Every other character is shown as it is. `term"…"` and the formatters of the l
 
 This holds for `Show` and `Debug` of the types that keep secrets, such as `SecretKey` and `PasswordHash`.
 
-- Planned: with [std/crypto](https://github.com/tsootr/std-docs/blob/main/crypto.md).
+- Planned: with [std/crypto](../std/crypto.md).
 
 ## Derives
 

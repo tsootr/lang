@@ -8,13 +8,16 @@ What changed in the language, the standard library and the compiler, for each [v
 
 - The [layout of `tsootr fmt`](docs/rules/31-layout.md) has rules.
 - `tsootr build --release` makes a [release build](docs/reference/tool.md#building), which checks no [contract](docs/rules/17-contracts.md#checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.
-- The capability `Programs` of [std/os](https://github.com/tsootr/std-docs/blob/main/os.md#other-programs-command-capability-programs) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
+- The capability `Programs` of [std/os](docs/std/os.md#other-programs-command-capability-programs) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
 - `fs.set_executable`, and `executable` in `Metadata`.
-- [std/toml](https://github.com/tsootr/std-docs/blob/main/toml.md) reads and writes TOML files.
+- The [standard library](std/README.md) and its [pages](docs/std/README.md) are in the repository `lang`.
+- [std/toml](docs/std/toml.md) reads and writes TOML files.
 
 ### Corrected
 
 - A type or trait that another module hides is an error also when it is written with its module, as in `p: shapes.Hidden` ([R1222](docs/rules/12-modules.md#r1222-who-can-see-an-item)). It was accepted before.
+- A member of a workspace without a package is an error also when the workspace is a package itself ([R1250](docs/rules/12-modules.md#r1250-each-member-of-a-workspace-has-a-package)).
+- An import with an empty list, `import ~/users.{};`, is an unused import ([R1216](docs/rules/12-modules.md#r1216-an-import-that-the-file-doesnt-use-is-an-error)).
 - A mistake in `tsootr.toml` is one error, and doesn't lead to others.
 - A loop in the action of a `defer` works also when a panic runs the action, and the loop declares a value that is dropped.
 - `../lib` can be a member of a workspace.

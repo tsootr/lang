@@ -90,7 +90,7 @@ The units are `ns`, `us`, `ms`, `s`, `m`, `h` and `d`, without a space: `1.5s`. 
 
 ### R2713 A format can follow the value
 
-`{x:.1}`. The formats and their types are in [std/str](https://github.com/tsootr/std-docs/blob/main/str.md).
+`{x:.1}`. The formats and their types are in [std/str](../std/str.md).
 
 - Error: E0217
 

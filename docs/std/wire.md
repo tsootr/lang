@@ -153,7 +153,7 @@ error[E1501]: incompatible change to wire type `OrderPlaced`
    = help: give the new field a new number, and reserve 3 if the old field is removed
 ```
 
-After an intended, compatible change, `tsootr wire snapshot` updates the file, so the change shows up in code review ([CLI](https://github.com/tsootr/lang/blob/main/docs/reference/tool.md)).
+After an intended, compatible change, `tsootr wire snapshot` updates the file, so the change shows up in code review ([CLI](../reference/tool.md)).
 
 ## Protocol Buffers
 

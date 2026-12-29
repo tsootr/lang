@@ -336,7 +336,7 @@ It implements `IntoResponse`. The response has the type `application/problem+jso
 | `code` | `code()` |
 | each field | its value, as `@derive(Data)` writes it |
 
-- See: [http](https://github.com/tsootr/std-docs/blob/main/http.md#problems)
+- See: [http](../std/http.md#problems)
 
 ### R0756 A problem leaves out what is private
 

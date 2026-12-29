@@ -87,7 +87,7 @@ There is no path from the current file, and no form that binds all items of a mo
 
 ### R1216 An import that the file doesn't use is an error
 
-The import of a trait, or of a module with traits, is used when the file calls a method with the name of one of theirs.
+The import of a trait, or of a module with traits, is used when the file calls a method with the name of one of theirs. An import whose list is empty, `import ~/users.{};`, is never used.
 
 - Error: E1208
 - Except: R1219
@@ -210,6 +210,12 @@ Code is generated only by `comptime`, which has no capabilities.
 ### R1237 The packages of a workspace share a lock file and a cache
 
 - Planned: packages can't be downloaded yet, and there is no cache.
+
+### R1250 Each member of a workspace has a package
+
+A member that ends with `/*` names at least one. This also holds if the workspace is a package itself.
+
+- Error: E1204
 
 ### R1238 `path` names the directory of a dependency
 

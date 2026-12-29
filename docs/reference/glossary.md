@@ -14,7 +14,7 @@
 
 **Colorless.** Describes a concurrency model in which functions that wait (for the network, a file, a timer) are declared and called exactly like any other function. No special keyword marks them, and any function can call any other.
 
-**Constant time.** Code whose running time doesn't depend on secret values, so that measuring it reveals nothing. Required in cryptography. See [crypto](https://github.com/tsootr/std-docs/blob/main/crypto.md#constant-time-operations).
+**Constant time.** Code whose running time doesn't depend on secret values, so that measuring it reveals nothing. Required in cryptography. See [crypto](../std/crypto.md#constant-time-operations).
 
 **Contract.** A named, pure, reusable predicate declared with `contract`, used in `requires`, `ensures` and `invariant` clauses, and callable as a `Bool` function. See [16](https://github.com/tsootr/book/blob/main/16-contracts.md).
 
@@ -22,7 +22,7 @@
 
 **Copy-on-write (COW).** An implementation technique for `Str`, `List`, `Map`, `Set` and `Bytes`: copies share a buffer until one of them is mutated. It is invisible semantically.
 
-**Decimal.** An exact base-10 number with no size limit, for money and SQL `numeric` values: `0.1 + 0.2` is exactly `0.3`. See [std/math](https://github.com/tsootr/std-docs/blob/main/math.md#decimal).
+**Decimal.** An exact base-10 number with no size limit, for money and SQL `numeric` values: `0.1 + 0.2` is exactly `0.3`. See [std/math](../std/math.md#decimal).
 
 **Derive.** A compile-time function that generates a trait implementation for a type, requested with `@derive(...)`.
 
@@ -32,7 +32,7 @@
 
 **Exclusivity (law of).** While a value is borrowed `mut`, nothing else may access it. While it is borrowed read-only, nothing may mutate it. This law guarantees the absence of aliasing bugs and data races.
 
-**Formatter (logging).** The part of a log sink that turns a log record into bytes: a line of readable text, a JSON object. Formatting is pure: it does no I/O. See [std/log](https://github.com/tsootr/std-docs/blob/main/log.md#formatters).
+**Formatter (logging).** The part of a log sink that turns a log record into bytes: a line of readable text, a JSON object. Formatting is pure: it does no I/O. See [std/log](../std/log.md#formatters).
 
 **GPU** (graphics processor). A processor with thousands of small cores that runs the same code on many pieces of data at once. See [19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md).
 
@@ -54,17 +54,17 @@
 
 **Preemption.** The runtime pausing a long-running task so that other tasks get a turn, without the task asking for it. See [13](https://github.com/tsootr/book/blob/main/13-concurrency.md).
 
-**Processor (logging).** A step that every log record goes through before the sinks: it can add fields (such as the host name), change them, or drop the record. See [std/log](https://github.com/tsootr/std-docs/blob/main/log.md#processors).
+**Processor (logging).** A step that every log record goes through before the sinks: it can add fields (such as the host name), change them, or drop the record. See [std/log](../std/log.md#processors).
 
 **Projection.** An in-place borrow of part of a value: a field, an element or a `subscript` result.
 
-**Quantization.** Storing numbers, usually model weights, in fewer bits (2 to 8) as small integers plus a scale per block, to save memory and speed up inference. See [gpu/ops](https://github.com/tsootr/std-docs/blob/main/gpu-ops.md#compressed-weights-qtensor).
+**Quantization.** Storing numbers, usually model weights, in fewer bits (2 to 8) as small integers plus a scale per block, to save memory and speed up inference. See [gpu/ops](../std/gpu-ops.md#compressed-weights-qtensor).
 
 **RAII** (Resource Acquisition Is Initialisation). Tying a resource (memory, file, socket, lock, transaction) to a value, so that the resource is released automatically when the value's owner goes away. See [06](https://github.com/tsootr/book/blob/main/06-memory.md#raii-and-drop).
 
-**Record (logging).** One log entry as it travels through the logging pipeline: time, level, message, fields, current span and the place in the code that logged it. See [std/log](https://github.com/tsootr/std-docs/blob/main/log.md#record).
+**Record (logging).** One log entry as it travels through the logging pipeline: time, level, message, fields, current span and the place in the code that logged it. See [std/log](../std/log.md#record).
 
-**Rounding mode.** The rule that decides which way a number goes when digits are dropped, especially for a tie such as 2.5: `HalfEven`, `HalfUp`, `Down`… See [std/math](https://github.com/tsootr/std-docs/blob/main/math.md#rounding-modes).
+**Rounding mode.** The rule that decides which way a number goes when digits are dropped, especially for a tie such as 2.5: `HalfEven`, `HalfUp`, `Down`… See [std/math](../std/math.md#rounding-modes).
 
 **Scope (concurrency).** A `scope { }` block that owns the tasks spawned in it. It waits for them, cancels them on failure and propagates their errors.
 
@@ -74,9 +74,9 @@
 
 **Shared memory (GPU).** A small, fast memory shared by the threads of one GPU group, used to exchange data between them. Not related to sharing values between tasks. See [19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#inside-a-kernel).
 
-**SIMD** (single instruction, multiple data). Processor instructions that work on several numbers at once, used through the `Simd` type. See [std/simd](https://github.com/tsootr/std-docs/blob/main/simd.md).
+**SIMD** (single instruction, multiple data). Processor instructions that work on several numbers at once, used through the `Simd` type. See [std/simd](../std/simd.md).
 
-**Sink (logging).** A destination for log records: a file, standard error, a remote service. Each sink has its own minimum level, an optional filter, and usually a formatter. See [std/log](https://github.com/tsootr/std-docs/blob/main/log.md#sinks).
+**Sink (logging).** A destination for log records: a file, standard error, a remote service. Each sink has its own minimum level, an optional filter, and usually a formatter. See [std/log](../std/log.md#sinks).
 
 **Subgroup (GPU).** The threads of a GPU group that execute each instruction together (32 on most GPUs). They can exchange values in one instruction. See [19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#how-a-gpu-runs-code).
 

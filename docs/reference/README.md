@@ -1,6 +1,6 @@
 # The Tsootr reference
 
-The rules of Tsootr, explained and shown with examples, for looking things up. Each page names the [rules](../rules/README.md) by their numbers. To learn the language, read [the book](https://github.com/tsootr/book/blob/main/README.md). The modules are in the [standard library](https://github.com/tsootr/std-docs/blob/main/README.md).
+The rules of Tsootr, explained and shown with examples, for looking things up. Each page names the [rules](../rules/README.md) by their numbers. To learn the language, read [the book](https://github.com/tsootr/book/blob/main/README.md). The modules are in the [standard library](../std/README.md).
 
 ## Pages
 

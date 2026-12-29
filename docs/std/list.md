@@ -56,7 +56,7 @@ The signatures on this page leave this out: `f: fn(T) -> U` stands for `f: fn(T)
 | `xs[i]` | the item at `i`; panics if out of bounds. It is a projection, so `xs[i] = v` and `&xs[i]` work |
 | `fn get(self, i: Int) -> Option<T>` | the item at `i`, or `none` if out of bounds; copies |
 | `fn first(self) -> Option<T>` / `fn last(self) -> Option<T>` | the first or last item; `none` for an empty list; copies |
-| `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs[..]` | a new list with copies of the items in the range; nothing can be changed through it ([indexing](https://github.com/tsootr/lang/blob/main/docs/reference/expressions.md#indexing)) |
+| `xs[a..b]`, `xs[a..]`, `xs[..b]`, `xs[..]` | a new list with copies of the items in the range; nothing can be changed through it ([indexing](../reference/expressions.md#indexing)) |
 | `fn slice(self, r: Range<Int>) -> List<T>` | an owned list sharing the buffer; copies |
 | `fn contains(self, x: T) -> Bool` | `T: Eq`; used by `x in xs` |
 | `fn index_of(self, x: T) -> Option<Int>` | `T: Eq` |

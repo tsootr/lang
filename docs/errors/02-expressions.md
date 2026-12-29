@@ -173,7 +173,7 @@ error[E0217]: the format specifier `.2` doesn't work on `Int`
   note: decimals are for floats; of a `Str`, they are the number of characters
 ```
 
-The specifiers and their types: [str](https://github.com/tsootr/std-docs/blob/main/str.md#interpolation-and-formatting).
+The specifiers and their types: [str](../std/str.md#interpolation-and-formatting).
 
 - Rules: R2713
 

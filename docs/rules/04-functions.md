@@ -283,7 +283,7 @@ Several owners can share a struct that holds one, in an `Rc`.
 
 ### R0447 What a chain is
 
-A chain is an iterator with [adapters](https://github.com/tsootr/std-docs/blob/main/iter.md#adapters-lazy-return-a-new-iterator) of `Iterator`, such as `filter` and `map`, called directly on it, one after another.
+A chain is an iterator with [adapters](../std/iter.md#adapters-lazy-return-a-new-iterator) of `Iterator`, such as `filter` and `map`, called directly on it, one after another.
 
 ### R0448 When a chain is used up in place
 

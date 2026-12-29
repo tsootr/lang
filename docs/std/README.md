@@ -91,12 +91,8 @@ Error types are shown as declarations with their `@{ msg: … }` attributes ([08
 
 ## Stability
 
-The prelude and `std/sync` belong to [the core](https://github.com/tsootr/lang/blob/main/docs/rules/30-versions.md#the-core) of the language, which is frozen. All other modules can still change with every version. The [change log](https://github.com/tsootr/lang/blob/main/CHANGELOG.md) lists each change, under *Standard library*.
+The prelude and `std/sync` belong to [the core](../rules/30-versions.md#the-core) of the language, which is frozen. All other modules can still change with every version. The [change log](../../CHANGELOG.md) lists each change, under *Standard library*.
 
 ## Tests
 
-The compiler in [bootstrap](https://github.com/tsootr/bootstrap/blob/main/README.md) tests the examples of these pages, and has this repository as a submodule. There are no checks here.
-
-## Licence
-
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), as you choose.
+[bootstrap](https://github.com/tsootr/bootstrap/blob/main/README.md) tests the examples of these pages.

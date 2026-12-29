@@ -1,6 +1,6 @@
 # Tests
 
-How a package tests itself: `test`, assertions, tables, properties and snapshots. The [reference](../reference/tests.md) explains these rules with examples. The functions are in [std/testing](https://github.com/tsootr/std-docs/blob/main/testing.md).
+How a package tests itself: `test`, assertions, tables, properties and snapshots. The [reference](../reference/tests.md) explains these rules with examples. The functions are in [std/testing](../std/testing.md).
 
 ## Declaring a test
 
@@ -114,7 +114,7 @@ This holds for the input of a property test as well.
 
 ### R2424 A test can take its values from a `Gen`
 
-`for x in g`, where `g` is a [`Gen<T>`](https://github.com/tsootr/std-docs/blob/main/testing.md#property-test-generators). With any other value, it is a table test.
+`for x in g`, where `g` is a [`Gen<T>`](../std/testing.md#property-test-generators). With any other value, it is a table test.
 
 ### R2425 A property test runs 100 times
 

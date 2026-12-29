@@ -87,7 +87,7 @@ Guide: [13 — Concurrency](https://github.com/tsootr/book/blob/main/13-concurre
 | `fps` | `60` | most redraws per second; several events in between produce one redraw |
 | `inline` | `none` | `some(rows)` draws in that many rows below the cursor instead of taking over the window, and leaves them on screen at the end |
 
-While it runs, the terminal is in **raw mode** (keys arrive one by one, without being shown) and on the **alternate screen** (a separate buffer, so the shell's contents come back afterwards). The terminal is always restored when `run` ends, whether the app quits, `update` fails, the program panics or receives a terminating signal ([runtime](https://github.com/tsootr/lang/blob/main/docs/rules/28-runtime.md#the-end-of-a-program)). Ctrl-C arrives as an ordinary key event (`Key.Ctrl('c')`), so the app decides what it means; ignoring it is possible, but a second Ctrl-C within a second always quits.
+While it runs, the terminal is in **raw mode** (keys arrive one by one, without being shown) and on the **alternate screen** (a separate buffer, so the shell's contents come back afterwards). The terminal is always restored when `run` ends, whether the app quits, `update` fails, the program panics or receives a terminating signal ([runtime](../rules/28-runtime.md#the-end-of-a-program)). Ctrl-C arrives as an ordinary key event (`Key.Ctrl('c')`), so the app decides what it means; ignoring it is possible, but a second Ctrl-C within a second always quits.
 
 `run` fails with `NotATerminal` if standard input or output is not a terminal: a dashboard started from a script stops at once with a clear message instead of filling a log with escape sequences.
 

@@ -1,6 +1,6 @@
 # Tests
 
-How a package tests itself. This page explains the rules and shows one example for each idea. The exact rules are in [tests](../rules/24-tests.md) (`R24xx`), the functions in [std/testing](https://github.com/tsootr/std-docs/blob/main/testing.md). To learn the subject from the beginning, read [chapter 11](https://github.com/tsootr/book/blob/main/11-testing.md) of the book.
+How a package tests itself. This page explains the rules and shows one example for each idea. The exact rules are in [tests](../rules/24-tests.md) (`R24xx`), the functions in [std/testing](../std/testing.md). To learn the subject from the beginning, read [chapter 11](https://github.com/tsootr/book/blob/main/11-testing.md) of the book.
 
 ## A test
 

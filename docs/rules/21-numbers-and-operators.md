@@ -22,7 +22,7 @@ Where a `Float` is expected, `3` is an error and `3.0` is right.
 
 A literal takes these types from the context, too.
 
-- Planned: they come with [std/math](https://github.com/tsootr/std-docs/blob/main/math.md). The core of the language has none.
+- Planned: they come with [std/math](../std/math.md). The core of the language has none.
 
 ### R2105 A literal fits its type
 
@@ -166,7 +166,7 @@ Where an operator uses `Ord`, `NaN` comes after every number and equals itself.
 
 It has `+`, `-` and `*`. A division states its scale and rounding: `a.div(b, scale: 2)`.
 
-- Planned: with [std/math](https://github.com/tsootr/std-docs/blob/main/math.md#decimal).
+- Planned: with [std/math](../std/math.md#decimal).
 
 ## Precedence
 
@@ -282,7 +282,7 @@ This isn't an overflow: for a `UInt8`, `0b1100_0001 << 1` is `0b1000_0010`.
 
 ### R2153 Other operations on bits are methods
 
-`rotate_left`, `count_ones` and the others are in [std/math](https://github.com/tsootr/std-docs/blob/main/math.md#bits-and-bytes).
+`rotate_left`, `count_ones` and the others are in [std/math](../std/math.md#bits-and-bytes).
 
 ## Assignment
 
