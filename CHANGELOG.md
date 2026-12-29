@@ -12,6 +12,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - `fs.set_executable`, and `executable` in `Metadata`.
 - The [standard library](std/README.md) and its [pages](docs/std/README.md) are in the repository `lang`.
 - [std/toml](docs/std/toml.md) reads and writes TOML files.
+- The lint `needless-try` reports a `try` before something that can't fail ([R0716](docs/rules/07-errors.md#r0716-try-passes-the-error-on)).
 
 ### Corrected
 
@@ -41,6 +42,17 @@ What changed in the language, the standard library and the compiler, for each [v
 - Two texts in a `match` that are written differently, such as `"a"` and `"\u{61}"`, are the same pattern.
 - A `match` with a range for every value of a type, such as `0..=99` and `100..=255` for `UInt8`, needs no `_`.
 - A `match` on a list, whose arms look at the start and at the end, could be accepted although a longer list had no arm.
+
+- Some mistakes with errors are found, which were accepted before:
+  - `try` on an `Option` in a function that doesn't return an `Option` ([R0706](docs/rules/07-errors.md#r0706-try-on-an-option-returns-none));
+  - an error that leaves a default value ([R0716](docs/rules/07-errors.md#r0716-try-passes-the-error-on));
+  - a type that stands twice in a `fails` ([R0707](docs/rules/07-errors.md#r0707-a-function-lists-its-errors-in-fails));
+  - an alternative that never matches in an arm of a `catch` ([R0727](docs/rules/07-errors.md#r0727-an-arm-of-catch-that-can-never-run-is-an-error));
+  - `msg` on a whole enum ([R0747](docs/rules/07-errors.md#r0747-the-attributes-of-an-error-stand-on-the-struct-or-the-variant));
+  - a change through `?.` of a value that is shared, as in `m?.add()` for an `Option<Rc<T>>` ([R2027](docs/rules/20-life-of-a-value.md#r2027-a-shared-value-cant-change)).
+- An error whose `source` isn't its only field gets no `From` from it. Before, a program that used it was accepted and stopped. `source: 0` gives one, too ([R0741](docs/rules/07-errors.md#r0741-deriveerror-writes-error-and-show-from-attributes)).
+- `err(e) => fail e` works where a `Result` has several errors and the function fails with all of them.
+- `(-0.0).abs()` is `0.0`.
 
 ## 0.0.1
 

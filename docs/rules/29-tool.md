@@ -276,6 +276,7 @@ Every command that checks a program runs them.
 | `unused-label` | warn | a label that nothing names | R0264 |
 | `deprecated` | warn | a use of something with `@deprecated` | R1350 |
 | `needless-catch` | warn | a `catch` that nothing needs | R0731 |
+| `needless-try` | warn | a `try` that nothing needs | R0716 |
 | `unnamed-literal-arg` | warn | a `true` or a number without a name in a call | R0420 |
 | `pub-error-type` | warn | `fails Error` in a library | R0753 |
 | `large-plain` | deny | `@derive(Plain)` on more than 64 bytes | R0312 |

@@ -4,7 +4,7 @@ The rules are in [compile-time code and attributes](../rules/13-compile-time.md)
 
 ### E1301
 
-An attribute that nothing reads, an attribute written twice on one declaration, a missing required attribute, or an attribute value of the wrong type. A name in `msg` or `source` that isn't a field of the struct or variant. In a derive, a call of `attr` or `has_attr` with a name that the `attrs` clause doesn't declare. Such a call outside the body of a derive is an error too. Also a struct with [`@repr(C)` or `@repr(packed)`](../rules/05-types.md#layout) that has a field whose layout isn't fixed.
+An attribute that nothing reads, an attribute written twice on one declaration, a missing required attribute, or an attribute value of the wrong type. A name in `msg` or `source` that isn't a field of the struct or variant, or one of these attributes on a field or on a whole enum. In a derive, a call of `attr` or `has_attr` with a name that the `attrs` clause doesn't declare. Such a call outside the body of a derive is an error too. Also a struct with [`@repr(C)` or `@repr(packed)`](../rules/05-types.md#layout) that has a field whose layout isn't fixed.
 
 ```text
 error[E1301]: unknown attribute `staus` on variant `NotFound`

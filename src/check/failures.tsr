@@ -2,14 +2,14 @@ import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
 import ~/syntax.{Name, Node};
 import ~/traits.{lacks as lacks_trait};
-import ~/types.{Program, Type};
+import ~/types.{Part, Program, Type};
 
 /// Where the errors of a place go that nothing handles there.
 @derive(Plain)
 enum Exit {
-    /// There is no function around it: it is in the value of a constant.
+    /// There is no function around it: it is in a default value.
     Nowhere,
-    /// The function can fail with this error set.
+    /// The function can fail with this error set. For a constant, that is `Error`.
     Function(Id<Type>),
     /// The same for a closure whose errors are known: it has a `fails`, or something wants a
     /// function type.
@@ -102,6 +102,7 @@ impl Checker {
         val (e, calls) = self.with_failing(p, value, self.context_of_tried(p, context));
         val ty = self.type_of(e);
         val str = self.type_known(p, .Str);
+        // A call in the text that can fail has a mark of its own.
         val text = added.map(fn(n) => self.expr(p, n, context.wants(.Type(str))));
         if calls.is_empty() && self.inside_option(p, ty).is_some() {
             if text is some(t) {
@@ -177,7 +178,12 @@ impl Checker {
         val e = self.expr(p, n, context.wants(wanted ?? .Type(self.solver.types.known.wrong)));
         val new = self.here.exprs.add(Expr { kind: .Fail(e, []), ty: never, at });
         val ty = self.decided_type(p, e);
-        if ty != never && self.can_be_error(p, ty, context.exit, place) {
+        // R0739: here, any error can leave. Elsewhere, what isn't in the set is reported.
+        val takes_any = match self.error_set(p, context.exit) {
+            some(set) => set.any(fn(t) => self.is_any_error(p, t)),
+            none => true,
+        };
+        if ty != never && (!takes_any || self.can_be_error(p, ty, place, "R0739")) {
             self.leave_with(p, [ty], new, place, context.exit);
         }
         self.given(p, new, context)
@@ -208,25 +214,29 @@ impl Checker {
         none
     }
 
-    /// Whether `fail` can take a value of this type (R0739). If not, that is reported.
-    fn can_be_error(mut self, p: Program, t: Id<Type>, exit: Exit, at: Span) -> Bool {
-        val set = self.error_set(p, exit) ?? [];
-        if self.solver.types[t] is .Param(_) || set.contains(t) || self.is_any_error(p, t) {
-            return true;
-        }
+    /// Whether a type is one of an error. If not, that is reported.
+    fn can_be_error(mut self, p: Program, t: Id<Type>, at: Span, rule: Str) -> Bool {
+        if self.solver.types[t] is .Param(_) || self.is_any_error(p, t) { return true; }
         val d = p.names.known.get(.Error) ?? return false;
         val error = self.solver.types.add(.Trait(d, []));
         match self.solver.implements(p, self.implementations, t, error) {
             .No => {
-                self.problems.push(lacks_trait(p, self.solver, self.now(p, t), error, at, "R0739"));
+                self.problems.push(lacks_trait(p, self.solver, self.now(p, t), error, at, rule));
                 false
             }
             .Unknown => {
-                self.ask(p, Need { what: .Implements(t, error), at, of: "", rule: "R0739" });
+                self.ask(p, Need { what: .Implements(t, error), at, of: "", rule });
                 true
             }
             .Yes => true,
         }
+    }
+
+    /// The type `Error`, which can hold every error (R0749).
+    fn any_error(mut self, p: Program) -> Id<Type> {
+        val d = p.names.known.get(.Error) ?? return self.solver.types.known.wrong;
+        val trait_type = self.solver.types.add(.Trait(d, []));
+        self.solver.types.add(.Any([Part { trait_type, given: [] }]))
     }
 
     /// Whether a type is `Error`, which can hold every error (R0749).
@@ -370,7 +380,7 @@ impl Checker {
         val what = self.listed(p, all);
         val place = match exit {
             .Nowhere => {
-                val message = "{what} can't leave the value of a constant";
+                val message = "{what} can't leave a default value";
                 self.problems.push(Diagnostic.error("E0702", "R0716", at, message).with_help(
                     "handle the error with `catch`",
                 ));

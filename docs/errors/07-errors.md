@@ -15,7 +15,7 @@ error[E0701]: unhandled failure: `parse_port` fails with `ParseError`
 
 ### E0702
 
-An error can't leave the function: `fail e`, `try` or a `catch` arm produces an error whose type isn't in the function's error set and converts through `From` to none of its types, or to more than one. A function without a `fails` clause has an empty error set. It is also the error for `context` in a function that fails with something else than `Error`.
+An error can't leave the function: `fail e`, `try` or a `catch` arm produces an error whose type isn't in the function's error set and converts through `From` to none of its types, or to more than one. A function without a `fails` clause has an empty error set. It is also the error for `context` in a function that fails with something else than `Error`, for an error that leaves a default value, and for a type that stands twice in a `fails`.
 
 ```text
 error[E0702]: `ParseError` isn't in the error set of `load_config`
@@ -23,7 +23,7 @@ error[E0702]: `ParseError` isn't in the error set of `load_config`
   help: add it to the `fails` clause, or implement `From<ParseError>` for `IoError`
 ```
 
-- Rules: R0429, R0710, R0711, R0713, R0719, R0729, R0751, R0936, R0937
+- Rules: R0429, R0707, R0710, R0711, R0713, R0716, R0719, R0729, R0751, R0936, R0937
 
 ### E0703
 

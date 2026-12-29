@@ -41,7 +41,9 @@ In a function that returns an `Option`, `try a` is the value in `a`. When `a` is
 
 ### R0707 A function lists its errors in `fails`
 
-The types in the clause are the *error set* of the function. Their order doesn't matter.
+The types in the clause are the *error set* of the function. Their order doesn't matter, and no type stands twice. Two type parameters can still become the same type.
+
+- Error: E0702
 
 ### R0708 The return type describes success only
 
@@ -88,12 +90,18 @@ Its error set is `Never`.
 It stands after `try`, or its error is handled with `catch`.
 
 - Error: E0701
-- Except: R0717
+- Except: R0717, R0733
 
 ### R0716 `try` passes the error on
 
 `try e` is the value of `e`. When `e` fails, the enclosing function fails with this error. That is so inside a block too: a `catch` after the block doesn't get the error.
 
+The default value of a parameter or of a field has no enclosing function, so no error can leave it. For a constant, see R1309. `try e is p` means `(try e) is p`.
+
+A `try` before something that can't fail and isn't an `Option` is reported.
+
+- Error: E0702
+- Lint: `needless-try`
 - See: R0710
 
 ### R0717 An assertion about a result takes a failing call
@@ -127,6 +135,8 @@ When the function that is passed can't fail, `E` is `Never`, and the call needs 
 
 ### R0722 `e catch name { … }` names the error
 
+The name has the type of the error, or `Error` when `e` can fail with several types.
+
 The value of the block has the type of `e`, or the block leaves the place.
 
 - Error: E0201
@@ -144,7 +154,7 @@ Its arms work like those of `match` (R0223). They match the errors that `e` can 
 | `e @ Low` | the same, and binds the error |
 | `.NotFound` | the variant of the one type in the set that has it; `Db.NotFound` when several do |
 | `Bad<Int> { value }` | errors of this type, when the set has `Bad` with several type arguments |
-| `e`, `_` | every remaining error |
+| `e`, `_` | every remaining error; `e` has the type that R0722 says |
 
 A name is a binding only when it isn't a type of the set or one of their variants. An arm that names anything outside the set is an error.
 
@@ -162,6 +172,8 @@ When the set contains `Error`, no arm can name a type that `Error` holds.
 - See: R0223
 
 ### R0727 An arm of `catch` that can never run is an error
+
+So is an alternative of a pattern that the ones before it in this pattern match.
 
 - Error: E0220
 - See: R0225
@@ -194,6 +206,8 @@ The new error leaves the enclosing function, so R0710 holds for it.
 `Result<T, E>` is an enum with the variants `ok(T)` and `err(E)`.
 
 ### R0733 `Result.of(f)` calls `f` and stores what happened
+
+When `f` is a closure that is written there, the calls in it need no mark: in `Result.of(fn() => load(path))`, the closure fails with the errors of `load`.
 
 ### R0734 `r.get()` is a failing call again
 
@@ -249,7 +263,7 @@ This holds also where the error set is `Error` or isn't written, as in a closure
 |---|---|---|
 | `msg` | yes | the message |
 | `code` | no | the value of `code()`, if the default of R0740 isn't right |
-| `source` | no | the field with the cause; it also gives `From` for the type of this field |
+| `source` | no | the field with the cause; when the struct or the variant has no other field, it also gives `From` for its type |
 
 In an enum, each variant has its own.
 
@@ -282,7 +296,7 @@ The type gets it from `@derive(Debug)` or an `impl`.
 
 ### R0747 The attributes of an error stand on the struct or the variant
 
-On a field they are an error.
+On a field or on a whole enum they are an error.
 
 - Error: E1301
 
@@ -300,7 +314,7 @@ An unknown attribute, a missing `msg` and a value of the wrong type are errors.
 
 ### R0750 `context` says what the program was doing
 
-`try e context "text"` fails with a new error. Its message is the text, and its `source()` is the error of `e`.
+`try e context "text"` fails with a new error. Its message is the text, and its `source()` is the error of `e`. A failing call in the text has a mark of its own.
 
 ### R0751 `context` needs `Error` as the only error
 
