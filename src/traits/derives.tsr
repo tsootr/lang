@@ -4,6 +4,7 @@ import ~/names.{Declared, Known};
 import ~/types.{Parameter, Program, Type};
 
 /// A field of a struct or of a variant, as a derive sees it.
+@derive(Copy)
 struct Part { name: Str, ty: Id<Type>, at: Span, has_default: Bool }
 
 /// Whether a type can have a derive: what the derived code uses has to be there.
@@ -30,6 +31,52 @@ fn check_derived(p: Program, all: Implementations, mut s: Solver, d: Derived) ->
 struct DeriveCheck { d: Derived, name: Str, problems: List<Diagnostic> }
 
 impl DeriveCheck {
+    /// R0744 and R0746: a field in a message can be shown, and a cause is an error.
+    fn fields_of_error(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        parts: List<Part>,
+    ) -> () {
+        val file = p.names.declared[self.d.of].file;
+        val derives_debug = p.names.known.get(.Debug).map_or(
+            false,
+            fn(debug) => all.derives.contains((debug, self.d.of)),
+        );
+        // The fields of the variants stand one after the other in `parts`.
+        mut first = 0;
+        for c in all.errors.get(self.d.of) ?? [] {
+            mut needs: List<(Int, Known, Str, Str)> = [];
+            if c.message is some(n) && p[file].expr(n) is .Text(form) {
+                val formats = form.values.map(fn(v) => v.format.copy().map(fn(f) => f.text) ?? "");
+                for i, format in c.shown.zip(formats) {
+                    if !format.ends_with("?") {
+                        needs.push((i, .Show, "R0744", "the message shows this field"));
+                    } else if !derives_debug {
+                        // `@derive(Debug)` needs it, too, and reports it.
+                        needs.push((i, .Debug, "R0744", "the message shows this field"));
+                    }
+                }
+            }
+            if c.source is some(i) {
+                needs.push((i, .Error, "R0746", "`source` names a field that is an error"));
+            }
+            for i, (at, needed, rule, why) in needs.enumerate() {
+                if needs[0..i].any(fn(x) => x.0 == at && x.1 == needed) { continue; }
+                val q = parts[first + at].copy();
+                for trait_type in s.known_traits(p, [needed]) {
+                    if s.implements(p, all, q.ty, trait_type) != .No { continue; }
+                    self.problems.push(lacks(p, s, q.ty, trait_type, q.at, rule).with_help(why));
+                }
+            }
+            first += match p.items[self.d.of] {
+                .Enum(_, variants) => variants[c.variant ?? 0].fields.len(),
+                _ => 0,
+            };
+        }
+    }
+
     /// R0620: an `impl` for the same trait.
     fn written_too(mut self, p: Program, all: Implementations, trait_id: Id<Declared>) -> () {
         val name = p.names.declared[trait_id].name.text.copy();
@@ -95,8 +142,10 @@ impl DeriveCheck {
                 "`{known:?}` requires it: add `{shown}` to the derive",
             ));
         }
-        // Which fields an error shows, its attributes say.
-        if known == .Error { return; }
+        if known == .Error {
+            self.fields_of_error(p, all, &s, parts);
+            return;
+        }
         if known == .Default && p.items[self.d.of] is .Enum(_, variants) {
             if variants.any(fn(v) => v.fields.is_empty()) { return; }
             val message = "`Default` can't be derived for `{self.name}`: the default of an enum is its first variant without fields";

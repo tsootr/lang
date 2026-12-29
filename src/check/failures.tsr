@@ -90,16 +90,67 @@ impl Checker {
 
     // ---- `try` and `fail` ----------------------------------------------------------
 
-    /// `try value` (R0716)
-    fn passed_on(mut self, p: Program, value: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+    /// `try value` (R0716), or `try value context "text"` (R0750).
+    fn passed_on(
+        mut self,
+        p: Program,
+        value: Id<Node>,
+        added: Option<Id<Node>>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
         val (e, calls) = self.with_failing(p, value, self.context_of_tried(p, context));
         val ty = self.type_of(e);
+        val str = self.type_known(p, .Str);
+        val text = added.map(fn(n) => self.expr(p, n, context.wants(.Type(str))));
         if calls.is_empty() && self.inside_option(p, ty).is_some() {
+            if text is some(t) {
+                val message = "`context` adds to an error, and a missing value has none";
+                val place = self.here.exprs[t].at;
+                self.problems.push(Diagnostic.error("E0201", "R0752", place, message));
+            }
             return self.passed_none(p, e, at, context);
         }
-        val new = self.here.exprs.add(Expr { kind: .Try(e, []), ty, at });
+        if text is some(t) && !calls.is_empty() {
+            self.can_have_context(p, calls, context.exit, t);
+        }
+        val new = self.here.exprs.add(Expr { kind: .Try(e, [], context: text), ty, at });
         self.leave_with(p, calls.map(fn(c) => c.errors), new, at, context.exit);
         self.given(p, new, context)
+    }
+
+    /// The body of a closure that fails with the calls in it, as if `try` stood before it
+    /// (R0733).
+    fn all_passed_on(mut self, p: Program, body: Id<Node>, context: Context) -> Id<Expr> {
+        val (e, calls) = self.with_failing(p, body, context);
+        if calls.is_empty() { return e; }
+        val (ty, at) = (self.type_of(e), self.here.exprs[e].at);
+        val new = self.here.exprs.add(Expr { kind: .Try(e, [], context: none), ty, at });
+        self.leave_with(p, calls.map(fn(c) => c.errors), new, at, context.exit);
+        new
+    }
+
+    /// Reports a `context` where the errors aren't `Error` alone (R0751).
+    fn can_have_context(
+        mut self,
+        p: Program,
+        calls: List<Failing>,
+        exit: Exit,
+        text: Id<Expr>,
+    ) -> () {
+        val set = self.error_set(p, exit)
+            ?? {
+                val all = self.solver.types.errors(p.names, calls.map(fn(c) => c.errors));
+                self.solver.types.members(all)
+            };
+        // Without `fails`, it is another mistake that something fails here.
+        if set.is_empty() || set.len() == 1 && self.is_any_error(p, set[0]) { return; }
+        if !set.all(fn(t) => self.type_is_right(t)) { return; }
+        val message = "`context` makes an `Error`, and here the errors are {self.listed(p, set)}";
+        val at = self.here.exprs[text].at;
+        self.problems.push(Diagnostic.error("E0702", "R0751", at, message).with_help(
+            "write `fails Error`, or keep the text in a field of your error",
+        ));
     }
 
     /// What is wanted of the value after `try`. Where `none` can leave the function, too, the
@@ -280,14 +331,14 @@ impl Checker {
     /// Fills in the errors of a form that were open.
     fn close_errors(mut self, p: Program, e: Id<Expr>) -> () {
         val (old, errors) = match self.here.exprs[e].kind {
-            .Try(_, ways) | .Fail(_, ways) => (ways.copy(), self.solver.types.known.never),
+            .Try(_, ways, _) | .Fail(_, ways) => (ways.copy(), self.solver.types.known.never),
             .Catch(_, t, _) => ([], t),
             _ => return,
         };
         val new = self.closed_ways(p, old);
         val found = self.closed(p, errors);
         match &self.here.exprs[e].kind {
-            .Try(_, mut ways) | .Fail(_, mut ways) => ways = new,
+            .Try(_, mut ways, _) | .Fail(_, mut ways) => ways = new,
             .Catch(_, mut t, _) => t = found,
             _ => {}
         }
@@ -307,7 +358,7 @@ impl Checker {
     /// Adds how an error leaves to its `try` or `fail` in the tree.
     fn add_way(mut self, of: Id<Expr>, own new: Way) -> () {
         match &self.here.exprs[of].kind {
-            .Try(_, mut ways) | .Fail(_, mut ways) => ways.push(new),
+            .Try(_, mut ways, _) | .Fail(_, mut ways) => ways.push(new),
             _ => panic("only these send errors out of a function"),
         }
     }

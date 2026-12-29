@@ -6,12 +6,24 @@ import ~/types.{Program, Type};
 
 /// What a call wants for one parameter.
 @derive(Copy)
-struct Slot { name: Str, wanted: Wanted, convention: Convention, has_default: Bool }
+struct Slot {
+    name: Str,
+    wanted: Wanted,
+    convention: Convention,
+    has_default: Bool,
+    /// Whether it takes a closure that can fail without a mark (R0733).
+    keeps_errors: Bool = false,
+}
 
 impl Slot {
     /// The one of a field, whose value is moved in.
     fn plain(name: Str, ty: Id<Type>) -> Slot {
         Slot { name: name.copy(), wanted: .Type(ty), convention: .Own, has_default: false }
+    }
+
+    /// The one of an argument that has no parameter.
+    fn unknown(wrong: Id<Type>) -> Slot {
+        Slot { name: "", wanted: .Type(wrong), convention: .Borrow, has_default: false }
     }
 }
 
@@ -171,6 +183,9 @@ impl Checker {
                 wanted: .Type(self.instance(p, a.ty, those, place)),
                 convention: a.convention,
                 has_default: a.has_default,
+                keeps_errors: name == "of"
+                    && self.arguments_of_known(p, result, .Result).is_some()
+                    && !p.is_own(f),
             });
         }
         mut given = self.arguments(p, name, slots, place, arguments, context);
@@ -280,20 +295,13 @@ impl Checker {
                         self.wrong_argument("R0416", at, "`{slots[i].name}` is given twice");
                     }
                     val slot = slots[i].copy();
-                    val e = self.argument(
-                        p,
-                        value,
-                        slot.wanted,
-                        slot.convention,
-                        slot.name,
-                        context,
-                    );
+                    val e = self.argument(p, value, slot, context);
                     given.push((i, e));
                 }
                 // Its own mistakes are still found.
                 none => {
                     val wrong = self.solver.types.known.wrong;
-                    _ = self.argument(p, value, .Type(wrong), .Borrow, "", context);
+                    _ = self.argument(p, value, Slot.unknown(wrong), context);
                 }
             }
         }
@@ -318,15 +326,8 @@ impl Checker {
 
     /// One argument, written as its parameter wants it (R0339, R0340). Without a name, the
     /// parameter isn't known, and `&` can stand there or not.
-    fn argument(
-        mut self,
-        p: Program,
-        n: Id<Node>,
-        wanted: Wanted,
-        convention: Convention,
-        name: Str,
-        context: Context,
-    ) -> Id<Expr> {
+    fn argument(mut self, p: Program, n: Id<Node>, slot: Slot, context: Context) -> Id<Expr> {
+        val (wanted, convention, name) = (slot.wanted, slot.convention, slot.name);
         val at = p[self.here.file].at(n);
         // One of a function type has no name (R0463).
         val shown = if name.chars().next().map_or(false, fn(c) => c.is_numeric()) {
@@ -347,7 +348,8 @@ impl Checker {
                 .Type(t) if convention == .Borrow => context.reads(t),
                 _ => context.wants(wanted),
             };
-            return self.expr(p, inside ?? n, around);
+            val keeps_errors = slot.keeps_errors;
+            return self.expr(p, inside ?? n, Context { keeps_errors, ..around });
         }
         // R0341: it has exactly the type of the parameter.
         val whole = self.expr(p, inside ?? n, context.wants(.Any));

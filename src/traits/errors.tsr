@@ -1,0 +1,305 @@
+import ~/base.{Id, Span};
+import ~/diag.{closest, Diagnostic};
+import ~/names.{Declared};
+import ~/package.{File};
+import ~/syntax.{Attribute, Node, TextForm, VariantItem};
+import ~/types.{Program, Type};
+
+/// The attributes that `@derive(Error)` reads (R0741), and what each needs.
+val OF_ERRORS: List<(Str, Str)> = [
+    ("msg", "a text in quotes"),
+    ("code", "a text in quotes, without values in it"),
+    ("source", "the name of a field"),
+];
+
+/// Those that the compiler itself reads. What they say is looked at in later stages.
+val OF_THE_COMPILER: List<Str> = [
+    "blocking",
+    "builtin",
+    "cases",
+    "cold",
+    "deprecated",
+    "derive",
+    "deterministic",
+    "extern",
+    "extern_callback",
+    "flaky",
+    "inline",
+    "integration",
+    "internal",
+    "interrupt",
+    "kernel",
+    "multiversion",
+    "must_use",
+    "no_alloc",
+    "only",
+    "open",
+    "repr",
+    "secret",
+    "skip",
+    "slow",
+    "supplies",
+    "system",
+    "tailrec",
+    "tile_kernel",
+    "timeout",
+    "tune",
+];
+
+/// What the attributes say about an error struct, or about one variant of an error enum.
+@derive(Copy)
+pub struct ErrorCase {
+    /// The variant, by its position.
+    pub variant: Option<Int>,
+    /// The text of `msg`. `none` if it is missing or wrong, which was reported.
+    pub message: Option<Id<Node>>,
+    /// The field that each value in the message shows, by its position.
+    pub shown: List<Int>,
+    pub code: Option<Str>,
+    /// The field with the cause, by its position.
+    pub source: Option<Int>,
+}
+
+/// A struct or a variant that can have attributes, and its fields.
+struct Owner {
+    variant: Option<Int>,
+    name: Str,
+    at: Span,
+    attributes: List<Attribute>,
+    fields: List<Str>,
+}
+
+/// The attributes of a type, with the word for what they stand on.
+fn places(p: Program, d: Id<Declared>) -> List<(Str, List<Attribute>)> {
+    val name = p.names.declared[d].name.text.copy();
+    mut all = [("`{name}`", p.names.declared[d].attributes.copy())];
+    match p.names.declared[d].item {
+        .Struct(s) => {
+            for f in s.fields { all.push(("the field `{f.name.text}`", f.attributes.copy())); }
+        }
+        .Enum(e) => {
+            for v in e.variants {
+                all.push(("the variant `{v.name.text}`", v.attributes.copy()));
+                for f in v.fields { all.push(("a field of `{v.name.text}`", f.attributes.copy())); }
+            }
+        }
+        _ => {}
+    }
+    all
+}
+
+/// The struct, or the variants of the enum, on which the attributes of an error stand (R0747).
+fn owners(p: Program, d: Id<Declared>) -> List<Owner> => match p.names.declared[d].item {
+    .Struct(s) => [
+        Owner {
+            variant: none,
+            name: s.name.text.copy(),
+            at: s.name.at,
+            attributes: p.names.declared[d].attributes.copy(),
+            fields: s.fields.map(fn(f) => f.name.text.copy()),
+        },
+    ],
+    .Enum(e) => (0..e.variants.len()).map(fn(i) => variant_owner(e.variants[i], i)).collect(),
+    _ => [],
+};
+
+/// The same for one variant. A field without a name is named by its position.
+fn variant_owner(v: VariantItem, i: Int) -> Owner {
+    val names = v.fields.map(fn(f) => f.name.copy().map(fn(n) => n.text));
+    Owner {
+        variant: some(i),
+        name: v.name.text.copy(),
+        at: v.name.at,
+        attributes: v.attributes.copy(),
+        fields: names.enumerate().map(fn((j, name)) => name ?? "{j}"),
+    }
+}
+
+impl Implementations {
+    /// Whether nothing but the compiler reads the attributes of a type: it has no derive that is
+    /// written in Tsootr.
+    pub fn knows_attributes(self, p: Program, d: Id<Declared>) -> Bool => derives_of(p, d).all(
+        fn(x) => DERIVES.any(fn(k) => "{k:?}" == x.0),
+    );
+}
+
+/// What is wrong with the names of the attributes of a type: one that is there twice (R1343),
+/// that nothing reads (R1345), or that stands on the wrong part of an error (R0747).
+fn wrong_attributes(p: Program, all: Implementations, d: Id<Declared>) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    val is_enum = p.names.declared[d].item is .Enum(_);
+    for i, (what, attributes) in places(p, d).enumerate() {
+        val on_field = what.contains("field");
+        for j, a in attributes.enumerate() {
+            val name = a.name.text.copy();
+            if attributes[0..j].any(fn(b) => b.name.text == name) {
+                val message = "`{name}` is written twice on {what}";
+                out.push(Diagnostic.error("E1301", "R1343", a.name.at, message));
+            } else if all.errors.contains(d) && is_of_error(name) {
+                if !on_field && !(is_enum && i == 0) { continue; }
+                val place = if is_enum { "each variant" } else { "the struct" };
+                val message = "`{name}` stands on {place}, not on {what}";
+                out.push(Diagnostic.error("E1301", "R0747", a.name.at, message).with_help(
+                    "write `@\{ {name}: … \}` above {place}",
+                ));
+            } else if !OF_THE_COMPILER.contains(name) && all.knows_attributes(p, d) {
+                val problem = Diagnostic.error(
+                    "E1301",
+                    "R1345",
+                    a.name.at,
+                    "nothing reads the attribute `{name}` on {what}",
+                );
+                out.push(
+                    if is_of_error(name) {
+                        problem.with_help("add `Error` to the derives of the type")
+                    } else {
+                        match closest(name, names_here(all.errors.contains(d))) {
+                            some(other) => problem.with_help("did you mean `{other}`?"),
+                            none => problem,
+                        }
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Whether `@derive(Error)` reads an attribute with this name.
+pub fn is_of_error(name: Str) -> Bool => OF_ERRORS.any(fn(x) => x.0 == name);
+
+/// Whether the compiler itself reads an attribute with this name.
+pub fn is_of_the_compiler(name: Str) -> Bool => OF_THE_COMPILER.contains(name);
+
+/// The names of the attributes that a type can have, for a suggestion.
+fn names_here(is_error: Bool) -> List<Str> {
+    mut all = OF_THE_COMPILER.copy();
+    if is_error { all.extend(OF_ERRORS.map(fn(x) => x.0.copy())); }
+    all
+}
+
+/// Reads the attributes of an error (R0741), with what is wrong with them.
+fn error_cases(p: Program, d: Id<Declared>) -> (List<ErrorCase>, List<Diagnostic>) {
+    mut r = CaseReader { file: p.names.declared[d].file, problems: [] };
+    mut cases: List<ErrorCase> = [];
+    for o in owners(p, d) { cases.push(r.case(p, o)); }
+    (cases, r.problems)
+}
+
+/// Reads the attributes of one struct or variant after the other.
+struct CaseReader { file: Id<File>, problems: List<Diagnostic> }
+
+impl CaseReader {
+    /// What the attributes of one of them say.
+    fn case(mut self, p: Program, o: Owner) -> ErrorCase {
+        val message = self.text(p, o, "msg");
+        mut shown: List<Int> = [];
+        if message is some((_, form)) {
+            for v in form.values {
+                if self.field(p, o, v.value, "a message shows only fields") is some(i) {
+                    shown.push(i);
+                }
+            }
+        }
+        if !o.attributes.any(fn(a) => a.name.text == "msg") {
+            val problem = Diagnostic.error("E1301", "R0748", o.at, "`{o.name}` has no `msg`");
+            self.problems.push(problem.with_help("write `@\{ msg: \"…\" \}` above it"));
+        }
+        val code = self.text(p, o, "code").map(fn(x) => x.1.parts[0].copy());
+        val source = match self.value(o, "source") {
+            some(n) => self.field(p, o, n, "`source` is the name of a field"),
+            none => none,
+        };
+        ErrorCase { variant: o.variant, message: message.map(fn(x) => x.0), shown, code, source }
+    }
+
+    /// The value of an attribute, if it is written. One without a value is reported.
+    fn value(mut self, o: Owner, name: Str) -> Option<Id<Node>> {
+        val a = try o.attributes.find(fn(a) => a.name.text == name);
+        val given = match a.arguments.first() {
+            some(x) if a.arguments.len() == 1 && x.name.is_none() => some(x.value),
+            _ => none,
+        };
+        val value = a.value.or(given);
+        if value.is_none() { self.needs(name, a.at); }
+        value
+    }
+
+    /// The text of an attribute. One of another kind is reported.
+    fn text(mut self, p: Program, o: Owner, name: Str) -> Option<(Id<Node>, TextForm)> {
+        val n = try self.value(o, name);
+        match p[self.file].expr(n) {
+            .Text(form) if form.tag.is_none() && (name != "code" || form.values.is_empty()) => {
+                some((n, form))
+            }
+            _ => {
+                self.needs(name, p[self.file].at(n));
+                none
+            }
+        }
+    }
+
+    /// Reports an attribute without the value that it needs.
+    fn needs(mut self, name: Str, at: Span) -> () {
+        val what = OF_ERRORS.find(fn(x) => x.0 == name).map(fn(x) => x.1.copy()) ?? "a value";
+        val rule = if name == "code" { "R0745" } else { "R0748" };
+        val message = "the attribute `{name}` needs {what}";
+        self.problems.push(Diagnostic.error("E1301", rule, at, message));
+    }
+
+    /// The position of the field that is named. Everything else is reported.
+    fn field(mut self, p: Program, o: Owner, n: Id<Node>, why: Str) -> Option<Int> {
+        if p[self.file].expr(n) is .Wrong { return none; }
+        val at = p[self.file].at(n);
+        val text = p.text(at);
+        // `{0}` is the first field.
+        val i = o.fields.position(fn(f) => f == text).or(o.fields.enumerate().position(
+            fn((i, _)) => "{i}" == text,
+        ));
+        if i.is_none() {
+            val message = "`{text}` isn't a field of `{o.name}`";
+            val problem = Diagnostic.error("E1301", "R0743", at, message);
+            self.problems.push(
+                match closest(text, o.fields) {
+                    some(other) => problem.with_help("did you mean `{other}`?"),
+                    none => problem.with_help(
+                        "{why}: write `impl Show` and `impl Error` for anything else",
+                    ),
+                },
+            );
+        }
+        i
+    }
+}
+
+impl Solver {
+    /// Whether an error gets a `From` for this type by its `source` (R0741). It is for a struct
+    /// or a variant that has only this field, or default values for the others: nothing else
+    /// could say what they are. `none` if there is none for it.
+    fn by_source(
+        mut self,
+        p: Program,
+        all: Implementations,
+        of: Id<Declared>,
+        inside: List<Id<Type>>,
+        from: Id<Type>,
+    ) -> Option<Answer> {
+        val cases = try all.errors.get(of);
+        for c in cases {
+            val source = c.source ?? continue;
+            val ty = match p.items[of] {
+                .Struct(_, fields) if fields.enumerate().all(
+                    fn((i, f)) => i == source || f.has_default,
+                ) => fields[source].ty,
+                .Enum(_, variants) if variants[c.variant ?? 0].fields.len() == 1 => {
+                    variants[c.variant ?? 0].fields[source].1
+                }
+                _ => continue,
+            };
+            val those = params_of(p, of).map(fn(q) => q.0).zip(inside);
+            val found = self.put(p, ty, those, self.types.known.wrong);
+            if self.try_unify([found], [from]) { return some(.Yes); }
+        }
+        none
+    }
+}
