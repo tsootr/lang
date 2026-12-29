@@ -132,6 +132,7 @@ When the function that is passed can't fail, `E` is `Never`, and the call needs 
 `default` is evaluated only when `e` fails. It has the type of `e`, or `Never`.
 
 - Error: E0201
+- Except: R0763
 
 ### R0722 `e catch name { … }` names the error
 
@@ -188,6 +189,10 @@ So is an alternative of a pattern that the ones before it in this pattern match.
 The new error leaves the enclosing function, so R0710 holds for it.
 
 - Error: E0702
+
+### R0763 If there is never a value, the handler says the type
+
+In `timeout(1s) { loop { … } } catch { TimedOut => 1 }`, the block has the type `Never`, so the `catch` gives an `Int`.
 
 ### R0730 `e catch {}` ignores every error
 

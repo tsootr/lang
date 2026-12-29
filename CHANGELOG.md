@@ -61,6 +61,9 @@ What changed in the language, the standard library and the compiler, for each [v
 - `@derive(Error)` writes no `From` for a type that is the `source` of two variants ([R0741](docs/rules/07-errors.md#r0741-deriveerror-writes-error-and-show-from-attributes)). It took one of them before.
 - `_ = spawn f();` is accepted, and so is a `race` whose tasks give the same type where a trait type is wanted.
 - A `return` in a `parallel for` or a `timeout` doesn't leave the scope around it, so a `join` behind it still counts ([R0935](docs/rules/09-tasks.md#r0935-when-a-task-is-surely-joined)).
+- Tasks can no longer change an implementation of a capability at the same time: a capability requires `Send`, and none of its methods has `mut self` ([R1049](docs/rules/10-capabilities.md#r1049-tasks-can-share-what-a-capability-stands-for)).
+- In `fn f() -> fn() -> () with Stdio`, the `with` belongs to `f` ([R0465](docs/rules/04-functions.md#r0465-behind-a-function-type-as-a-result-with-belongs-to-the-function)).
+- A `catch` on something that never gives a value has the type of its handler, as in `timeout(1s) { loop { … } } catch { TimedOut => 1 }` ([R0763](docs/rules/07-errors.md#r0763-if-there-is-never-a-value-the-handler-says-the-type)).
 
 ## 0.0.1
 

@@ -345,6 +345,10 @@ It is `fn(T1, T2) -> R`, always with the return type. It can have conventions an
 
 - Error: E0002, E1002
 
+### R0465 Behind a function type as a result, `with` belongs to the function
+
+In `fn f() -> fn() -> () with Stdio { … }`, `f` requires `Stdio`. The type has no `with` (R0457). A `fails` there belongs to the type.
+
 ### R0458 When a function fits a function type
 
 A function or a closure converts to a function type when its conventions, its parameter types and its return type match.

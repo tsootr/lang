@@ -31,6 +31,13 @@ They are `Clock`, `Net`, `Fs`, `Env`, `Rand`, `Log`, `Stdio`, `Process`, `Progra
 
 - Planned: `Gpu` has no name yet, and `Log` and `Metrics` have no methods.
 
+### R1049 Tasks can share what a capability stands for
+
+So a capability requires [`Send`](09-tasks.md#r0926-only-a-send-value-goes-from-one-task-to-another) without writing it, and none of its methods has `mut self`. What an implementation changes is in an `Atomic` or a `Mutex`.
+
+- Error: E0604, E1002
+- Why: a task uses the implementations of the code that starts it, at the same time as other tasks.
+
 ## Requiring
 
 ### R1006 A function names the capabilities that it requires
@@ -82,8 +89,6 @@ It holds for every call in the block, direct or not.
 
 The variable keeps its value and can be used after the block. What the implementation changed is visible in it.
 
-- Except: R1017
-
 ### R1015 What keeps an implementation keeps its value alive
 
 A closure or a value can keep the implementation after the block (R1024, R1034). Then the value of the variable lives on as well.
@@ -96,7 +101,7 @@ Moving its value while something keeps it panics. The variable still has its val
 
 ### R1017 A value with nothing to clean up is copied for the block
 
-So it can be moved while something keeps the implementation. What a method changes in the copy isn't visible in the variable.
+So it can be moved while something keeps the implementation.
 
 ### R1018 A borrowed implementation can't be kept
 
