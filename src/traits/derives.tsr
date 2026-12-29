@@ -1,0 +1,163 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, Known};
+import ~/types.{Parameter, Program, Type};
+
+/// A field of a struct or of a variant, as a derive sees it.
+struct Part { name: Str, ty: Id<Type>, at: Span, has_default: Bool }
+
+/// Whether a type can have a derive: what the derived code uses has to be there.
+fn check_derived(p: Program, all: Implementations, mut s: Solver, d: Derived) -> List<Diagnostic> {
+    val known = all.known(d.trait_id) ?? return [];
+    val generics = match p.items[d.of] {
+        .Struct(g, _) | .Enum(g, _) => g.copy(),
+        _ => return [],
+    };
+    s.begin(generics);
+    mut c = DeriveCheck { d, name: p.names.declared[d.of].name.text.copy(), problems: [] };
+    c.written_too(p, all, d.trait_id);
+    if known == .Error && p.names.known.get(.Show) is some(show) { c.written_too(p, all, show); }
+    val parts = parts_of(p, d.of);
+    match known {
+        .Show => c.show(p, all, parts),
+        .Plain => c.plain(p, all, &s, parts),
+        _ => c.others(p, all, &s, known, parts),
+    }
+    c.problems
+}
+
+/// Collects what is wrong with a derive.
+struct DeriveCheck { d: Derived, name: Str, problems: List<Diagnostic> }
+
+impl DeriveCheck {
+    /// R0620: an `impl` for the same trait.
+    fn written_too(mut self, p: Program, all: Implementations, trait_id: Id<Declared>) -> () {
+        val name = p.names.declared[trait_id].name.text.copy();
+        for b in all.of(trait_id) {
+            if p.types[p.blocks[b].for_type] is .Declared(of, _) && of == self.d.of {
+                self.problems.push(implemented_twice(p, name, b).note(
+                    self.d.at,
+                    "also derived here",
+                ));
+            }
+        }
+    }
+
+    /// R2226: only the names of variants can be shown.
+    fn show(mut self, p: Program, all: Implementations, parts: List<Part>) -> () {
+        // `@derive(Error)` writes a `Show` from its messages.
+        if p.names.known.get(.Error) is some(e) && all.is_derived(e, self.d.of) { return; }
+        if p.items[self.d.of] is .Enum(_, _) && parts.is_empty() { return; }
+        val message = "`Show` can only be derived for an enum whose variants have no data";
+        self.problems.push(Diagnostic.error("E0603", "R2226", self.d.at, message).with_help(
+            "write `impl Show for {self.name} \{ fn show(self) -> Str => … \}`, or derive `Debug` for developer output",
+        ));
+    }
+
+    /// R0305: every field is plain. Whether the type's own parameters are is decided where
+    /// the type is used.
+    fn plain(mut self, p: Program, all: Implementations, mut s: Solver, parts: List<Part>) -> () {
+        val plain = s.types.add(.Trait(self.d.trait_id, []));
+        s.assume(p, self.d.of, [plain]);
+        for q in parts {
+            if s.implements(p, all, q.ty, plain) != .No { continue; }
+            val message = "`@derive(Plain)` requires every field to be plain; `{q.name}: {p.show(q.ty)}` is not";
+            self.problems.push(Diagnostic.error("E0609", "R0305", self.d.at, message).note(
+                q.at,
+                "not plain",
+            ).with_help("use `@derive(Copy)` and call `.copy()` where you need a duplicate"));
+            return;
+        }
+    }
+
+    /// The other derives use the implementations of the fields (R2227), and those of the
+    /// traits that the trait requires (R2230).
+    fn others(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        known: Known,
+        parts: List<Part>,
+    ) -> () {
+        val trait_type = s.types.add(.Trait(self.d.trait_id, []));
+        val assumed = if known == .Error {
+            s.known_traits(p, [.Show, .Debug])
+        } else {
+            [trait_type]
+        };
+        s.assume(p, self.d.of, assumed);
+        val t = s.itself(p, self.d.of);
+        for needed in s.required(p, trait_type, t) {
+            if s.implements(p, all, t, needed) != .No { continue; }
+            val shown = s.types.show(p.names, needed);
+            self.problems.push(lacks(p, s, t, needed, self.d.at, "R2230").with_help(
+                "`{known:?}` requires it: add `{shown}` to the derive",
+            ));
+        }
+        // Which fields an error shows, its attributes say.
+        if known == .Error { return; }
+        if known == .Default && p.items[self.d.of] is .Enum(_, variants) {
+            if variants.any(fn(v) => v.fields.is_empty()) { return; }
+            val message = "`Default` can't be derived for `{self.name}`: the default of an enum is its first variant without fields";
+            self.problems.push(Diagnostic.error("E0604", "R2229", self.d.at, message).with_help(
+                "write `impl Default for {self.name} \{ … \}`",
+            ));
+            return;
+        }
+        for q in parts {
+            if known == .Default && q.has_default { continue; }
+            if s.implements(p, all, q.ty, trait_type) != .No { continue; }
+            self.problems.push(lacks(p, s, q.ty, trait_type, q.at, "R2227").note(
+                self.d.at,
+                "derived here, which requires it of every field",
+            ));
+        }
+    }
+}
+
+/// All fields of a struct, or of the variants of an enum.
+fn parts_of(p: Program, d: Id<Declared>) -> List<Part> {
+    val file = p.names.declared[d].file;
+    val types = match p.items[d] {
+        .Struct(_, fields) => fields.map(fn(f) => (f.name.text.copy(), f.ty, f.has_default)),
+        .Enum(_, variants) => variants.flat_map(
+            fn(v) => v.fields.map(
+                fn(f) => (f.0.copy().map_or(v.name.text.copy(), fn(n) => n.text), f.1, false),
+            ),
+        ),
+        _ => return [],
+    };
+    val places = match p.names.declared[d].item {
+        .Struct(x) => x.fields.map(fn(f) => p[file].at(f.form)),
+        .Enum(x) => x.variants.flat_map(fn(v) => v.fields.map(fn(f) => p[file].at(f.form))),
+        _ => return [],
+    };
+    types.zip(places).map(fn((f, at)) => Part { name: f.0, ty: f.1, at, has_default: f.2 })
+}
+
+impl Solver {
+    /// The type parameters of a declaration implement these traits (R2231).
+    fn assume(mut self, p: Program, d: Id<Declared>, those: List<Id<Type>>) -> () {
+        for (param, _) in params_of(p, d) {
+            if self.types.parameters[param].is_length { continue; }
+            val t = self.types.add(.Param(param));
+            for b in those { self.bounds.push((t, b)); }
+        }
+    }
+
+    /// A declaration as a type whose arguments are its own parameters.
+    fn itself(mut self, p: Program, d: Id<Declared>) -> Id<Type> {
+        mut arguments: List<Id<Type>> = [];
+        for (param, _) in params_of(p, d) { arguments.push(self.types.add(.Param(param))); }
+        self.types.add(.Declared(d, arguments))
+    }
+}
+
+/// The type parameters of a struct or an enum.
+fn params_of(p: Program, d: Id<Declared>) -> List<(Id<Parameter>, Option<Id<Type>>)> {
+    match p.items[d] {
+        .Struct(g, _) | .Enum(g, _) => g.params.copy(),
+        _ => [],
+    }
+}

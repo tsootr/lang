@@ -1,0 +1,408 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, DeclaredFunction, Known};
+import ~/syntax.{Convention};
+import ~/types.{AssociatedType, ConstantType, Parameter, Program, Type};
+
+/// Whether an `impl` gives what its trait `of` declares, and nothing else. The bounds of the
+/// block hold already.
+fn conform(p: Program, all: Implementations, mut s: Solver, id: Id<Block>, of: Id<Type>) -> List<
+    Diagnostic,
+> {
+    val t = p.blocks[id].for_type;
+    val full = s.full(p, of, t);
+    mut c = Conform {
+        id,
+        of: full,
+        for_type: t,
+        head: head(p, id),
+        name: match p.types[of] {
+            .Trait(d, _) => p.names.declared[d].name.text.copy(),
+            _ => return [],
+        },
+        those: s.arguments_of(p, full),
+        problems: [],
+    };
+    val d = match s.types[of] {
+        .Trait(d, _) => d,
+        _ => return [],
+    };
+    // `Self.Output` is the one of this block: a type can implement `Sub` and `Sub<Duration>`.
+    for name in p.names.associated(d) {
+        val given = s.given_by(p, id, name) ?? continue;
+        val own_type = s.types.add(.Associated(of: t, name));
+        if own_type != given { s.given.push((own_type, given)); }
+    }
+    match p.items[d] {
+        .Trait(declared) => {
+            c.functions(p, all, &s, declared.members.functions, all.known(d));
+            c.constants(p, all, &s, declared.members.constants);
+            c.types(p, all, &s, declared.members.types);
+        }
+        _ => {}
+    }
+    c.requirements(p, all, &s);
+    c.problems
+}
+
+/// Compares a block with its trait.
+struct Conform {
+    id: Id<Block>,
+    /// The trait with all of its arguments.
+    of: Id<Type>,
+    for_type: Id<Type>,
+    /// How the block begins.
+    head: Str,
+    /// The trait without arguments.
+    name: Str,
+    /// What the parameters of the trait are here.
+    those: List<(Id<Parameter>, Id<Type>)>,
+    problems: List<Diagnostic>,
+}
+
+impl Conform {
+    /// The error for something that is missing in the block.
+    fn missing(mut self, p: Program, what: Str, add: Str) -> () {
+        val at = p.names.blocks[self.id].at;
+        val message = "`{self.head}` doesn't define {what}";
+        self.problems.push(Diagnostic.error("E0605", "R0609", at, message).with_help(
+            "add `{add}`",
+        ));
+    }
+
+    /// The error for something that the trait doesn't declare (R0610).
+    fn unknown(mut self, at: Span, what: Str) -> () {
+        val message = "{what} of `{self.name}`";
+        self.problems.push(Diagnostic.error("E0605", "R0610", at, message));
+    }
+
+    /// The methods of the block and of the trait.
+    fn functions(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        declared: List<Id<DeclaredFunction>>,
+        known: Option<Known>,
+    ) -> () {
+        val given = p.blocks[self.id].members.functions.copy();
+        for want in declared {
+            val name = p.functions[want].name.text.copy();
+            val has_default = p.functions[want].has_body || is_marked(p, want, "builtin");
+            val have = match given.find(fn(f) => p.functions[f].name.text == name) {
+                some(f) => f,
+                none => {
+                    if !has_default { self.missing(p, "`{name}`", "{shown(p, want)} \{ … \}"); }
+                    continue;
+                }
+            };
+            val at = p.functions[have].name.at;
+            if has_default && known == some(.Iterator) {
+                // A chain of iterators borrows, because each of its calls keeps nothing.
+                val message = "`{self.head}` can't replace `{name}`";
+                self.problems.push(Diagnostic.error("E0605", "R0610", at, message).with_help(
+                    "an `impl` of `Iterator` defines only `Item` and `next`: give the method another name, in an `impl` of the type",
+                ));
+                continue;
+            }
+            self.compare(p, all, &s, have, want);
+        }
+        for f in given {
+            val name = p.functions[f].name.copy();
+            if declared.any(fn(w) => p.functions[w].name.text == name.text) { continue; }
+            self.unknown(name.at, "`{name.text}` isn't a method");
+        }
+    }
+
+    /// A method and the one that the trait declares (R0611).
+    fn compare(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        have: Id<DeclaredFunction>,
+        want: Id<DeclaredFunction>,
+    ) -> () {
+        val name = p.functions[have].name.copy();
+        // A caller sees only what the trait declares.
+        if is_marked(p, have, "system") && !is_marked(p, want, "system") {
+            val message = "`{name.text}` of `{self.head}` is `@system`, and `{self.name}` declares it without the mark";
+            self.problems.push(Diagnostic.error("E0605", "R0611", name.at, message));
+            return;
+        }
+        val (bounds, given) = (s.bounds.copy(), s.given.copy());
+        val difference = self.difference(p, all, &s, have, want);
+        s.bounds = bounds;
+        s.given = given;
+        if difference is some(why) {
+            val message = "`{name.text}` of `{self.head}` doesn't match the trait: `{shown(p, want)}`";
+            self.problems.push(Diagnostic.error("E0605", "R0611", name.at, message).with_help(why));
+            return;
+        }
+        val more = p.functions[have].needs.filter(fn(c) => !p.functions[want].needs.contains(c));
+        if more.is_empty() { return; }
+        val names = more.map(fn(c) => p.names.declared[c].name.text.copy()).join(", ");
+        val message = "`{name.text}` of `{self.head}` has `with {names}`, which `{self.name}` doesn't declare";
+        self.problems.push(Diagnostic.error("E0605", "R1027", name.at, message).with_help(
+            "write `{self.head} with {names} \{ … \}`",
+        ));
+    }
+
+    /// The first difference that a caller could see, who knows only the trait.
+    fn difference(
+        self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        have: Id<DeclaredFunction>,
+        want: Id<DeclaredFunction>,
+    ) -> Option<Str> {
+        val (h, w) = (p.functions[have].receiver, p.functions[want].receiver);
+        if h != w {
+            return some("it takes {receiver(h)}, and the trait's method takes {receiver(w)}");
+        }
+        val (n, m) = (p.functions[have].params.len(), p.functions[want].params.len());
+        if n != m { return some("it has {count(n, "parameter")}, and the trait's method has {m}"); }
+        val (mine, theirs) = (kinds(p, have), kinds(p, want));
+        if mine.len() != theirs.len() {
+            val counted = count(mine.len(), "type parameter");
+            return some("it has {counted}, and the trait's method has {theirs.len()}");
+        }
+        if mine.zip(theirs).any(fn((a, b)) => a.1 != b.1) {
+            return some("the two differ in what is `comptime`");
+        }
+        // The names of type parameters may differ (R0612).
+        mut those = self.those.copy();
+        for (a, b) in mine.zip(theirs) { those.push((b.0, s.types.add(.Param(a.0)))); }
+        // The bounds of the trait's method hold in the method.
+        val declared = p.functions[want].generics.copy();
+        for (t, b) in declared.bounds {
+            val bound = (s.put(p, t, those, self.for_type), s.put(p, b, those, self.for_type));
+            s.bounds.push(bound);
+        }
+        for (t, u) in declared.given {
+            val fact = (s.put(p, t, those, self.for_type), s.put(p, u, those, self.for_type));
+            s.given.push(fact);
+        }
+        for (x, y) in p.functions[have].params.zip(p.functions[want].params) {
+            val (a, b) = self.both(p, all, &s, x.ty, y.ty, those);
+            if x.convention == y.convention && s.open.unify(s.types, a, b) { continue; }
+            val (one, two) = (word(x.convention), word(y.convention));
+            val (left, right) = (s.types.show(p.names, a), s.types.show(p.names, b));
+            return some(
+                "its parameter `{x.name.text}` is `{one}{left}`, and the trait's method takes `{two}{right}`",
+            );
+        }
+        val (a, b) = self.both(
+            p,
+            all,
+            &s,
+            p.functions[have].result,
+            p.functions[want].result,
+            those,
+        );
+        if !s.open.unify(s.types, a, b) {
+            val (left, right) = (s.types.show(p.names, a), s.types.show(p.names, b));
+            return some("it returns `{left}`, and the trait's method returns `{right}`");
+        }
+        val (e, f) = self.both(
+            p,
+            all,
+            &s,
+            p.functions[have].errors,
+            p.functions[want].errors,
+            those,
+        );
+        if !s.open.unify(s.types, e, f) {
+            return some("it {clause(p, s, e)}, and the trait's method {clause(p, s, f)}");
+        }
+        for (t, bound) in p.functions[have].generics.bounds {
+            if s.implements(p, all, t, bound) != .No { continue; }
+            val (left, right) = (s.types.show(p.names, t), s.types.show(p.names, bound));
+            return some("it requires `{left}: {right}`, and the trait's method doesn't");
+        }
+        for (t, u) in p.functions[have].generics.given {
+            if s.is_same(p, all, t, u, steps: 0) != .No { continue; }
+            val (left, right) = (s.types.show(p.names, t), s.types.show(p.names, u));
+            return some("it requires `{left} = {right}`, and the trait's method doesn't");
+        }
+        none
+    }
+
+    /// A type of the block, and one of the trait as it is for this block.
+    fn both(
+        self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        mine: Id<Type>,
+        theirs: Id<Type>,
+        those: List<(Id<Parameter>, Id<Type>)>,
+    ) -> (Id<Type>, Id<Type>) {
+        val other = s.put(p, theirs, those, self.for_type);
+        (s.settled(p, all, mine, steps: 0), s.settled(p, all, other, steps: 0))
+    }
+
+    /// The constants of the block and of the trait (R0609, R0613).
+    fn constants(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        declared: List<ConstantType>,
+    ) -> () {
+        for want in declared {
+            val name = want.name.text.copy();
+            val shown = "val {name}: {p.show(want.ty)}";
+            val found = p.blocks[self.id].members.constants.find(fn(c) => c.name.text == name);
+            val (at, ty) = match found {
+                some(c) => (c.name.at, c.ty),
+                none => {
+                    if !want.has_value { self.missing(p, "the constant `{name}`", "{shown} = …;"); }
+                    continue;
+                }
+            };
+            val (a, b) = self.both(p, all, &s, ty, want.ty, self.those);
+            if s.open.unify(s.types, a, b) { continue; }
+            val (left, right) = (s.types.show(p.names, a), s.types.show(p.names, b));
+            val message = "`{name}` of `{self.head}` doesn't match the trait: `{shown}`";
+            self.problems.push(Diagnostic.error("E0605", "R0613", at, message).with_help(
+                "it has the type `{left}`, and the trait's constant has the type `{right}`",
+            ));
+        }
+        for c in p.blocks[self.id].members.constants {
+            if declared.any(fn(w) => w.name.text == c.name.text) { continue; }
+            self.unknown(c.name.at, "`{c.name.text}` isn't a constant");
+        }
+    }
+
+    /// The associated types of the block and of the trait, and their bounds (R0605).
+    fn types(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        declared: List<AssociatedType>,
+    ) -> () {
+        val at = p.names.blocks[self.id].at;
+        for want in declared {
+            val name = want.name.text.copy();
+            val given = match s.given_by(p, self.id, name) {
+                some(t) => s.settled(p, all, t, steps: 0),
+                none => {
+                    self.missing(p, "the type `{name}`", "type {name} = …;");
+                    continue;
+                }
+            };
+            for b in want.bounds {
+                val bound = s.put(p, b, self.those, self.for_type);
+                val needed = s.full(p, bound, given);
+                if s.implements(p, all, given, needed) != .No { continue; }
+                val shown = s.types.show(p.names, needed);
+                self.problems.push(lacks(p, s, given, needed, at, "R0605").with_help(
+                    "`{self.name}` declares `type {name}: {shown}`",
+                ));
+            }
+        }
+        for a in p.blocks[self.id].members.types {
+            if declared.any(fn(w) => w.name.text == a.name.text) { continue; }
+            self.unknown(at, "`{a.name.text}` isn't an associated type");
+        }
+    }
+
+    /// The traits that the trait requires (R0604).
+    fn requirements(mut self, p: Program, all: Implementations, mut s: Solver) -> () {
+        // A block whose trait is an error may be the one that is missing.
+        if all.broken.any(fn(b) => may_fit(p.types, p.blocks[b].for_type, self.for_type)) {
+            return;
+        }
+        val at = p.names.blocks[self.id].at;
+        for needed in s.required(p, self.of, self.for_type) {
+            if s.implements(p, all, self.for_type, needed) != .No { continue; }
+            val d = match s.types[needed] {
+                .Trait(d, _) => d,
+                _ => continue,
+            };
+            val (shown, t) = (s.types.show(p.names, needed), p.show(self.for_type));
+            val exists = all.of(d).any(
+                fn(b) => may_fit(p.types, p.blocks[b].for_type, self.for_type),
+            )
+                || p.types[self.for_type] is .Declared(of, _) && all.is_derived(d, of);
+            val help = if exists {
+                "add the bounds that it needs to this `impl`"
+            } else {
+                val hint = if all.known(d).map_or(false, fn(k) => DERIVES.contains(k)) {
+                    ", or derive it"
+                } else {
+                    ""
+                };
+                "`{self.name}` requires it: write `impl {shown} for {t} \{ … \}`{hint}"
+            };
+            self.problems.push(lacks(p, s, self.for_type, needed, at, "R0604").with_help(help));
+        }
+    }
+}
+
+/// Whether a function has this attribute.
+fn is_marked(p: Program, f: Id<DeclaredFunction>, mark: Str) -> Bool {
+    p.names.functions[f].attributes.any(fn(a) => a.name.text == mark)
+}
+
+/// The error for a type that doesn't implement a trait.
+fn lacks(
+    p: Program,
+    s: Solver,
+    t: Id<Type>,
+    trait_type: Id<Type>,
+    at: Span,
+    rule: Str,
+) -> Diagnostic {
+    val (of, needed) = (s.types.show(p.names, t), s.types.show(p.names, trait_type));
+    Diagnostic.error("E0604", rule, at, "`{of}` doesn't implement `{needed}`")
+}
+
+/// The type parameters and lengths of a function, each with whether it is a length, and
+/// those that are parameters behind the others.
+fn kinds(p: Program, f: Id<DeclaredFunction>) -> List<(Id<Parameter>, Int)> {
+    mut found = p.functions[f].generics.params.map(
+        fn(q) => (q.0, if p.types.parameters[q.0].is_length { 1 } else { 0 }),
+    );
+    found.extend(p.functions[f].params.filter_map(fn(q) => q.length).map(fn(q) => (q, 2)));
+    found
+}
+
+/// How a method takes `self`, for messages.
+fn receiver(c: Option<Convention>) -> Str => match c {
+    some(by) => "`{word(by)}self`",
+    none => "no `self`",
+};
+
+/// How a parameter begins.
+fn word(c: Convention) -> Str => match c {
+    .Borrow => "",
+    .Change => "mut ",
+    .Own => "own ",
+};
+
+/// `1 parameter`, `2 parameters`
+fn count(n: Int, what: Str) -> Str => if n == 1 { "1 {what}" } else { "{n} {what}s" };
+
+/// What a function can fail with, for messages.
+fn clause(p: Program, s: Solver, errors: Id<Type>) -> Str {
+    if s.types[errors] == .Never { return "can't fail"; }
+    "`fails {s.types.show(p.names, errors)}`"
+}
+
+/// A function as its trait declares it, without a body.
+fn shown(p: Program, f: Id<DeclaredFunction>) -> Str {
+    val generics = p.names.functions[f].item.generics.map(fn(g) => g.name.text.copy());
+    val between = if generics.is_empty() { "" } else { "<{generics.join(", ")}>" };
+    mut all: List<Str> = [];
+    if p.functions[f].receiver is some(c) { all.push("{word(c)}self"); }
+    for q in p.functions[f].params {
+        all.push("{word(q.convention)}{q.name.text}: {p.show(q.ty)}");
+    }
+    val errors = p.functions[f].errors;
+    val end = if p.types[errors] == .Never { "" } else { " fails {p.show(errors)}" };
+    "fn {p.functions[f].name.text}{between}({all.join(", ")}) -> {p.show(p.functions[f].result)}{end}"
+}

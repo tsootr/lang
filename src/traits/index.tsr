@@ -1,0 +1,119 @@
+import ~/base.{Id, Span};
+import ~/diag.{closest, Diagnostic};
+import ~/names.{Block, Declared, Known};
+import ~/types.{Program};
+
+/// What implements the traits of a program.
+pub struct Implementations {
+    /// The `impl` blocks of each trait, in the order of the files.
+    blocks: Map<Id<Declared>, List<Id<Block>>>,
+    /// The blocks whose trait is an error. One of them may be what seems to be missing.
+    broken: List<Id<Block>>,
+    pub derived: List<Derived>,
+    /// The same by trait and type.
+    derives: Set<(Id<Declared>, Id<Declared>)>,
+    /// What each trait of `Known` is.
+    known: Map<Id<Declared>, Known>,
+}
+
+/// `@derive(trait_id)` on the type `of`.
+@derive(Plain)
+pub struct Derived { pub trait_id: Id<Declared>, pub of: Id<Declared>, pub at: Span }
+
+/// The derives of the compiler (R1332).
+pub val DERIVES: List<Known> = [.Eq, .Ord, .Hash, .Show, .Debug, .Copy, .Plain, .Default, .Error];
+
+impl Implementations {
+    /// The blocks that implement a trait.
+    pub fn of(self, trait_id: Id<Declared>) -> List<Id<Block>> => self.blocks.get(trait_id) ?? [];
+
+    /// The traits that a block implements.
+    fn traits(self) -> List<Id<Declared>> => self.blocks.keys().map(fn(d) => d).collect();
+
+    /// Whether a type has a derive for a trait.
+    pub fn is_derived(self, trait_id: Id<Declared>, of: Id<Declared>) -> Bool {
+        self.derives.contains((trait_id, of))
+    }
+
+    /// Which trait of the library it is, if the compiler knows it.
+    pub fn known(self, trait_id: Id<Declared>) -> Option<Known> => self.known.get(trait_id);
+}
+
+/// Lists all implementations, and finds derives that don't exist.
+fn index(p: Program) -> (Implementations, List<Diagnostic>) {
+    mut all = Implementations {
+        blocks: [:],
+        broken: [],
+        derived: [],
+        derives: Set.new(),
+        known: p.names.known.iter().map(fn((what, d)) => (d, what)).collect().to_map(),
+    };
+    for id in p.names.blocks.ids() {
+        match p.types[p.blocks[id].of ?? continue] {
+            .Trait(d, _) => {
+                mut those = all.blocks.remove(d) ?? [];
+                those.push(id);
+                all.blocks[d] = those;
+            }
+            _ => all.broken.push(id),
+        }
+    }
+    mut problems: List<Diagnostic> = [];
+    for d in p.names.declared.ids() {
+        if !(p.names.declared[d].item is .Struct(_) | .Enum(_)) { continue; }
+        for (name, at) in derives_of(p, d) {
+            match derive_named(p, d, name, at) {
+                ok(some(trait_id)) => {
+                    all.derived.push(Derived { trait_id, of: d, at });
+                    _ = all.derives.insert((trait_id, d));
+                    // It writes the message, too (R0728).
+                    val show = p.names.known.get(.Show) ?? continue;
+                    if all.known(trait_id) == some(.Error) { _ = all.derives.insert((show, d)); }
+                }
+                ok(none) => {}
+                err(e) => problems.push(e),
+            }
+        }
+    }
+    (all, problems)
+}
+
+/// The names in the `@derive` attributes of a declaration.
+fn derives_of(p: Program, d: Id<Declared>) -> List<(Str, Span)> {
+    val tree = p.names.declared[d].file;
+    p.names.declared[d].attributes.filter(fn(a) => a.name.text == "derive").flat_map(
+        fn(a) => a.arguments.map(fn(x) {
+            val at = p[tree].at(x.value);
+            (p.text(at), at)
+        }),
+    )
+}
+
+/// The trait that a derive implements. `none` for one that is written in Tsootr: it gives
+/// `impl` blocks.
+fn derive_named(p: Program, d: Id<Declared>, name: Str, at: Span) -> Result<
+    Option<Id<Declared>>,
+    Diagnostic,
+> {
+    val file = p.names.declared[d].file;
+    val found = match p.names.find(p.packages, file, name) {
+        some(.Item(other)) if !p.names.is_library(p.packages, other) => some(other),
+        _ => none,
+    };
+    if found is some(other) && p.names.declared[other].item is .Derive(_) {
+        return err(Diagnostic.not_yet(at, "derives written in Tsootr"));
+    }
+    // An own enum `Error` doesn't hide the derive `Error` (R1326).
+    for known in DERIVES { if "{known:?}" == name { return ok(p.names.known.get(known)); } }
+    if p.names.is_library(p.packages, d) { return ok(none); }
+    if ["Data", "Cli", "Arbitrary", "Problem"].contains(name) {
+        return err(Diagnostic.not_yet(at, "derives written in Tsootr"));
+    }
+    val problem = Diagnostic.error("E0124", "R1326", at, "no derive `{name}` in scope");
+    err(
+        match closest(name, DERIVES.map(fn(k) => "{k:?}")) {
+            some(other) => problem.with_help("did you mean `{other}`?"),
+            none => problem,
+        },
+    )
+}

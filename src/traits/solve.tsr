@@ -1,0 +1,673 @@
+import ~/base.{Id};
+import ~/names.{Block, Declared, DeclaredFunction, Known};
+import ~/types.{AssociatedType, Generics, Parameter, Program, Simple, Type, Types};
+
+/// Whether a type implements a trait.
+@derive(Plain, Eq, Debug)
+pub enum Answer {
+    Yes,
+    No,
+    /// Something isn't known yet, or was reported as an error.
+    Unknown,
+}
+
+impl Answer {
+    /// Both have to hold.
+    pub fn and(self, other: Answer) -> Answer => match (self, other) {
+        (.No, _) | (_, .No) => .No,
+        (.Unknown, _) | (_, .Unknown) => .Unknown,
+        (.Yes, .Yes) => .Yes,
+    };
+}
+
+/// How deep implementations can depend on others before the search ends.
+val MOST_STEPS: Int = 16;
+
+/// The traits that a tuple or an array has when its items do (R2216).
+val OF_ITEMS: List<Known> = [.Eq, .Ord, .Hash, .Show, .Debug, .Copy, .Plain, .Default];
+
+/// The operators whose other side has the same type for numbers.
+val ARITHMETIC: List<Known> = [.Add, .Sub, .Mul, .Div, .Rem];
+
+/// Finds out which traits types implement, at a place where some bounds hold.
+pub struct Solver {
+    /// Grows with the types that the search makes.
+    pub types: Types,
+    pub open: OpenTypes,
+    /// What is known about type parameters: the first type implements the second one, a
+    /// trait.
+    pub bounds: List<(Id<Type>, Id<Type>)>,
+    /// The associated types that a bound or a block gives: the first is the second one.
+    pub given: List<(Id<Type>, Id<Type>)>,
+}
+
+impl Solver {
+    /// Without a bound.
+    pub fn new(p: Program) -> Solver {
+        Solver { types: p.types.copy(), open: OpenTypes.new(), bounds: [], given: [] }
+    }
+
+    /// The bounds of a declaration hold from now on.
+    pub fn learn(mut self, g: Generics) -> () {
+        self.bounds.extend(g.bounds.copy());
+        self.given.extend(g.given.copy());
+    }
+
+    // ---- What traits require -----------------------------------------------------
+
+    /// A type that is written in a trait or in a generic declaration, as it is for these
+    /// arguments and this `Self`. Both are put in at once.
+    pub fn put(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        those: List<(Id<Parameter>, Id<Type>)>,
+        self_type: Id<Type>,
+    ) -> Id<Type> {
+        self.types.map(
+            p.names,
+            t,
+            fn(mut types, part) => match types[part] {
+                .Param(q) => those.find(fn(x) => x.0 == q).map(fn(x) => x.1) ?? part,
+                .SelfType => self_type,
+                _ => part,
+            },
+        )
+    }
+
+    /// The trait with the defaults of the arguments that it leaves out, where `Self` is
+    /// `of` (R0621).
+    pub fn full(mut self, p: Program, trait_type: Id<Type>, of: Id<Type>) -> Id<Type> {
+        val (d, arguments) = match self.types[trait_type] {
+            .Trait(d, arguments) => (d, arguments.copy()),
+            _ => return trait_type,
+        };
+        val params = match p.items[d] {
+            .Trait(t) => t.generics.params.copy(),
+            _ => return trait_type,
+        };
+        if arguments.len() >= params.len() { return trait_type; }
+        mut all = arguments;
+        for (_, default) in params.slice(all.len()..params.len()) {
+            all.push(self.put(p, default ?? self.types.known.wrong, [], of));
+        }
+        self.types.add(.Trait(d, all))
+    }
+
+    /// The parameters of a trait with its arguments.
+    pub fn arguments_of(self, p: Program, trait_type: Id<Type>) -> List<(Id<Parameter>, Id<Type>)> {
+        match self.types[trait_type] {
+            .Trait(d, arguments) => match p.items[d] {
+                .Trait(t) => t.generics.params.map(fn(q) => q.0).zip(arguments),
+                _ => [],
+            }
+            _ => [],
+        }
+    }
+
+    /// The traits that a trait requires of `of` (R0604), directly.
+    pub fn required(mut self, p: Program, trait_type: Id<Type>, of: Id<Type>) -> List<Id<Type>> {
+        val written = match self.types[trait_type] {
+            .Trait(d, _) => match p.items[d] {
+                .Trait(t) => t.requires.copy(),
+                _ => [],
+            }
+            _ => [],
+        };
+        val those = self.arguments_of(p, trait_type);
+        mut found: List<Id<Type>> = [];
+        for t in written {
+            val now = self.put(p, t, those, of);
+            found.push(self.full(p, now, of));
+        }
+        found
+    }
+
+    /// These traits and all that they require.
+    pub fn with_required(mut self, p: Program, those: List<Id<Type>>, of: Id<Type>) -> List<
+        Id<Type>,
+    > {
+        mut found: List<Id<Type>> = [];
+        for t in those {
+            val now = self.full(p, t, of);
+            if !found.contains(now) { found.push(now); }
+        }
+        mut next = 0;
+        while next < found.len() {
+            for t in self.required(p, found[next], of) { if !found.contains(t) { found.push(t); } }
+            next += 1;
+        }
+        found
+    }
+
+    /// The traits that bounds give to a type parameter, to `Self` or to an associated type
+    /// (R2321). A trait can declare associated types without end, so this is found for one
+    /// type at a time.
+    pub fn traits_of(mut self, p: Program, t: Id<Type>) -> List<Id<Type>> {
+        mut found = self.bounds.filter(fn(b) => b.0 == t).map(fn(b) => b.1);
+        if self.types[t].copy() is .Associated(of, name) {
+            for outer in self.traits_of(p, of) {
+                found.extend(self.declared_bounds(p, outer, name, of));
+            }
+        }
+        self.with_required(p, found, t)
+    }
+
+    /// The bounds that a trait declares for its associated type `name`.
+    pub fn declared_bounds(
+        mut self,
+        p: Program,
+        trait_type: Id<Type>,
+        name: Str,
+        self_type: Id<Type>,
+    ) -> List<Id<Type>> {
+        val written = match declares(p, self.types, trait_type, name) {
+            some(a) => a.bounds,
+            none => return [],
+        };
+        val those = self.arguments_of(p, trait_type);
+        mut found: List<Id<Type>> = [];
+        for b in written { found.push(self.put(p, b, those, self_type)); }
+        found
+    }
+
+    // ---- The question ------------------------------------------------------------
+
+    /// Whether a type implements a trait. A yes can say what open types are, if only one
+    /// implementation fits.
+    pub fn implements(
+        mut self,
+        p: Program,
+        all: Implementations,
+        t: Id<Type>,
+        trait_type: Id<Type>,
+    ) -> Answer {
+        self.search(p, all, t, trait_type, steps: 0)
+    }
+
+    /// The same, after this many steps.
+    fn search(
+        mut self,
+        p: Program,
+        all: Implementations,
+        t: Id<Type>,
+        trait_type: Id<Type>,
+        steps: Int,
+    ) -> Answer {
+        if steps > MOST_STEPS { return .Unknown; }
+        val outer = self.open.outer(self.types, t);
+        val now = self.settled(p, all, outer, steps);
+        val wanted = self.full(p, trait_type, now);
+        val (d, arguments) = match self.types[wanted] {
+            .Trait(d, arguments) => (d, arguments.copy()),
+            _ => return .Unknown,
+        };
+        val known = all.known(d);
+        if known == some(.Send) { return .Unknown; }
+        val of_items = known.map_or(false, fn(k) => OF_ITEMS.contains(k));
+        match self.types[now].copy() {
+            .Open(_) | .Wrong => return .Unknown,
+            // R2217
+            .Never => return .Yes,
+            .Associated(of, _) if self.open.is_open(self.types, of) => return .Unknown,
+            .Param(_) | .SelfType | .Associated(_, _) => {
+                val has = self.traits_of(p, now);
+                return self.among(has, d, arguments);
+            }
+            .Any(parts) => {
+                val direct = parts.map(fn(part) => part.trait_type);
+                val has = self.with_required(p, direct, now);
+                val answer = self.among(has, d, arguments);
+                if answer == .Yes && !self.works_for_any(p, wanted, now) { return .No; }
+                if answer != .No { return answer; }
+            }
+            .Simple(s) => if known is some(k) && has_simple(s, k) {
+                if !ARITHMETIC.contains(k) { return .Yes; }
+                val same = arguments.map(fn(_) => now);
+                return if self.try_unify(arguments, same) { .Yes } else { .No };
+            }
+            .Tuple(parts) if of_items => return self.each(p, all, parts, wanted, steps),
+            .Array(item, _) if of_items => return self.each(p, all, [item], wanted, steps),
+            .Errors(members) => {
+                if known == some(.Eq) || self.works_for_sets(p, wanted, now) {
+                    return self.each(p, all, members, wanted, steps);
+                }
+            }
+            .Declared(of, inside) => {
+                if self.by_derive(p, all, now, of, inside, wanted, steps) is some(answer) {
+                    return answer;
+                }
+            }
+            _ => {}
+        }
+        self.by_blocks(p, all, now, wanted, steps)
+    }
+
+    /// Whether each of these types implements the trait.
+    fn each(
+        mut self,
+        p: Program,
+        all: Implementations,
+        those: List<Id<Type>>,
+        trait_type: Id<Type>,
+        steps: Int,
+    ) -> Answer {
+        mut answer = Answer.Yes;
+        for t in those { answer = answer.and(self.search(p, all, t, trait_type, steps + 1)); }
+        answer
+    }
+
+    /// Makes two lists equal, or changes nothing.
+    fn try_unify(mut self, a: List<Id<Type>>, b: List<Id<Type>>) -> Bool {
+        val mark = self.open.mark();
+        if self.open.unify_all(self.types, a, b) { return true; }
+        self.open.undo(mark);
+        false
+    }
+
+    /// Whether a trait is among those that a type has. `T: Mul<Int> + Mul<Float>` has two
+    /// that may fit.
+    fn among(mut self, has: List<Id<Type>>, d: Id<Declared>, arguments: List<Id<Type>>) -> Answer {
+        mut fits: List<List<Id<Type>>> = [];
+        mut is_broken = false;
+        for t in has {
+            val given = match self.types[t] {
+                .Trait(other, given) if other == d => given.copy(),
+                .Wrong => {
+                    is_broken = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            val mark = self.open.mark();
+            if self.open.unify_all(self.types, given, arguments) { fits.push(given); }
+            self.open.undo(mark);
+        }
+        match fits.len() {
+            0 => if is_broken { .Unknown } else { .No }
+            1 => {
+                _ = self.try_unify(fits[0], arguments);
+                .Yes
+            }
+            _ => .Unknown,
+        }
+    }
+
+    /// What a derive on the type says. `none` if there is none for this trait.
+    fn by_derive(
+        mut self,
+        p: Program,
+        all: Implementations,
+        t: Id<Type>,
+        of: Id<Declared>,
+        arguments: List<Id<Type>>,
+        trait_type: Id<Type>,
+        steps: Int,
+    ) -> Option<Answer> {
+        val d = match self.types[trait_type] {
+            .Trait(d, _) => d,
+            _ => return none,
+        };
+        if !all.is_derived(d, of) {
+            // What is copied implicitly has a `copy`, too.
+            val plain = p.names.known.get(.Plain) ?? return none;
+            if all.known(d) != some(.Copy) || !all.is_derived(plain, of) { return none; }
+            val is_plain = self.search(p, all, t, self.types.add(.Trait(plain, [])), steps + 1);
+            return if is_plain == .No { none } else { some(is_plain) };
+        }
+        if all.known(d) == some(.Plain) {
+            // `Option<T>` is plain when `T` is (R0307).
+            val parts = self.stored_in(p, of, arguments);
+            return some(self.each(p, all, parts, trait_type, steps));
+        }
+        // An error shows its parts in its message, and is itself `Debug` (R2231).
+        val asked = if all.known(d) == some(.Error) {
+            self.known_traits(p, [.Show, .Debug])
+        } else {
+            [trait_type]
+        };
+        val types = arguments.filter(fn(a) => !self.types.is_length(a));
+        mut answer = Answer.Yes;
+        for want in asked { answer = answer.and(self.each(p, all, types, want, steps)); }
+        some(answer)
+    }
+
+    /// Traits of the library without arguments, as types.
+    pub fn known_traits(mut self, p: Program, those: List<Known>) -> List<Id<Type>> {
+        mut found: List<Id<Type>> = [];
+        for k in those {
+            if p.names.known.get(k) is some(d) { found.push(self.types.add(.Trait(d, []))); }
+        }
+        found
+    }
+
+    /// The types of all fields of a struct or an enum with these arguments.
+    pub fn stored_in(mut self, p: Program, d: Id<Declared>, arguments: List<Id<Type>>) -> List<
+        Id<Type>,
+    > {
+        val (generics, written) = match p.items[d] {
+            .Struct(g, fields) => (g.copy(), fields.map(fn(f) => f.ty)),
+            .Enum(g, variants) => (
+                g.copy(),
+                variants.flat_map(fn(v) => v.fields.map(fn(f) => f.1)),
+            ),
+            _ => return [],
+        };
+        val those = generics.params.map(fn(q) => q.0).zip(arguments);
+        mut found: List<Id<Type>> = [];
+        for t in written { found.push(self.put(p, t, those, self.types.known.wrong)); }
+        found
+    }
+
+    // ---- Blocks ------------------------------------------------------------------
+
+    /// Looks for the one block that implements the trait for the type.
+    fn by_blocks(
+        mut self,
+        p: Program,
+        all: Implementations,
+        t: Id<Type>,
+        trait_type: Id<Type>,
+        steps: Int,
+    ) -> Answer {
+        val d = match self.types[trait_type] {
+            .Trait(d, _) => d,
+            _ => return .Unknown,
+        };
+        mut fits: List<Id<Block>> = [];
+        mut is_open = false;
+        for b in all.of(d) {
+            if !may_fit(self.types, p.blocks[b].for_type, t) { continue; }
+            val mark = self.open.mark();
+            val answer = match self.match_block(p, b, t, trait_type) {
+                some(those) => self.meets(p, all, p.blocks[b].generics, those, steps + 1),
+                none => .No,
+            };
+            self.open.undo(mark);
+            match answer {
+                .Yes => fits.push(b),
+                .Unknown => is_open = true,
+                .No => {}
+            }
+        }
+        if is_open || fits.len() > 1 { return .Unknown; }
+        if fits.is_empty() { return .No; }
+        // Once more, to keep what it says about open types.
+        _ = self.match_block(p, fits[0], t, trait_type);
+        .Yes
+    }
+
+    /// Makes the type and the trait of a block equal to these. It gives what the parameters
+    /// of the block are then.
+    pub fn match_block(
+        mut self,
+        p: Program,
+        b: Id<Block>,
+        t: Id<Type>,
+        trait_type: Id<Type>,
+    ) -> Option<List<(Id<Parameter>, Id<Type>)>> {
+        val those = self.fresh_for(p.blocks[b].generics);
+        val for_type = self.types.replace(p.names, p.blocks[b].for_type, those);
+        if !self.open.unify(self.types, for_type, t) { return none; }
+        val written = self.types.replace(p.names, try p.blocks[b].of, those);
+        val of = self.full(p, written, for_type);
+        if self.open.unify(self.types, of, trait_type) { some(those) } else { none }
+    }
+
+    /// An open type for each parameter of a declaration.
+    pub fn fresh_for(mut self, g: Generics) -> List<(Id<Parameter>, Id<Type>)> {
+        mut those: List<(Id<Parameter>, Id<Type>)> = [];
+        for (param, _) in g.params { those.push((param, self.open.fresh(&self.types))); }
+        those
+    }
+
+    /// Whether these types for the parameters meet the bounds (R0622, R2322).
+    pub fn meets(
+        mut self,
+        p: Program,
+        all: Implementations,
+        g: Generics,
+        those: List<(Id<Parameter>, Id<Type>)>,
+        steps: Int,
+    ) -> Answer {
+        mut answer = Answer.Yes;
+        // What a bound says about an associated type can say what a parameter is.
+        for (of, want) in g.given {
+            val left = self.types.replace(p.names, of, those);
+            val right = self.types.replace(p.names, want, those);
+            answer = answer.and(self.is_same(p, all, left, right, steps));
+        }
+        for (t, b) in g.bounds {
+            val of = self.types.replace(p.names, t, those);
+            val bound = self.types.replace(p.names, b, those);
+            answer = answer.and(self.search(p, all, of, bound, steps));
+        }
+        answer
+    }
+
+    /// Whether two types are the same, once their associated types are known.
+    pub fn is_same(
+        mut self,
+        p: Program,
+        all: Implementations,
+        a: Id<Type>,
+        b: Id<Type>,
+        steps: Int,
+    ) -> Answer {
+        val left = self.settled(p, all, a, steps);
+        val right = self.settled(p, all, b, steps);
+        if self.waits(left) || self.waits(right) { return .Unknown; }
+        if self.try_unify([left], [right]) { .Yes } else { .No }
+    }
+
+    /// Whether an associated type in it belongs to a type that isn't known yet.
+    fn waits(self, t: Id<Type>) -> Bool {
+        val now = self.open.outer(self.types, t);
+        val here = self.types[now] is .Associated(of, _) && self.open.is_open(self.types, of);
+        here || self.types.parts(now).any(fn(part) => self.waits(part))
+    }
+
+    // ---- Associated types --------------------------------------------------------
+
+    /// The type with each associated type replaced by what it is, where that is known.
+    pub fn settled(mut self, p: Program, all: Implementations, t: Id<Type>, steps: Int) -> Id<
+        Type,
+    > {
+        if steps > MOST_STEPS
+            || !self.types.any_part(t, fn(x) => x is .Associated(_, _) | .Open(_)) {
+            return t;
+        }
+        val outer = self.open.outer(self.types, t);
+        val inside = self.types.parts(outer);
+        mut new: List<Id<Type>> = [];
+        for part in inside { new.push(self.settled(p, all, part, steps)); }
+        val now = if new == inside { outer } else { self.types.with_parts(p.names, outer, new) };
+        if self.given.find(fn(g) => g.0 == now) is some((_, other)) {
+            return if other == now { now } else { self.settled(p, all, other, steps + 1) };
+        }
+        val (of, name) = match self.types[now].copy() {
+            .Associated(of, name) => (of, name),
+            _ => return now,
+        };
+        match self.associated(p, all, of, name, steps) {
+            some(found) if found != now => self.settled(p, all, found, steps + 1),
+            _ => now,
+        }
+    }
+
+    /// What the one implementation gives that has this associated type.
+    fn associated(
+        mut self,
+        p: Program,
+        all: Implementations,
+        of: Id<Type>,
+        name: Str,
+        steps: Int,
+    ) -> Option<Id<Type>> {
+        match self.types[of] {
+            .Any(parts) => return parts
+                .flat_map(fn(part) => part.given.copy())
+                .find(fn(g) => g.0 == name)
+                .map(fn(g) => g.1),
+            .Open(_) | .Wrong | .Param(_) | .SelfType | .Associated(_, _) | .Never => return none,
+            _ => {}
+        }
+        mut found: List<Id<Type>> = [];
+        for d in all.traits() {
+            if !p.names.associated(d).contains(name) { continue; }
+            for b in all.of(d) {
+                if !may_fit(self.types, p.blocks[b].for_type, of) { continue; }
+                val mark = self.open.mark();
+                val gives = self.block_gives(p, all, b, of, name, steps);
+                self.open.undo(mark);
+                if gives is some(t) && !found.contains(t) { found.push(t); }
+            }
+        }
+        if found.len() == 1 { some(found[0]) } else { none }
+    }
+
+    /// What a block gives for an associated type, if the block is for this type.
+    fn block_gives(
+        mut self,
+        p: Program,
+        all: Implementations,
+        b: Id<Block>,
+        of: Id<Type>,
+        name: Str,
+        steps: Int,
+    ) -> Option<Id<Type>> {
+        val those = self.fresh_for(p.blocks[b].generics);
+        val for_type = self.types.replace(p.names, p.blocks[b].for_type, those);
+        if !self.open.unify(self.types, for_type, of) { return none; }
+        if self.meets(p, all, p.blocks[b].generics, those, steps + 1) == .No { return none; }
+        val written = try self.given_by(p, b, name);
+        val found = self.types.replace(p.names, written, those);
+        some(self.open.whole(&self.types, p.names, found))
+    }
+
+    /// The type that a block writes for an associated type, or the default of its trait.
+    pub fn given_by(mut self, p: Program, b: Id<Block>, name: Str) -> Option<Id<Type>> {
+        val own_type = p.blocks[b].members.types.find(fn(a) => a.name.text == name);
+        if own_type is some(a) { return a.ty; }
+        val of = self.full(p, try p.blocks[b].of, p.blocks[b].for_type);
+        val default = try (try declares(p, self.types, of, name)).ty;
+        some(self.put(p, default, self.arguments_of(p, of), p.blocks[b].for_type))
+    }
+
+    // ---- Trait types and sets of errors ------------------------------------------
+
+    /// Whether a trait type can stand for a type parameter with this bound (R0652).
+    fn works_for_any(mut self, p: Program, trait_type: Id<Type>, t: Id<Type>) -> Bool {
+        self.with_required(p, [trait_type], t).all(
+            fn(needed) => match self.types[needed] {
+                .Trait(d, _) => match p.items[d] {
+                    .Trait(x) => x.members.constants.all(fn(c) => c.has_value)
+                        && x.members.functions.all(
+                            fn(f) => p.functions[f].has_body
+                                || not_on_any(p, self.types, f).is_none(),
+                        ),
+                    _ => true,
+                }
+                _ => true,
+            },
+        )
+    }
+
+    /// Whether what a trait declares can be asked of a value that is one of several errors:
+    /// all of it are methods on `self` that don't give `Self`.
+    fn works_for_sets(mut self, p: Program, trait_type: Id<Type>, t: Id<Type>) -> Bool {
+        self.with_required(p, [trait_type], t).all(
+            fn(needed) => match self.types[needed] {
+                .Trait(d, _) => match p.items[d] {
+                    .Trait(x) => {
+                        !x.members.functions.is_empty()
+                            && x.members.types.is_empty()
+                            && x.members.constants.is_empty()
+                            && x.members.functions.all(
+                                fn(f) => not_on_any(p, self.types, f).is_none()
+                                    && !has_self(self.types, p.functions[f].result),
+                            )
+                    }
+                    _ => false,
+                }
+                _ => false,
+            },
+        )
+    }
+}
+
+/// Why a method can't be called on a trait type (R0645, R0647). `none` if it can.
+pub fn not_on_any(p: Program, types: Types, method: Id<DeclaredFunction>) -> Option<Str> {
+    val f = p.functions[method].copy();
+    if f.receiver.is_none() {
+        some("it has no `self` parameter")
+    } else if !f.generics.params.is_empty() || f.params.any(fn(q) => q.length.is_some()) {
+        some("it has type parameters")
+    } else if f.params.any(fn(q) => has_self(types, q.ty)) {
+        some("it takes `Self` as a parameter")
+    } else if has_self(types, f.errors) {
+        some("it fails with `Self`")
+    } else if gives_self_inside(p, types, f.result) {
+        some("it returns `Self` inside another type")
+    } else {
+        none
+    }
+}
+
+/// Whether `Self` itself is in a type. What `Self.Item` is can be known.
+fn has_self(types: Types, t: Id<Type>) -> Bool => match types[t] {
+    .SelfType => true,
+    .Associated(_, _) => false,
+    _ => types.parts(t).any(fn(part) => has_self(types, part)),
+};
+
+/// Whether `Self` is in a result other than as `Self` or `Option<Self>` (R0646).
+fn gives_self_inside(p: Program, types: Types, t: Id<Type>) -> Bool {
+    val inside = match types[t] {
+        .Declared(d, arguments) if p.names.known.get(.Option) == some(d) => arguments[0],
+        _ => t,
+    };
+    types[inside] != .SelfType && has_self(types, inside)
+}
+
+/// The declaration of an associated type in a trait.
+pub fn declares(p: Program, types: Types, trait_type: Id<Type>, name: Str) -> Option<
+    AssociatedType,
+> {
+    match types[trait_type] {
+        .Trait(d, _) => match p.items[d] {
+            .Trait(t) => t.members.types.find(fn(a) => a.name.text == name).map(fn(a) => a.copy()),
+            _ => none,
+        }
+        _ => none,
+    }
+}
+
+/// Whether a block for `a` can be one for `b`, seen from the outside. This ends most of
+/// the search without a try.
+pub fn may_fit(types: Types, a: Id<Type>, b: Id<Type>) -> Bool => match (
+    types[a].copy(),
+    types[b].copy(),
+) {
+    (.Declared(c, _), .Declared(d, _)) => c == d,
+    (.Simple(x), .Simple(y)) => x == y,
+    (.Tuple(x), .Tuple(y)) => x.len() == y.len(),
+    (.Declared(_, _) | .Simple(_) | .Tuple(_) | .Array(_, _), .Declared(_, _) | .Simple(_)) => {
+        false
+    }
+    (.Declared(_, _) | .Simple(_), .Tuple(_) | .Array(_, _) | .Function(_) | .Any(_)) => false,
+    _ => true,
+};
+
+/// Whether the compiler implements a trait for a simple type (R2215).
+fn has_simple(s: Simple, k: Known) -> Bool => match s {
+    .Bool | .Char => OF_ITEMS.contains(k),
+    .Duration => OF_ITEMS.contains(k) || [Known.Add, .Sub, .Neg].contains(k),
+    .Int8 | .Int16 | .Int32 | .Int | .Int128 => {
+        OF_ITEMS.contains(k) || ARITHMETIC.contains(k) || k == .Neg
+    }
+    .UInt8 | .UInt16 | .UInt32 | .UInt | .UInt128 => OF_ITEMS.contains(k) || ARITHMETIC.contains(k),
+    .Float16 | .BFloat16 | .Float32 | .Float | .F8E4M3 | .F8E5M2 => {
+        k != .Hash && (OF_ITEMS.contains(k) || ARITHMETIC.contains(k)) || k == .Neg
+    }
+};

@@ -1,0 +1,330 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, Declared, declared_twice, DeclaredFunction, Known};
+import ~/package.{Module};
+import ~/syntax.{Name};
+import ~/types.{Generics, Program, Type};
+
+/// The checks of one `impl` block: where it stands, what it may declare, and whether it
+/// gives what its trait declares.
+fn check_block(p: Program, all: Implementations, mut s: Solver, id: Id<Block>) -> List<Diagnostic> {
+    s.begin(p.blocks[id].generics);
+    mut c = BlockCheck { problems: [] };
+    val t = p.blocks[id].for_type;
+    if s.types[t] is .Any(_) {
+        c.for_trait_type(p, id);
+        return c.problems;
+    }
+    c.capabilities(p, id);
+    val of = p.blocks[id].of
+        ?? {
+            if s.types[t] != .Wrong && home(p, t) != some(module_of(p, id)) {
+                val shown = p.show(t);
+                c.wrong(
+                    "E0607",
+                    "R0623",
+                    p.names.blocks[id].at,
+                    "`{head(p, id)}` must be in the module that declares `{shown}`",
+                    "write a function, or a trait of this module and `impl … for {shown}`",
+                );
+                return c.problems;
+            }
+            c.reserved(p, p.blocks[id].members.functions, none);
+            c.other_blocks(p, all, &s, id);
+            return c.problems;
+        };
+    val d = match s.types[of] {
+        .Trait(d, _) => d,
+        _ => return c.problems,
+    };
+    c.reserved(p, p.blocks[id].members.functions, all.known(d));
+    c.by_compiler(p, id, all.known(d));
+    c.place(p, id, d);
+    c.problems.extend(conform(p, all, &s, id, of));
+    c.twice(p, all, &s, id, d);
+    c.problems
+}
+
+/// The module that declares a type. `none` for one that no module declares, such as a
+/// tuple.
+fn home(p: Program, t: Id<Type>) -> Option<Id<Module>> {
+    val d = match p.types[t] {
+        .Declared(d, _) => d,
+        .Simple(s) => try p.names.in_prelude("{s:?}"),
+        .Never => try p.names.in_prelude("Never"),
+        _ => return none,
+    };
+    some(p.names.module_of(p.packages, d))
+}
+
+/// The module that a block is in.
+fn module_of(p: Program, id: Id<Block>) -> Id<Module> {
+    p.packages.files[p.names.blocks[id].file].module
+}
+
+/// How a block begins: `impl Show for User`.
+fn head(p: Program, id: Id<Block>) -> Str {
+    val t = p.show(p.blocks[id].for_type);
+    match p.blocks[id].of {
+        some(of) => "impl {p.show(of)} for {t}",
+        none => "impl {t}",
+    }
+}
+
+/// Collects what is wrong with a block.
+struct BlockCheck { problems: List<Diagnostic> }
+
+impl BlockCheck {
+    /// Reports a mistake, and what helps.
+    fn wrong(mut self, code: Str, rule: Str, at: Span, message: Str, help: Str) -> () {
+        self.problems.push(Diagnostic.error(code, rule, at, message).with_help(help));
+    }
+
+    /// R0656: a trait type has only the methods of its traits.
+    fn for_trait_type(mut self, p: Program, id: Id<Block>) -> () {
+        val t = p.show(p.blocks[id].for_type);
+        val help = match p.blocks[id].of {
+            some(
+                of,
+            ) => "for every type that implements `{t}`, write `impl<T: {t}> {p.show(of)} for T`",
+            none => "declare the methods in `{t}`, with a default body",
+        };
+        val message = "`{head(p, id)}`: `{t}` is a trait, not a struct or an enum";
+        self.wrong("E0124", "R0656", p.names.blocks[id].at, message, help);
+    }
+
+    /// R1026: only the module of a type can say what creating its values needs.
+    fn capabilities(mut self, p: Program, id: Id<Block>) -> () {
+        val needs = p.names.blocks[id].item.needs.copy();
+        if needs.is_empty() { return; }
+        val file = p.names.blocks[id].file;
+        val at = p[file].at(needs[0]).to(p[file].at(needs[needs.len() - 1]));
+        val t = p.blocks[id].for_type;
+        if p.blocks[id].of.is_none() {
+            val message = "`with` is written on an `impl` of a trait only";
+            self.wrong("E1002", "R1026", at, message, "write it on the functions that need it");
+            return;
+        }
+        val is_own = p.types[t] is .Declared(_, _) && home(p, t) == some(module_of(p, id));
+        if is_own || p.types[t] == .Wrong { return; }
+        val message = "`with` on an `impl` for `{p.show(t)}`, which isn't a struct or an enum of this module";
+        self.wrong("E1002", "R1026", at, message, "wrap the type in a struct of this module");
+    }
+
+    /// R0625, R0626: `copy` and `drop` are methods of two traits only.
+    fn reserved(
+        mut self,
+        p: Program,
+        functions: List<Id<DeclaredFunction>>,
+        of: Option<Known>,
+    ) -> () {
+        for f in functions {
+            val name = p.functions[f].name.copy();
+            val (owner, rule) = match name.text {
+                "copy" => (Known.Copy, "R0625"),
+                "drop" => (Known.Drop, "R0626"),
+                _ => continue,
+            };
+            if of == some(owner) { continue; }
+            val message = "`{name.text}` is reserved for the `{owner:?}` trait";
+            self.wrong("E0602", rule, name.at, message, "choose another name (`{name.text}_to`)");
+        }
+    }
+
+    /// Two traits that only the compiler implements.
+    fn by_compiler(mut self, p: Program, id: Id<Block>, of: Option<Known>) -> () {
+        val (name, rule, help) = match of {
+            some(.Plain) => ("Plain", "R0305", "write `@derive(Plain)` above the type"),
+            some(.Send) => {
+                // The author of the type answers for it.
+                if p.names.blocks[id].attributes.any(fn(a) => a.name.text == "system") { return; }
+                ("Send", "R0928", "the compiler finds out from the fields whether a type is `Send`")
+            }
+            _ => return,
+        };
+        val message = "`{name}` can't be implemented by hand";
+        self.wrong("E0609", rule, p.names.blocks[id].at, message, help);
+    }
+
+    /// R0623: a block is with the trait or with the type.
+    fn place(mut self, p: Program, id: Id<Block>, d: Id<Declared>) -> () {
+        val here = module_of(p, id);
+        val t = p.blocks[id].for_type;
+        if p.types[t] == .Wrong || p.names.module_of(p.packages, d) == here { return; }
+        if home(p, t) == some(here) { return; }
+        val name = p.names.declared[d].name.text.copy();
+        val message = "`{head(p, id)}` must be in the module of `{name}` or of `{p.show(t)}`";
+        val at = p.names.blocks[id].at;
+        self.wrong("E0607", "R0623", at, message, "wrap the type in a struct of this module");
+    }
+
+    /// R0620: two blocks for one type. The later one gets the error.
+    fn twice(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        id: Id<Block>,
+        d: Id<Declared>,
+    ) -> () {
+        val name = p.names.declared[d].name.text.copy();
+        for other in all.of(d) {
+            if other == id { break; }
+            if !s.overlap(p, all, id, other) { continue; }
+            self.problems.push(implemented_twice(p, name, id).note(
+                p.names.blocks[other].at,
+                "the other implementation",
+            ));
+        }
+    }
+
+    /// What several blocks of a type without a trait declare has different names (R0536),
+    /// and none of a variant (R0538).
+    fn other_blocks(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        id: Id<Block>,
+    ) -> () {
+        val whose = "`{p.show(p.blocks[id].for_type)}`";
+        val here = module_of(p, id);
+        val before = p.names.blocks.ids().filter(
+            fn(b) => b.index() < id.index()
+                && p.blocks[b].of.is_none()
+                && module_of(p, b) == here
+                && may_fit(p.types, p.blocks[b].for_type, p.blocks[id].for_type),
+        );
+        self.subscripts(p, all, &s, id, before, whose);
+        val names = member_names(p, id);
+        for other in before {
+            val theirs = member_names(p, other);
+            val same = names.filter_map(
+                fn(n) => theirs.find(fn(o) => o.text == n.text).map(fn(o) => (n.copy(), o.copy())),
+            );
+            // `impl Id<Int>` and `impl Id<Str>` are for different types.
+            if same.is_empty() || !s.overlap(p, all, id, other) { continue; }
+            for (n, o) in same { self.problems.push(declared_twice(n, o, "R0536", whose)); }
+        }
+        val variants = match p.types[p.blocks[id].for_type] {
+            .Declared(d, _) => match p.items[d] {
+                .Enum(_, variants) => variants.map(fn(v) => v.name.copy()),
+                _ => return,
+            }
+            _ => return,
+        };
+        for n in functions_and_constants(p, id) {
+            val v = variants.find(fn(v) => v.text == n.text) ?? continue;
+            val message = "`{n.text}` is already a variant of {whose}";
+            self.problems.push(Diagnostic.error("E1210", "R0538", n.at, message).note(
+                v.at,
+                "the variant",
+            ));
+        }
+    }
+
+    /// R0359: each `subscript` of a type has another number of parameters.
+    fn subscripts(
+        mut self,
+        p: Program,
+        all: Implementations,
+        mut s: Solver,
+        id: Id<Block>,
+        before: List<Id<Block>>,
+        whose: Str,
+    ) -> () {
+        for i, x in p.blocks[id].members.subscripts.enumerate() {
+            val count = x.params.len();
+            mut first = p.blocks[id].members.subscripts
+                .slice(0..i)
+                .find(fn(o) => o.params.len() == count)
+                .map(fn(o) => o.name.at);
+            for other in before {
+                if first.is_some() { break; }
+                val same = p.blocks[other].members.subscripts.find(
+                    fn(o) => o.params.len() == count,
+                ).map(fn(o) => o.name.at);
+                if same.is_some() && s.overlap(p, all, id, other) { first = same; }
+            }
+            val many = if count == 1 { "" } else { "s" };
+            val message = "a `subscript` with {count} parameter{many} is declared twice for {whose}";
+            self.problems.push(Diagnostic.error("E1210", "R0359", x.name.at, message).note(
+                first ?? continue,
+                "the other declaration",
+            ).with_help("`x[…]` is chosen by the number of values between the brackets"));
+        }
+    }
+}
+
+/// The error for a block whose trait the type has already.
+fn implemented_twice(p: Program, name: Str, id: Id<Block>) -> Diagnostic {
+    val t = p.show(p.blocks[id].for_type);
+    val at = p.names.blocks[id].at;
+    Diagnostic.error("E0606", "R0620", at, "`{name}` is implemented twice for `{t}`")
+}
+
+/// The names of the methods, functions and constants of a block.
+fn member_names(p: Program, id: Id<Block>) -> List<Name> {
+    mut names = p.blocks[id].members.functions.map(fn(f) => p.functions[f].name.copy());
+    names.extend(p.blocks[id].members.constants.map(fn(c) => c.name.copy()));
+    names
+}
+
+/// Those that are written behind the name of the type, as a variant is.
+fn functions_and_constants(p: Program, id: Id<Block>) -> List<Name> {
+    val methods = p.blocks[id].members.functions.filter(
+        fn(f) => p.functions[f].receiver.is_some(),
+    ).map(fn(f) => p.functions[f].name.copy());
+    member_names(p, id).filter(fn(n) => !methods.contains(n))
+}
+
+/// The traits of a program that declare a `copy` or a `drop` (R0625, R0626).
+fn reserved_in_traits(p: Program, all: Implementations) -> List<Diagnostic> {
+    mut c = BlockCheck { problems: [] };
+    for d in p.names.declared.ids() {
+        if p.names.is_library(p.packages, d) { continue; }
+        if p.items[d] is .Trait(t) { c.reserved(p, t.members.functions, all.known(d)); }
+    }
+    c.problems
+}
+
+impl Solver {
+    /// Begins a new place, where only the bounds of this declaration hold.
+    pub fn begin(mut self, g: Generics) -> () {
+        self.open = OpenTypes.new();
+        self.bounds = [];
+        self.given = [];
+        self.learn(g);
+    }
+
+    /// Whether some type can match both blocks: their types and traits can be made equal,
+    /// and no bound is certain to fail then (R0622).
+    fn overlap(mut self, p: Program, all: Implementations, a: Id<Block>, b: Id<Block>) -> Bool {
+        if p.types[p.blocks[a].for_type] == .Wrong || p.types[p.blocks[b].for_type] == .Wrong {
+            return false;
+        }
+        val mark = self.open.mark();
+        val both = self.can_overlap(p, all, a, b);
+        self.open.undo(mark);
+        both
+    }
+
+    /// Tries it, and keeps what that says about open types.
+    fn can_overlap(mut self, p: Program, all: Implementations, a: Id<Block>, b: Id<Block>) -> Bool {
+        val those = self.fresh_for(p.blocks[a].generics);
+        val t = self.types.replace(p.names, p.blocks[a].for_type, those);
+        val of = p.blocks[a].of
+            ?? {
+                val others = self.fresh_for(p.blocks[b].generics);
+                val other = self.types.replace(p.names, p.blocks[b].for_type, others);
+                return self.open.unify(self.types, t, other);
+            };
+        val written = self.types.replace(p.names, of, those);
+        val trait_type = self.full(p, written, t);
+        // An implementation is with its trait or its type, so one that is missing now can't
+        // come from elsewhere.
+        val others = self.match_block(p, b, t, trait_type) ?? return false;
+        self.meets(p, all, p.blocks[a].generics, those, steps: 0) != .No
+            && self.meets(p, all, p.blocks[b].generics, others, steps: 0) != .No
+    }
+}
