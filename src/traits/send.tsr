@@ -1,0 +1,167 @@
+import ~/base.{Id};
+import ~/names.{Declared, Known};
+import ~/types.{Program, Type};
+
+/// Why a value can't go to another task.
+@derive(Eq, Debug, Copy)
+pub struct NotSend {
+    /// The type that isn't `Send` itself. If it is still open, nothing is known yet.
+    pub ty: Id<Type>,
+    /// The field that has it, such as `cache.first`. A field of the library isn't named.
+    pub field: Option<Str>,
+}
+
+/// How many types are looked at. A generic type can hold itself with ever larger arguments.
+val MOST_TYPES: Int = 1000;
+
+/// The types that several owners share without a lock (R0927).
+val SHARED: List<Known> = [.Rc, .Weak, .Cell];
+
+/// The addresses of system code (R0927).
+val ADDRESSES: List<Known> = [.Ptr, .PtrMut];
+
+impl Solver {
+    /// Why a type isn't `Send` (R0926), or `none` if it is. Its parts decide (R0928).
+    pub fn not_send(mut self, p: Program, all: Implementations, t: Id<Type>) -> Option<NotSend> {
+        mut seen: Set<(Id<Type>, Bool)> = Set.new();
+        self.not_send_within(p, all, t, &seen, promised: false)
+    }
+
+    /// The same for a part. `promised` says that the author of the type around it answers for
+    /// its addresses, and `seen` has the types that were looked at.
+    fn not_send_within(
+        mut self,
+        p: Program,
+        all: Implementations,
+        t: Id<Type>,
+        mut seen: Set<(Id<Type>, Bool)>,
+        promised: Bool,
+    ) -> Option<NotSend> {
+        val outer = self.open.outer(self.types, t);
+        val now = self.settled(p, all, outer, steps: 0);
+        val itself = NotSend { ty: now, field: none };
+        match self.types[now].copy() {
+            .Open(_) => some(itself),
+            .Tuple(parts) | .Errors(parts) => self.first_not_send(p, all, parts, &seen, promised),
+            .Array(item, _) => self.not_send_within(p, all, item, &seen, promised),
+            .Associated(of, _) if self.open.is_open(self.types, of) => some(NotSend {
+                ty: self.open.outer(self.types, of),
+                field: none,
+            }),
+            .Param(_) | .SelfType | .Associated(_, _) => {
+                val has = self.traits_of(p, now);
+                if self.is_among(all, has, .Send) { none } else { some(itself) }
+            }
+            // R0934: only an error that is `Send` becomes an `Error`.
+            .Any(parts) => {
+                val has = self.with_required(p, parts.map(fn(x) => x.trait_type), now);
+                val is_send = self.is_among(all, has, .Send) || self.is_among(all, has, .Error);
+                if is_send { none } else { some(itself) }
+            }
+            .Declared(d, arguments) => {
+                if SHARED.any(fn(k) => p.names.known.get(k) == some(d)) { return some(itself); }
+                if ADDRESSES.any(fn(k) => p.names.known.get(k) == some(d)) {
+                    if !promised { return some(itself); }
+                    return self.first_not_send(p, all, arguments, &seen, promised);
+                }
+                self.fields_not_send(p, all, now, &seen, around: promised)
+            }
+            // A closure becomes a value only if what it captured is `Send` (R0931), and `rules`
+            // sees to that.
+            .Function(_) => none,
+            .Simple(_) | .Length(_) | .Constant(_) | .Trait(_, _) | .Never | .Wrong => none,
+        }
+    }
+
+    /// Whether one of these traits is the known one.
+    fn is_among(self, all: Implementations, traits: List<Id<Type>>, known: Known) -> Bool {
+        traits.any(
+            fn(t) => match self.types[t] {
+                .Trait(d, _) => all.known(d) == some(known),
+                _ => false,
+            },
+        )
+    }
+
+    /// The first of these types that isn't `Send`, and why.
+    fn first_not_send(
+        mut self,
+        p: Program,
+        all: Implementations,
+        those: List<Id<Type>>,
+        mut seen: Set<(Id<Type>, Bool)>,
+        promised: Bool,
+    ) -> Option<NotSend> {
+        for t in those {
+            val why = self.not_send_within(p, all, t, &seen, promised);
+            if why.is_some() { return why; }
+        }
+        none
+    }
+
+    /// Why the type `now`, a struct or an enum, isn't `Send`: because of a field.
+    fn fields_not_send(
+        mut self,
+        p: Program,
+        all: Implementations,
+        now: Id<Type>,
+        mut seen: Set<(Id<Type>, Bool)>,
+        around: Bool,
+    ) -> Option<NotSend> {
+        val (d, arguments) = match self.types[now].copy() {
+            .Declared(d, arguments) => (d, arguments),
+            _ => return none,
+        };
+        val is_library = p.names.is_library(p.packages, d);
+        mut promised = is_library && around;
+        if !is_library && self.promise(p, all, d) is some(needed) {
+            // What the author promises holds for the arguments that are `Send`.
+            for (t, is_needed) in arguments.zip(needed) {
+                if !is_needed { continue; }
+                val why = self.not_send_within(p, all, t, &seen, promised: false);
+                if why.is_some() { return why; }
+            }
+            promised = true;
+        }
+        if seen.len() > MOST_TYPES { return some(NotSend { ty: now, field: none }); }
+        if !seen.insert((now, promised)) { return none; }
+        val fields: List<(Option<Str>, Id<Type>)> = match p.items[d] {
+            .Struct(_, all_fields) => all_fields.map(fn(f) => (some(f.name.text.copy()), f.ty)),
+            .Enum(_, variants) => variants.flat_map(
+                fn(v) => v.fields.map(fn(f) => (Option<Str>.none, f.1)),
+            ),
+            _ => [],
+        };
+        // What the compiler implements holds its arguments.
+        if fields.is_empty() { return self.first_not_send(p, all, arguments, &seen, promised); }
+        val those = params_of(p, d).map(fn(q) => q.0).zip(arguments);
+        for (name, written) in fields {
+            val ty = self.put(p, written, those, now);
+            val why = self.not_send_within(p, all, ty, &seen, promised) ?? continue;
+            if is_library || name.is_none() { return some(why); }
+            val first = name ?? "";
+            val path = why.field.copy().map_or(first.copy(), fn(rest) => "{first}.{rest}");
+            return some(NotSend { ty: why.ty, field: some(path) });
+        }
+        none
+    }
+
+    /// The `@system impl Send` of a type, if it has one (R0928): for each type parameter of the
+    /// type, whether it has to be `Send` too.
+    fn promise(self, p: Program, all: Implementations, d: Id<Declared>) -> Option<List<Bool>> {
+        val send = try p.names.known.get(.Send);
+        for b in all.of(send) {
+            if !p.names.blocks[b].attributes.any(fn(a) => a.name.text == "system") { continue; }
+            val arguments = match p.types[p.blocks[b].for_type] {
+                .Declared(other, arguments) if other == d => arguments.copy(),
+                _ => continue,
+            };
+            return some(arguments.map(
+                fn(t) => p.blocks[b].generics.bounds.any(
+                    fn(x) => x.0 == t && self.is_among(all, [x.1], .Send),
+                ),
+            ));
+        }
+        none
+    }
+}
