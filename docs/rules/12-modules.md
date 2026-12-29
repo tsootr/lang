@@ -87,7 +87,7 @@ There is no path from the current file, and no form that binds all items of a mo
 
 ### R1216 An import that the file doesn't use is an error
 
-The import of a trait, or of a module with traits, is used when the file calls a method with the name of one of theirs. An import whose list is empty, `import ~/users.{};`, is never used.
+The import of a trait, or of a module with traits, is used when the file calls a method with the name of one of theirs. The same word as the name of something else, such as a field or a variable, isn't a use. An import whose list is empty, `import ~/users.{};`, is never used.
 
 - Error: E1208
 - Except: R1219
