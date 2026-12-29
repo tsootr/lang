@@ -121,6 +121,8 @@ struct Here {
     self_type: Option<Id<Type>>,
     locals: Table<Local>,
     exprs: Table<Expr>,
+    /// Those of them that stand for a mistake.
+    wrong: List<Id<Expr>>,
     patterns: Table<Pattern>,
     all_loops: Table<Loop>,
     /// The variables that can be used at this place. The last one is the
@@ -189,6 +191,7 @@ impl Here {
         self_type: none,
         locals: Table.new(),
         exprs: Table.new(),
+        wrong: [],
         patterns: Table.new(),
         all_loops: Table.new(),
         visible: [],
@@ -226,6 +229,7 @@ impl Here {
             self_type: self.self_type,
             locals: self.locals.take(),
             exprs: self.exprs.take(),
+            wrong: self.wrong.copy(),
             patterns: self.patterns.take(),
             all_loops: self.all_loops.take(),
             visible: self.visible.copy(),
@@ -395,7 +399,7 @@ impl Checker {
     /// if it were right.
     fn wrong_leave(mut self, own problem: Diagnostic, at: Span) -> Id<Expr> {
         self.problems.push(problem);
-        self.here.exprs.add(Expr { kind: .Wrong, ty: self.solver.types.known.never, at })
+        self.mark_wrong(self.solver.types.known.never, at)
     }
 
     /// Fills in the types that were open, so the finished tree has none.
@@ -482,8 +486,49 @@ impl Checker {
 
     /// The same for something that was reported before.
     fn silent(mut self, p: Program, at: Span) -> Id<Expr> {
-        self.here.exprs.add(Expr { kind: .Wrong, ty: self.solver.types.known.wrong, at })
+        self.mark_wrong(self.solver.types.known.wrong, at)
     }
+
+    /// An expression that stands for a mistake.
+    fn mark_wrong(mut self, ty: Id<Type>, at: Span) -> Id<Expr> {
+        val e = self.here.exprs.add(Expr { kind: .Wrong([]), ty, at });
+        self.here.wrong.push(e);
+        e
+    }
+
+    /// The expression, with everything that was checked for it: because of a mistake, something
+    /// isn't a part of it. `from` is the number of expressions before, and `wrong` that of the
+    /// mistakes.
+    fn with_all(mut self, e: Id<Expr>, from: Int, wrong: Int) -> Id<Expr> {
+        val place = self.here.wrong.slice(wrong..self.here.wrong.len()).find(
+            fn(w) => self.has_part(e, w),
+        );
+        val new = self.here.exprs.ids_after(from);
+        mut is_part = new.map(fn(_) => false);
+        for n in new {
+            for part in self.here.exprs[n].parts() {
+                if part.index() >= from { is_part[part.index() - from] = true; }
+            }
+        }
+        mut lost: List<Id<Expr>> = [];
+        for i, n in new.enumerate() {
+            val is_mistake = self.here.wrong.contains(n);
+            if n == e || is_part[i] || is_mistake { continue; }
+            if place.map_or(true, fn(w) => !self.has_part(n, w)) { lost.push(n); }
+        }
+        if lost.is_empty() { return e; }
+        if place is some(w) {
+            if &self.here.exprs[w].kind is .Wrong(mut all) { all.extend(lost); }
+            return e;
+        }
+        val (ty, at) = (self.here.exprs[e].ty, self.here.exprs[e].at);
+        lost.push(e);
+        self.here.exprs.add(Expr { kind: .Wrong(lost), ty, at })
+    }
+
+    /// Whether an expression is another one, or has it somewhere in it.
+    fn has_part(self, e: Id<Expr>, other: Id<Expr>) -> Bool => e == other
+        || self.here.exprs[e].parts().any(fn(part) => self.has_part(part, other));
 
     /// The expression where `wanted` is needed: itself, or an error at `at`.
     fn fitted(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>, at: Span) -> Id<Expr> {

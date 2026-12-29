@@ -53,6 +53,14 @@ What changed in the language, the standard library and the compiler, for each [v
 - An error whose `source` isn't its only field gets no `From` from it. Before, a program that used it was accepted and stopped. `source: 0` gives one, too ([R0741](docs/rules/07-errors.md#r0741-deriveerror-writes-error-and-show-from-attributes)).
 - `err(e) => fail e` works where a `Result` has several errors and the function fails with all of them.
 - `(-0.0).abs()` is `0.0`.
+- Some capabilities and tasks that had no clear meaning are errors:
+  - a capability with type parameters or associated types ([R1001](docs/rules/10-capabilities.md#r1001-a-capability-is-a-trait-with-capability-before-it));
+  - the same capability twice in a `with` or a `using` ([R1006](docs/rules/10-capabilities.md#r1006-a-function-names-the-capabilities-that-it-requires), [R1009](docs/rules/10-capabilities.md#r1009-using-provides-an-implementation-for-a-block));
+  - a `with` on a function type ([R0457](docs/rules/04-functions.md#r0457-how-a-function-type-is-written)), which was ignored;
+  - a `Task` or a `Spawner` that is inside the type of a parameter, or becomes a trait type ([R0909](docs/rules/09-tasks.md#r0909-a-task-cant-leave-its-scope)), and a `Task` from a function call that a task of an outer scope uses ([R0922](docs/rules/09-tasks.md#r0922-only-the-tasks-of-a-scope-use-its-task-and-spawner)).
+- `@derive(Error)` writes no `From` for a type that is the `source` of two variants ([R0741](docs/rules/07-errors.md#r0741-deriveerror-writes-error-and-show-from-attributes)). It took one of them before.
+- `_ = spawn f();` is accepted, and so is a `race` whose tasks give the same type where a trait type is wanted.
+- A `return` in a `parallel for` or a `timeout` doesn't leave the scope around it, so a `join` behind it still counts ([R0935](docs/rules/09-tasks.md#r0935-when-a-task-is-surely-joined)).
 
 ## 0.0.1
 
