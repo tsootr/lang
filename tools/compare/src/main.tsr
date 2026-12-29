@@ -6,6 +6,11 @@
 //! that use each other, the one in `app/` is compared. A folder that is a package itself
 //! is compared as it is.
 //!
+//! A folder with pages is one with the rules of the repository `tests`. Their examples
+//! are only checked, and those that this compiler can't do yet are counted. The answers
+//! of `bootstrap` about them stay in the folder `work`, sealed with a hash of all that
+//! they depend on, because it needs minutes for all of them.
+//!
 //! Some packages have more in them than this compiler can do yet. Of those, only the
 //! errors of `tsootr.toml` and of the imports are compared.
 //!
@@ -15,7 +20,8 @@
 //! The words of a message may differ.
 //!
 //! `not-yet.txt`, beside the folder, lists the programs that differ, each with a
-//! reason. One that differs and isn't listed is a failure, and so is one that is
+//! reason. For the examples of the rules, it is `not-yet-rules.txt` in the current
+//! directory. One that differs and isn't listed is a failure, and so is one that is
 //! listed and doesn't differ.
 
 import std/cli;
@@ -61,7 +67,7 @@ pub struct Args {
     @cli(positional) old: Path,
     /// The compiler that is tested.
     @cli(positional) new: Path,
-    /// The folder with the programs, or a package.
+    /// The folder with the programs, a package, or a folder with pages.
     @cli(positional) programs: Path,
     /// A folder where both compilers write what they build. It isn't part of a
     /// package, because a compiler refuses a single file there.
@@ -85,51 +91,111 @@ struct Outcome {
 
 /// A program to compare: its files, or the package where it is.
 @derive(Copy)
-enum Case { Files(List<(Str, Str)>), Package(Path) }
+enum Case {
+    Files(List<(Str, Str)>),
+    Package(Path),
+    /// An example of a rule, which is only checked.
+    Example(Str),
+}
+
+/// How the two compilers see a program.
+@derive(Eq, Debug, Copy)
+enum Verdict {
+    Same,
+    /// The new one can't do something in it yet. What could be compared is the same.
+    Partial,
+    /// With what both have found.
+    Different(Str),
+}
 
 fn main() -> () fails Error {
     val args = cli.parse_or_exit<Args>();
     val is_package = fs.exists(args.programs / "tsootr.toml");
+    val has_pages = !is_package
+        && (try fs.read_dir(args.programs)).any(fn(e) => e.path.extension() == some("md"));
     val cases = if is_package {
         [(args.programs.stem(), Case.Package(args.programs.copy()))]
+    } else if has_pages {
+        (try read_examples(args.programs)).map(fn((name, text)) => (name, Case.Example(text)))
     } else {
         try read_cases(args.programs)
     };
-    val listed = if is_package { [] } else { try read_list(args.programs / "../not-yet.txt") };
+    val listed = if is_package {
+        []
+    } else if has_pages {
+        try read_list(Path.new("not-yet-rules.txt"))
+    } else {
+        try read_list(args.programs / "../not-yet.txt")
+    };
     mut wrong = 0;
     for (name, _) in listed {
         if cases.any(fn(c) => c.0 == name) { continue; }
         println("{name} is listed, and there is no such program");
         wrong += 1;
     }
-    // Four at a time: most of the time goes into starting programs.
+    val seal = if has_pages { try seal_of(args.old) } else { 0 };
+    // Eight at a time: most of the time goes into starting programs.
     val parts = try scope {
-        val a = spawn { try compare_some(args, cases, first: 0) };
-        val b = spawn { try compare_some(args, cases, first: 1) };
-        val c = spawn { try compare_some(args, cases, first: 2) };
-        val d = spawn { try compare_some(args, cases, first: 3) };
-        [try a.join(), try b.join(), try c.join(), try d.join()]
+        val a = spawn { try compare_some(args, seal, cases, first: 0) };
+        val b = spawn { try compare_some(args, seal, cases, first: 1) };
+        val c = spawn { try compare_some(args, seal, cases, first: 2) };
+        val d = spawn { try compare_some(args, seal, cases, first: 3) };
+        val e = spawn { try compare_some(args, seal, cases, first: 4) };
+        val f = spawn { try compare_some(args, seal, cases, first: 5) };
+        val g = spawn { try compare_some(args, seal, cases, first: 6) };
+        val h = spawn { try compare_some(args, seal, cases, first: 7) };
+        val first = [try a.join(), try b.join(), try c.join(), try d.join()];
+        (first, [try e.join(), try f.join(), try g.join(), try h.join()])
     };
-    for (name, difference) in parts.flat_map(fn(p) => p.copy()).sorted() {
-        if difference.is_some() == listed.any(fn(l) => l.0 == name) { continue; }
-        wrong += 1;
-        match difference {
-            some(d) => println("{name} differs\n{d}"),
-            none => println("{name} is listed in not-yet.txt, but doesn't differ"),
+    mut verdicts = parts.0.flat_map(fn(p) => p.copy());
+    verdicts.extend(parts.1.flat_map(fn(p) => p.copy()));
+    mut partial = 0;
+    for (name, verdict) in verdicts.sorted_by_key(fn(v) => v.0.copy()) {
+        val is_listed = listed.any(fn(l) => l.0 == name);
+        match verdict {
+            .Different(_) if is_listed => {}
+            .Different(d) => {
+                println("{name} differs\n{d}");
+                wrong += 1;
+            }
+            .Same | .Partial => {
+                if verdict == .Partial { partial += 1; }
+                if is_listed {
+                    println("{name} is listed, but doesn't differ");
+                    wrong += 1;
+                }
+            }
         }
     }
-    println("{cases.len()} programs, {listed.len()} known differences, {wrong} problems");
+    println(
+        "{cases.len()} programs, {partial} not yet, {listed.len()} known differences, {wrong} problems",
+    );
     if wrong > 0 { os.exit(1); }
 }
 
-/// Compares every fourth program, from the one with the number `first` on.
-fn compare_some(args: Args, cases: List<(Str, Case)>, first: Int) -> List<(Str, Option<Str>)>
+/// A hash of everything that an answer of a compiler about an example depends on, except
+/// for the example: its program and the standard library that it reads.
+fn seal_of(compiler: Path) -> UInt fails Error with Env, Fs {
+    mut h = Hasher.fixed();
+    (try fs.read(compiler)).hash(&h);
+    if env.var("TSOOTR_STD") is some(library) {
+        for path in (try fs.walk(Path.new(library))).map(fn(e) => e.path.copy()).sorted() {
+            if path.extension() == some("tsr") { (try fs.read(path)).hash(&h); }
+        }
+    }
+    h.finish()
+}
+
+/// Compares every eighth program, from the one with the number `first` on.
+fn compare_some(args: Args, seal: UInt, cases: List<(Str, Case)>, first: Int) -> List<
+    (Str, Verdict),
+>
     fails Error
     with  Env, Fs, Programs
 {
-    mut found: List<(Str, Option<Str>)> = [];
+    mut found: List<(Str, Verdict)> = [];
     for i, (name, case) in cases.enumerate() {
-        if i % 4 == first { found.push((name.copy(), try compare(args, name, case))); }
+        if i % 8 == first { found.push((name.copy(), try compare(args, seal, name, case))); }
     }
     found
 }
@@ -168,26 +234,60 @@ fn read_list(p: Path) -> List<(Str, Str)> fails Error with Fs {
     lines.map(fn(l) => l.split_once(": ") ?? panic("not-yet.txt has a line without a reason: {l}"))
 }
 
-/// Asks both compilers at the same time, and gives what differs.
-fn compare(args: Args, name: Str, case: Case) -> Option<Str> fails Error with Env, Fs, Programs {
+/// Asks both compilers at the same time.
+fn compare(args: Args, seal: UInt, name: Str, case: Case) -> Verdict
+    fails Error
+    with  Env, Fs, Programs
+{
     val folder = name.replace(" ", "-").replace(":", "");
     val (old, new) = try scope {
-        val a = spawn { try outcome(args.old, case, args.work / "old/{folder}") };
-        val b = spawn { try outcome(args.new, case, args.work / "new/{folder}") };
+        val a = spawn { try outcome(args.old, some(seal), case, args.work / "old/{folder}") };
+        val b = spawn { try outcome(args.new, none, case, args.work / "new/{folder}") };
         (try a.join(), try b.join())
     };
-    val (before, now) = if new.is_partial {
-        (old.names_only(), new.names_only())
-    } else {
-        (old, new)
-    };
-    if before == now { return none; }
-    some("  old: {before.show()}\n  new: {now.show()}")
+    val is_partial = new.is_partial;
+    val (before, now) = if is_partial { (old.names_only(), new.names_only()) } else { (old, new) };
+    if before != now { return .Different("  old: {before.show()}\n  new: {now.show()}"); }
+    if is_partial { .Partial } else { .Same }
+}
+
+/// Checks an example, or reads what the compiler said about it before if that has the
+/// same seal.
+fn check_example(compiler: Path, seal: Option<UInt>, text: Str, work: Path) -> Output
+    fails Error
+    with  Env, Fs, Programs
+{
+    val stored = work / "answer";
+    val sealed = seal.map(fn(s) {
+        mut h = Hasher.fixed();
+        s.hash(&h);
+        text.hash(&h);
+        "{h.finish()}"
+    });
+    if sealed is some(first) && fs.exists(stored) {
+        val parts = (try fs.read_to_str(stored)).splitn("\n", 3);
+        if parts[0] == first {
+            return Output { status: number(parts[1]), stdout: parts[2].to_bytes(), stderr: b"" };
+        }
+    }
+    val o = try run(compiler, ["check", "program.tsr"], work);
+    if sealed is some(first) {
+        try fs.write(stored, "{first}\n{o.status}\n{o.stdout_str()}{o.stderr_str()}".to_bytes());
+    }
+    o
 }
 
 /// Checks a program and runs it, in a folder of its own.
-fn outcome(compiler: Path, case: Case, work: Path) -> Outcome fails Error with Env, Fs, Programs {
+fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcome
+    fails Error
+    with  Env, Fs, Programs
+{
     val (folder, target) = match case {
+        .Example(text) => {
+            try fs.create_dir_all(work);
+            try fs.write(work / "program.tsr", text.to_bytes());
+            (work.copy(), "program.tsr")
+        }
         .Package(p) => (p.copy(), "."),
         .Files(files) => {
             if fs.exists(work) { try fs.remove_all(work); }
@@ -204,7 +304,10 @@ fn outcome(compiler: Path, case: Case, work: Path) -> Outcome fails Error with E
             )
         }
     };
-    val checked = try run(compiler, ["check", target], folder);
+    val checked = match case {
+        .Example(text) => try check_example(compiler, seal, text, folder),
+        .Files(_) | .Package(_) => try run(compiler, ["check", target], folder),
+    };
     val said = "{checked.stdout_str()}{checked.stderr_str()}";
     val errors = first_of_syntax(reported(said, "error"));
     // A compiler that breaks down isn't one that finds an error. One that can't start
@@ -219,7 +322,7 @@ fn outcome(compiler: Path, case: Case, work: Path) -> Outcome fails Error with E
     val warnings = reported(said, "warning").filter(
         fn(w) => LINTS.any(fn(l) => w.starts_with("{l} ")),
     );
-    if case is .Package(_) { return Outcome { errors, warnings, is_partial: false, run: none }; }
+    if !(case is .Files(_)) { return Outcome { errors, warnings, is_partial: false, run: none }; }
     val built = try run(compiler, ["build", target], folder);
     if built.status != 0 {
         return Outcome { errors, warnings, is_partial: false, run: some(only_code(built)) };

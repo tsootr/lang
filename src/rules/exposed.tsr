@@ -2,43 +2,55 @@ import ~/base.{Id};
 import ~/check.{Bodies};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, show_visibility};
-import ~/syntax.{StructItem, Visibility};
+import ~/syntax.{Visibility};
 import ~/types.{Program, Type};
 
 /// R1227: the signature of an item uses only types that all its users can see.
 fn hidden_types(p: Program, _bodies: Bodies) -> List<Diagnostic> {
-    // What declares each struct.
-    mut structs: Map<Id<StructItem>, Id<Declared>> = [:];
-    for d in p.names.declared.ids() {
-        if p.names.declared[d].meaning is .Struct(s) { structs[s] = d; }
-    }
     p.names.declared.ids().filter_map(fn(d) {
-        val hidden = signature_of(p, d).filter_map(fn((seen, ty)) {
-            val used = match p.types[ty] {
-                .Struct(s) => try structs.get(s),
-                .Unit | .Int | .Bool | .Never | .Wrong => return none,
-            };
-            val package = p.packages.modules[p.names.module_of(p.packages, d)].package;
-            val other = p.packages.modules[p.names.module_of(p.packages, used)].package;
-            // One of another package was imported, so it is `pub`.
-            val hides = other == package && p.names.declared[used].visibility < seen;
-            if hides { some(used) } else { none }
-        });
+        if p.names.is_library(p.packages, d) { return none; }
+        val hidden = signature_of(p, d).flat_map(
+            fn((seen, ty)) => named_in(p, ty).filter(fn(used) => hides(p, d, used, seen)),
+        );
         hidden.first().map(fn(used) => exposed(p, d, used))
     })
+}
+
+/// The declarations that a type names.
+fn named_in(p: Program, t: Id<Type>) -> List<Id<Declared>> {
+    mut found: List<Id<Declared>> = match p.types[t] {
+        .Declared(d, _) | .Trait(d, _) => [d],
+        _ => [],
+    };
+    found.extend(p.types.parts(t).flat_map(fn(part) => named_in(p, part)));
+    found
+}
+
+/// Whether fewer places can see `used` than those that see `d`, which uses it. One of
+/// another package was imported, so it is `pub`.
+fn hides(p: Program, d: Id<Declared>, used: Id<Declared>, seen: Visibility) -> Bool {
+    val package = p.packages.package_of(p.names.declared[d].file);
+    val other = p.packages.package_of(p.names.declared[used].file);
+    other == package && p.names.declared[used].visibility < seen
 }
 
 /// The types in the signature of an item, each with who sees it there.
 fn signature_of(p: Program, d: Id<Declared>) -> List<(Visibility, Id<Type>)> {
     val seen = p.names.declared[d].visibility;
-    match p.names.declared[d].meaning {
+    match p.names.declared[d].item {
         .Function(f) => {
             mut types = p.functions[f].params.map(fn(param) => (seen, param.ty));
             types.push((seen, p.functions[f].result));
+            types.push((seen, p.functions[f].errors));
             types
         }
-        .Struct(s) => p.structs[s].fields.map(fn(f) => (min(seen, f.visibility), f.ty)),
-        .Module(_) | .Known(_) | .NotYet(_) | .NoModule(_) | .Wrong => [],
+        _ => match p.items[d] {
+            .Struct(_, fields) => fields.map(fn(f) => (min(seen, f.visibility), f.ty)),
+            .Enum(_, variants) => variants.flat_map(fn(v) => v.fields.map(fn(f) => (seen, f.1))),
+            .Alias(_, t) => [(seen, t)],
+            .Constant(some(t)) => [(seen, t)],
+            .Constant(none) | .Trait(_) | .Contract(_) | .Function | .Derive => [],
+        }
     }
 }
 

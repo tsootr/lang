@@ -1,0 +1,568 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, Declared, DeclaredFunction, Member, Names};
+import ~/package.{File, Packages};
+import ~/syntax.{
+    ContractItem,
+    Convention,
+    FunctionItem,
+    GenericItem,
+    Name,
+    Node,
+    ParamItem,
+    Requirement,
+    SubscriptItem,
+    Visibility,
+};
+
+/// What the type parameters of a declaration are, and what is asked of them.
+@derive(Copy)
+pub struct Generics {
+    /// Each with its default (R2311).
+    pub params: List<(Id<Parameter>, Option<Id<Type>>)>,
+    /// The bounds of the parameters and of `where`: the first type implements the second
+    /// one, a trait.
+    pub bounds: List<(Id<Type>, Id<Type>)>,
+    /// What bounds say about associated types: the first type is the second one (R2304).
+    pub given: List<(Id<Type>, Id<Type>)>,
+}
+
+/// What a declaration is, with all types in it.
+pub enum ItemType {
+    /// Its signature is in the table of functions.
+    Function,
+    Struct(Generics, List<Field>),
+    Enum(Generics, List<Variant>),
+    Trait(TraitType),
+    Alias(Generics, Id<Type>),
+    /// `none` if its type isn't written: it is the one of its value.
+    Constant(Option<Id<Type>>),
+    Contract(Signature),
+    Derive,
+}
+
+/// A field with its type. Its number is its position.
+@derive(Copy)
+pub struct Field {
+    pub name: Name,
+    pub visibility: Visibility,
+    pub ty: Id<Type>,
+    pub has_default: Bool,
+}
+
+/// A variant with the types of its fields. Some have names (R0517).
+@derive(Copy)
+pub struct Variant { pub name: Name, pub fields: List<(Option<Name>, Id<Type>)> }
+
+/// What a trait declares.
+pub struct TraitType {
+    pub generics: Generics,
+    /// The traits that it requires (R0604).
+    pub requires: List<Id<Type>>,
+    pub members: Members,
+}
+
+/// An `impl` block.
+pub struct BlockType {
+    pub generics: Generics,
+    /// The trait, if it implements one.
+    pub of: Option<Id<Type>>,
+    pub for_type: Id<Type>,
+    /// The capabilities after `with` (R1026).
+    pub needs: List<Id<Declared>>,
+    pub members: Members,
+}
+
+/// What stands in a trait or in an `impl` block.
+pub struct Members {
+    pub types: List<AssociatedType>,
+    pub constants: List<ConstantType>,
+    pub functions: List<Id<DeclaredFunction>>,
+    pub subscripts: List<Signature>,
+    pub contracts: List<Signature>,
+}
+
+/// `type Item: bounds = ty;`
+pub struct AssociatedType { pub name: Name, pub bounds: List<Id<Type>>, pub ty: Option<Id<Type>> }
+
+/// `val NAME: ty = …;`
+pub struct ConstantType {
+    pub name: Name,
+    pub visibility: Visibility,
+    pub ty: Id<Type>,
+    pub has_value: Bool,
+}
+
+/// What a caller has to know of a function.
+pub struct Signature {
+    pub name: Name,
+    pub file: Id<File>,
+    pub generics: Generics,
+    /// How a method takes `self`. `none` for every other function.
+    pub receiver: Option<Convention>,
+    pub params: List<Param>,
+    pub result: Id<Type>,
+    /// What it can fail with, or `Never`.
+    pub errors: Id<Type>,
+    /// The capabilities that its callers must have.
+    pub needs: List<Id<Declared>>,
+    pub has_body: Bool,
+}
+
+/// A parameter with its type.
+@derive(Copy)
+pub struct Param {
+    pub name: Name,
+    pub convention: Convention,
+    pub ty: Id<Type>,
+    pub has_default: Bool,
+    /// For `comptime n: Int`, the length that `n` is in the types behind it (R0425).
+    pub length: Option<Id<Parameter>>,
+}
+
+impl Generics {
+    /// Those of something without type parameters.
+    pub fn empty() -> Generics => Generics { params: [], bounds: [], given: [] };
+}
+
+impl Writer {
+    // ---- Parts that several declarations have ------------------------------------
+
+    /// The parameters of a declaration, with their bounds and those after `where`. They
+    /// are added to the scope, because everything behind them can use them.
+    fn generics(
+        mut self,
+        p: Packages,
+        names: Names,
+        mut around: Scope,
+        params: List<Id<Parameter>>,
+        written: List<GenericItem>,
+        requirements: List<Requirement>,
+    ) -> Generics {
+        mut out = Generics.empty();
+        around.params.extend(params.copy());
+        for (param, g) in params.zip(written) {
+            val t = self.types.add(.Param(param));
+            if g.compile_time {
+                for form in g.bounds { self.length_type(p, names, around, form); }
+            } else {
+                self.bounds_of(p, names, &around, t, g.bounds, &out);
+            }
+            val default = match g.default {
+                some(form) => some(self.type_at(p, names, around, form)),
+                none => none,
+            };
+            out.params.push((param, default));
+        }
+        for r in requirements {
+            val t = self.type_at(p, names, around, r.form);
+            self.bounds_of(p, names, &around, t, r.bounds, &out);
+        }
+        out
+    }
+
+    /// Adds the bounds of a type.
+    fn bounds_of(
+        mut self,
+        p: Packages,
+        names: Names,
+        mut around: Scope,
+        t: Id<Type>,
+        bounds: List<Id<Node>>,
+        mut out: Generics,
+    ) -> () {
+        for form in bounds {
+            val (bound, given) = self.bound_at(p, names, around, form);
+            out.bounds.push((t, bound));
+            for (name, other) in given {
+                val fact = (self.types.add(.Associated(of: t, name)), other);
+                around.given.push(fact);
+                out.given.push(fact);
+            }
+        }
+    }
+
+    /// R2327: a length has the type `Int`.
+    fn length_type(mut self, p: Packages, names: Names, around: Scope, form: Id<Node>) -> () {
+        val t = self.type_at(p, names, around, form);
+        if t == self.types.known.int || t == self.types.known.wrong { return; }
+        val message = "a length parameter has the type `Int`, not `{self.types.show(names, t)}`";
+        val at = p.files[around.file].tree.at(form);
+        self.problems.push(Diagnostic.error("E0411", "R2327", at, message).with_help(
+            "a `comptime` parameter of a function, `f(comptime x: Bool)`, can have other types",
+        ));
+    }
+
+    /// The capabilities after `with`. `Std` is all of the standard library.
+    fn needs(mut self, p: Packages, names: Names, around: Scope, all: List<Id<Node>>) -> List<
+        Id<Declared>,
+    > {
+        mut found: List<Id<Declared>> = [];
+        for form in all {
+            val (t, _) = self.bound_at(p, names, around, form);
+            val d = match self.types[t] {
+                .Trait(d, _) => d,
+                _ => continue,
+            };
+            if names.known.get(.Std) == some(d) {
+                for c in names.capabilities(p) { if !found.contains(c) { found.push(c); } }
+                continue;
+            }
+            if names.is_capability(d) {
+                if !found.contains(d) { found.push(d); }
+                continue;
+            }
+            val name = names.declared[d].name.text.copy();
+            val at = p.files[around.file].tree.at(form);
+            val message = "`{name}` is a trait, not a capability";
+            self.problems.push(Diagnostic.error("E0124", "R1003", at, message).with_help(
+                "a capability is declared with `capability trait {name}`",
+            ));
+        }
+        found
+    }
+
+    // ---- Functions ---------------------------------------------------------------
+
+    /// The signature of a function. `around` is the scope of what it stands in.
+    pub fn signature(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        f: FunctionItem,
+        is_method: Bool,
+    ) -> Signature {
+        mut inside = around.copy();
+        val params = self.types.add_parameters(f.generics);
+        // A bound after `where` can say what a type before it is.
+        val generics = self.generics(p, names, &inside, params, f.generics, f.requirements);
+        val (receiver, all) = self.params(p, names, &inside, f.params, is_method);
+        val result = self.type_at(p, names, inside, f.result);
+        val errors = self.errors_at(p, names, inside, f.errors);
+        Signature {
+            name: f.name.copy(),
+            file: around.file,
+            generics,
+            receiver,
+            params: all,
+            result,
+            errors,
+            needs: self.needs(p, names, inside, f.needs),
+            has_body: f.body.is_some(),
+        }
+    }
+
+    /// The parameters of a function, and how it takes `self`.
+    fn params(
+        mut self,
+        p: Packages,
+        names: Names,
+        mut around: Scope,
+        all: List<ParamItem>,
+        is_method: Bool,
+    ) -> (Option<Convention>, List<Param>) {
+        // A `comptime` parameter is a length in every type of the signature.
+        mut lengths: List<Option<Id<Parameter>>> = [];
+        for q in all {
+            if !q.compile_time {
+                lengths.push(none);
+                continue;
+            }
+            val id = self.types.parameters.add(Parameter { name: q.name.copy(), is_length: true });
+            around.params.push(id);
+            lengths.push(some(id));
+        }
+        for i, q in all.enumerate() {
+            val name = q.name.copy();
+            if all.slice(0..i).find(fn(o) => o.name.text == name.text) is some(other) {
+                self.problems.push(already_declared(name, other.name.at));
+            }
+        }
+        mut receiver: Option<Convention> = none;
+        mut found: List<Param> = [];
+        for i, q in all.enumerate() {
+            val form = match q.form {
+                some(form) => form,
+                none => {
+                    if self_misplaced(q, i, is_method) is some(d) { self.problems.push(d); }
+                    receiver = some(q.convention);
+                    continue;
+                }
+            };
+            val ty = self.type_at(p, names, around, form);
+            if q.compile_time && !self.is_compile_time(names, ty) {
+                val shown = self.types.show(names, ty);
+                val at = q.at;
+                val message = "a `comptime` parameter can't have type `{shown}`";
+                self.problems.push(Diagnostic.error("E0411", "R0423", at, message).with_help(
+                    "use `Int`, `Bool`, an enum without data, or a fixed-size array of those",
+                ));
+            }
+            found.push(Param {
+                name: q.name.copy(),
+                convention: q.convention,
+                ty,
+                has_default: q.default.is_some(),
+                length: lengths[i],
+            });
+        }
+        (receiver, found)
+    }
+
+    /// Whether a `comptime` parameter can have this type (R0423).
+    fn is_compile_time(self, names: Names, t: Id<Type>) -> Bool => match self.types[t] {
+        .Simple(s) => s == .Int || s == .Bool,
+        .Array(item, _) => self.is_compile_time(names, item),
+        .Declared(d, _) => match names.declared[d].item {
+            .Enum(e) => e.variants.all(fn(v) => v.fields.is_empty()),
+            _ => false,
+        }
+        .Wrong => true,
+        _ => false,
+    };
+
+    /// A contract: a function that gives a `Bool` (R1701).
+    fn contract(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        c: ContractItem,
+        is_method: Bool,
+    ) -> Signature {
+        mut inside = around.copy();
+        val params = self.types.add_parameters(c.generics);
+        val generics = self.generics(p, names, &inside, params, c.generics, []);
+        val (receiver, all) = self.params(p, names, &inside, c.params, is_method);
+        if c.params.any(fn(q) => q.convention != .Borrow) {
+            val message = "a contract's parameters can't be `mut` or `own`";
+            self.problems.push(Diagnostic.error("E1702", "R1712", c.name.at, message));
+        }
+        Signature {
+            name: c.name.copy(),
+            file: around.file,
+            generics,
+            receiver,
+            params: all,
+            result: self.types.known.bool,
+            errors: self.types.known.never,
+            needs: [],
+            has_body: true,
+        }
+    }
+
+    /// `subscript (self, i: Int) -> T`
+    fn subscript_type(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        s: SubscriptItem,
+        at: Span,
+    ) -> Signature {
+        mut inside = around.copy();
+        val (receiver, params) = self.params(p, names, &inside, s.params, is_method: true);
+        if params.is_empty() {
+            val message = "a `subscript` needs a parameter besides `self`, for what is between the brackets";
+            self.problems.push(Diagnostic.error("E0212", "R0358", at, message).with_help(
+                "use a method when there is nothing to choose",
+            ));
+        }
+        Signature {
+            name: Name { text: "subscript", at },
+            file: around.file,
+            generics: Generics.empty(),
+            receiver,
+            params,
+            result: self.type_at(p, names, inside, s.result),
+            errors: self.types.known.never,
+            needs: [],
+            has_body: true,
+        }
+    }
+
+    // ---- Types and traits --------------------------------------------------------
+
+    /// What a declaration is.
+    pub fn item_type(mut self, p: Packages, names: Names, d: Id<Declared>) -> ItemType {
+        mut around = Scope.of_file(names.declared[d].file);
+        val params = self.params[d].copy();
+        match names.declared[d].item {
+            .Function(_) => .Function,
+            .Derive(_) => .Derive,
+            .Struct(s) => {
+                val generics = self.generics(p, names, &around, params, s.generics, s.requirements);
+                val open = names.declared[d].attributes.any(fn(a) => a.name.text == "open");
+                mut fields: List<Field> = [];
+                for f in s.fields {
+                    fields.push(Field {
+                        name: f.name.copy(),
+                        visibility: if open { names.declared[d].visibility } else { f.visibility },
+                        ty: self.type_at(p, names, around, f.form),
+                        has_default: f.default.is_some(),
+                    });
+                }
+                .Struct(generics, fields)
+            }
+            .Enum(e) => {
+                val generics = self.generics(p, names, &around, params, e.generics, []);
+                mut variants: List<Variant> = [];
+                for v in e.variants {
+                    mut fields: List<(Option<Name>, Id<Type>)> = [];
+                    for f in v.fields {
+                        fields.push((f.name.copy(), self.type_at(p, names, around, f.form)));
+                    }
+                    variants.push(Variant { name: v.name.copy(), fields });
+                }
+                .Enum(generics, variants)
+            }
+            .Alias(a) => {
+                val generics = self.generics(p, names, &around, params, a.generics, []);
+                self.open.push(d);
+                val t = self.type_at(p, names, around, a.form);
+                _ = self.open.pop();
+                if self.endless.contains(d) {
+                    val message = "type alias `{a.name.text}` refers to itself";
+                    self.problems.push(Diagnostic.error("E0216", "R0527", a.name.at, message));
+                }
+                .Alias(generics, t)
+            }
+            .Constant(c) => .Constant(
+                match c.form {
+                    some(form) => some(self.type_at(p, names, around, form)),
+                    none => none,
+                },
+            ),
+            .Contract(c) => .Contract(self.contract(p, names, around, c, is_method: false)),
+            .Trait(t, inside) => {
+                around.self_type = some(self.types.add(.SelfType));
+                val generics = self.generics(p, names, &around, params, t.generics, []);
+                mut requires: List<Id<Type>> = [];
+                for form in t.bounds { requires.push(self.bound_at(p, names, around, form).0); }
+                val members = self.members(p, names, around, inside);
+                .Trait(TraitType { generics, requires, members })
+            }
+        }
+    }
+
+    /// An `impl` block, and the scope in it for its functions.
+    pub fn block_type(mut self, p: Packages, names: Names, b: Block) -> (BlockType, Scope) {
+        mut around = Scope.of_file(b.file);
+        val params = self.types.add_parameters(b.item.generics);
+        val generics = self.generics(
+            p,
+            names,
+            &around,
+            params,
+            b.item.generics,
+            b.item.requirements,
+        );
+        val of = match b.item.of {
+            some(form) => some(self.bound_at(p, names, around, form).0),
+            none => none,
+        };
+        val written = self.type_at(p, names, around, b.item.form);
+        val for_type = match self.associated_in(written) {
+            none => written,
+            some(inner) => {
+                val shown = self.types.show(names, inner);
+                val message = "the type of an `impl` can't contain the associated type `{shown}`";
+                val at = p.files[b.file].tree.at(b.item.form);
+                self.wrong(Diagnostic.error("E0124", "R0624", at, message).with_help(
+                    "write the type itself",
+                ))
+            }
+        };
+        around.self_type = some(written);
+        val needs = self.needs(p, names, around, b.item.needs);
+        // `Self.Item` is what the block says about it (R0614).
+        for m in b.members {
+            if m.item is .Type(a) && a.form is some(form) {
+                val t = self.type_at(p, names, around, form);
+                val own_type = self.types.add(.Associated(of: written, name: a.name.text.copy()));
+                if t != own_type { around.given.push((own_type, t)); }
+            }
+        }
+        val members = self.members(p, names, around, b.members);
+        (BlockType { generics, of, for_type, needs, members }, around)
+    }
+
+    /// What the functions of a trait can use of it.
+    pub fn scope_of_trait(mut self, names: Names, item: ItemType, d: Id<Declared>) -> Scope {
+        val given = match item {
+            .Trait(t) => t.generics.given.copy(),
+            _ => [],
+        };
+        Scope {
+            params: self.params[d].copy(),
+            self_type: some(self.types.add(.SelfType)),
+            given,
+            ..Scope.of_file(names.declared[d].file),
+        }
+    }
+
+    /// The first associated type in a type.
+    fn associated_in(self, t: Id<Type>) -> Option<Id<Type>> {
+        if self.types[t] is .Associated(_, _) { return some(t); }
+        self.types.parts(t).filter_map(fn(part) => self.associated_in(part)).first()
+    }
+
+    /// What stands in a trait or a block. The signatures of functions come later.
+    fn members(mut self, p: Packages, names: Names, around: Scope, all: List<Member>) -> Members {
+        mut out = Members {
+            types: [],
+            constants: [],
+            functions: [],
+            subscripts: [],
+            contracts: [],
+        };
+        for m in all {
+            match m.item {
+                .Function(f) => out.functions.push(f),
+                .Type(a) => {
+                    mut bounds: List<Id<Type>> = [];
+                    for form in a.bounds { bounds.push(self.bound_at(p, names, around, form).0); }
+                    out.types.push(AssociatedType {
+                        name: a.name.copy(),
+                        bounds,
+                        ty: match a.form {
+                            some(form) => some(self.type_at(p, names, around, form)),
+                            none => none,
+                        },
+                    });
+                }
+                .Constant(c) => out.constants.push(ConstantType {
+                    name: c.name.copy(),
+                    visibility: m.visibility,
+                    ty: match c.form {
+                        some(form) => self.type_at(p, names, around, form),
+                        none => self.types.known.wrong,
+                    },
+                    has_value: c.value.is_some(),
+                }),
+                .Subscript(s) => {
+                    out.subscripts.push(self.subscript_type(p, names, around, s, m.at));
+                }
+                .Contract(c) => {
+                    out.contracts.push(self.contract(p, names, around, c, is_method: true));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// R0530: `self` is the first parameter, and only of a method.
+fn self_misplaced(q: ParamItem, position: Int, is_method: Bool) -> Option<Diagnostic> {
+    if is_method && position == 0 { return none; }
+    val (message, help) = if is_method {
+        ("`self` is the first parameter of a method", "write it before the other parameters")
+    } else {
+        (
+            "only a method in an `impl` block or a trait has a `self`",
+            "write the function in an `impl` block, or give the parameter another name and a type",
+        )
+    };
+    some(Diagnostic.error("E0124", "R0530", q.at, message).with_help(help))
+}

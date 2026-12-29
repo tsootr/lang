@@ -27,52 +27,51 @@
 //! 2. a function that makes it, called from `Checker.expr` or
 //!    `Checker.statement`.
 
-import ~/base.{Along, Id, Span, Table};
+import ~/base.{Id, Partly, Span, Table};
 import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
 import ~/package.{File};
 import ~/syntax.{FunctionItem, Name};
-import ~/types.{already_declared, Program, Type};
+import ~/types.{already_declared, Program, Scope, Type, Types, Writer};
 
-/// The bodies of all functions.
-pub type Bodies = Along<FunctionItem, Body>;
+/// The bodies that were checked: those of the program, without the ones that have
+/// something the compiler can't do yet.
+pub type Bodies = Partly<DeclaredFunction, Body>;
 
-/// Checks the bodies of a program.
-pub fn check_bodies(p: Program) -> (Bodies, List<Diagnostic>) {
-    mut problems: List<Diagnostic> = [];
-    val bodies = Along.new(p.names.functions, fn(id, f) {
-        val (body, found) = check_body(p, id, f);
-        problems.extend(found);
-        body
-    });
-    (bodies, problems)
-}
-
-/// Checks one body on its own. The parameters are its first variables.
-fn check_body(p: Program, id: Id<FunctionItem>, f: FunctionItem) -> (Body, List<Diagnostic>) {
+/// Checks the bodies of a program. The types are those of the program and the new ones
+/// that only bodies have.
+pub fn check_bodies(p: Program) -> (Bodies, Types, List<Diagnostic>) {
     mut c = Checker {
-        file: p.functions[id].file,
+        writer: p.writer(),
+        file: p.packages.files.ids()[0],
+        around: Scope.of_file(p.packages.files.ids()[0]),
         locals: Table.new(),
         exprs: Table.new(),
         visible: [],
         coming: [],
         problems: [],
     };
-    for param in p.functions[id].params {
-        c.visible.push(c.locals.add(Local {
-            name: param.name.text.copy(),
-            at: param.name.at,
-            ty: param.ty,
-            kind: if param.owned { .Owned } else { .Borrowed },
-        }));
-    }
-    val result = p.functions[id].result;
-    val body = f.body ?? panic("`names` lets only functions with a body through");
-    val value = c.expr(p, body, Context { wanted: .Type(result), result });
-    (Body { locals: c.locals, exprs: c.exprs, value }, c.problems)
+    val bodies = Partly.new(p.names.functions, fn(id, f) {
+        // Bodies of the library are its own matter.
+        if !p.is_own(id) { return none; }
+        if later(f) is some((at, what)) {
+            c.problems.push(Diagnostic.not_yet(at, what));
+            return none;
+        }
+        some(c.body(p, id, f.item))
+    });
+    mut problems = c.problems;
+    problems.extend(c.writer.problems);
+    (bodies, c.writer.types, problems)
 }
 
-/// Makes the typed tree of one body.
+/// Makes the typed trees, one after the other.
 struct Checker {
+    /// Finds the types that are written in a body. It has the table of all types, which
+    /// grows from body to body.
+    writer: Writer,
+    /// What the names in such a type can mean.
+    around: Scope,
     /// Where the function is, which decides what a name means.
     file: Id<File>,
     locals: Table<Local>,
@@ -111,6 +110,31 @@ impl Context {
 }
 
 impl Checker {
+    /// Checks one body on its own. The parameters are its first variables.
+    fn body(mut self, p: Program, id: Id<DeclaredFunction>, f: FunctionItem) -> Body {
+        self.file = p.functions[id].file;
+        self.around = p.scope_of(id);
+        self.locals = Table.new();
+        self.exprs = Table.new();
+        self.visible = [];
+        self.coming = [];
+        for param in p.functions[id].params {
+            self.visible.push(self.locals.add(Local {
+                name: param.name.text.copy(),
+                at: param.name.at,
+                ty: param.ty,
+                kind: if param.convention == .Own { .Owned } else { .Borrowed },
+            }));
+        }
+        val result = p.functions[id].result;
+        val body = f.body ?? panic("`later` lets only functions with a body through");
+        val value = self.expr(p, body, Context { wanted: .Type(result), result });
+        Body { locals: self.locals.take(), exprs: self.exprs.take(), value }
+    }
+
+    /// The type as it is written.
+    fn show(self, p: Program, t: Id<Type>) -> Str => self.writer.types.show(p.names, t);
+
     /// Adds an expression to the tree. If another type is wanted, that is an
     /// error, and the result is `Wrong`.
     fn made(
@@ -121,7 +145,7 @@ impl Checker {
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        if context.wanted is .Type(wanted) && !fits(p, ty, wanted) {
+        if context.wanted is .Type(wanted) && !self.fits(ty, wanted) {
             return self.mismatch(p, wanted, ty, "R0643", at);
         }
         self.exprs.add(Expr { kind, ty, at })
@@ -131,7 +155,7 @@ impl Checker {
     fn mismatch(mut self, p: Program, wanted: Id<Type>, found: Id<Type>, rule: Str, at: Span) -> Id<
         Expr,
     > {
-        val message = "expected `{p.show(wanted)}`, found `{p.show(found)}`";
+        val message = "expected `{self.show(p, wanted)}`, found `{self.show(p, found)}`";
         self.wrong(p, at, Diagnostic.error("E0201", rule, at, message))
     }
 
@@ -143,7 +167,7 @@ impl Checker {
 
     /// The same for something that was reported before.
     fn silent(mut self, p: Program, at: Span) -> Id<Expr> {
-        self.exprs.add(Expr { kind: .Wrong, ty: p.known.wrong, at })
+        self.exprs.add(Expr { kind: .Wrong, ty: self.writer.types.known.wrong, at })
     }
 
     fn type_of(self, e: Id<Expr>) -> Id<Type> => self.exprs[e].ty;
@@ -169,13 +193,15 @@ impl Checker {
         self.visible.push(new);
         new
     }
-}
 
-/// Whether a value of the type `found` can stand where `wanted` is needed.
-/// Nothing is converted (R0643).
-fn fits(p: Program, found: Id<Type>, wanted: Id<Type>) -> Bool {
-    found == wanted || is_open(p, found) || wanted == p.known.wrong
-}
+    /// Whether a value of the type `found` can stand where `wanted` is needed.
+    /// Nothing is converted (R0643).
+    fn fits(self, found: Id<Type>, wanted: Id<Type>) -> Bool {
+        found == wanted || self.is_open(found) || wanted == self.writer.types.known.wrong
+    }
 
-/// Whether the type fits everywhere: there is no value, or it was reported.
-fn is_open(p: Program, t: Id<Type>) -> Bool => t == p.known.never || t == p.known.wrong;
+    /// Whether the type fits everywhere: there is no value, or it was reported.
+    fn is_open(self, t: Id<Type>) -> Bool {
+        t == self.writer.types.known.never || t == self.writer.types.known.wrong
+    }
+}

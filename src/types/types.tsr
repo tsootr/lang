@@ -19,81 +19,32 @@
 //! It fits everywhere. `Wrong` is the type of what was reported already, and
 //! fits everywhere too, so that one mistake isn't reported twice.
 
-import ~/base.{Along, Id, Span, Table};
+import ~/base.{Along, Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{collect_names, Known, Meaning, Names};
+import ~/names.{Block, collect_names, Declared, DeclaredFunction, Meaning, Names};
 import ~/package.{File, load_texts, Packages};
-import ~/syntax.{FunctionItem, Name, Node, StructItem, Tree, Visibility};
+import ~/syntax.{Name, Tree};
 
 /// A program without its bodies: they are still syntax.
 pub struct Program {
     pub packages: Packages,
     pub names: Names,
-    pub types: Table<Type>,
-    pub known: KnownTypes,
-    pub structs: Along<StructItem, Struct>,
-    pub functions: Along<FunctionItem, Signature>,
-    of_structs: Along<StructItem, Id<Type>>,
-}
-
-/// What a type is. Two equal types have the same number.
-@derive(Plain, Eq, Debug)
-pub enum Type {
-    Unit,
-    Int,
-    Bool,
-    Struct(Id<StructItem>),
-    /// What never gives a value.
-    Never,
-    /// What was reported as an error.
-    Wrong,
-}
-
-/// The types that the compiler itself uses.
-@derive(Plain)
-pub struct KnownTypes {
-    pub unit: Id<Type>,
-    pub int: Id<Type>,
-    pub bool: Id<Type>,
-    pub never: Id<Type>,
-    pub wrong: Id<Type>,
-}
-
-/// A struct of the program.
-pub struct Struct { pub name: Name, pub file: Id<File>, pub ty: Id<Type>, pub fields: List<Field> }
-
-impl Struct {
-    /// The position of the field with this name.
-    pub fn field(self, name: Str) -> Option<Int> => self.fields.position(
-        fn(f) => f.name.text == name,
-    );
-}
-
-/// A field with its type. Its number is its position.
-pub struct Field { pub name: Name, pub visibility: Visibility, pub ty: Id<Type> }
-
-/// What a caller has to know of a function.
-pub struct Signature {
-    pub name: Name,
-    pub file: Id<File>,
-    pub params: List<Param>,
-    pub result: Id<Type>,
-    /// The capabilities that its callers must have.
-    pub needs: List<Known>,
-}
-
-/// A parameter with its type.
-pub struct Param {
-    pub name: Name,
-    /// Whether the function owns the argument (R0338) or borrows it (R0336).
-    pub owned: Bool,
-    pub ty: Id<Type>,
+    /// `check` adds those that only bodies have.
+    pub types: Types,
+    pub items: Along<Declared, ItemType>,
+    pub functions: Along<DeclaredFunction, Signature>,
+    pub blocks: Along<Block, BlockType>,
+    /// The type parameters of each declaration.
+    params: Along<Declared, List<Id<Parameter>>>,
+    /// What each function can use of the declaration around it, for the types in its
+    /// body.
+    scopes: Along<DeclaredFunction, Scope>,
 }
 
 impl Program {
     /// How a stack trace names a function (R1214): `users.find`, or `main` in the root
     /// module.
-    pub fn function_name(self, f: Id<FunctionItem>) -> Str {
+    pub fn function_name(self, f: Id<DeclaredFunction>) -> Str {
         val name = self.functions[f].name.text.copy();
         val m = self.packages.files[self.functions[f].file].module;
         match self.packages.modules[m].path.split("/").last() {
@@ -103,14 +54,7 @@ impl Program {
     }
 
     /// The type as it is written.
-    pub fn show(self, t: Id<Type>) -> Str => match self.types[t] {
-        .Unit => "()",
-        .Int => "Int",
-        .Bool => "Bool",
-        .Struct(s) => self.structs[s].name.text.copy(),
-        .Never => "Never",
-        .Wrong => "_",
-    };
+    pub fn show(self, t: Id<Type>) -> Str => self.types.show(self.names, t);
 
     /// The tree of a file.
     pub subscript (self, file: Id<File>) -> Tree {
@@ -120,201 +64,109 @@ impl Program {
     /// What is written at a place.
     pub fn text(self, at: Span) -> Str => self.packages.sources.text(at);
 
-    /// The type that is written at a node of a file, and what is wrong with it.
-    pub fn written(self, file: Id<File>, form: Id<Node>) -> (Id<Type>, List<Diagnostic>) {
-        mut forms = Forms { known: self.known, of_structs: self.of_structs.copy(), problems: [] };
-        val ty = forms.type_of(self.packages, self.names, file, form);
-        (ty, forms.problems)
+    /// Finds more types: it begins with all those of the program.
+    pub fn writer(self) -> Writer {
+        Writer.with(self.names, self.types.copy(), self.params.copy())
     }
+
+    /// What the names in the types of a body can mean.
+    pub fn scope_of(self, f: Id<DeclaredFunction>) -> Scope {
+        mut around = self.scopes[f].copy();
+        around.params.extend(self.functions[f].generics.params.map(fn(q) => q.0));
+        around.params.extend(self.functions[f].params.filter_map(fn(q) => q.length));
+        around.given.extend(self.functions[f].generics.given.copy());
+        around
+    }
+
+    /// The type of a declaration without type parameters.
+    pub fn type_of(self, d: Id<Declared>) -> Id<Type> {
+        self.types.find(.Declared(d, [])) ?? panic("the types of a program are in its table")
+    }
+
+    /// Whether a function belongs to the program, and not to the standard library.
+    pub fn is_own(self, f: Id<DeclaredFunction>) -> Bool {
+        self.packages.package_of(self.functions[f].file) != self.packages.library
+    }
+
+    /// The fields of a struct. `none` for every other type.
+    pub fn fields(self, t: Id<Type>) -> Option<List<Field>> => match self.types[t] {
+        .Declared(d, _) => match self.items[d] {
+            .Struct(_, fields) => some(fields.copy()),
+            _ => none,
+        }
+        _ => none,
+    };
 
     /// The name and the type of a field, by its position.
     pub fn field(self, t: Id<Type>, position: Int) -> Option<(Str, Id<Type>)> {
-        match self.types[t] {
-            .Struct(s) if position < self.structs[s].fields.len() => some(
-                (
-                    self.structs[s].fields[position].name.text.copy(),
-                    self.structs[s].fields[position].ty,
-                ),
-            ),
-            _ => none,
-        }
+        (try self.fields(t)).get(position).map(fn(f) => (f.name.text, f.ty))
     }
 
     /// How many fields the values of the type have.
-    pub fn field_count(self, t: Id<Type>) -> Int => match self.types[t] {
-        .Struct(s) => self.structs[s].fields.len(),
-        _ => 0,
-    };
+    pub fn field_count(self, t: Id<Type>) -> Int => self.fields(t).map_or(0, fn(f) => f.len());
 
     /// Whether values of the type are copied implicitly (R0304). The others are
     /// moved.
     pub fn is_plain(self, t: Id<Type>) -> Bool => match self.types[t] {
-        .Struct(_) => false,
-        .Unit | .Int | .Bool | .Never | .Wrong => true,
+        .Simple(_) | .Never | .Wrong => true,
+        .Tuple(all) => all.all(fn(part) => self.is_plain(part)),
+        _ => false,
     };
 }
 
-/// Finds the types of all declarations.
+/// Finds the types of all declarations, those of the standard library included.
 pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List<Diagnostic>) {
-    mut types: Table<Type> = Table.new();
-    val known = KnownTypes {
-        unit: types.add(.Unit),
-        int: types.add(.Int),
-        bool: types.add(.Bool),
-        never: types.add(.Never),
-        wrong: types.add(.Wrong),
-    };
-    // Each struct has a type before its fields are looked at, because they can
-    // name structs that stand below.
-    val of_structs = Along.new(names.structs, fn(id, _) => types.add(.Struct(id)));
-    mut forms = Forms { known, of_structs, problems: [] };
-    val structs = Along.new(names.structs, fn(id, s) => forms.structure(packages, names, id, s));
-    val functions = Along.new(names.functions, fn(_, f) => forms.signature(packages, names, f));
-    mut problems = forms.problems;
+    mut w = Writer.new(names);
+    val items = Along.new(names.declared, fn(d, _) => w.item_type(packages, names, d));
+    mut around: Map<Id<Block>, Scope> = [:];
+    val blocks = Along.new(names.blocks, fn(id, b) {
+        val (block, inside) = w.block_type(packages, names, b);
+        around[id] = inside;
+        block
+    });
+    val scopes = Along.new(
+        names.functions,
+        fn(_, f) => match f.owner {
+            .Module => Scope.of_file(f.file),
+            .Block(b) => around.get(b) ?? panic("every block has a scope"),
+            .Trait(d) => w.scope_of_trait(names, items[d], d),
+        },
+    );
+    val functions = Along.new(names.functions, fn(id, f) {
+        w.signature(packages, names, scopes[id], f.item, is_method: f.owner != .Module)
+    });
+    mut problems = w.problems;
     val program = Program {
         packages,
         names,
-        types,
-        known,
-        structs,
+        types: w.types,
+        items,
         functions,
-        of_structs: forms.of_structs,
+        blocks,
+        params: w.params,
+        scopes,
     };
     problems.extend(endless(program));
     problems.extend(program.names.functions.ids().filter_map(fn(f) => wrong_main(program, f)));
     (program, problems)
 }
 
-/// Finds the types in declarations.
-struct Forms {
-    known: KnownTypes,
-    of_structs: Along<StructItem, Id<Type>>,
-    problems: List<Diagnostic>,
-}
-
-impl Forms {
-    /// The fields of a struct with their types.
-    fn structure(mut self, p: Packages, names: Names, id: Id<StructItem>, s: StructItem) -> Struct {
-        val file = p.file_at(s.name.at);
-        Struct {
-            name: s.name.copy(),
-            file,
-            ty: self.of_structs[id],
-            fields: s.fields.map(
-                fn(f) => Field {
-                    name: f.name.copy(),
-                    visibility: f.visibility,
-                    ty: self.type_of(p, names, file, f.form),
-                },
-            ),
-        }
-    }
-
-    /// What a call has to know about a function.
-    fn signature(mut self, p: Packages, names: Names, f: FunctionItem) -> Signature {
-        val file = p.file_at(f.name.at);
-        val all = f.params.map(fn(param) => param.name.copy());
-        for i, name in all.enumerate() {
-            if all.slice(0..i).find(fn(o) => o.text == name.text) is some(other) {
-                self.problems.push(already_declared(name, other.at));
-            }
-        }
-        Signature {
-            name: f.name.copy(),
-            file,
-            params: f.params.map(
-                fn(param) => Param {
-                    name: param.name.copy(),
-                    owned: param.convention == .Own,
-                    ty: match param.form {
-                        some(form) => self.type_of(p, names, file, form),
-                        none => self.known.wrong,
-                    },
-                },
-            ),
-            result: self.type_of(p, names, file, f.result),
-            needs: f.needs.filter_map(fn(n) => self.capability(p, names, file, n)),
-        }
-    }
-
-    /// The type that is written there.
-    fn type_of(mut self, p: Packages, names: Names, file: Id<File>, form: Id<Node>) -> Id<Type> {
-        if p.files[file].tree.type_form(form) is .Tuple(parts) && parts.is_empty() {
-            return self.known.unit;
-        }
-        val (name, meaning) = self.meaning(p, names, file, form) ?? return self.known.wrong;
-        match meaning {
-            some(.Struct(s)) => return self.of_structs[s],
-            some(.Known(.Int)) => return self.known.int,
-            some(.Known(.Bool)) => return self.known.bool,
-            other => if misplaced(other, name, "type") is some(d) { self.problems.push(d); }
-        }
-        self.known.wrong
-    }
-
-    /// The capability that a `with` names.
-    fn capability(mut self, p: Packages, names: Names, file: Id<File>, form: Id<Node>) -> Option<
-        Known,
-    > {
-        val (name, meaning) = try self.meaning(p, names, file, form);
-        match meaning {
-            some(.Known(.Stdio)) => return some(.Stdio),
-            none => self.problems.push(not_found(name, "trait")),
-            some(.NotYet(_)) | some(.Wrong) | some(.NoModule(_)) => {
-                if misplaced(meaning, name, "trait") is some(d) { self.problems.push(d); }
-            }
-            some(_) => {
-                val message = "`{name.text}` isn't a capability";
-                self.problems.push(Diagnostic.error("E0124", "R1003", name.at, message));
-            }
-        }
-        none
-    }
-
-    /// What the name means that a type consists of. Every other form can't be done yet.
-    fn meaning(mut self, p: Packages, names: Names, file: Id<File>, form: Id<Node>) -> Option<
-        (Name, Option<Meaning>),
-    > {
-        val what = match p.files[file].tree.type_form(form) {
-            .Named(path, arguments) if arguments.is_empty() && path.len() <= 2 => {
-                val first = names.find(p, file, path[0].text);
-                if path.len() == 1 { return some((path[0].copy(), first)); }
-                match first {
-                    some(.Module(m)) => {
-                        val (meaning, problem) = names.member(p, file, m, path[1]);
-                        if problem is some(d) { self.problems.push(d); }
-                        return some((path[1].copy(), some(meaning)));
-                    }
-                    none | some(.Wrong) => return some((path[0].copy(), first)),
-                    some(_) => "associated types",
-                }
-            }
-            .Named(_, _) => "type arguments",
-            .Tuple(_) => "tuples",
-            .Array(_, _) => "arrays",
-            .Function(_) => "functions as values",
-            .Sum(_) => "traits as types",
-            .Wrong => return none,
-        };
-        self.problems.push(Diagnostic.not_yet(p.files[file].tree.at(form), what));
-        none
-    }
-}
-
 /// The error for a name that can't stand where a `wanted` has to be: a "value", a "type"
 /// or a "trait" (R0144). `none` if it was reported already.
-pub fn misplaced(meaning: Option<Meaning>, name: Name, wanted: Str) -> Option<Diagnostic> {
+pub fn misplaced(names: Names, meaning: Option<Meaning>, name: Name, wanted: Str) -> Option<
+    Diagnostic,
+> {
     val found = match meaning {
         none => return some(not_found(name, wanted)),
         some(.Wrong) => return none,
-        some(.NotYet(what)) => return some(Diagnostic.not_yet(name.at, what)),
         some(.NoModule(path)) => {
             val message = "no module `{path}` in the standard library";
             return some(Diagnostic.error("E1206", "R1207", name.at, message));
         }
-        some(.Function(_)) | some(.Known(.Println)) => "a function",
-        some(.Struct(_)) | some(.Known(.Int)) | some(.Known(.Bool)) => "a type",
-        some(.Known(.Stdio)) => "a trait",
+        some(.Item(d)) => match names.declared[d].item {
+            .Enum(_) => "an enum",
+            other => "a {other.describe()}",
+        }
         some(.Module(_)) => "a module",
     };
     val message = "`{name.text}` is {found}, not a {wanted}";
@@ -336,13 +188,13 @@ pub fn already_declared(name: Name, other: Span) -> Diagnostic {
     ).note(other, "declared here")
 }
 
-/// The structs that contain themselves (R0525).
+/// The structs and enums that contain themselves (R0525).
 fn endless(p: Program) -> List<Diagnostic> {
-    p.names.structs
+    p.names.declared
         .ids()
-        .filter(fn(s) => parts_of(p, s).contains(s))
-        .map(fn(s) {
-            val name = p.structs[s].name.copy();
+        .filter(fn(d) => parts_of(p, d).contains(d))
+        .map(fn(d) {
+            val name = p.names.declared[d].name.copy();
             val message = "`{name.text}` contains itself, so its size has no end";
             Diagnostic.error("E0216", "R0525", name.at, message).with_help(
                 "store the part elsewhere: `Box<{name.text}>` or `List<{name.text}>`",
@@ -350,28 +202,37 @@ fn endless(p: Program) -> List<Diagnostic> {
         })
 }
 
-/// The structs that are somewhere in a struct.
-fn parts_of(p: Program, s: Id<StructItem>) -> List<Id<StructItem>> {
-    mut found: List<Id<StructItem>> = [];
-    mut next = [s];
-    while next.pop() is some(outer) {
-        for f in p.structs[outer].fields {
-            if p.types[f.ty] is .Struct(part) && !found.contains(part) {
+/// The structs and enums whose values are somewhere in a value of this one.
+fn parts_of(p: Program, d: Id<Declared>) -> List<Id<Declared>> {
+    mut found: List<Id<Declared>> = [];
+    mut next = stored_in(p, d);
+    while next.pop() is some(t) {
+        match p.types[t] {
+            .Tuple(_) | .Array(_, _) => next.extend(p.types.parts(t)),
+            .Declared(part, _) if !found.contains(part) => {
                 found.push(part);
-                next.push(part);
+                next.extend(stored_in(p, part));
             }
+            _ => {}
         }
     }
     found
 }
 
+/// The types of all fields of a declaration.
+fn stored_in(p: Program, d: Id<Declared>) -> List<Id<Type>> => match p.items[d] {
+    .Struct(_, fields) => fields.map(fn(f) => f.ty),
+    .Enum(_, variants) => variants.flat_map(fn(v) => v.fields.map(fn(f) => f.1)),
+    _ => [],
+};
+
 /// A `main` has a fixed signature.
-fn wrong_main(p: Program, f: Id<FunctionItem>) -> Option<Diagnostic> {
-    val rule = if !p.names.is_main(f) {
-        return none;
-    } else if !p.functions[f].params.is_empty() {
+fn wrong_main(p: Program, f: Id<DeclaredFunction>) -> Option<Diagnostic> {
+    if !p.names.is_main(f) { return none; }
+    val takes = p.functions[f].params.map(fn(q) => p.show(q.ty));
+    val rule = if !(takes.is_empty() || takes == ["List<Str>"]) {
         "R0148"
-    } else if p.functions[f].result != p.known.unit {
+    } else if p.functions[f].result != p.types.known.unit {
         "R0146"
     } else {
         return none;

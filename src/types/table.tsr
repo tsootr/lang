@@ -1,0 +1,358 @@
+import ~/base.{Id, Table};
+import ~/names.{Declared, Names};
+import ~/syntax.{Convention, GenericItem, Name};
+
+/// What a type is. Its parts are numbers in the same table.
+@derive(Eq, Hash, Debug, Copy)
+pub enum Type {
+    /// A type of the standard library whose values are numbers or flags.
+    Simple(Simple),
+    /// `(A, B)`. Without a part, it is `()`.
+    Tuple(List<Id<Type>>),
+    /// `[item; length]`
+    Array(item: Id<Type>, length: Id<Type>),
+    /// The value of a length, which stands where a type can stand (R2327).
+    Length(Int),
+    /// A length whose value isn't computed yet: that of a constant.
+    Constant(Id<Declared>),
+    /// A struct or an enum, with its type arguments.
+    Declared(Id<Declared>, List<Id<Type>>),
+    /// A trait with its type arguments, as a bound names it. No value has this type.
+    Trait(Id<Declared>, List<Id<Type>>),
+    /// The type of a value that has all of these traits (R0638, R0639).
+    Any(List<Part>),
+    Function(FunctionType),
+    /// What a function can fail with, if there are several. They are sorted by their
+    /// text, and none is there twice.
+    Errors(List<Id<Type>>),
+    /// A type parameter.
+    Param(Id<Parameter>),
+    /// `Self` in a trait.
+    SelfType,
+    /// `of.name`, as long as nothing says which type that is.
+    Associated(of: Id<Type>, name: Str),
+    /// What never gives a value.
+    Never,
+    /// What was reported as an error.
+    Wrong,
+}
+
+/// The types that a processor or the compiler computes with.
+@derive(Plain, Eq, Hash, Debug)
+pub enum Simple {
+    Int8,
+    Int16,
+    Int32,
+    Int,
+    Int128,
+    UInt8,
+    UInt16,
+    UInt32,
+    UInt,
+    UInt128,
+    Float16,
+    BFloat16,
+    Float32,
+    Float,
+    F8E4M3,
+    F8E5M2,
+    Bool,
+    Char,
+    Duration,
+}
+
+/// One trait of an `Any`, and what is said about its associated types: `Item = Int`.
+/// These are sorted by their names.
+@derive(Eq, Hash, Debug, Copy)
+pub struct Part { pub trait_type: Id<Type>, pub given: List<(Str, Id<Type>)> }
+
+/// The type of a function as a value.
+@derive(Eq, Hash, Debug, Copy)
+pub struct FunctionType {
+    pub params: List<(Convention, Id<Type>)>,
+    pub result: Id<Type>,
+    /// `Never` without `fails`.
+    pub errors: Id<Type>,
+}
+
+/// A type parameter, or a length.
+///
+/// Why: a parameter is a number, not a name. The `T` of an `impl` and the `T` of a
+/// function that it calls are different types, and nothing can mix them up.
+@derive(Copy)
+pub struct Parameter {
+    pub name: Name,
+    /// `comptime N: Int`
+    pub is_length: Bool,
+}
+
+/// All types of a program, each of them once. So two types are the same when their
+/// numbers are.
+///
+/// The table only grows, and a number never changes its meaning. `check` finds new
+/// types in bodies: it adds them to its own copy, which it returns.
+@derive(Copy)
+pub struct Types {
+    all: Table<Type>,
+    numbers: Map<Type, Id<Type>>,
+    pub parameters: Table<Parameter>,
+    pub known: KnownTypes,
+}
+
+/// The types that the compiler itself needs.
+@derive(Plain)
+pub struct KnownTypes {
+    pub unit: Id<Type>,
+    pub int: Id<Type>,
+    pub bool: Id<Type>,
+    pub never: Id<Type>,
+    pub wrong: Id<Type>,
+}
+
+/// The types of the library that are a `Simple`, by their names there. All others with
+/// such a name, `Int64` and `Byte`, are aliases of these.
+val SIMPLE: List<(Str, Simple)> = [
+    ("Int8", .Int8),
+    ("Int16", .Int16),
+    ("Int32", .Int32),
+    ("Int", .Int),
+    ("Int128", .Int128),
+    ("UInt8", .UInt8),
+    ("UInt16", .UInt16),
+    ("UInt32", .UInt32),
+    ("UInt", .UInt),
+    ("UInt128", .UInt128),
+    ("Float16", .Float16),
+    ("BFloat16", .BFloat16),
+    ("Float32", .Float32),
+    ("Float", .Float),
+    ("F8E4M3", .F8E4M3),
+    ("F8E5M2", .F8E5M2),
+    ("Bool", .Bool),
+    ("Char", .Char),
+    ("Duration", .Duration),
+];
+
+impl Types {
+    /// The table with nothing but the known types.
+    pub fn new() -> Types {
+        mut all: Table<Type> = Table.new();
+        val known = KnownTypes {
+            unit: all.add(.Tuple([])),
+            int: all.add(.Simple(.Int)),
+            bool: all.add(.Simple(.Bool)),
+            never: all.add(.Never),
+            wrong: all.add(.Wrong),
+        };
+        val numbers = all.ids().map(fn(id) => (all[id].copy(), id)).to_map();
+        Types { all, numbers, parameters: Table.new(), known }
+    }
+
+    /// What the type with this number is.
+    pub subscript (self, t: Id<Type>) -> Type {
+        yield self.all[t];
+    }
+
+    /// The number of a type that is in the table already.
+    pub fn find(self, t: Type) -> Option<Id<Type>> => self.numbers.get(t);
+
+    /// The number of a type.
+    pub fn add(mut self, own t: Type) -> Id<Type> {
+        if self.numbers.get(t) is some(id) { return id; }
+        val id = self.all.add(t.copy());
+        self.numbers[t] = id;
+        id
+    }
+
+    /// Adds the parameters between `<` and `>` of a declaration.
+    pub fn add_parameters(mut self, all: List<GenericItem>) -> List<Id<Parameter>> {
+        mut found: List<Id<Parameter>> = [];
+        for g in all {
+            found.push(self.parameters.add(Parameter {
+                name: g.name.copy(),
+                is_length: g.compile_time,
+            }));
+        }
+        found
+    }
+
+    /// Whether it stands for a number, and not for a type.
+    pub fn is_length(self, t: Id<Type>) -> Bool => match self[t] {
+        .Length(_) | .Constant(_) => true,
+        .Param(p) => self.parameters[p].is_length,
+        _ => false,
+    };
+
+    /// The type with other ones in place of some parameters.
+    pub fn replace(
+        mut self,
+        names: Names,
+        t: Id<Type>,
+        those: List<(Id<Parameter>, Id<Type>)>,
+    ) -> Id<Type> {
+        if those.is_empty() { return t; }
+        self.map(
+            names,
+            t,
+            fn(mut types, part) => match types[part] {
+                .Param(p) => those.find(fn(x) => x.0 == p).map(fn(x) => x.1) ?? part,
+                _ => part,
+            },
+        )
+    }
+
+    /// What a function fails with that can fail with all of these. The members of a set
+    /// count, and `Never` doesn't.
+    pub fn errors(mut self, names: Names, those: List<Id<Type>>) -> Id<Type> {
+        mut members: List<(Str, Id<Type>)> = [];
+        for t in those.flat_map(fn(t) => self.members(t)) {
+            if !members.any(fn(m) => m.1 == t) { members.push((self.show(names, t), t)); }
+        }
+        members.sort_by_key(fn(m) => m.0.copy());
+        match members.len() {
+            0 => self.known.never,
+            1 => members[0].1,
+            _ => self.add(.Errors(members.map(fn(m) => m.1))),
+        }
+    }
+
+    /// The errors of a set. `Never` has none, and any other type is its only one.
+    pub fn members(self, t: Id<Type>) -> List<Id<Type>> => match self[t] {
+        .Never => [],
+        .Errors(all) => all.copy(),
+        _ => [t],
+    };
+
+    /// The types directly in a type, its lengths included.
+    pub fn parts(self, t: Id<Type>) -> List<Id<Type>> => match self[t] {
+        .Tuple(all) | .Errors(all) => all.copy(),
+        .Declared(_, arguments) | .Trait(_, arguments) => arguments.copy(),
+        .Array(item, length) => [item, length],
+        .Any(parts) => parts.flat_map(fn(p) {
+            mut inside = [p.trait_type];
+            inside.extend(p.given.map(fn(g) => g.1));
+            inside
+        }),
+        .Function(f) => {
+            mut inside = f.params.map(fn(p) => p.1);
+            inside.push(f.result);
+            inside.push(f.errors);
+            inside
+        }
+        .Associated(of, _) => [of],
+        .Simple(_) | .Length(_) | .Constant(_) | .Param(_) | .SelfType | .Never | .Wrong => [],
+    };
+
+    /// Whether this holds for the type or for something in it.
+    pub fn any_part(self, t: Id<Type>, holds: fn(Type) -> Bool) -> Bool {
+        holds(self[t]) || self.parts(t).any(fn(part) => self.any_part(part, holds))
+    }
+
+    /// The type with each of its parts replaced by what `change` makes of it, from the
+    /// inside to the outside.
+    pub fn map(
+        mut self,
+        names: Names,
+        t: Id<Type>,
+        change: fn(mut Types, Id<Type>) -> Id<Type>,
+    ) -> Id<Type> {
+        val inside = self.parts(t);
+        mut new: List<Id<Type>> = [];
+        for part in inside { new.push(self.map(names, part, change)); }
+        val outer = if new == inside { t } else { self.rebuilt(names, t, new) };
+        change(&self, outer)
+    }
+
+    /// The type with other parts, which stand in the order of `parts`.
+    fn rebuilt(mut self, names: Names, t: Id<Type>, parts: List<Id<Type>>) -> Id<Type> {
+        val new: Type = match self[t].copy() {
+            .Errors(_) => return self.errors(names, parts),
+            .Tuple(_) => .Tuple(parts.copy()),
+            .Declared(d, _) => .Declared(d, parts.copy()),
+            .Trait(d, _) => .Trait(d, parts.copy()),
+            .Array(_, _) => .Array(item: parts[0], length: parts[1]),
+            .Any(old) => {
+                mut next = 0;
+                mut all: List<Part> = [];
+                for p in old {
+                    val end = next + 1 + p.given.len();
+                    val given = p.given.zip(parts.slice(next + 1..end)).map(
+                        fn((g, new)) => (g.0.copy(), new),
+                    );
+                    all.push(Part { trait_type: parts[next], given });
+                    next = end;
+                }
+                .Any(all)
+            }
+            .Function(f) => .Function(FunctionType {
+                params: f.params.enumerate().map(fn((i, p)) => (p.0, parts[i])),
+                result: parts[f.params.len()],
+                errors: parts[f.params.len() + 1],
+            }),
+            .Associated(_, name) => .Associated(of: parts[0], name),
+            .Simple(_) | .Length(_) | .Constant(_) | .Param(_) | .SelfType | .Never | .Wrong => {
+                return t;
+            }
+        };
+        self.add(new)
+    }
+
+    /// The type as a program writes it.
+    pub fn show(self, names: Names, t: Id<Type>) -> Str {
+        match self[t] {
+            .Simple(s) => "{s:?}",
+            .Tuple(all) if all.len() == 1 => "({self.show_all(names, all)},)",
+            .Tuple(all) => "({self.show_all(names, all)})",
+            .Array(item, length) => "[{self.show(names, item)}; {self.show(names, length)}]",
+            .Length(n) => "{n}",
+            .Constant(d) => names.declared[d].name.text.copy(),
+            .Declared(d, arguments) | .Trait(d, arguments) => {
+                val name = names.declared[d].name.text.copy();
+                if arguments.is_empty() {
+                    name
+                } else {
+                    "{name}<{self.show_all(names, arguments)}>"
+                }
+            }
+            .Any(parts) => parts.map(fn(p) => self.show_part(names, p)).join(" + "),
+            .Function(f) => {
+                val params = f.params.map(fn((convention, param)) {
+                    val word = match convention {
+                        .Borrow => "",
+                        .Change => "mut ",
+                        .Own => "own ",
+                    };
+                    "{word}{self.show(names, param)}"
+                });
+                val errors = if self[f.errors] == .Never {
+                    ""
+                } else {
+                    " fails {self.show(names, f.errors)}"
+                };
+                "fn({params.join(", ")}) -> {self.show(names, f.result)}{errors}"
+            }
+            .Errors(all) => self.show_all(names, all),
+            .Param(p) => self.parameters[p].name.text.copy(),
+            .SelfType => "Self",
+            .Associated(of, name) => "{self.show(names, of)}.{name}",
+            .Never => "Never",
+            .Wrong => "_",
+        }
+    }
+
+    /// Several types with commas between them.
+    fn show_all(self, names: Names, all: List<Id<Type>>) -> Str {
+        all.map(fn(t) => self.show(names, t)).join(", ")
+    }
+
+    /// `Iterator<Item = Int>`
+    fn show_part(self, names: Names, p: Part) -> Str {
+        mut inside = self.parts(p.trait_type).map(fn(a) => self.show(names, a));
+        inside.extend(p.given.map(fn((name, t)) => "{name} = {self.show(names, t)}"));
+        val name = match self[p.trait_type] {
+            .Trait(d, _) => names.declared[d].name.text.copy(),
+            _ => self.show(names, p.trait_type),
+        };
+        if inside.is_empty() { name } else { "{name}<{inside.join(", ")}>" }
+    }
+}

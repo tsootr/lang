@@ -1,15 +1,15 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{is_visible, Meaning, show_visibility};
+import ~/names.{Declared, is_visible, Meaning, show_visibility};
 import ~/package.{Module};
-import ~/syntax.{FieldValue, Name, Node, StructItem, whole_number};
-import ~/types.{misplaced, Program, Type};
+import ~/syntax.{FieldValue, Name, Node, whole_number};
+import ~/types.{Field as FieldType, misplaced, Program, Type};
 
 impl Checker {
     /// Checks one expression, and all in it.
     fn expr(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
         val at = p[self.file].at(n);
-        val known = p.known;
+        val known = self.writer.types.known;
         match p[self.file].expr(n) {
             .Tuple(parts) if parts.is_empty() => { self.made(p, .Unit, known.unit, at, context) }
             .Bool(b) => self.made(p, .Bool(b), known.bool, at, context),
@@ -42,7 +42,7 @@ impl Checker {
                 val e = match value {
                     some(v) => some(self.expr(p, v, context.wants(.Type(context.result)))),
                     none => {
-                        if !fits(p, known.unit, context.result) {
+                        if !self.fits(known.unit, context.result) {
                             _ = self.mismatch(p, context.result, known.unit, "R0265", at);
                         }
                         none
@@ -92,7 +92,7 @@ impl Checker {
                 | .Continue(_)
                 | .Spawn(_, _)
                 | .Yield(_) => {
-                self.wrong(p, at, Diagnostic.not_yet(at, later(p[self.file].expr(n))))
+                self.wrong(p, at, Diagnostic.not_yet(at, later_form(p[self.file].expr(n))))
             }
         }
     }
@@ -107,7 +107,7 @@ impl Checker {
                 val message = "{sign}{digits} doesn't fit `Int`";
                 return self.wrong(p, at, Diagnostic.error("E0219", "R2105", at, message));
             };
-        self.made(p, .Number(n), p.known.int, at, context)
+        self.made(p, .Number(n), self.writer.types.known.int, at, context)
     }
 
     /// `-of`
@@ -117,12 +117,12 @@ impl Checker {
         }
         val e = self.expr(p, of, context.wants(.Any));
         val ty = self.type_of(e);
-        if !fits(p, ty, p.known.int) {
-            val message = "`{p.show(ty)}` doesn't implement `Neg`";
+        if !self.fits(ty, self.writer.types.known.int) {
+            val message = "`{self.show(p, ty)}` doesn't implement `Neg`";
             return self.wrong(p, at, Diagnostic.error("E0604", "R2157", at, message));
         }
         val sign = Span { end: at.start + 1, ..at };
-        self.made(p, .Negate(e, sign), p.known.int, at, context)
+        self.made(p, .Negate(e, sign), self.writer.types.known.int, at, context)
     }
 
     /// A name that stands for a value.
@@ -139,8 +139,10 @@ impl Checker {
         Expr,
     > {
         val problem = match meaning {
-            some(.Function(_)) | some(.Known(.Println)) => {
-                some(Diagnostic.not_yet(name.at, "functions as values"))
+            some(.Item(d)) => match p.names.declared[d].item {
+                .Function(_) => some(Diagnostic.not_yet(name.at, "functions as values")),
+                .Constant(_) => some(Diagnostic.not_yet(name.at, "constants")),
+                _ => misplaced(p.names, meaning, name, "value"),
             }
             none => {
                 val coming = self.coming.find(fn(c) => c.text == name.text).map(fn(c) => c.at);
@@ -152,10 +154,10 @@ impl Checker {
                             "declared here",
                         ))
                     }
-                    none => misplaced(none, name, "value"),
+                    none => misplaced(p.names, none, name, "value"),
                 }
             }
-            some(_) => misplaced(meaning, name, "value"),
+            some(_) => misplaced(p.names, meaning, name, "value"),
         };
         match problem {
             some(d) => self.wrong(p, name.at, d),
@@ -201,26 +203,27 @@ impl Checker {
     > {
         val e = self.expr(p, of, context.wants(.Any));
         val ty = self.type_of(e);
-        if ty == p.known.wrong { return self.silent(p, at); }
-        if p.types[ty] is .Struct(s) {
-            if p.structs[s].field(name.text) is some(i) {
-                self.look_at_field(p, s, i, name);
-                return self.made(p, .Field(e, i), p.structs[s].fields[i].ty, at, context);
+        if ty == self.writer.types.known.wrong { return self.silent(p, at); }
+        if self.writer.types[ty] is .Declared(d, _) {
+            val fields = p.fields(ty) ?? [];
+            if fields.position(fn(f) => f.name.text == name.text) is some(i) {
+                self.look_at_field(p, d, fields[i], name);
+                return self.made(p, .Field(e, i), fields[i].ty, at, context);
             }
         }
-        val message = "no field `{name.text}` on `{p.show(ty)}`";
+        val message = "no field `{name.text}` on `{self.show(p, ty)}`";
         self.wrong(p, at, Diagnostic.error("E0204", "R0515", name.at, message))
     }
 
     /// R0504: a field that this file doesn't see is an error.
-    fn look_at_field(mut self, p: Program, s: Id<StructItem>, field: Int, name: Name) -> () {
-        val m = p.packages.files[p.structs[s].file].module;
-        val visibility = p.structs[s].fields[field].visibility;
+    fn look_at_field(mut self, p: Program, d: Id<Declared>, field: FieldType, name: Name) -> () {
+        val m = p.names.module_of(p.packages, d);
+        val visibility = field.visibility;
         if is_visible(p.packages, visibility, m, self.file) { return; }
         val shown = show_visibility(p.packages, visibility, m, self.file);
-        val message = "field `{name.text}` of `{p.structs[s].name.text}` is {shown}";
+        val message = "field `{name.text}` of `{p.names.declared[d].name.text}` is {shown}";
         self.problems.push(Diagnostic.error("E1202", "R0504", name.at, message).note(
-            p.structs[s].fields[field].name.at,
+            field.name.at,
             "declared here",
         ).with_help("add `pub` to the field `{name.text}`"));
     }
@@ -237,29 +240,32 @@ impl Checker {
         val place = p[self.file].at(of);
         val name = Name { text: p.text(place), at: place };
         val id = match self.meaning_of(p, of) {
-            some(some(.Struct(s))) => s,
+            some(some(.Item(d))) if p.names.declared[d].item is .Struct(_) => d,
             other => {
-                return match misplaced(other.and_then(fn(m) => m), name, "struct") {
+                return match misplaced(p.names, other.and_then(fn(m) => m), name, "struct") {
                     some(problem) => self.wrong(p, at, problem),
                     none => self.silent(p, at),
                 };
             }
         };
+        val ty = self.writer.types.find(.Declared(id, []))
+            ?? return self.wrong(p, at, Diagnostic.not_yet(place, "type parameters"));
+        val fields = p.fields(ty) ?? [];
         mut out: List<(Int, Id<Expr>)> = [];
         for v in values {
             val text = v.name.text;
-            val i = p.structs[id].field(text)
+            val i = fields.position(fn(f) => f.name.text == text)
                 ?? {
                     val message = "no field `{text}` on `{name.text}`";
                     self.problems.push(Diagnostic.error("E0204", "R0515", v.name.at, message));
                     continue;
                 };
-            self.look_at_field(p, id, i, v.name);
+            self.look_at_field(p, id, fields[i], v.name);
             if out.any(fn(o) => o.0 == i) {
                 val message = "field `{text}` is given twice";
                 self.problems.push(Diagnostic.error("E0210", "R0505", v.name.at, message));
             }
-            val wanted = context.wants(.Type(p.structs[id].fields[i].ty));
+            val wanted = context.wants(.Type(fields[i].ty));
             out.push(
                 (
                     i,
@@ -270,13 +276,13 @@ impl Checker {
                 ),
             );
         }
-        for i, field in p.structs[id].fields.map(fn(f) => f.name.text.copy()).enumerate() {
-            if out.any(fn(o) => o.0 == i) { continue; }
+        for i, field in fields.map(fn(f) => f.name.text.copy()).enumerate() {
+            if fields[i].has_default || out.any(fn(o) => o.0 == i) { continue; }
             val message = "missing field `{field}` in the literal of `{name.text}`";
             self.problems.push(Diagnostic.error("E0210", "R0505", name.at, message));
             break;
         }
-        self.made(p, .Struct(id, out), p.structs[id].ty, at, context)
+        self.made(p, .Struct(id, out), ty, at, context)
     }
 
     /// `if`. Both branches give the value, unless there is no `else` (R0211 to
@@ -290,18 +296,19 @@ impl Checker {
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val c = self.expr(p, condition, context.wants(.Type(p.known.bool)));
+        val c = self.expr(p, condition, context.wants(.Type(self.writer.types.known.bool)));
         val otherwise = other
             ?? {
                 // Without an `else`, nobody can use the value of the block.
                 val t = self.expr(p, then, context.wants(.Nothing));
-                if context.wanted is .Type(wanted) && !fits(p, p.known.unit, wanted) {
-                    return self.mismatch(p, wanted, p.known.unit, "R0211", at);
+                if context.wanted is .Type(wanted)
+                    && !self.fits(self.writer.types.known.unit, wanted) {
+                    return self.mismatch(p, wanted, self.writer.types.known.unit, "R0211", at);
                 }
                 return self.made(
                     p,
                     .If(condition: c, then: t, other: none),
-                    p.known.unit,
+                    self.writer.types.known.unit,
                     at,
                     context,
                 );
@@ -310,18 +317,23 @@ impl Checker {
         val first = self.type_of(t);
         // The second branch has the type of the first one (R0213), unless that
         // has no value.
-        val same = context.wanted is .Any && !is_open(p, first);
+        val same = context.wanted is .Any && !self.is_open(first);
         val o = self.expr(p, otherwise, if same { context.wants(.Type(first)) } else { context });
         val ty = if context.wanted is .Nothing {
-            p.known.unit
-        } else if is_open(p, first) {
+            self.writer.types.known.unit
+        } else if self.is_open(first) {
             self.type_of(o)
         } else {
             first
         };
-        val both_end = first == p.known.never && self.type_of(o) == p.known.never;
+        val both_end = first == self.writer.types.known.never
+            && self.type_of(o) == self.writer.types.known.never;
         val kind: ExprKind = .If(condition: c, then: t, other: some(o));
-        self.exprs.add(Expr { kind, ty: if both_end { p.known.never } else { ty }, at })
+        self.exprs.add(Expr {
+            kind,
+            ty: if both_end { self.writer.types.known.never } else { ty },
+            at,
+        })
     }
 
     /// R0254: `while` has the value `()`. Nobody uses the value of its block.
@@ -333,12 +345,12 @@ impl Checker {
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val c = self.expr(p, condition, context.wants(.Type(p.known.bool)));
+        val c = self.expr(p, condition, context.wants(.Type(self.writer.types.known.bool)));
         val b = self.expr(p, body, context.wants(.Nothing));
-        if context.wanted is .Type(wanted) && !fits(p, p.known.unit, wanted) {
-            return self.mismatch(p, wanted, p.known.unit, "R0254", at);
+        if context.wanted is .Type(wanted) && !self.fits(self.writer.types.known.unit, wanted) {
+            return self.mismatch(p, wanted, self.writer.types.known.unit, "R0254", at);
         }
-        self.made(p, .While(condition: c, body: b), p.known.unit, at, context)
+        self.made(p, .While(condition: c, body: b), self.writer.types.known.unit, at, context)
     }
 }
 

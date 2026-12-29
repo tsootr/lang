@@ -1,0 +1,609 @@
+import ~/base.{Along, Id, Span};
+import ~/diag.{closest, Diagnostic};
+import ~/names.{Declared, Names};
+import ~/package.{File, Packages};
+import ~/syntax.{Convention, Name, Node, TypeArgument, whole_number};
+
+/// What the names in a type can mean at a place, besides the declarations of the module.
+@derive(Copy)
+pub struct Scope {
+    pub file: Id<File>,
+    /// The type parameters and lengths around the place, the innermost last.
+    pub params: List<Id<Parameter>>,
+    /// What `Self` is.
+    pub self_type: Option<Id<Type>>,
+    /// The associated types that a bound or an `impl` says: the first is the second one.
+    pub given: List<(Id<Type>, Id<Type>)>,
+}
+
+impl Scope {
+    /// The scope of a file, outside of every declaration.
+    pub fn of_file(file: Id<File>) -> Scope {
+        Scope { file, params: [], self_type: none, given: [] }
+    }
+
+    /// The parameter with this name.
+    fn param(self, types: Types, name: Str) -> Option<Id<Parameter>> {
+        self.params.reversed().find(fn(p) => types.parameters[p].name.text == name)
+    }
+}
+
+/// What a place wants of the name that is written there.
+@derive(Plain, Eq, Debug)
+pub enum Wants {
+    /// The type of a value.
+    Type,
+    /// One trait: a bound, the trait of an `impl`, or a capability.
+    Trait,
+}
+
+impl Wants {
+    /// The word for messages.
+    fn word(self) -> Str => if self == .Trait { "trait" } else { "type" };
+}
+
+/// Finds the types that are written in a program.
+///
+/// It needs nothing but the names, so the declarations can stand in any order: what a
+/// type `Pair<Int, Str>` contains is another question, which nobody asks here.
+pub struct Writer {
+    pub types: Types,
+    /// The parameters of each declaration, for the number of its arguments.
+    pub params: Along<Declared, List<Id<Parameter>>>,
+    pub problems: List<Diagnostic>,
+    /// The declarations of the library that are types of the compiler.
+    simple: Map<Id<Declared>, Id<Type>>,
+    /// The aliases that are being resolved, the innermost last.
+    open: List<Id<Declared>>,
+    /// Those of them that lead back to themselves.
+    endless: List<Id<Declared>>,
+}
+
+impl Writer {
+    /// Begins with the parameters of all declarations.
+    pub fn new(names: Names) -> Writer {
+        mut types = Types.new();
+        val params = Along.new(
+            names.declared,
+            fn(_, d) => match d.item {
+                // A function has its own, which nobody writes at its name.
+                .Function(_) | .Constant(_) | .Contract(_) | .Derive(_) => [],
+                .Struct(s) => types.add_parameters(s.generics),
+                .Enum(e) => types.add_parameters(e.generics),
+                .Trait(t, _) => types.add_parameters(t.generics),
+                .Alias(a) => types.add_parameters(a.generics),
+            },
+        );
+        // Those without parameters are types already.
+        for d in names.declared.ids() {
+            val is_type = names.declared[d].item is .Struct(_) | .Enum(_);
+            if is_type && params[d].is_empty() { _ = types.add(.Declared(d, [])); }
+        }
+        Writer.with(names, types, params)
+    }
+
+    /// Goes on with the types that were found before.
+    pub fn with(
+        names: Names,
+        own types: Types,
+        own params: Along<Declared, List<Id<Parameter>>>,
+    ) -> Writer {
+        mut all = types;
+        mut simple: Map<Id<Declared>, Id<Type>> = [:];
+        for (name, t) in SIMPLE {
+            if names.in_prelude(name) is some(d) { simple[d] = all.add(.Simple(t)); }
+        }
+        if names.in_prelude("Never") is some(d) { simple[d] = all.known.never; }
+        Writer { types: all, params, problems: [], simple, open: [], endless: [] }
+    }
+
+    /// Reports a mistake. What stands there is `Wrong`, so nothing else reports it.
+    fn wrong(mut self, own d: Diagnostic) -> Id<Type> {
+        self.problems.push(d);
+        self.types.known.wrong
+    }
+
+    /// The type that is written at a node.
+    pub fn type_at(mut self, p: Packages, names: Names, around: Scope, n: Id<Node>) -> Id<Type> {
+        match p.files[around.file].tree.type_form(n) {
+            .Named(path, arguments) => self.named(p, names, around, path, arguments, .Type),
+            .Tuple(all) => {
+                val parts = self.types_at(p, names, around, all);
+                self.types.add(.Tuple(parts))
+            }
+            .Array(form, count) => {
+                val item = self.type_at(p, names, around, form);
+                match self.length_at(p, names, around, count) {
+                    some(length) if length == self.types.known.wrong => length,
+                    some(length) => self.types.add(.Array(item, length)),
+                    none => self.wrong(no_length(p, at: p.files[around.file].tree.at(count))),
+                }
+            }
+            .Function(f) => {
+                mut params: List<(Convention, Id<Type>)> = [];
+                for (convention, form) in f.params {
+                    params.push((convention, self.type_at(p, names, around, form)));
+                }
+                val result = self.type_at(p, names, around, f.result);
+                val errors = self.errors_at(p, names, around, f.errors);
+                self.types.add(.Function(FunctionType { params, result, errors }))
+            }
+            .Sum(all) => {
+                mut parts: List<Part> = [];
+                for form in all {
+                    val (trait_type, given) = self.bound_at(p, names, around, form);
+                    if trait_type == self.types.known.wrong { return trait_type; }
+                    parts.push(Part { trait_type, given: by_name(given) });
+                }
+                self.types.add(.Any(parts))
+            }
+            .Wrong => self.types.known.wrong,
+        }
+    }
+
+    /// The types that are written at these nodes.
+    fn types_at(mut self, p: Packages, names: Names, around: Scope, all: List<Id<Node>>) -> List<
+        Id<Type>,
+    > {
+        mut found: List<Id<Type>> = [];
+        for n in all { found.push(self.type_at(p, names, around, n)); }
+        found
+    }
+
+    /// What a function fails with, after `fails`.
+    pub fn errors_at(mut self, p: Packages, names: Names, around: Scope, all: List<Id<Node>>) -> Id<
+        Type,
+    > {
+        val found = self.types_at(p, names, around, all);
+        self.types.errors(names, found)
+    }
+
+    /// The trait of a bound, and what the bound says about its associated types (R2304).
+    pub fn bound_at(mut self, p: Packages, names: Names, around: Scope, n: Id<Node>) -> (
+        Id<Type>,
+        List<(Str, Id<Type>)>,
+    ) {
+        val at = p.files[around.file].tree.at(n);
+        match p.files[around.file].tree.type_form(n) {
+            .Named(path, arguments) => {
+                val found = self.named(p, names, around, path, arguments, .Trait);
+                val d = match self.types[found] {
+                    .Trait(d, _) => d,
+                    _ => return (found, []),
+                };
+                (found, self.given_by(p, names, around, d, arguments))
+            }
+            .Sum(_) => {
+                val message = "expected one trait, found `{p.sources.text(at)}`";
+                (self.wrong(Diagnostic.error("E0124", "R0144", at, message)), [])
+            }
+            .Tuple(_) | .Array(_, _) | .Function(_) => {
+                val message = "expected a trait, found the type `{p.sources.text(at)}`";
+                (self.wrong(Diagnostic.error("E0124", "R0144", at, message)), [])
+            }
+            .Wrong => (self.types.known.wrong, []),
+        }
+    }
+
+    /// What `Item = Int` among the arguments of a trait says (R2305).
+    fn given_by(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        d: Id<Declared>,
+        arguments: List<TypeArgument>,
+    ) -> List<(Str, Id<Type>)> {
+        mut found: List<(Str, Id<Type>)> = [];
+        for a in arguments {
+            val (name, form) = match a {
+                .Associated(name, form) => (name.copy(), form),
+                .Form(_) | .Length(_) => continue,
+            };
+            val t = self.type_at(p, names, around, form);
+            if names.associated(d).contains(name.text) {
+                found.push((name.text, t));
+                continue;
+            }
+            val of = names.declared[d].name.text.copy();
+            val message = "the trait `{of}` declares no associated type `{name.text}`";
+            self.problems.push(Diagnostic.error("E0124", "R2305", name.at, message));
+        }
+        found
+    }
+
+    // ---- Names -------------------------------------------------------------------
+
+    /// What a path such as `http.Router<Int>` or `T.Item` is.
+    fn named(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        path: List<Name>,
+        arguments: List<TypeArgument>,
+        wants: Wants,
+    ) -> Id<Type> {
+        val first = path[0].copy();
+        val whole = first.at.to(path[path.len() - 1].at);
+        val base = if first.text == "Self" {
+            match around.self_type {
+                some(t) => t,
+                none => {
+                    val message = "`Self` is only allowed in an `impl` block or a trait";
+                    return self.wrong(Diagnostic.error("E0124", "R0535", whole, message));
+                }
+            }
+        } else if around.param(self.types, first.text) is some(param) {
+            if path.len() == 1 && wants == .Trait {
+                val message = "`{first.text}` is a type parameter, not a trait";
+                return self.wrong(Diagnostic.error("E0124", "R0144", whole, message));
+            }
+            self.types.add(.Param(param))
+        } else {
+            val start = names.find(p, around.file, first.text);
+            val is_module = start is some(.Module(_));
+            val (found, rest) = match start {
+                some(.Module(m)) if path.len() > 1 => {
+                    val (meaning, problem) = names.member(p, around.file, m, path[1]);
+                    if problem is some(d) { self.problems.push(d); }
+                    (some(meaning), path.slice(2..path.len()))
+                }
+                _ => (start.copy(), path.slice(1..path.len())),
+            };
+            val name = if is_module && path.len() > 1 { path[1].copy() } else { first.copy() };
+            val d = match found {
+                some(.Item(d)) => d,
+                _ => {
+                    val problem = misplaced(names, found, name, wants.word());
+                    val near = if found.is_none() {
+                        self.near(p, names, around, name)
+                    } else {
+                        none
+                    };
+                    if problem is some(d) {
+                        self.problems.push(
+                            match near {
+                                some(other) => d.with_help("did you mean `{other}`?"),
+                                none => d,
+                            },
+                        );
+                    }
+                    return self.types.known.wrong;
+                }
+            };
+            if rest.is_empty() { return self.item(p, names, around, d, arguments, whole, wants); }
+            if names.declared[d].item is .Trait(_, _) {
+                val (of, item) = (names.declared[d].name.text.copy(), rest[0].text.copy());
+                val message = "`{of}` is a trait, so it doesn't say what `{item}` is";
+                return self.wrong(Diagnostic.error("E0124", "R2309", whole, message).with_help(
+                    "write `T.{item}`, where `T: {of}` is a type parameter",
+                ));
+            }
+            val outer = self.item(p, names, around, d, [], whole, .Type);
+            return self.associated(names, around, outer, rest, whole, wants);
+        };
+        self.associated(names, around, base, path.slice(1..path.len()), whole, wants)
+    }
+
+    /// `base.Item`: an associated type, or one of an associated type (R2310).
+    fn associated(
+        mut self,
+        names: Names,
+        around: Scope,
+        base: Id<Type>,
+        path: List<Name>,
+        at: Span,
+        wants: Wants,
+    ) -> Id<Type> {
+        if base == self.types.known.wrong || path.is_empty() && wants == .Type { return base; }
+        if wants == .Trait {
+            val what = if path.is_empty() { "a type" } else { "an associated type" };
+            val shown = path.fold(self.types.show(names, base), fn(s, n) => "{s}.{n.text}");
+            val message = "`{shown}` is {what}, not a trait";
+            return self.wrong(Diagnostic.error("E0124", "R0144", at, message));
+        }
+        mut t = base;
+        for name in path { t = self.types.add(.Associated(of: t, name: name.text.copy())); }
+        self.settle(names, around, t)
+    }
+
+    /// The type with everything filled in that the scope says about associated types.
+    pub fn settle(mut self, names: Names, around: Scope, t: Id<Type>) -> Id<Type> {
+        if around.given.is_empty() { return t; }
+        self.types.map(names, t, fn(mut types, part) {
+            // One can lead to another. More steps than there are facts would be a circle.
+            mut now = part;
+            for _ in 0..around.given.len() {
+                now = match around.given.find(fn(g) => g.0 == now) {
+                    some((_, new)) => new,
+                    none => break,
+                };
+            }
+            now
+        })
+    }
+
+    /// The name of a type in reach that is written almost like this one.
+    fn near(self, p: Packages, names: Names, around: Scope, name: Name) -> Option<Str> {
+        mut all = names.visible(p, around.file).filter(
+            fn(n) => n.chars().next().map_or(false, fn(c) => c.is_uppercase()),
+        );
+        all.extend(around.params.map(fn(q) => self.types.parameters[q].name.text.copy()));
+        closest(name.text, all)
+    }
+
+    // ---- Declarations as types ---------------------------------------------------
+
+    /// The type that a declaration with these arguments is.
+    fn item(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        d: Id<Declared>,
+        written: List<TypeArgument>,
+        at: Span,
+        wants: Wants,
+    ) -> Id<Type> {
+        val is_trait = names.declared[d].item is .Trait(_, _);
+        val fits = match names.declared[d].item {
+            .Struct(_) | .Enum(_) | .Alias(_) => wants == .Type,
+            .Trait(_, _) => true,
+            .Function(_) | .Constant(_) | .Contract(_) | .Derive(_) => false,
+        };
+        if !fits {
+            val name = Name { text: names.declared[d].name.text.copy(), at };
+            val problem = misplaced(names, some(.Item(d)), name, wants.word());
+            return self.wrong(problem ?? panic("a declaration has a kind"));
+        }
+        for a in written {
+            if a is .Associated(name, form) && !is_trait {
+                val place = name.at.to(p.files[around.file].tree.at(form));
+                val message = "an associated type can't be given here";
+                self.problems.push(Diagnostic.error("E0201", "R2306", place, message).with_help(
+                    "write it in the bound of a type parameter or in a `where` clause: `<I: Iterator<Item = Int>>`",
+                ));
+            }
+        }
+        val arguments = self.arguments(p, names, around, d, written, at)
+            ?? return self.types.known.wrong;
+        match names.declared[d].item {
+            .Alias(_) => self.alias(p, names, d, arguments),
+            .Trait(_, _) => {
+                val t = self.types.add(.Trait(d, arguments));
+                if wants == .Trait { return t; }
+                val given = by_name(self.given_by(p, names, around, d, written));
+                self.types.add(.Any([Part { trait_type: t, given }]))
+            }
+            _ => match self.simple.get(d) {
+                some(t) => t,
+                none => self.types.add(.Declared(d, arguments)),
+            }
+        }
+    }
+
+    /// The arguments of a declaration, if their number and their kinds are right (R2318,
+    /// R2331). A trait can have defaults, which fill in the last ones (R2311).
+    fn arguments(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        of: Id<Declared>,
+        written: List<TypeArgument>,
+        at: Span,
+    ) -> Option<List<Id<Type>>> {
+        mut found: List<(Id<Type>, Span)> = [];
+        for a in written {
+            val n = match a {
+                .Form(n) | .Length(n) => n,
+                .Associated(_, _) => continue,
+            };
+            found.push((self.argument(p, names, around, a), p.files[around.file].tree.at(n)));
+        }
+        // `Result<Int, A, B>`: the errors behind the first type are one set.
+        if names.known.get(.Result) == some(of) && found.len() > 2 {
+            val errors = self.types.errors(names, found.slice(1..found.len()).map(fn(f) => f.0));
+            found = [found[0], (errors, found[1].1)];
+        }
+        val params = self.params[of].copy();
+        val required = names.required_arguments(of);
+        val name = names.declared[of].name.text.copy();
+        if found.len() < required || found.len() > params.len() {
+            val count = if params.is_empty() {
+                "no type arguments"
+            } else if required < params.len() {
+                "{required} to {params.len()} type arguments"
+            } else {
+                "{params.len()} type argument{if params.len() == 1 { "" } else { "s" }}"
+            };
+            val end = if params.is_empty() { "" } else { ", found {found.len()}" };
+            val message = "`{name}` takes {count}{end}";
+            val problem = Diagnostic.error("E0201", "R2318", at, message);
+            self.problems.push(names.hiding(of, problem));
+            return none;
+        }
+        mut is_right = true;
+        for ((t, place), param) in found.zip(params) {
+            val wants_length = self.types.parameters[param].is_length;
+            if t == self.types.known.wrong || self.types.is_length(t) == wants_length { continue; }
+            val (what, text) = (
+                self.types.parameters[param].name.text.copy(),
+                p.sources.text(place),
+            );
+            val kind = if wants_length { "length" } else { "type" };
+            val message = "`{name}` takes a {kind} for `{what}`, and `{text}` isn't one";
+            self.problems.push(Diagnostic.error("E0201", "R2331", place, message));
+            is_right = false;
+        }
+        if is_right { some(found.map(fn(f) => f.0)) } else { none }
+    }
+
+    /// One type argument: a type, or a length.
+    fn argument(mut self, p: Packages, names: Names, around: Scope, written: TypeArgument) -> Id<
+        Type,
+    > {
+        match written {
+            .Length(n) => self.length_at(p, names, around, n)
+                ?? {
+                    val at = p.files[around.file].tree.at(n);
+                    val message = "`{p.sources.text(at)}` is too large for a length";
+                    self.wrong(Diagnostic.error("E0201", "R2330", at, message))
+                },
+            .Form(n) => {
+                // The name of a constant looks like that of a type.
+                if p.files[around.file].tree.type_form(n) is .Named(path, arguments)
+                    && arguments.is_empty() {
+                    if self.constant(p, names, around, path) is some(t) { return t; }
+                }
+                self.type_at(p, names, around, n)
+            }
+            .Associated(_, _) => panic("these are no arguments"),
+        }
+    }
+
+    /// What an alias stands for, with its arguments (R0526). Its own mistakes are
+    /// reported at its declaration, not where it is used.
+    pub fn alias(
+        mut self,
+        p: Packages,
+        names: Names,
+        d: Id<Declared>,
+        arguments: List<Id<Type>>,
+    ) -> Id<Type> {
+        if self.open.contains(d) {
+            if !self.endless.contains(d) { self.endless.push(d); }
+            return self.types.known.wrong;
+        }
+        val form = match names.declared[d].item {
+            .Alias(a) => a.form,
+            _ => panic("this is no alias"),
+        };
+        val params = self.params[d].copy();
+        val around = Scope { params: params.copy(), ..Scope.of_file(names.declared[d].file) };
+        val before = self.problems.len();
+        self.open.push(d);
+        val t = self.type_at(p, names, around, form);
+        _ = self.open.pop();
+        self.problems.truncate(before);
+        self.types.replace(names, t, params.zip(arguments))
+    }
+
+    // ---- Lengths -----------------------------------------------------------------
+
+    /// The length that is written at a node (R2330). `none` if it can't be one, and
+    /// `Wrong` if that was reported already.
+    pub fn length_at(mut self, p: Packages, names: Names, around: Scope, n: Id<Node>) -> Option<
+        Id<Type>,
+    > {
+        val at = p.files[around.file].tree.at(n);
+        match p.files[around.file].tree.expr(n) {
+            .Number(digits) => some(self.types.add(.Length(try small_number(digits)))),
+            .Name(name) => {
+                if self.constant(p, names, around, [name.copy()]) is some(t) { return some(t); }
+                val is_known = around.param(self.types, name.text).is_some()
+                    || names.find(p, around.file, name.text).is_some();
+                if is_known { return none; }
+                val message = "no value `{name.text}` in around";
+                some(self.wrong(Diagnostic.error("E0124", "R0143", at, message)))
+            }
+            .Member(of, name) => match p.files[around.file].tree.expr(of) {
+                .Name(module) => self.constant(p, names, around, [module, name]),
+                _ => none,
+            }
+            _ => none,
+        }
+    }
+
+    /// The length that a name or `module.NAME` stands for, if it is one.
+    fn constant(mut self, p: Packages, names: Names, around: Scope, path: List<Name>) -> Option<
+        Id<Type>,
+    > {
+        if around.param(self.types, path[0].text) is some(param) {
+            val is_length = path.len() == 1 && self.types.parameters[param].is_length;
+            return if is_length { some(self.types.add(.Param(param))) } else { none };
+        }
+        val meaning = match try names.find(p, around.file, path[0].text) {
+            .Module(m) if path.len() == 2 => names.member(p, around.file, m, path[1]).0,
+            other if path.len() == 1 => other,
+            _ => return none,
+        };
+        match meaning {
+            .Item(d) if names.declared[d].item is .Constant(_) => {
+                match number_of(p, names, d, depth: 0) {
+                    // R2332 is reported where the length is used.
+                    some(n) if n < 0 => some(self.types.known.wrong),
+                    some(n) => some(self.types.add(.Length(n))),
+                    none => some(self.types.add(.Constant(d))),
+                }
+            }
+            _ => none,
+        }
+    }
+}
+
+/// The error for something that is no length.
+fn no_length(p: Packages, at: Span) -> Diagnostic {
+    val message = "`{p.sources.text(at)}` can't be the length of an array";
+    Diagnostic.error("E0410", "R2330", at, message).with_help(
+        "a length is an integer, a module-level `val`, or a length or `comptime` parameter",
+    )
+}
+
+/// The value of a constant that is computed from whole numbers and other such constants.
+/// `none` for every other one: its value needs the interpreter.
+pub fn number_of(p: Packages, names: Names, d: Id<Declared>, depth: Int) -> Option<Int> {
+    if depth > 100 { return none; }
+    match names.declared[d].item {
+        .Constant(c) => number_at(p, names, names.declared[d].file, try c.value, depth),
+        _ => none,
+    }
+}
+
+/// The same for an expression in a file.
+fn number_at(p: Packages, names: Names, file: Id<File>, n: Id<Node>, depth: Int) -> Option<Int> {
+    match p.files[file].tree.expr(n) {
+        .Number(digits) => small_number(digits),
+        .Group(inner) => number_at(p, names, file, inner, depth),
+        .Unary(.Negate, of) => 0.checked_sub(try number_at(p, names, file, of, depth)),
+        .Name(name) => match try names.find(p, file, name.text) {
+            .Item(d) => number_of(p, names, d, depth + 1),
+            _ => none,
+        }
+        .Member(of, name) => {
+            val module = match p.files[file].tree.expr(of) {
+                .Name(module) => module,
+                _ => return none,
+            };
+            match try names.find(p, file, module.text) {
+                .Module(m) => match names.member(p, file, m, name).0 {
+                    .Item(d) => number_of(p, names, d, depth + 1),
+                    _ => none,
+                }
+                _ => none,
+            }
+        }
+        .Binary(left, operator, _, right) => {
+            val a = try number_at(p, names, file, left, depth);
+            val b = try number_at(p, names, file, right, depth);
+            match operator {
+                .Add => a.checked_add(b),
+                .Subtract => a.checked_sub(b),
+                .Multiply => a.checked_mul(b),
+                .Divide if b != 0 => a.checked_div(b),
+                .Remainder if b != 0 => some(a % b),
+                _ => none,
+            }
+        }
+        _ => none,
+    }
+}
+
+/// The value of a whole number, if an `Int` can have it.
+fn small_number(digits: Str) -> Option<Int> => Int.try_from(try whole_number(digits));
+
+/// What is said about associated types, sorted by their names.
+fn by_name(own given: List<(Str, Id<Type>)>) -> List<(Str, Id<Type>)> {
+    given.sorted_by_key(fn(g) => g.0.copy())
+}

@@ -1,0 +1,178 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/package.{File, Packages};
+import ~/syntax.{GenericItem, Name, ParamItem};
+
+/// The names that stand for a second time inside one declaration, and default values
+/// where nothing would use them. Whether a name is there twice in a module is seen when
+/// the module is collected.
+fn declared_inside(p: Packages, names: Names) -> List<Diagnostic> {
+    mut t = Twice { problems: [] };
+    for d in names.declared.ids() {
+        if names.is_library(p, d) { continue; }
+        val file = names.declared[d].file;
+        val whose = names.declared[d].name.text.copy();
+        match names.declared[d].item {
+            .Struct(s) => {
+                t.params(p, file, s.generics, [], some(whose), Defaults.None);
+                t.names(s.fields.map(fn(f) => f.name.copy()), "R0503", "`{whose}`");
+            }
+            .Enum(e) => {
+                t.params(p, file, e.generics, [], some(whose), Defaults.None);
+                t.names(e.variants.map(fn(v) => v.name.copy()), "R0519", "`{whose}`");
+                for v in e.variants {
+                    val fields = v.fields.filter_map(fn(f) => f.name.copy());
+                    t.names(fields, "R0519", "the variant `{v.name.text}`");
+                }
+            }
+            .Trait(x, members) => {
+                t.params(p, file, x.generics, [], some(whose), Defaults.All);
+                t.members(names, members, "R0603", "`{whose}`");
+                t.inner(names, members, x.generics, "`{whose}`");
+            }
+            .Alias(a) => t.params(p, file, a.generics, [], some(whose), Defaults.None),
+            .Contract(c) => t.params(p, file, c.generics, c.params, some(whose), Defaults.None),
+            .Function(_) | .Constant(_) | .Derive(_) => {}
+        }
+    }
+    for b in names.blocks.ids() {
+        if p.package_of(names.blocks[b].file) == p.library { continue; }
+        val item = names.blocks[b].item.generics.copy();
+        t.params(p, names.blocks[b].file, item, [], none, Defaults.None);
+        t.members(names, names.blocks[b].members, "R0536", "this `impl` block");
+        t.inner(names, names.blocks[b].members, item, "this `impl` block");
+    }
+    for f in names.functions.ids() {
+        if p.package_of(names.functions[f].file) == p.library { continue; }
+        val file = names.functions[f].file;
+        val item = names.functions[f].item.generics.copy();
+        val params = names.functions[f].item.params.copy();
+        val defaults = match names.functions[f].owner {
+            .Block(b) if names.blocks[b].item.of.is_some() => Defaults.OfTrait,
+            _ => .All,
+        };
+        t.params(p, file, item, params, some(names.functions[f].item.name.text.copy()), defaults);
+    }
+    t.problems
+}
+
+/// Which defaults the parameters of a declaration can have.
+@derive(Plain, Eq)
+enum Defaults {
+    /// Those of a function or a trait.
+    All,
+    /// None: every type argument is written or inferred (R2312).
+    None,
+    /// None: they are the ones of the trait (R0419, R2315).
+    OfTrait,
+}
+
+/// Collects what is wrong.
+struct Twice { problems: List<Diagnostic> }
+
+impl Twice {
+    /// The names of a list that `inside` has already.
+    fn names(mut self, all: List<Name>, rule: Str, inside: Str) -> () {
+        mut seen: Map<Str, Span> = [:];
+        for name in all {
+            match seen.get(name.text) {
+                some(at) => {
+                    val other = Name { text: name.text.copy(), at };
+                    self.problems.push(declared_twice(name, other, rule, inside));
+                }
+                none => seen[name.text.copy()] = name.at,
+            }
+        }
+    }
+
+    /// The names of what stands in a trait or an `impl`.
+    fn members(mut self, names: Names, all: List<Member>, rule: Str, inside: Str) -> () {
+        self.names(all.filter_map(fn(m) => member_name(names, m)), rule, inside);
+    }
+
+    /// The type parameters of a declaration, and its `comptime` parameters, which are
+    /// names of lengths in the same types (R2302). `whose` is its name.
+    fn params(
+        mut self,
+        p: Packages,
+        file: Id<File>,
+        generics: List<GenericItem>,
+        params: List<ParamItem>,
+        whose: Option<Str>,
+        defaults: Defaults,
+    ) -> () {
+        val inside = whose.map_or("this `impl` block", fn(w) => "`{w}`");
+        self.names(type_names(generics, params), "R2302", inside);
+        for g in generics {
+            val at = p.files[file].tree.at(g.default ?? continue);
+            match defaults {
+                .All => {}
+                .None => {
+                    val message = "the type parameter `{g.name.text}` can't have a default here";
+                    self.problems.push(Diagnostic.error("E0002", "R2312", at, message).with_help(
+                        "only type parameters of traits and functions can have one",
+                    ));
+                }
+                .OfTrait => self.default_of_trait("type parameter", "R2315", g.name, at),
+            }
+        }
+        for q in params {
+            val at = p.files[file].tree.at(q.default ?? continue);
+            if defaults == .OfTrait { self.default_of_trait("parameter", "R0419", q.name, at); }
+        }
+    }
+
+    /// A call may not know which `impl` it runs, so the defaults are those of the trait.
+    fn default_of_trait(mut self, what: Str, rule: Str, name: Name, at: Span) -> () {
+        val message = "the {what} `{name.text}` can't have a default in the `impl` of a trait";
+        self.problems.push(Diagnostic.error("E0605", rule, at, message).with_help(
+            "a call uses the default that the trait declares: write it there",
+        ));
+    }
+
+    /// The parameters of functions that the trait or the `impl` around them has already
+    /// (R2302).
+    fn inner(
+        mut self,
+        names: Names,
+        all: List<Member>,
+        outer: List<GenericItem>,
+        whose: Str,
+    ) -> () {
+        for m in all {
+            val own_names = match m.item {
+                .Function(f) => type_names(
+                    names.functions[f].item.generics,
+                    names.functions[f].item.params,
+                ),
+                .Contract(c) => type_names(c.generics, c.params),
+                .Subscript(s) => type_names([], s.params),
+                .Type(_) | .Constant(_) => continue,
+            };
+            for name in own_names {
+                val other = outer.find(fn(g) => g.name.text == name.text) ?? continue;
+                val message = "`{name.text}` is already a type parameter of {whose}";
+                self.problems.push(Diagnostic.error("E1210", "R2302", name.at, message).note(
+                    other.name.at,
+                    "the other declaration",
+                ).with_help("give one of them another name"));
+            }
+        }
+    }
+}
+
+/// The names that types can use as parameters.
+fn type_names(generics: List<GenericItem>, params: List<ParamItem>) -> List<Name> {
+    mut all = generics.map(fn(g) => g.name.copy());
+    all.extend(params.filter(fn(q) => q.compile_time).map(fn(q) => q.name.copy()));
+    all
+}
+
+/// The name of something in a trait or an `impl`. A `subscript` has none.
+fn member_name(names: Names, m: Member) -> Option<Name> => match m.item {
+    .Function(f) => some(names.functions[f].item.name.copy()),
+    .Type(a) => some(a.name.copy()),
+    .Constant(c) => some(c.name.copy()),
+    .Contract(c) => some(c.name.copy()),
+    .Subscript(_) => none,
+};
