@@ -24,7 +24,7 @@ error[E0202]: this `match` doesn't cover `.Square(_)`
   help: add an arm for it, or `_ => …` for every remaining case
 ```
 
-- Rules: R0223, R0224, R0726, R0730
+- Rules: R0223, R0224, R0521, R0726, R0730
 
 ### E0203
 

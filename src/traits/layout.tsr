@@ -1,0 +1,52 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/types.{Program, Type};
+
+/// How `@repr` fixes the layout of a struct (R0541): the words of the attribute, and where its
+/// name is.
+fn fixed_by(p: Program, d: Id<Declared>) -> Option<(Str, Span)> {
+    val file = p.names.declared[d].file;
+    val a = try p.names.declared[d].attributes.find(fn(x) => x.name.text == "repr");
+    val words = shape(p, file, a);
+    if ["C", "packed", "C, overlay"].contains(words) { some((words, a.name.at)) } else { none }
+}
+
+/// What is wrong with a struct whose layout is fixed (R0546, R0547).
+fn wrong_layout(p: Program, d: Id<Declared>) -> List<Diagnostic> {
+    val (words, at) = fixed_by(p, d) ?? return [];
+    if words == "C, overlay" { return [Diagnostic.not_yet(at, "fields that share their place")]; }
+    val (generics, fields) = match p.items[d] {
+        .Struct(g, all) => (g.copy(), all.copy()),
+        _ => return [],
+    };
+    if generics.params.find(fn(q) => !p.types.parameters[q.0].is_length) is some(q) {
+        val message = "a struct with `@repr({words})` can't have the type parameter `{p.types.parameters[q.0].name.text}`";
+        return [
+            Diagnostic.error("E1301", "R0547", at, message).with_help(
+                "its layout would depend on the type",
+            ),
+        ];
+    }
+    fields.filter_map(fn(f) {
+        val part = try without_layout(p, f.ty);
+        val shown = p.show(part);
+        val message = "the field `{f.name.text}` has the type `{shown}`, which has no fixed layout";
+        some(Diagnostic.error("E1301", "R0546", f.name.at, message).with_help(
+            "numbers, `Bool`, `Char`, addresses, arrays of these and structs with `@repr(C)` or `@repr(packed)` have one",
+        ))
+    })
+}
+
+/// The part of a type whose layout the compiler chooses (R0540, R0542). The type itself is one,
+/// or the items of an array are.
+fn without_layout(p: Program, t: Id<Type>) -> Option<Id<Type>> => match p.types[t] {
+    .Simple(.Duration) => some(t),
+    .Simple(_) | .Wrong => none,
+    .Array(item, _) => without_layout(p, item),
+    .Declared(d, _) => {
+        val addresses = [p.names.known.get(.Ptr), p.names.known.get(.PtrMut)];
+        if addresses.contains(some(d)) || fixed_by(p, d).is_some() { none } else { some(t) }
+    }
+    _ => some(t),
+};

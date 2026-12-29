@@ -121,9 +121,9 @@ It stands on an enum whose variants have no data.
 
 ### R0521 The number of a variant
 
-A variant can give its number: `Low = 1` or `Below = -1`. It is written out, so no other expression stands there. Otherwise it is the number of the variant before it plus one, and 0 for the first one.
+A variant can give its number: `Low = 1` or `Below = -1`. It is written out, so no other expression stands there. Otherwise it is the number of the variant before it plus one, and 0 for the first one. It fits into an `Int`.
 
-- Error: E0002
+- Error: E0002, E0202
 
 ### R0522 Variants have different numbers
 

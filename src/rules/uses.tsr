@@ -1,0 +1,205 @@
+import ~/base.{Id, Source, Span};
+import ~/check.{Bodies, Body, Expr};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, DeclaredFunction, Member};
+import ~/package.{File};
+import ~/syntax.{Attribute};
+import ~/traits.{has_attribute};
+import ~/types.{Program};
+
+/// R1349: the result of a function with `@must_use` is used.
+fn ignored_results(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    bodies.all.ids().flat_map(
+        fn(b) => bodies.all[b].exprs.ids().flat_map(
+            fn(e) => match bodies.all[b].exprs[e].kind {
+                .Block(statements, _) => statements.filter_map(
+                    fn(s) => match s {
+                        .Expression(value) => ignored(p, bodies.all[b], value),
+                        _ => none,
+                    },
+                ),
+                _ => [],
+            },
+        ),
+    )
+}
+
+/// The error for a value that nothing uses, if it is such a result.
+fn ignored(p: Program, body: Body, e: Id<Expr>) -> Option<Diagnostic> => match body.exprs[e].kind {
+    .Try(value, _, _) | .Catch(value, _, _) => ignored(p, body, value),
+    .Call(f, _, _, _, _) if has_attribute(p.names.functions[f].attributes, "must_use") => {
+        val message = "the result of `{p.functions[f].name.text}` must be used";
+        some(Diagnostic.error("E0222", "R1349", body.exprs[e].at, message).with_help(
+            "write `_ = …;` if it isn't needed",
+        ))
+    }
+    _ => none,
+};
+
+/// R1350, the lint `deprecated`: something is used that has the attribute, except by code that
+/// is deprecated itself.
+fn deprecated_uses(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut used: List<Use> = [];
+    for (at, d) in p.deprecated.iter().chain(bodies.deprecated.iter()) {
+        used.push(Use {
+            at,
+            name: p.names.declared[d].name.text.copy(),
+            text: reason(p, p.names.declared[d].file, p.names.declared[d].attributes) ?? "",
+        });
+    }
+    for b in bodies.all.ids() {
+        for e in bodies.all[b].exprs.ids() {
+            if used_in(p, bodies.all[b], e) is some(u) { used.push(u); }
+        }
+    }
+    if used.is_empty() { return []; }
+    val exempt = deprecated_places(p);
+    mut seen: Set<(Id<Source>, Int)> = Set.new();
+    used.filter(
+        fn(u) => !p.packages.is_library(u.at)
+            && !exempt.any(fn(place) => place.contains(u.at))
+            && seen.insert((u.at.file, u.at.start)),
+    ).map(fn(u) {
+        val message = if u.text.is_empty() {
+            "`{u.name}` is deprecated"
+        } else {
+            "`{u.name}` is deprecated: {u.text}"
+        };
+        Diagnostic.lint("deprecated", "R1350", u.at, message)
+    })
+}
+
+/// A use of something deprecated, with the text of the attribute.
+@derive(Copy)
+struct Use { at: Span, name: Str, text: Str }
+
+/// The text of `@deprecated("text")` among these attributes.
+fn reason(p: Program, file: Id<File>, all: List<Attribute>) -> Option<Str> {
+    val a = try all.find(fn(a) => a.name.text == "deprecated");
+    match p[file].expr(try a.value.or(a.arguments.first().map(fn(x) => x.value))) {
+        .Text(t) => t.parts.first().map(fn(part) => part.copy()),
+        _ => none,
+    }
+}
+
+/// What an expression uses behind a dot, if that is deprecated: a method, a constant, a field or
+/// a variant.
+fn used_in(p: Program, body: Body, e: Id<Expr>) -> Option<Use> {
+    val at = body.exprs[e].at;
+    match body.exprs[e].kind {
+        .Call(f, _, place, _, _) => of_function(p, f, place),
+        .Function(f, _) | .Provided(f, _) => of_function(p, f, at),
+        .BlockConstant(b, i, _) => {
+            val name = p.blocks[b].members.constants[i].name.text.copy();
+            val of = try p.names.blocks[b].members.position(
+                fn(m) => m.item is .Constant(c) && c.name.text == name,
+            );
+            val attributes = p.names.blocks[b].members[of].attributes.copy();
+            val text = try reason(p, p.names.blocks[b].file, attributes);
+            some(Use { at: name_in(p, at, name), name, text })
+        }
+        .Field(of, i) => match p.types[body.exprs[of].ty] {
+            .Declared(d, _) => match p.names.declared[d].item {
+                .Struct(s) => {
+                    val text = try reason(p, p.names.declared[d].file, s.fields[i].attributes);
+                    val name = s.fields[i].name.text.copy();
+                    some(Use { at: name_in(p, at, name), name, text })
+                }
+                _ => none,
+            }
+            _ => none,
+        }
+        .Variant(i, _) => match p.types[body.exprs[e].ty] {
+            .Declared(d, _) => of_variant(p, d, i, at),
+            _ => none,
+        }
+        .Maker(some(i)) => match p.types[body.exprs[e].ty] {
+            .Function(f) => match p.types[f.result] {
+                .Declared(d, _) => of_variant(p, d, i, at),
+                _ => none,
+            }
+            _ => none,
+        }
+        _ => none,
+    }
+}
+
+/// The same for a variant. A short one, `.Name`, uses its enum, too.
+fn of_variant(p: Program, d: Id<Declared>, i: Int, at: Span) -> Option<Use> {
+    val file = p.names.declared[d].file;
+    match p.names.declared[d].item {
+        .Enum(e) => {
+            val written = p.text(at);
+            // What stands between the parentheses isn't the name.
+            val end = written.find("(") ?? written.len();
+            val before = Span { end: at.start + end, ..at };
+            if reason(p, file, e.variants[i].attributes) is some(text) {
+                val name = e.variants[i].name.text.copy();
+                return some(Use { at: name_in(p, before, name), name, text });
+            }
+            if !written.starts_with(".") { return none; }
+            val text = try reason(p, file, p.names.declared[d].attributes);
+            some(Use { at: before, name: p.names.declared[d].name.text.copy(), text })
+        }
+        _ => none,
+    }
+}
+
+/// Where the name stands in what is written, which ends with it.
+fn name_in(p: Program, at: Span, name: Str) -> Span => match p.text(at).rfind(name) {
+    some(i) => Span { start: at.start + i, end: at.start + i + name.len(), ..at },
+    none => at,
+};
+
+/// The same for a function of a block or a trait. One of a module was named by itself.
+fn of_function(p: Program, f: Id<DeclaredFunction>, at: Span) -> Option<Use> {
+    if p.names.functions[f].owner == .Module { return none; }
+    val text = try reason(p, p.names.functions[f].file, p.names.functions[f].attributes);
+    val name = p.functions[f].name.text.copy();
+    some(Use { at: name_in(p, at, name), name, text })
+}
+
+/// Where the declarations are that are deprecated themselves, and the `impl` blocks of such a
+/// type or trait.
+fn deprecated_places(p: Program) -> List<Span> {
+    mut out: List<Span> = [];
+    for d in p.names.declared.ids() {
+        if p.names.declared[d].is_deprecated() { out.push(p.names.declared[d].at); }
+        match p.names.declared[d].item {
+            .Struct(s) => {
+                for f in s.fields {
+                    if has_attribute(f.attributes, "deprecated") { out.push(f.at); }
+                }
+            }
+            .Enum(e) => {
+                for v in e.variants {
+                    if !has_attribute(v.attributes, "deprecated") { continue; }
+                    out.push(v.name.at);
+                    val file = p.names.declared[d].file;
+                    for f in v.fields { out.push(p[file].at(f.form)); }
+                }
+            }
+            .Trait(_, members) => out.extend(deprecated_members(members)),
+            _ => {}
+        }
+    }
+    for b in p.names.blocks.ids() {
+        val of = [some(p.blocks[b].for_type), p.blocks[b].of].filter_map(fn(t) => t);
+        val is_of_deprecated = of.any(
+            fn(t) => match p.types[t] {
+                .Declared(d, _) | .Trait(d, _) => p.names.declared[d].is_deprecated(),
+                _ => false,
+            },
+        );
+        if is_of_deprecated || has_attribute(p.names.blocks[b].attributes, "deprecated") {
+            out.push(p.names.blocks[b].at);
+        }
+        out.extend(deprecated_members(p.names.blocks[b].members));
+    }
+    out
+}
+
+/// The same for the members of a trait or a block.
+fn deprecated_members(all: List<Member>) -> List<Span> => all.filter_map(
+    fn(m) => if has_attribute(m.attributes, "deprecated") { some(m.at) } else { none },
+);

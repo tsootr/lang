@@ -1,0 +1,404 @@
+import ~/base.{Id};
+import ~/diag.{closest, Diagnostic};
+import ~/names.{Declared, Member};
+import ~/package.{File};
+import ~/syntax.{Attribute, Name, Node, Visibility};
+import ~/types.{Program};
+
+/// What an attribute can stand on.
+@derive(Plain, Eq, Debug)
+enum Target { Struct, Enum, Trait, Function, Item, Variant, Field, Parameter, Test }
+
+/// Where an attribute can stand.
+@derive(Copy)
+enum Places {
+    Only(List<Target>),
+    /// On every item of a module.
+    Items,
+    /// On these, and on variants and fields.
+    Everywhere,
+}
+
+/// An attribute that the compiler reads (R1347).
+@derive(Copy)
+struct OfCompiler {
+    name: Str,
+    on: Places,
+    /// What can stand between its parentheses, as `shape` shows it. `""` is an attribute without
+    /// parentheses. An empty list is for one that another stage looks at.
+    forms: List<Str>,
+}
+
+/// All of them. A new attribute is one more line here, and a row in the table of R1347.
+val OF_THE_COMPILER: List<OfCompiler> = [
+    OfCompiler { name: "blocking", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "builtin", on: .Items, forms: [""] },
+    OfCompiler { name: "cases", on: .Only([.Test]), forms: ["100"] },
+    OfCompiler { name: "cold", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "deprecated", on: .Everywhere, forms: ["\"text\""] },
+    OfCompiler { name: "derive", on: .Only([.Struct, .Enum, .Trait]), forms: [] },
+    OfCompiler { name: "deterministic", on: .Only([.Test]), forms: [""] },
+    OfCompiler { name: "extern", on: .Only([.Function]), forms: [] },
+    OfCompiler { name: "extern_callback", on: .Items, forms: [] },
+    OfCompiler { name: "flaky", on: .Only([.Test]), forms: ["retries: 100"] },
+    OfCompiler { name: "inline", on: .Only([.Function]), forms: ["", "never"] },
+    OfCompiler { name: "integration", on: .Only([.Test]), forms: [""] },
+    OfCompiler { name: "internal", on: .Everywhere, forms: [""] },
+    OfCompiler { name: "interrupt", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "kernel", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "multiversion", on: .Only([.Function]), forms: [] },
+    OfCompiler { name: "must_use", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "no_alloc", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "only", on: .Only([.Test]), forms: [""] },
+    OfCompiler { name: "open", on: .Only([.Struct]), forms: [""] },
+    OfCompiler {
+        name: "repr",
+        on: .Only([.Struct, .Enum]),
+        forms: ["Int", "C", "packed", "C, overlay"],
+    },
+    OfCompiler { name: "secret", on: .Only([.Struct, .Enum]), forms: [""] },
+    OfCompiler { name: "skip", on: .Only([.Test]), forms: ["\"text\""] },
+    OfCompiler { name: "slow", on: .Only([.Test]), forms: [""] },
+    OfCompiler { name: "supplies", on: .Only([.Function]), forms: ["pages", "panic"] },
+    OfCompiler { name: "system", on: .Items, forms: [""] },
+    OfCompiler { name: "tailrec", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "tile_kernel", on: .Only([.Function]), forms: [""] },
+    OfCompiler { name: "timeout", on: .Only([.Test]), forms: ["5s"] },
+    OfCompiler { name: "tune", on: .Only([.Function]), forms: [] },
+];
+
+/// Those that are only planned (R1352).
+val PLANNED: List<Str> = [
+    "extern_callback",
+    "kernel",
+    "multiversion",
+    "secret",
+    "tile_kernel",
+    "tune",
+];
+
+/// An attribute that a derive written in Tsootr reads (R1353).
+@derive(Copy)
+struct OfDerive { name: Str, is_required: Bool }
+
+/// Something that can have attributes.
+@derive(Copy)
+struct Site {
+    target: Target,
+    /// The words for it in a message.
+    what: Str,
+    attributes: List<Attribute>,
+    visibility: Visibility,
+    file: Id<File>,
+}
+
+impl Places {
+    /// Whether something is one of them.
+    fn contain(self, t: Target) -> Bool => match self {
+        .Only(all) => all.contains(t),
+        .Items => [Target.Struct, .Enum, .Trait, .Function, .Item].contains(t),
+        .Everywhere => t != .Parameter && t != .Test,
+    };
+}
+
+impl Target {
+    /// The word for it.
+    fn describe(self) -> Str => match self {
+        .Struct => "a struct",
+        .Enum => "an enum",
+        .Trait => "a trait",
+        .Function => "a function",
+        .Item => "this kind of item",
+        .Variant => "a variant",
+        .Field => "a field",
+        .Parameter => "a parameter",
+        .Test => "a test",
+    };
+}
+
+/// Whether every derive of a type is one of the compiler. One that is written in Tsootr can
+/// implement anything.
+fn has_known_derives(p: Program, d: Id<Declared>) -> Bool => derives_of(p, d).all(
+    fn(x) => DERIVES.any(fn(k) => "{k:?}" == x.0),
+);
+
+/// Whether a function or something else has an attribute.
+pub fn has_attribute(all: List<Attribute>, name: Str) -> Bool => all.any(
+    fn(a) => a.name.text == name,
+);
+
+/// How the value of an attribute is written, in the way of `OfCompiler.forms`: a text is
+/// `"text"`, a number is `100`, and a time is `5s`.
+fn shape(p: Program, file: Id<File>, a: Attribute) -> Str {
+    if a.value is some(n) { return shape_of_value(p, file, n); }
+    a.arguments.map(fn(x) {
+        val value = shape_of_value(p, file, x.value);
+        x.name.copy().map_or(value, fn(n) => "{n.text}: {value}")
+    }).join(", ")
+}
+
+/// The same for one value.
+fn shape_of_value(p: Program, file: Id<File>, n: Id<Node>) -> Str => match p[file].expr(n) {
+    .Text(t) if t.tag.is_none() && t.values.is_empty() && !t.parts[0].is_empty() => "\"text\"",
+    .Number(_) => "100",
+    .Duration(_) => "5s",
+    _ => p.text(p[file].at(n)),
+};
+
+/// What is wrong with the attributes of a declaration and of what is in it.
+fn wrong_attributes(p: Program, all: Implementations, d: Id<Declared>) -> List<Diagnostic> {
+    val file = p.names.declared[d].file;
+    match p.names.declared[d].item {
+        // Its attributes are looked at with those of all functions.
+        .Function(_) => [],
+        .Struct(s) => {
+            mut sites = [whole(p, d, .Struct)];
+            for f in s.fields {
+                sites.push(Site {
+                    target: .Field,
+                    what: "the field `{f.name.text}`",
+                    attributes: f.attributes.copy(),
+                    visibility: f.visibility,
+                    file,
+                });
+            }
+            mut out = of_type(p, all, d, sites, [s.name.copy()]);
+            out.extend(wrong_layout(p, d));
+            out
+        }
+        .Enum(e) => {
+            mut sites = [whole(p, d, .Enum)];
+            for v in e.variants {
+                sites.push(of_part(file, .Variant, "the variant `{v.name.text}`", v.attributes));
+                for f in v.fields {
+                    sites.push(of_part(file, .Field, "a field of `{v.name.text}`", f.attributes));
+                }
+            }
+            mut out = of_type(p, all, d, sites, e.variants.map(fn(v) => v.name.copy()));
+            out.extend(wrong_numbers_of(p, d));
+            out
+        }
+        .Trait(_, members) => {
+            mut out = wrong_at(p, whole(p, d, .Trait), []);
+            out.extend(of_members(p, file, members));
+            out
+        }
+        .Alias(_) | .Constant(_) | .Contract(_) | .Derive(_) => wrong_at(p, whole(p, d, .Item), []),
+    }
+}
+
+/// A declaration of a module.
+fn whole(p: Program, d: Id<Declared>, target: Target) -> Site => Site {
+    target,
+    what: "`{p.names.declared[d].name.text}`",
+    attributes: p.names.declared[d].attributes.copy(),
+    visibility: p.names.declared[d].visibility,
+    file: p.names.declared[d].file,
+};
+
+/// The same for the members of a trait or an `impl` block that aren't functions.
+fn of_members(p: Program, file: Id<File>, members: List<Member>) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for m in members {
+        // All functions are looked at together.
+        if m.item is .Function(_) { continue; }
+        val site = Site {
+            target: .Item,
+            what: "this member",
+            attributes: m.attributes.copy(),
+            visibility: m.visibility,
+            file,
+        };
+        out.extend(wrong_at(p, site, []));
+    }
+    out
+}
+
+/// The same for all functions and `impl` blocks.
+fn wrong_attributes_elsewhere(p: Program, with_library: Bool) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in p.names.blocks.ids() {
+        val file = p.names.blocks[b].file;
+        if !with_library && p.packages.package_of(file) == p.packages.library { continue; }
+        val site = of_part(file, .Item, "this `impl` block", p.names.blocks[b].attributes);
+        out.extend(wrong_at(p, site, []));
+        out.extend(of_members(p, file, p.names.blocks[b].members));
+    }
+    for id in p.names.functions.ids() {
+        val file = p.names.functions[id].file;
+        if !with_library && !p.is_own(id) { continue; }
+        val site = Site {
+            target: .Function,
+            what: "`{p.names.functions[id].item.name.text}`",
+            attributes: p.names.functions[id].attributes.copy(),
+            visibility: p.names.functions[id].visibility,
+            file,
+        };
+        out.extend(wrong_at(p, site, []));
+        for q in p.names.functions[id].item.params {
+            // R1341: a parameter can't have any.
+            val what = "the parameter `{q.name.text}`";
+            out.extend(wrong_at(p, of_part(file, .Parameter, what, q.attributes), []));
+        }
+    }
+    out
+}
+
+/// Something that is never `pub` itself.
+fn of_part(file: Id<File>, target: Target, what: Str, attributes: List<Attribute>) -> Site => Site {
+    target,
+    what,
+    attributes: attributes.copy(),
+    visibility: .Module,
+    file,
+};
+
+/// The same for a type, whose derives can read more attributes. `owners` are the names of what
+/// has the required ones: the struct, or each variant.
+fn of_type(
+    p: Program,
+    all: Implementations,
+    d: Id<Declared>,
+    sites: List<Site>,
+    owners: List<Name>,
+) -> List<Diagnostic> {
+    val is_error = all.errors.contains(d);
+    val found = read_by_derives(p, d);
+    // A derive that nobody knows can read anything.
+    val reads_anything = found.is_none();
+    val reads = found ?? [];
+    mut out: List<Diagnostic> = [];
+    for i, site in sites.enumerate() {
+        mut names = reads.map(fn(r) => r.name.copy());
+        if is_error {
+            // R0747: they stand on the struct or on each variant.
+            val on_owner = site.target == .Variant || site.target == .Struct;
+            if !on_owner { out.extend(misplaced(site, is_enum: sites[0].target == .Enum)); }
+            names.extend(names_of_errors());
+        }
+        for problem in own wrong_at(p, site, names) {
+            if reads_anything && problem.rule == "R1345" { continue; }
+            out.push(problem);
+        }
+        val has_required = site.target == .Variant || i == 0 && site.target == .Struct;
+        if !has_required { continue; }
+        val position = sites[0..i].count(fn(s) => s.target == .Variant);
+        for r in reads {
+            if !r.is_required || has_attribute(site.attributes, r.name) { continue; }
+            val owner = owners[position].copy();
+            val message = "`{owner.text}` has no `{r.name}`";
+            out.push(Diagnostic.error("E1301", "R1353", owner.at, message).with_help(
+                "write `@\{ {r.name}: … \}` above it",
+            ));
+        }
+    }
+    out
+}
+
+/// What the derives of a type read that are written in Tsootr. `none` if one of them isn't
+/// known.
+fn read_by_derives(p: Program, d: Id<Declared>) -> Option<List<OfDerive>> {
+    mut out: List<OfDerive> = [];
+    for (name, _) in derives_of(p, d) {
+        match p.names.derive(p.packages, p.names.declared[d].file, name) {
+            some(x) => match p.names.declared[x].item {
+                .Derive(item) => {
+                    out.extend(item.attributes.map(
+                        fn(f) => OfDerive {
+                            name: f.name.text.copy(),
+                            is_required: f.default.is_none(),
+                        },
+                    ));
+                }
+                _ => return none,
+            }
+            none if DERIVES.any(fn(k) => "{k:?}" == name) => {}
+            none => return none,
+        }
+    }
+    some(out)
+}
+
+/// The attributes of an error that stand on something else than the struct or a variant.
+fn misplaced(site: Site, is_enum: Bool) -> List<Diagnostic> {
+    val place = if is_enum { "each variant" } else { "the struct" };
+    site.attributes.filter(fn(a) => is_of_error(a.name.text)).map(fn(a) {
+        val message = "`{a.name.text}` stands on {place}, not on {site.what}";
+        Diagnostic.error("E1301", "R0747", a.name.at, message).with_help(
+            "write `@\{ {a.name.text}: … \}` above {place}",
+        )
+    })
+}
+
+/// What is wrong at one site. `names` are the attributes that the derives of its type read.
+fn wrong_at(p: Program, site: Site, names: List<Str>) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for i, a in site.attributes.enumerate() {
+        val name = a.name.text.copy();
+        if has_attribute(site.attributes[0..i], name) {
+            val message = "`{name}` is written twice on {site.what}";
+            out.push(Diagnostic.error("E1301", "R1343", a.name.at, message));
+        } else if !names.contains(name) {
+            match OF_THE_COMPILER.find(fn(x) => x.name == name) {
+                some(x) => if wrong_use(p, site, a, x) is some(problem) { out.push(problem); }
+                none => out.push(read_by_nothing(site, a, names)),
+            }
+        }
+    }
+    out
+}
+
+/// The error for an attribute that nothing reads (R1345).
+fn read_by_nothing(site: Site, a: Attribute, names: List<Str>) -> Diagnostic {
+    val name = a.name.text.copy();
+    val message = "nothing reads the attribute `{name}` on {site.what}";
+    val problem = Diagnostic.error("E1301", "R1345", a.name.at, message);
+    if is_of_error(name) { return problem.with_help("add `Error` to the derives of the type"); }
+    mut others = names.copy();
+    for x in OF_THE_COMPILER { if x.on.contain(site.target) { others.push(x.name.copy()); } }
+    match closest(name, others) {
+        some(other) => problem.with_help("did you mean `{other}`?"),
+        none => problem,
+    }
+}
+
+/// What is wrong with an attribute that the compiler reads: where it stands, how it is written,
+/// or that it is only planned.
+fn wrong_use(p: Program, site: Site, a: Attribute, x: OfCompiler) -> Option<Diagnostic> {
+    val at = a.name.at;
+    if !x.on.contain(site.target) {
+        val rule = if site.target == .Parameter {
+            "R1341"
+        } else if x.on.contain(.Test) {
+            "R2436"
+        } else {
+            "R1347"
+        };
+        val message = "`@{x.name}` can't stand on {site.target.describe()}";
+        return some(Diagnostic.error("E1301", rule, at, message));
+    }
+    val found = shape(p, site.file, a);
+    if !x.forms.is_empty() && !x.forms.contains(found) {
+        val forms = x.forms.map(
+            fn(f) => if f.is_empty() { "`@{x.name}`" } else { "`@{x.name}({f})`" },
+        );
+        val rule = if x.on.contain(.Test) { "R2434" } else { "R1346" };
+        val message = "`@{x.name}` is written {forms.join(" or ")}";
+        return some(Diagnostic.error("E1301", rule, at, message));
+    }
+    if x.name == "repr" && (site.target == .Enum) != (found == "Int") {
+        val (rule, message) = match site.target {
+            .Enum => ("R0548", "an enum has no fixed layout, only `@repr(Int)`"),
+            _ => ("R0520", "`@repr(Int)` is for an enum whose variants have no data"),
+        };
+        return some(Diagnostic.error("E1301", rule, at, message));
+    }
+    if PLANNED.contains(x.name) {
+        return some(Diagnostic.error("E0003", "R1352", at, "`@{x.name}` isn't built yet"));
+    }
+    if x.name == "internal" && site.visibility != .Everyone {
+        val message = "`@internal` stands only on something `pub`";
+        return some(Diagnostic.error("E1301", "R1351", at, message));
+    }
+    none
+}

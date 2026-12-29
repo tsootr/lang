@@ -3,7 +3,8 @@ import ~/diag.{closest, Diagnostic};
 import ~/names.{Declared, DeclaredFunction, is_visible, Known, show_visibility};
 import ~/package.{Module};
 import ~/syntax.{Name, Node, TypeArgument, Visibility};
-import ~/types.{misplaced, not_found, Program, Type, Variant};
+import ~/traits.{numbers_of};
+import ~/types.{FunctionType, misplaced, not_found, Program, Type, Variant};
 
 /// What a name stands for, or several with dots between them: `users.User.new`.
 @derive(Plain)
@@ -53,7 +54,15 @@ impl Checker {
                 "only a method with a parameter `self` has one",
             ));
         }
+        if p.names.find(p.packages, self.here.file, name.text) is some(.Item(d)) {
+            self.note_use(p, d, name.at);
+        }
         self.meant_outside(p, name, "value", context)
+    }
+
+    /// Remembers that an expression names something deprecated (R1350).
+    fn note_use(mut self, p: Program, d: Id<Declared>, at: Span) -> () {
+        if p.names.declared[d].is_deprecated() { self.bodies.deprecated.push((at, d)); }
     }
 
     /// What a name stands for that isn't one of a variable. `wants` is a word for what is
@@ -189,7 +198,10 @@ impl Checker {
                 val (meaning, problem) = p.names.member(p.packages, self.here.file, m, name);
                 if problem is some(d) { self.problems.push(d); }
                 match meaning {
-                    .Item(d) => self.item(p, d, at, context),
+                    .Item(d) => {
+                        self.note_use(p, d, name.at);
+                        self.item(p, d, at, context)
+                    }
                     _ => .Wrong,
                 }
             }
@@ -267,8 +279,9 @@ impl Checker {
         if self.associated_type(p, t, name.text) is some(found) {
             return .Type(found, self.keep(TypeArguments.of([])));
         }
-        if self.numbered(p, t, name.text) {
-            return self.meant_wrong(Diagnostic.not_yet(name.at, "the numbers of variants"));
+        if self.numbered(p, t, name.text) is some(function) {
+            if function == .ToInt { return self.needs_value(name, shown); }
+            return .Value(self.number_function(p, t, function, at, context.wants(.Any)));
         }
         if variants.is_empty() || !starts_large(name.text) {
             return self.no_member(name, "function", "`{shown}`", []);
@@ -387,10 +400,41 @@ impl Checker {
         _ => false,
     };
 
-    /// Whether it is one of the functions that `@repr(Int)` gives an enum (R0524).
-    fn numbered(self, p: Program, t: Id<Type>, name: Str) -> Bool {
-        val is_enum = self.solver.types[t] is .Declared(d, _) && p.items[d] is .Enum(_, _);
-        is_enum && (name == "from_int" || name == "to_int")
+    /// The function with this name that `@repr(Int)` gives an enum (R0524).
+    fn numbered(self, p: Program, t: Id<Type>, name: Str) -> Option<NumberFunction> {
+        val function = match name {
+            "from_int" => NumberFunction.FromInt,
+            "to_int" => .ToInt,
+            _ => return none,
+        };
+        match self.solver.types[t] {
+            .Declared(d, _) if numbers_of(p, d).is_some() => some(function),
+            _ => none,
+        }
+    }
+
+    /// It as a value.
+    fn number_function(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        function: NumberFunction,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val int = self.solver.types.known.int;
+        val (param, result) = match function {
+            .FromInt => (int, self.known_with(p, .Option, [t])),
+            .ToInt => (t, int),
+        };
+        val ty = self.solver.types.add(
+            .Function(FunctionType {
+                params: [(.Borrow, param)],
+                result,
+                errors: self.solver.types.known.never,
+            }),
+        );
+        self.made(p, .Numbered(function), ty, at, context)
     }
 }
 

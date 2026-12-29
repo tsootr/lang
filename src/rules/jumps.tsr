@@ -1,0 +1,242 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies, Body, Expr, Loop};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/traits.{has_attribute, Implementations, Solver};
+import ~/types.{Program};
+
+/// R0409 to R0413: the calls of a function with `@tailrec` to itself can be jumps.
+fn wrong_jumps(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut solver = Solver.new(p);
+    mut out: List<Diagnostic> = [];
+    for (f, b) in bodies.of_functions {
+        if !has_attribute(p.names.functions[f].attributes, "tailrec") { continue; }
+        solver.at(p, bodies.all[b].place);
+        out.extend(wrong_in(p, bodies.implementations, &solver, bodies.all[b], f));
+    }
+    out
+}
+
+/// What is wrong in one function.
+fn wrong_in(
+    p: Program,
+    all: Implementations,
+    mut s: Solver,
+    body: Body,
+    f: Id<DeclaredFunction>,
+) -> List<Diagnostic> {
+    val (name, place) = (p.functions[f].name.text.copy(), p.functions[f].name.at);
+    if p.names.functions[f].owner is .Trait(_) {
+        val message = "`{name}` can call the method of another type instead of itself";
+        return [
+            Diagnostic.error("E0412", "R0413", place, message).with_help(
+                "move the code to a function outside of the trait",
+            ),
+        ];
+    }
+    if !p.names.functions[f].item.before.is_empty() || !p.names.functions[f].item.after.is_empty() {
+        val message = "each call of `{name}` checks a contract, so it can't be a jump";
+        return [
+            Diagnostic.error("E0412", "R0413", place, message).with_help(
+                "put the loop in a function without a contract, and call it",
+            ),
+        ];
+    }
+    mut ends = Ends { found: Set.new(), loops: Set.new() };
+    ends.follow(body, body.value, is_last: true, can_leave: true);
+    mut out: List<Diagnostic> = [];
+    mut calls_itself = false;
+    for e in body.exprs.ids() {
+        val (types, receiver, arguments) = match body.exprs[e].kind {
+            .Call(g, types, _, receiver, arguments) if g == f => (
+                types,
+                receiver,
+                arguments.copy(),
+            ),
+            // Whoever gets it calls it later.
+            .Function(g, _) if g == f => {
+                calls_itself = true;
+                out.push(not_last(name, body.exprs[e].at));
+                continue;
+            }
+            _ => continue,
+        };
+        calls_itself = true;
+        val at = body.exprs[e].at;
+        if !ends.found.contains(e) {
+            out.push(not_last(name, at));
+            continue;
+        }
+        val has_own_types = body.arguments[types].all.all(fn((q, t)) => p.types[t] == .Param(q));
+        if !has_own_types {
+            val message = "a jump can't change the type arguments of `{name}`";
+            out.push(Diagnostic.error("E0412", "R0410", at, message));
+            continue;
+        }
+        mut given = arguments.map(fn((i, a)) {
+            (p.functions[f].params[i].name.text.copy(), p.functions[f].params[i].convention, a)
+        });
+        if receiver is some(r) && p.functions[f].receiver is some(convention) {
+            given.push(("self", convention, r));
+        }
+        // A default value is made for the call, like every other argument.
+        val left_out = (0..p.functions[f].params.len()).filter(
+            fn(i) => arguments.all(fn(a) => a.0 != i)
+                && p.functions[f].params[i].convention != .Own,
+        ).collect();
+        for i in left_out {
+            if s.is_cheap(p, all, p.functions[f].params[i].ty) { continue; }
+            out.push(borrows(p.functions[f].params[i].name.text, at));
+            break;
+        }
+        for (param, convention, a) in given {
+            if convention == .Own || is_param(body, a, param) { continue; }
+            if convention == .Borrow && s.is_cheap(p, all, body.exprs[a].ty) { continue; }
+            out.push(borrows(param, at));
+            break;
+        }
+    }
+    if !calls_itself {
+        val message = "`{name}` never calls itself, so `@tailrec` does nothing";
+        out.push(Diagnostic.error("E0412", "R0413", place, message).with_help(
+            "remove the attribute",
+        ));
+    }
+    out
+}
+
+/// The error for a use of the function `name` in itself that can't be a jump.
+fn not_last(name: Str, at: Span) -> Diagnostic {
+    val message = "this call isn't the last thing that `{name}` does";
+    Diagnostic.error("E0412", "R0410", at, message)
+}
+
+/// The error for an argument that doesn't outlive the jump.
+fn borrows(param: Str, at: Span) -> Diagnostic {
+    val message = "`{param}` borrows a value that is gone after the jump";
+    Diagnostic.error("E0412", "R0412", at, message).with_help(
+        "take the parameter as `own`, or pass it on unchanged",
+    )
+}
+
+/// Whether an expression is the parameter with this name.
+fn is_param(body: Body, e: Id<Expr>, name: Str) -> Bool => match body.exprs[e].kind {
+    .Local(l) => !body.locals[l].kind.is_variable() && body.locals[l].name == name,
+    _ => false,
+};
+
+/// The expressions after which a function does nothing more than to return their value.
+struct Ends {
+    found: Set<Id<Expr>>,
+    /// The loops after which nothing more happens.
+    loops: Set<Id<Loop>>,
+}
+
+impl Ends {
+    /// Goes through an expression. After it, nothing happens if it `is_last`. A `return` in it
+    /// `can_leave` the function without anything that has to be done before.
+    fn follow(mut self, body: Body, e: Id<Expr>, is_last: Bool, can_leave: Bool) -> () {
+        if is_last { _ = self.found.insert(e); }
+        match body.exprs[e].kind {
+            .Block(statements, value) => {
+                for i in 0..statements.len() {
+                    val ends_here = if i + 1 == statements.len() {
+                        is_last && value.is_none()
+                    } else {
+                        statements[i + 1] is .Expression(n) && self.only_leaves(body, n, can_leave)
+                    };
+                    val is_whole = statements[i] is .Expression(_) | .Discard(_);
+                    for part in statements[i].parts() {
+                        self.follow(
+                            body,
+                            part,
+                            is_last: is_whole && ends_here,
+                            can_leave: can_leave,
+                        );
+                    }
+                }
+                if value is some(v) {
+                    self.follow(body, v, is_last: is_last, can_leave: can_leave);
+                }
+            }
+            .If(condition, then, other) => {
+                self.follow(body, condition, is_last: false, can_leave: can_leave);
+                self.follow(body, then, is_last: is_last, can_leave: can_leave);
+                if other is some(o) {
+                    self.follow(body, o, is_last: is_last, can_leave: can_leave);
+                }
+            }
+            .Match(value, arms, _) => {
+                self.follow(body, value, is_last: false, can_leave: can_leave);
+                for a in arms {
+                    if a.condition is some(c) {
+                        self.follow(body, c, is_last: false, can_leave: can_leave);
+                    }
+                    self.follow(body, a.body, is_last: is_last, can_leave: can_leave);
+                }
+            }
+            .Both(left, right) | .Either(left, right) | .OrElse(left, right) => {
+                self.follow(body, left, is_last: false, can_leave: can_leave);
+                self.follow(body, right, is_last: is_last, can_leave: can_leave);
+            }
+            .Try(value, ways, context) => {
+                val is_same = context.is_none() && ways.all(fn(w) => w.by is .Same);
+                self.follow(body, value, is_last: is_last && is_same, can_leave: can_leave);
+                if context is some(c) {
+                    self.follow(body, c, is_last: false, can_leave: can_leave);
+                }
+            }
+            .Catch(value, _, handler) => {
+                self.follow(body, value, is_last: false, can_leave: false);
+                for part in handler.parts() {
+                    self.follow(body, part, is_last: is_last, can_leave: can_leave);
+                }
+            }
+            .Return(some(value)) => self.follow(
+                body,
+                value,
+                is_last: can_leave,
+                can_leave: can_leave,
+            ),
+            .Loop(l, inner) | .While(l, _, inner) => {
+                if is_last { _ = self.loops.insert(l); }
+                self.follow(body, inner, is_last: false, can_leave: can_leave);
+            }
+            .For(l) => {
+                if is_last { _ = self.loops.insert(l.id); }
+                // The items of a `parallel` loop have tasks of their own.
+                val leaves = can_leave && l.parallel.is_none();
+                self.follow(body, l.body, is_last: false, can_leave: leaves);
+            }
+            .Break(l, some(value)) => {
+                val leaves = self.loops.contains(l);
+                self.follow(body, value, is_last: leaves, can_leave: can_leave);
+            }
+            // The end of these waits for something, or it isn't the function that ends.
+            .Scope(_, _)
+                | .Using(_, _)
+                | .Spawn(_)
+                | .Race(_)
+                | .Timeout(_, _)
+                | .Select(_)
+                | .Closure(_) => self.inside(body, e, can_leave: false),
+            _ => self.inside(body, e, can_leave: can_leave),
+        }
+    }
+
+    /// Goes through the parts of an expression that does something after them.
+    fn inside(mut self, body: Body, e: Id<Expr>, can_leave: Bool) -> () {
+        for part in body.exprs[e].parts() {
+            self.follow(body, part, is_last: false, can_leave: can_leave);
+        }
+    }
+
+    /// Whether a statement only leaves the function or a last loop.
+    fn only_leaves(self, body: Body, e: Id<Expr>, can_leave: Bool) -> Bool {
+        match body.exprs[e].kind {
+            .Return(none) => can_leave,
+            .Break(l, none) => self.loops.contains(l),
+            _ => false,
+        }
+    }
+}

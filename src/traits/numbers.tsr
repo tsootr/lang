@@ -1,0 +1,105 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/syntax.{EnumItem, Name, whole_number};
+import ~/types.{Program, WholeNumber};
+
+/// The numbers of the variants of an enum with `@repr(Int)`, by their positions (R0520, R0521).
+/// `none` for every other declaration.
+pub fn numbers_of(p: Program, d: Id<Declared>) -> Option<List<Int>> {
+    _ = try repr_int(p, d);
+    match p.names.declared[d].item {
+        .Enum(e) => some(numbers_in(e).0),
+        _ => none,
+    }
+}
+
+/// Where the name of the attribute `@repr(Int)` of a declaration stands.
+fn repr_int(p: Program, d: Id<Declared>) -> Option<Span> {
+    val file = p.names.declared[d].file;
+    p.names.declared[d].attributes.find(
+        fn(a) => a.name.text == "repr" && shape(p, file, a) == "Int",
+    ).map(fn(a) => a.name.at)
+}
+
+/// What is wrong with the numbers of an enum.
+fn wrong_numbers_of(p: Program, d: Id<Declared>) -> List<Diagnostic> {
+    match p.names.declared[d].item {
+        .Enum(e) => {
+            mut out = wrong_numbers_in(e, repr_int(p, d));
+            if out.is_empty() { out.extend(declared_again(p, d)); }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// The functions of an enum with `@repr(Int)` that an `impl` block declares, too (R0536).
+fn declared_again(p: Program, d: Id<Declared>) -> List<Diagnostic> {
+    val at = repr_int(p, d) ?? return [];
+    p.names.blocks
+        .ids()
+        .filter(
+            fn(b) => p.blocks[b].of.is_none()
+                && p.types[p.blocks[b].for_type] is .Declared(of, _)
+                && of == d,
+        )
+        .flat_map(fn(b) => p.blocks[b].members.functions.copy())
+        .filter_map(fn(f) {
+            val name = p.functions[f].name.copy();
+            if name.text != "from_int" && name.text != "to_int" { return none; }
+            val message = "`{name.text}` is declared twice for `{p.names.declared[d].name.text}`";
+            some(Diagnostic.error("E1210", "R0536", at, message).note(name.at, "the other one"))
+        })
+}
+
+/// The same for an enum, with the place of its `@repr(Int)`.
+fn wrong_numbers_in(e: EnumItem, repr_at: Option<Span>) -> List<Diagnostic> {
+    val at = repr_at
+        ?? {
+            val first = e.variants.filter_map(fn(v) => v.number.copy()).first() ?? return [];
+            val message = "only an enum with `@repr(Int)` has numbers";
+            return [
+                Diagnostic.error("E1301", "R0523", first.at, message).with_help(
+                    "write `@repr(Int)` above the enum",
+                ),
+            ];
+        };
+    if !e.generics.is_empty() || e.variants.any(fn(v) => !v.fields.is_empty()) {
+        val message = "`@repr(Int)` is for an enum whose variants have no data";
+        return [Diagnostic.error("E1301", "R0520", at, message)];
+    }
+    numbers_in(e).1
+}
+
+/// The number of each variant, and what is wrong with them. One that is wrong counts as 0.
+fn numbers_in(e: EnumItem) -> (List<Int>, List<Diagnostic>) {
+    mut (found, problems): (List<Option<Int>>, List<Diagnostic>) = ([], []);
+    mut next = some(0);
+    for v in e.variants {
+        val at = v.number.copy().map_or(v.name.at, fn(n) => n.at);
+        val number = match v.number {
+            some(written) => value_of(written),
+            none => next,
+        };
+        if number is some(n) {
+            if found.position(fn(m) => m == number) is some(i) {
+                val message = "`{v.name.text}` and `{e.variants[i].name.text}` both have the number {n}";
+                problems.push(Diagnostic.error("E1210", "R0522", at, message));
+            }
+            next = n.checked_add(1);
+        } else {
+            val message = "the number of `{v.name.text}` doesn't fit into an `Int`";
+            problems.push(Diagnostic.error("E0202", "R0521", at, message));
+            next = some(0);
+        }
+        found.push(number);
+    }
+    (found.map(fn(n) => n ?? 0), problems)
+}
+
+/// The value of a number with its sign, if it fits into an `Int`.
+fn value_of(written: Name) -> Option<Int> {
+    val digits = (written.text.strip_prefix("-") ?? written.text).trim();
+    WholeNumber { negative: written.text.starts_with("-"), size: try whole_number(digits) }.to_int()
+}
