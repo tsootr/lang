@@ -146,7 +146,7 @@ They have ASCII characters and escapes. `{` and `}` are ordinary characters.
 
 ### R2722 When `<` opens type arguments in an expression
 
-It stands after a name, and a matching `>` follows with only types and whole numbers between them. After this `>` comes one of `(` `.` `{` `?.` `)` `]` `,` `;` `}`. In every other expression, `<` compares.
+It stands after a name, and a matching `>` follows with only types and whole numbers between them. After this `>` comes one of `(` `.` `{` `?.` `)` `]` `,` `;` `}`. In every other expression, `<` compares. The `>` has to be among the next 64 tokens.
 
 `f(a < b, c > (d))` is a call with type arguments. Write `f((a < b), c > (d))` to compare.
 

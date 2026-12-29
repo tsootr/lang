@@ -198,7 +198,7 @@ So `flags & MASK != 0` means `(flags & MASK) != 0`, `1 << n + 1` means `1 << (n 
 
 ### R2137 Operators without associativity don't chain
 
-`a < b < c` and `a == b == c` are errors. Write `lo <= x && x <= hi`, or `x in lo..=hi`.
+`a < b < c`, `a == b == c` and `a == b is c` are errors. Write `lo <= x && x <= hi`, or `x in lo..=hi`.
 
 - Error: E0002
 

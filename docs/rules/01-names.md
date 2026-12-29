@@ -109,7 +109,7 @@ It declares nothing, and it can't be read.
 
 ### R0119 A reserved word can name a function, a method or a field
 
-Such a name is always written after `.`, or with a `:` after it in a struct literal, a pattern or an argument: `Token { type: 1 }`.
+Such a name is always written after `.` or `?.`, or with a `:` after it in a struct literal, a pattern or an argument: `Token { type: 1 }`.
 
 - Error: E0002
 

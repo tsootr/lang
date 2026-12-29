@@ -2,7 +2,7 @@
 
 A compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself, and the documents that define the language.
 
-The compiler is at its beginning. It goes the whole way from a text to an executable for Linux on x86-64, but it knows only a small part of the language: functions, structs, `Int`, `Bool`, variables, `if`, `while`, operators and `println`. The other parts come [step by step](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr). Until then, use [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust and also builds this one.
+The compiler is at its beginning. It reads every form of the language, and goes the whole way from a text to an executable for Linux on x86-64, but it can compile only a small part: functions, structs, `Int`, `Bool`, variables, `if`, `while`, operators and `println`. The other parts come [step by step](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr). Until then, use [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust and also builds this one.
 
 | Folder | What is in it |
 |---|---|
@@ -53,11 +53,12 @@ The example is the lint `unread-variable`.
 
 The example is `while`.
 
-1. **The rules**, as above ([R0252](docs/rules/02-expressions.md#r0252-while-tests-before-each-pass) and [R0254](docs/rules/02-expressions.md#r0254-for-and-while-have-the-value-)).
-2. **The syntax:** its words in [token.tsr](src/syntax/token.tsr), its node in [node.tsr](src/syntax/node.tsr), and how it is read in the file beside it with similar forms, here [control.tsr](src/syntax/control.tsr).
-3. **The two variants:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view_expressions.tsr](src/syntax/view_expressions.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr).
+1. **The rules**, as above, and the [grammar](docs/reference/grammar.md) ([R0252](docs/rules/02-expressions.md#r0252-while-tests-before-each-pass) and [R0254](docs/rules/02-expressions.md#r0254-for-and-while-have-the-value-)).
+2. **The syntax:** its words in [token.tsr](src/syntax/token.tsr), its node in [node.tsr](src/syntax/node.tsr), and how it is read in the file beside it with similar forms, here [control.tsr](src/syntax/control.tsr). A form that contains itself is read through `nested`, so that its depth has a limit.
+3. **The two variants:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view_expressions.tsr](src/syntax/view_expressions.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr). A form that `check` can't do yet is listed in [later.tsr](src/check/later.tsr), and leaves that list now.
 4. **The errors of the compiler** now name every place that has to decide something: its type in `check`, its parts in `typed.tsr`, and its steps in `lower`. A form that SIR can already say needs nothing after that. `while` is made of blocks, so `lir` and `x64` didn't change, and in `own` only the words of an error.
-5. **The comparison** gets one program that runs, and one for each kind of mistake.
+5. **The tests of the syntax:** [view_expressions_test.tsr](src/syntax/view_expressions_test.tsr) writes the form again from its variant, and [syntax_test.tsr](src/syntax/syntax_test.tsr) shows that each mistake in it is one error.
+6. **The comparison** gets one program that runs, and one for each kind of mistake.
 
 The [change log](CHANGELOG.md) says what each version changed.
 

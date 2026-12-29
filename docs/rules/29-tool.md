@@ -143,7 +143,7 @@ What stands after `--` is for the program, whose exit status it gives.
 
 ### R2926 `tsootr test --docs` tests the examples of documentation
 
-It compiles each `tsootr` block, runs it and compares the output. A `no_run` block isn't run, and a `compile_fail` block has to give its error.
+It compiles each `tsootr` block, runs it and compares the output. Such a block can mix imports, declarations and statements. A `no_run` block isn't run, and a `compile_fail` block has to give its error.
 
 ### R2927 `tsootr test --json` writes one object for each test
 

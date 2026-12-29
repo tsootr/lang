@@ -109,7 +109,8 @@ type_args    = '<' sep(type | int_lit | ident | ident '=' type, ',') '>' ;   (* 
 
 ```ebnf
 block        = '{' stmt* expr? '}' ;                  (* trailing expr = the tail value *)
-stmt         = (decl_stmt | assign | expr | defer_kw expr) ';'
+stmt         = ';'                                    (* does nothing *)
+             | (decl_stmt | assign | expr | defer_kw expr) ';'
              | block_like | defer_kw block | guard_stmt | item ;
 block_like   = if_expr | match_expr | loop_expr | for_stmt | while_stmt
              | scope_expr | using_expr | select_expr | 'spawn' block | measure
@@ -137,7 +138,7 @@ binary       = unary (binop unary)* ('is' pattern)? ; (* precedence: R2136 *)
 unary        = ('-' | '!' | '~' | '&') unary | postfix ;
 postfix      = primary postfix_op* ( '.' 'spawn' expr )?
              | primary postfix_op* '.' 'spawn' block postfix_op* ;   (* `s.spawn work()` *)
-postfix_op   = '.' ident | '.' int_lit | '?.' ident | '?.' int_lit | type_args
+postfix_op   = '.' name | '.' int_lit | '?.' name | '?.' int_lit | type_args
              | '(' args? ')' | '[' args ']' ;
 args         = sep((ident ':')? expr, ',')
              | expr ',' pattern ','? ;                (* after `expect_err` and `expect_match` *)

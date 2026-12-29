@@ -38,7 +38,7 @@ val COMPARISON: Int = 4;
 /// The level of `..` and `..=`, for which the same holds.
 val RANGE: Int = 5;
 
-/// What an expression can begin with, except for `@system { … }`.
+/// What an expression can begin with, except for `@system { … }` and `..b`.
 val EXPRESSION_BEGINNINGS: List<TokenKind> = [
     .Name,
     .Number,
@@ -152,10 +152,9 @@ impl Parser {
 
     /// What can stand before an operator: also `..b`, a range without a start.
     fn operand(mut self, level: Int, braces: Braces) -> Option<Part> {
-        val is_range = self.is_at(.DotDot) || self.is_at(.DotDotEqual);
-        if !is_range || level > RANGE { return self.unary(braces); }
+        if level > RANGE || !self.is_at_range() { return self.unary(braces); }
         mut parts = [self.take()];
-        if self.begins_expression() { parts.push(try self.binary(RANGE + 1, braces)); }
+        if self.begins_operand(RANGE + 1) { parts.push(try self.binary(RANGE + 1, braces)); }
         some(self.node(.Range, parts))
     }
 
@@ -167,7 +166,7 @@ impl Parser {
             val (written, length) = self.operator();
             val own_level = if self.is_at(.Is) {
                 COMPARISON
-            } else if self.is_at(.DotDot) || self.is_at(.DotDotEqual) {
+            } else if self.is_at_range() {
                 RANGE
             } else {
                 BINARY.get(own_word(written)).map(fn(b) => b.0) ?? 0
@@ -191,8 +190,10 @@ impl Parser {
             if kind == .Is {
                 parts.push(try self.pattern());
             } else if kind == .Range {
-                if self.begins_expression() { parts.push(try self.binary(RANGE + 1, braces)); }
-            } else if !self.begins_expression() {
+                if self.begins_operand(RANGE + 1) {
+                    parts.push(try self.binary(RANGE + 1, braces));
+                }
+            } else if !self.begins_operand(own_level + 1) {
                 self.expected("an expression after the operator");
                 return none;
             } else {
@@ -240,15 +241,17 @@ impl Parser {
                 val task = try self.block_with_word(.Spawn);
                 self.behind(task, braces)
             }
+            // `return..4` is a range from `return` on, because `..4` alone is no value
+            // (R0276).
             .Return => {
                 mut parts = [self.take()];
-                if self.begins_expression() { parts.push(try self.expression(braces)); }
+                if self.begins_operand(RANGE + 1) { parts.push(try self.expression(braces)); }
                 some(self.node(.Return, parts))
             }
             .Break => {
                 mut parts = [self.take()];
                 if self.label_and_value() { parts.push(self.take()); }
-                if self.begins_expression() { parts.push(try self.expression(braces)); }
+                if self.begins_operand(RANGE + 1) { parts.push(try self.expression(braces)); }
                 some(self.node(.Break, parts))
             }
             .Continue => {
@@ -352,7 +355,7 @@ impl Parser {
             parts.push(self.take());
             parts.push(self.take());
         }
-        if !self.begins_expression() && !self.is_at(.DotDot) && !self.is_at(.DotDotEqual) {
+        if !self.begins_expression() {
             self.expected("an argument");
             return none;
         }
@@ -378,7 +381,10 @@ impl Parser {
     /// `x: 1`, `x` for the variable with this name, or `..rest`.
     fn value(mut self) -> Option<Part> {
         if self.is_at(.DotDot) { return self.with_word(.Spread, .Literal); }
-        mut parts = [try self.any_name("the name of a field")];
+        // A reserved word alone would also name a variable (R0119).
+        val what = "the name of a field";
+        val has_value = self.ahead(1).kind == .Colon;
+        mut parts = [if has_value { try self.any_name(what) } else { try self.name(what) }];
         if self.take_if(.Colon) is some(colon) {
             parts.push(colon);
             parts.push(try self.expression(.Literal));
@@ -501,9 +507,18 @@ impl Parser {
     // ---- Looking ahead -----------------------------------------------------------
 
     /// Whether an expression begins here.
-    fn begins_expression(self) -> Bool {
-        EXPRESSION_BEGINNINGS.contains(self.token().kind) || self.is_system_block()
+    fn begins_expression(self) -> Bool => self.begins_operand(1);
+
+    /// Whether something begins here that can stand beside an operator, in an
+    /// expression whose operators have at least this level.
+    fn begins_operand(self, level: Int) -> Bool {
+        level <= RANGE && self.is_at_range()
+            || EXPRESSION_BEGINNINGS.contains(self.token().kind)
+            || self.is_system_block()
     }
+
+    /// Whether `..` or `..=` comes next.
+    fn is_at_range(self) -> Bool => self.is_at(.DotDot) || self.is_at(.DotDotEqual);
 
     /// Whether `@system { … }` comes next, and not an attribute.
     fn is_system_block(self) -> Bool {
@@ -525,6 +540,7 @@ impl Parser {
         mut open: List<TokenKind> = [.Greater];
         mut n = 1;
         while !open.is_empty() {
+            if n > LONGEST_ARGUMENTS { return false; }
             match self.ahead(n).kind {
                 .Less => open.push(.Greater),
                 .OpenParen => open.push(.CloseParen),
@@ -539,7 +555,6 @@ impl Parser {
                 _ => return false,
             }
             n += 1;
-            if n > LONGEST_ARGUMENTS { return false; }
         }
         match self.ahead(n).kind {
             .OpenParen | .Dot | .OpenBrace | .QuestionDot => true,
