@@ -1,0 +1,256 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{Node};
+import ~/traits.{Answer, Group};
+import ~/types.{Part, Program, Simple, Type};
+
+// The conversions that nobody writes: to an `Option`, to a trait type, to a function type, and
+// from a literal. Each one is an expression of the tree.
+impl Checker {
+    /// An expression of the tree as its surroundings want it.
+    fn given(mut self, p: Program, e: Id<Expr>, context: Context) -> Id<Expr> {
+        val wanted = match context.wanted {
+            .Type(t) => self.solver.open.outer(self.solver.types, t),
+            .Any | .Nothing => return e,
+        };
+        val ty = self.type_of(e);
+        if self.fits(ty, wanted) {
+            // If nothing else says what is wanted, there is never a value.
+            val never = self.solver.types.known.never;
+            if ty == never && self.is_unknown(wanted) { self.here.defaults.push((wanted, never)); }
+            return e;
+        }
+        if context.reads && self.unwrapped_to(p, e, wanted) is some(i) { return i; }
+        val read = if context.reads { self.unwrapped_before(p, e, wanted) } else { e };
+        self.converted(p, read, wanted) ?? self.not_converted(p, e, wanted)
+    }
+
+    /// The value as one of the wanted type, if it becomes one by itself.
+    fn converted(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Option<Id<Expr>> {
+        if self.as_function(p, e, wanted) is some(f) { return some(f); }
+        if self.as_trait(p, e, wanted) is some(t) { return some(t); }
+        // R0702
+        val inside = try self.inside_option(p, wanted);
+        val found = self.type_of(e);
+        if self.inside_option(p, found).is_some() { return none; }
+        val value = if self.fits(found, inside) { e } else { try self.as_trait(p, e, inside) };
+        val i = try self.variants(p, wanted).position(fn(v) => v.name.text == "some");
+        val at = self.here.exprs[e].at;
+        some(self.here.exprs.add(Expr { kind: .Variant(i, [(0, value)]), ty: wanted, at }))
+    }
+
+    /// The type of the value in an `Option`, if a type is one.
+    fn inside_option(self, p: Program, t: Id<Type>) -> Option<Id<Type>> {
+        self.arguments_of_known(p, t, .Option).map(fn(inside) => inside[0])
+    }
+
+    /// The value as one of a trait type (R0641, R0642), if that is wanted. What it lacks is
+    /// reported.
+    fn as_trait(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Option<Id<Expr>> {
+        val parts = try self.trait_parts(wanted);
+        val (found, at) = (self.type_of(e), self.here.exprs[e].at);
+        for part in parts {
+            if self.is_smaller(p, found, part.trait_type) { continue; }
+            val what: NeedKind = .Implements(found, part.trait_type);
+            self.ask(p, Need { what, at, of: "", rule: "R0641" });
+        }
+        for part in parts {
+            for (name, t) in part.given {
+                val its = self.solver.types.add(.Associated(found, name.copy()));
+                self.ask(p, Need { what: .Same(its, t), at, of: "", rule: "R0649" });
+            }
+        }
+        some(self.here.exprs.add(Expr { kind: .AsTrait(e), ty: wanted, at }))
+    }
+
+    /// Whether a trait type has this trait among its own, or among those that they require
+    /// (R0642). Every value of it has the trait then, also where `T: Shape` doesn't hold for
+    /// `Shape` itself (R0652).
+    fn is_smaller(mut self, p: Program, t: Id<Type>, trait_type: Id<Type>) -> Bool {
+        self.solver.of_any(p, self.solver.open.outer(self.solver.types, t), trait_type)
+            == some(.Yes)
+    }
+
+    /// The traits of a trait type.
+    fn trait_parts(self, t: Id<Type>) -> Option<List<Part>> => match self.solver.types[
+        self.solver.open.outer(self.solver.types, t),
+    ] {
+        .Any(parts) => some(parts.copy()),
+        _ => none,
+    };
+
+    /// The value in the first wrapper around it that can become the wanted type (R2032). If
+    /// there is none, it is the value itself.
+    fn unwrapped_before(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Id<Expr> {
+        mut types: List<Id<Type>> = [];
+        mut now = self.type_of(e);
+        while !self.may_convert(p, now, wanted) {
+            now = self.wrapped(p, now) ?? return e;
+            types.push(now);
+        }
+        mut inside = e;
+        for ty in types { inside = self.inside(inside, ty); }
+        inside
+    }
+
+    /// Whether a value of the type `found` can become one of the wanted type, as far as that is
+    /// known.
+    fn may_convert(mut self, p: Program, found: Id<Type>, wanted: Id<Type>) -> Bool {
+        if self.trait_parts(wanted) is some(parts) {
+            return parts.all(
+                fn(part) => self.is_smaller(p, found, part.trait_type)
+                    || self.solver.implements(p, self.implementations, found, part.trait_type)
+                        != .No,
+            );
+        }
+        val inside = self.inside_option(p, wanted) ?? return false;
+        if self.inside_option(p, found).is_some() { return false; }
+        val mark = self.solver.open.mark();
+        val fits = self.fits(found, inside);
+        self.solver.open.undo(mark);
+        fits || self.may_convert(p, found, inside)
+    }
+
+    /// The error for a value that doesn't become what is wanted.
+    fn not_converted(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Id<Expr> {
+        val (found, at) = (self.type_of(e), self.here.exprs[e].at);
+        val message = "expected {self.shown(p, wanted)}, found {self.shown(p, found)}";
+        if self.fits_deeper(p, found, wanted) {
+            val problem = Diagnostic.error("E0201", "R0702", at, message);
+            return self.wrong(
+                p,
+                at,
+                problem.with_help(
+                    "a value becomes an `Option` by itself only once: write `some(…)`",
+                ),
+            );
+        }
+        val is_known = !self.is_unknown(found) && self.solver.types[wanted] is .Declared(_, _);
+        if is_known && self.has(p, wanted, .From, [found]) == .Yes {
+            val name = self.show(p, wanted);
+            val problem = Diagnostic.error("E0201", "R2113", at, message);
+            return self.wrong(
+                p,
+                at,
+                problem.with_help("only a literal converts by itself: write `{name}.from(…)`"),
+            );
+        }
+        self.wrong(p, at, Diagnostic.error("E0201", "R0643", at, message))
+    }
+
+    /// Whether the value fits into an `Option` that is itself in an `Option`.
+    fn fits_deeper(mut self, p: Program, found: Id<Type>, wanted: Id<Type>) -> Bool {
+        mut inside = self.inside_option(p, wanted) ?? return false;
+        inside = self.inside_option(p, inside) ?? return false;
+        while self.inside_option(p, inside) is some(next) { inside = next; }
+        val mark = self.solver.open.mark();
+        val fits = !self.is_unknown(found) && self.fits(found, inside);
+        self.solver.open.undo(mark);
+        fits
+    }
+
+    // ---- Literals ----------------------------------------------------------------
+
+    /// A literal where a type is wanted that is made from it: `"a"` is `Path.from("a")` then
+    /// (R2108 to R2110). `none` if it is an ordinary value.
+    fn made_from_literal(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Option<
+        Id<Expr>,
+    > {
+        val wanted = match context.wanted {
+            .Type(t) => self.solver.open.outer(self.solver.types, t),
+            .Any | .Nothing => return none,
+        };
+        val target = self.inside_option(p, wanted) ?? wanted;
+        val d = match self.solver.types[target] {
+            .Declared(d, _) => d,
+            _ => return none,
+        };
+        val usual = try self.usual_type(p, n);
+        if self.solver.types[usual] is .Declared(other, _) && other == d { return none; }
+        // R2111: `From<Int>` comes before those of the other types of numbers.
+        mut source = usual;
+        mut answer = self.takes(p, target, usual);
+        val group = self.group_of(usual);
+        if answer != .Yes && group is some(g) && !(p[self.here.file].expr(n) is .Byte(_)) {
+            source = self.solver.open.fresh(&self.solver.types, g);
+            answer = self.takes(p, target, source);
+        }
+        match answer {
+            .No => none,
+            .Unknown => {
+                _ = self.expr(p, n, context.wants(.Any));
+                val shown = self.show(p, target);
+                val message = "`{shown}` implements `From` for several types of this literal";
+                some(self.wrong(
+                    p,
+                    at,
+                    Diagnostic.error("E0601", "R2112", at, message).with_help(
+                        "put the literal into a `val` with its type, and write `{shown}.from(…)`",
+                    ),
+                ))
+            }
+            .Yes => {
+                val value = self.expr(p, n, context.wants(.Type(source)));
+                val (function, types) = try self.operator_function(p, target, .From, [source], at);
+                val kind: ExprKind = .Call(
+                    function,
+                    types,
+                    at,
+                    receiver: none,
+                    arguments: [(0, value)],
+                );
+                some(self.made(p, kind, target, at, context))
+            }
+        }
+    }
+
+    /// The type that a literal has if nothing else is wanted. `none` for every other expression.
+    fn usual_type(mut self, p: Program, n: Id<Node>) -> Option<Id<Type>> {
+        val file = self.here.file;
+        val simple: Simple = match p[file].expr(n) {
+            .Number(_) => .Int,
+            .Unary(.Negate, of) => match p[file].expr(of) {
+                .Number(_) => .Int,
+                .Float(_) => .Float,
+                _ => return none,
+            }
+            .Float(_) => .Float,
+            .Bool(_) => .Bool,
+            .Char(_) => .Char,
+            .Byte(_) => .UInt8,
+            .Duration(_) => .Duration,
+            .Bytes(_) => return some(self.type_known(p, .Bytes)),
+            .Text(form) => return if form.tag.is_some() {
+                none
+            } else {
+                some(self.type_known(p, .Str))
+            },
+            .List(_) => {
+                val item = self.solver.open.fresh(&self.solver.types, .Any);
+                return some(self.known_with(p, .List, [item]));
+            }
+            .Map(_) => {
+                val key = self.solver.open.fresh(&self.solver.types, .Any);
+                val value = self.solver.open.fresh(&self.solver.types, .Any);
+                return some(self.known_with(p, .Map, [key, value]));
+            }
+            _ => return none,
+        };
+        some(self.solver.types.add(.Simple(simple)))
+    }
+
+    /// The types that a literal can have instead of its usual one.
+    fn group_of(self, usual: Id<Type>) -> Option<Group> => match self.solver.types[usual] {
+        .Simple(.Int) => some(.Whole),
+        .Simple(.Float) => some(.Fraction),
+        _ => none,
+    };
+
+    /// Whether a type is made from another one. A yes says what is open in both.
+    fn takes(mut self, p: Program, t: Id<Type>, source: Id<Type>) -> Answer {
+        val mark = self.solver.open.mark();
+        val answer = self.has(p, t, .From, [source]);
+        if answer != .Yes { self.solver.open.undo(mark); }
+        answer
+    }
+}
