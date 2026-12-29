@@ -330,6 +330,18 @@ pub enum ExprKind {
     Try(Id<Expr>, List<Way>, context: Option<Id<Expr>>),
     /// It leaves the function with this error.
     Fail(Id<Expr>, List<Way>),
+    /// The block ends after the tasks that it starts. The variable is its `Spawner`. If tasks that
+    /// it doesn't surely join can fail, a `Try` or a `Catch` stands around it.
+    Scope(Option<Id<Local>>, Id<Expr>),
+    /// A task runs the value, which is a body of its own. It belongs to the scope of the `Spawner`,
+    /// or else to the innermost one.
+    Spawn(Spawn),
+    /// The first task that succeeds gives the value. Each of these is a `Spawn`.
+    Race(List<Id<Expr>>),
+    /// The value, which is a body of its own, if it is there in this time.
+    Timeout(Id<Expr>, Id<Expr>),
+    /// The first arm that is ready runs.
+    Select(List<SelectArm>),
     /// It lends a place to the code that uses the `subscript`.
     Yield(Id<Expr>),
     /// Something that was reported.
@@ -386,6 +398,38 @@ pub struct Closure {
     pub value: Id<Expr>,
 }
 
+/// `spawn value`, or `spawner.spawn value`
+@derive(Plain)
+pub struct Spawn {
+    pub on: Option<Id<Expr>>,
+    pub value: Id<Expr>,
+    /// Whether the block of its scope surely joins it, so that its errors go there (R0935).
+    pub is_joined: Bool,
+}
+
+/// `waits => body`
+@derive(Copy)
+pub struct SelectArm { pub waits: Waits, pub body: Id<Expr>, pub at: Span }
+
+/// What an arm of a `select` waits for.
+@derive(Plain)
+pub enum Waits {
+    /// The operation of a channel, whose result the pattern gets.
+    Operation(Id<Pattern>, Id<Expr>),
+    /// This time.
+    After(Id<Expr>),
+    /// Nothing, if no other arm is ready.
+    Nothing,
+}
+
+impl Waits {
+    /// The expression that is computed before the `select` waits.
+    pub fn value(self) -> Option<Id<Expr>> => match self {
+        .Operation(_, e) | .After(e) => some(e),
+        .Nothing => none,
+    };
+}
+
 /// `for x in xs`
 @derive(Copy)
 pub struct ForLoop {
@@ -398,6 +442,9 @@ pub struct ForLoop {
     /// `mut`: the names stand for the item itself in a list, an array or a map, and otherwise
     /// they are variables of their own.
     pub changes: Bool,
+    /// For `parallel`: its options, each with its position among `chunk` and `workers`. Then the
+    /// body runs as a task for each item.
+    pub parallel: Option<List<(Int, Id<Expr>)>>,
     pub body: Id<Expr>,
 }
 
@@ -563,7 +610,21 @@ impl Expr {
             all.extend(arguments.map(fn(a) => a.1));
             all
         }
-        .For(l) => [l.values, l.body],
+        .For(l) => {
+            mut all = [l.values];
+            if l.parallel is some(options) { all.extend(options.map(fn(o) => o.1)); }
+            all.push(l.body);
+            all
+        }
+        .Scope(_, body) => [body],
+        .Spawn(s) => and(and([], s.on), some(s.value)),
+        .Race(tasks) => tasks.copy(),
+        .Timeout(time, value) => [time, value],
+        .Select(arms) => {
+            mut all = arms.filter_map(fn(a) => a.waits.value());
+            all.extend(arms.map(fn(a) => a.body));
+            all
+        }
         .Struct(values, rest) => and(values.map(fn(v) => v.1), rest),
         .Variant(_, values) => values.map(fn(v) => v.1),
         .Negate(of, _) | .Not(of) | .Invert(of) | .Convert(of) => [of],

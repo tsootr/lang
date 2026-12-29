@@ -34,7 +34,7 @@ The arguments of a call don't fit the parameters: one is missing, there is one t
 error[E0203]: missing argument `name` in the call of `User.new`
 ```
 
-- Rules: R0414, R0416, R0463, R0973
+- Rules: R0414, R0416, R0463, R0973, R1006, R1009
 
 ### E0204
 

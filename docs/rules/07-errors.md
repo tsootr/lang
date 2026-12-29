@@ -265,7 +265,7 @@ This holds also where the error set is `Error` or isn't written, as in a closure
 | `code` | no | the value of `code()`, if the default of R0740 isn't right |
 | `source` | no | the field with the cause; when the struct or the variant has no other field, it also gives `From` for its type |
 
-In an enum, each variant has its own.
+In an enum, each variant has its own. No `From` is written for a type that is the `source` of two variants, nor for an error that [keeps capabilities](10-capabilities.md#r1022-making-such-a-value-requires-the-capabilities).
 
 ### R0742 `@derive(Error)` doesn't write `Debug`
 

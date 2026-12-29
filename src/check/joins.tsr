@@ -1,0 +1,114 @@
+import ~/base.{Id};
+import ~/types.{Program};
+
+/// Follows the code that a block surely runs, in its order (R0935).
+struct Joins {
+    /// The variables that hold a task, each with its `spawn`.
+    held: Map<Id<Local>, Id<Expr>>,
+    joined: List<Id<Expr>>,
+    /// Whether something before this point can have left the block.
+    may_have_left: Bool,
+}
+
+impl Checker {
+    /// The `spawn` expressions that the code in `value` surely joins (R0935).
+    fn surely_joined(self, p: Program, value: Id<Expr>) -> List<Id<Expr>> {
+        mut j = Joins { held: [:], joined: [], may_have_left: false };
+        self.follow(p, value, &j);
+        j.joined
+    }
+
+    /// Follows an expression that runs if nothing before it has left the block.
+    fn follow(self, p: Program, e: Id<Expr>, mut j: Joins) -> () {
+        if j.may_have_left { return; }
+        val parts = self.here.exprs[e].parts();
+        match self.here.exprs[e].kind {
+            // These are bodies of their own.
+            .Closure(_) | .Spawn(_) | .Race(_) => {}
+            .Timeout(time, _) => self.follow(p, time, &j),
+            // Only the first part runs in any case.
+            .If(_, _, _)
+                | .Match(_, _, _)
+                | .Catch(_, _, _)
+                | .Both(_, _)
+                | .Either(_, _)
+                | .OrElse(_, _)
+                | .IfSome(_, _, _)
+                | .Try(_, _, _) => {
+                self.follow(p, parts[0], &j);
+                for other in parts.slice(1..parts.len()) { self.pass_over(other, &j); }
+            }
+            .For(l) => {
+                self.follow(p, l.values, &j);
+                self.pass_over(e, &j);
+            }
+            .Loop(_, _) | .While(_, _, _) | .Select(_) => self.pass_over(e, &j),
+            .Block(statements, value) => {
+                for s in statements { self.follow_statement(p, s, &j); }
+                if value is some(v) { self.follow(p, v, &j); }
+            }
+            .Return(_) | .Break(_, _) | .Continue(_) => {
+                for part in parts { self.follow(p, part, &j); }
+                j.may_have_left = true;
+            }
+            .Call(f, _, _, some(of), _) if p.functions[f].name.text == "join" => {
+                for part in parts { self.follow(p, part, &j); }
+                if j.may_have_left { return; }
+                val is_task = self.arguments_of_known(p, self.type_of(of), .Task).is_some();
+                val task = match self.here.exprs[of].kind {
+                    .Spawn(_) => some(of),
+                    .Local(l) => j.held.get(l),
+                    _ => none,
+                };
+                if is_task && task is some(t) { j.joined.push(t); }
+            }
+            _ => { for part in parts { self.follow(p, part, &j); } }
+        }
+    }
+
+    /// The same for a statement.
+    fn follow_statement(self, p: Program, s: Statement, mut j: Joins) -> () {
+        match s {
+            .Guard(condition, other) => {
+                self.follow(p, condition, &j);
+                self.pass_over(other, &j);
+            }
+            .Let(q, v) => {
+                self.follow(p, v, &j);
+                if self.here.patterns[q].kind is .Name(l) && self.here.exprs[v].kind is .Spawn(_) {
+                    j.held[l] = v;
+                }
+            }
+            .Assign(to, v) => {
+                self.follow(p, v, &j);
+                if self.here.exprs[to].kind is .Local(l) { _ = j.held.remove(l); }
+            }
+            _ => { for part in s.parts() { self.follow(p, part, &j); } }
+        }
+    }
+
+    /// Code that may not run: it matters only whether it can leave the block.
+    fn pass_over(self, e: Id<Expr>, mut j: Joins) -> () {
+        j.may_have_left = j.may_have_left || self.can_leave(e, []);
+    }
+
+    /// Whether a `return`, a `break` or a `continue` in an expression leaves it. `inside` are the
+    /// loops in it that are around the place.
+    fn can_leave(self, e: Id<Expr>, inside: List<Id<Loop>>) -> Bool {
+        val parts = self.here.exprs[e].parts();
+        match self.here.exprs[e].kind {
+            // What these leave are their own bodies.
+            .Closure(_) | .Spawn(_) | .Race(_) => false,
+            .Timeout(first, _) => self.can_leave(first, inside),
+            .For(l) if l.parallel.is_some() => self.can_leave(l.values, inside),
+            .Return(_) => true,
+            .Break(l, _) | .Continue(l) if !inside.contains(l) => true,
+            .Loop(l, _) | .While(l, _, _) | .For(ForLoop { id: l, .. }) => {
+                mut loops = inside.copy();
+                loops.push(l);
+                parts.any(fn(part) => self.can_leave(part, loops))
+            }
+            _ => parts.any(fn(part) => self.can_leave(part, inside)),
+        }
+    }
+}

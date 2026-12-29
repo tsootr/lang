@@ -6,13 +6,16 @@ What code may do outside the program, and who allows it. The [reference](../refe
 
 ### R1001 A capability is a trait with `capability` before it
 
-`capability trait Name { … }`. The rules of [traits](06-traits.md) hold for it.
+`capability trait Name { … }`. The rules of [traits](06-traits.md) hold for it. It has no type parameters and no associated types.
+
+- Error: E1002
+- Why: a function names only the capability, so nothing could say which types are meant.
 
 ### R1002 The name of a capability stands for its implementation
 
-In code that holds `C`, `C.method(…)` calls the implementation that is provided there.
+In code that holds `C`, `C.method(…)` calls the implementation that is provided there. The type of the implementation isn't known, so a method that has type parameters, or that takes a `Self`, can't be called in this way, as with a [trait type](06-traits.md#r0645-every-trait-can-be-a-type).
 
-- Error: E1001
+- Error: E1001, E0608
 
 ### R1003 Only a capability can be required or provided
 
@@ -32,9 +35,9 @@ They are `Clock`, `Net`, `Fs`, `Env`, `Rand`, `Log`, `Stdio`, `Process`, `Progra
 
 ### R1006 A function names the capabilities that it requires
 
-It requires those of everything that it calls. Its `with` clause names each of them, except the ones that a `using` around the call provides. The error shows the chain of calls.
+It requires those of everything that it calls. Its `with` clause names each of them, except the ones that a `using` around the call provides. The error shows the chain of calls. No clause names a capability twice, but `with Std, Fs` is allowed.
 
-- Error: E1001
+- Error: E1001, E0203
 - Why: the signature says everything that a function can do.
 
 ### R1007 A function without `with` requires nothing
@@ -53,7 +56,9 @@ These modules are in the prelude. Their functions call the current implementatio
 
 ### R1009 `using` provides an implementation for a block
 
-`using C = expr { … }` runs the block with `expr` as `C`. Several are separated by commas. The value of the block is the value of the `using`.
+`using C = expr { … }` runs the block with `expr` as `C`. Several are separated by commas, each for another capability. The value of the block is the value of the `using`.
+
+- Error: E0203
 
 ### R1010 What `using` provides implements the capability
 
@@ -77,6 +82,8 @@ It holds for every call in the block, direct or not.
 
 The variable keeps its value and can be used after the block. What the implementation changed is visible in it.
 
+- Except: R1017
+
 ### R1015 What keeps an implementation keeps its value alive
 
 A closure or a value can keep the implementation after the block (R1024, R1034). Then the value of the variable lives on as well.
@@ -89,7 +96,7 @@ Moving its value while something keeps it panics. The variable still has its val
 
 ### R1017 A value with nothing to clean up is copied for the block
 
-So it can be moved while something keeps the implementation.
+So it can be moved while something keeps the implementation. What a method changes in the copy isn't visible in the variable.
 
 ### R1018 A borrowed implementation can't be kept
 
@@ -117,7 +124,7 @@ In `impl Trait for T with C { … }`, the methods with `self` can use `C`. Their
 
 ### R1022 Making such a value requires the capabilities
 
-This holds for each way to make a value of `T`: a literal, a variant, a name without fields, and a constructor that is used as a function.
+This holds for each way to make a value of `T`: a literal, a variant, a name without fields, and a constructor that is used as a function. A derive writes functions that hold no capabilities, so `T` can't have `@derive(Default)`, and the `source` of an error gives it no `From` ([R0741](07-errors.md#r0741-deriveerror-writes-error-and-show-from-attributes)).
 
 - Error: E1001
 

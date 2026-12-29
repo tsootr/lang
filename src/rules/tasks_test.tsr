@@ -1,0 +1,327 @@
+import ~/check.{check_bodies};
+import ~/traits.{check_traits};
+import ~/types.{program_of};
+
+/// What the tests of this file use.
+val TASKS = """
+    struct R \{ r: Rc<Int> \}
+    @derive(Error, Debug) @\{ msg: "" \} struct E \{ n: Int \}
+    @derive(Error, Debug) @\{ msg: "" \} struct Kept \{ r: Rc<Int> \}
+    trait T \{ fn t(self) -> Int; \}
+    fn f() -> Int => 1;
+    fn e() -> Int fails E => 1;
+    fn r() -> R => R \{ r: Rc.new(1) \};
+    fn id<T>(own x: T) -> T => x;
+    fn keep(own f: fn() -> Int) -> () \{\}
+    fn call(f: fn() -> Int) -> Int => f();
+
+    """;
+
+/// The mistakes in these declarations, as `code rule part of the source`.
+fn found_about_tasks(text: Str) -> Str {
+    val (program, first) = program_of("{TASKS}{text} fn main() -> () \{\}");
+    val (all, _, _) = check_traits(program, with_library: false);
+    val (bodies, types, others) = check_bodies(program, all);
+    mut p = program;
+    p.types = types;
+    mut problems = first.copy();
+    problems.extend(others);
+    problems.extend(check_rules(p, bodies));
+    problems.map(fn(d) => "{d.code} {d.rule} {p.text(d.at)}").join(", ")
+}
+
+test "a task is started in a scope" for (text, error) in [
+    ("fn m() -> () \{ scope \{ spawn f(); \} \}", ""),
+    ("fn m() -> () \{ scope \{ spawn \{ f(); \}; \} \}", ""),
+    ("fn m() -> () \{ spawn f(); \}", "E0903 R0903 spawn"),
+    ("fn m() -> () \{ scope as s \{ s.spawn f(); \} \}", ""),
+    ("fn m(s: Spawner) -> () \{ s.spawn f(); \}", ""),
+    ("fn m(s: Spawner) -> () \{ spawn f(); \}", "E0903 R0903 spawn"),
+    ("fn m() -> () \{ scope \{ spawn \{ spawn f(); \}; \} \}", "E0903 R0913 spawn"),
+    ("fn m() -> () \{ scope \{ val g = fn() \{ spawn f(); \}; \} \}", "E0903 R0913 spawn"),
+    ("fn m() -> () \{ scope \{ parallel for i in 0..2 \{ spawn f(); \} \} \}", "E0903 R0913 spawn"),
+    ("fn m() -> () \{ scope as s \{ spawn \{ s.spawn f(); \}; \} \}", ""),
+    ("fn m() -> () \{ scope \{ spawn \{ scope \{ spawn f(); \} \}; \} \}", ""),
+    ("fn m() -> () \{ 1.spawn f(); \}", "E0201 R0643 1"),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "the values of scopes and tasks" for (text, error) in [
+    ("fn m() -> Int => scope \{ val t = spawn f(); t.join() \};", ""),
+    ("fn m() -> () => scope \{ spawn f() \};", ""),
+    ("fn m() -> Int => scope \{ 1 \};", ""),
+    ("fn m() -> Str => scope \{ spawn \{ \"\" \}.join() \};", ""),
+    ("fn m() -> Int => scope \{ spawn \{ return 1; \}.join() \};", ""),
+    (
+        "fn m() -> Str => scope \{ val t = spawn \{ if true \{ return 1; \} \"\" \}; \"\" \};",
+        "E0201 R0643 \"\"",
+    ),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "where the errors of a task go" for (text, error) in [
+    ("fn m() -> () \{ scope \{ spawn e(); \} \}", "E0702 R0713 scope \{ spawn e(); \}"),
+    ("fn m() -> () fails E \{ scope \{ spawn e(); \} \}", ""),
+    ("fn m() -> () fails E \{ try scope \{ spawn e(); \}; \}", ""),
+    ("fn m() -> () \{ scope \{ spawn e(); \} catch x \{\}; \}", ""),
+    ("fn m() -> () \{ (scope \{ spawn e(); \}) catch x \{\}; \}", ""),
+    ("fn m() -> () \{ scope \{ spawn \{ e(); \}; \} \}", "E0701 R0715 e()"),
+    ("fn m() -> () \{ scope \{ val t = spawn e(); t.join() catch 0; \} \}", ""),
+    ("fn m() -> () \{ scope \{ val t = spawn e(); t.join(); \} \}", "E0701 R0715 t.join()"),
+    ("fn m() -> () \{ scope \{ spawn e().join() catch 0; \} \}", "E0204 R0636 join"),
+    ("fn m() -> () \{ scope \{ spawn \{ try e() \}.join() catch 0; \} \}", ""),
+    ("fn m() -> () \{ val g = fn() => scope \{ spawn e(); \}; g() catch x \{\}; \}", ""),
+    ("fn m(s: Spawner) -> () \{ s.spawn e(); \}", "E0701 R0941 s.spawn e()"),
+    ("fn m(s: Spawner) -> () \{ val t = s.spawn e(); t.join() catch 0; \}", ""),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "a task that is surely joined" for (text, error) in [
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e();  t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); if true \{ f(); \} t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); if true \{ return; \} t.join() catch 0; \} \} \}",
+        "E0702 R0713 scope \{ val t = spawn e(); if true \{ return; \} t.join() catch 0; \}",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); if true \{ break; \} t.join() catch 0; \} \} \}",
+        "E0702 R0713 scope \{ val t = spawn e(); if true \{ break; \} t.join() catch 0; \}",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); for j in 0..3 \{ break; \} t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); loop \{ break; \} t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); loop \{ return; \} t.join() catch 0; \} \} \}",
+        "E0702 R0713 scope \{ val t = spawn e(); loop \{ return; \} t.join() catch 0; \}",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); val g = fn() \{ return; \}; t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); spawn \{ return; \}; t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); parallel for j in 0..3 \{ return; \} t.join() catch 0; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); guard true else \{ return; \}; t.join() catch 0; \} \} \}",
+        "E0702 R0713 scope \{ val t = spawn e(); guard true else \{ return; \}; t.join() catch 0; \}",
+    ),
+    (
+        "fn m() -> () \{ for i in 0..3 \{ scope \{ val t = spawn e(); val x = f() == 1 && \{ return; \}; t.join() catch 0; \} \} \}",
+        "E0702 R0713 scope \{ val t = spawn e(); val x = f() == 1 && \{ return; \}; t.join() catch 0; \}",
+    ),
+    (
+        "fn m() -> () \{ scope \{ val t = spawn e(); if true \{ t.join() catch 0; \} \} \}",
+        "E0702 R0713 scope \{ val t = spawn e(); if true \{ t.join() catch 0; \} \}",
+    ),
+    (
+        "fn m() -> () \{ scope \{ mut t = spawn e(); t = spawn \{ try e() \}; t.join() catch 0; \} \}",
+        "E0702 R0713 scope \{ mut t = spawn e(); t = spawn \{ try e() \}; t.join() catch 0; \}",
+    ),
+    ("fn m() -> () \{ scope \{ val t = spawn e(); val x = 1 + (t.join() catch 0); \} \}", ""),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "what leaves a task" for (text, error) in [
+    ("fn m() -> () \{ loop \{ scope \{ spawn \{ break; \}; \} \} \}", "E0207 R0911 break"),
+    (
+        "fn m() -> () \{ o: loop \{ scope \{ spawn \{ continue o; \}; \} break o; \} \}",
+        "E0207 R0911 continue o",
+    ),
+    ("fn m() -> () \{ loop \{ parallel for i in 0..2 \{ break; \} \} \}", "E0207 R0969 break"),
+    ("fn m() -> () \{ parallel for i in 0..2 \{ continue; \} \}", "E0207 R0969 continue"),
+    ("fn m() -> () \{ parallel for i in 0..2 \{ return; \} \}", ""),
+    ("fn m() -> () \{ parallel for i in 0..2 \{ return 1; \} \}", "E0201 R0643 1"),
+    (
+        "fn m() -> () \{ parallel for i in 0..2 \{ try e(); \} \}",
+        "E0702 R0713 parallel for i in 0..2 \{ try e(); \}",
+    ),
+    ("fn m() -> () fails E \{ parallel for i in 0..2 \{ try e(); \} \}", ""),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "a task and a `Spawner` stay in their scope" for (text, error) in [
+    ("fn m() -> () \{ scope \{ val t = [spawn f()]; \} \}", "E0903 R0909 [spawn f()]"),
+    ("fn m() -> () \{ scope \{ val t = (spawn f(), 1); \} \}", "E0903 R0909 (spawn f(), 1)"),
+    ("fn m() -> () \{ scope as s \{ val t = [s]; \} \}", "E0903 R0905 [s]"),
+    ("fn m() -> () \{ scope \{ val t = if true \{ spawn f() \} else \{ spawn f() \}; \} \}", ""),
+    ("fn m() -> () \{ scope \{ val t = id(spawn f()); \} \}", ""),
+    (
+        "fn m() -> () \{ scope \{ val t = loop \{ break spawn f(); \}; \} \}",
+        "E0903 R0909 loop \{ break spawn f(); \}",
+    ),
+    ("fn m() -> () \{ val q = scope as s \{ s \}; \}", "E0903 R0905 s"),
+    ("fn m() -> () \{ scope \{ mut a = spawn f(); a = spawn f(); \} \}", ""),
+    (
+        "fn m() -> () \{ scope \{ mut a = spawn f(); scope \{ a = spawn f(); \} \} \}",
+        "E0903 R0909 spawn f()",
+    ),
+    ("fn m() -> () \{ scope as s \{ val g = fn() \{ s.spawn f(); \}; \} \}", "E0903 R0905 s"),
+    ("fn m() -> () \{ scope as s \{ call(fn() \{ s.spawn f(); 1 \}); \} \}", ""),
+    ("fn m() -> () \{ scope as s \{ keep(fn() \{ s.spawn f(); 1 \}); \} \}", "E0903 R0905 s"),
+    (
+        "fn m() -> () \{ scope as s \{ scope as t \{ spawn \{ t.spawn f(); s.spawn f(); \}; \} \} \}",
+        "",
+    ),
+    (
+        "fn m() -> () \{ scope as s \{ scope as t \{ s.spawn \{ t.spawn f(); \}; \} \} \}",
+        "E0903 R0922 t",
+    ),
+    (
+        "fn m() -> () \{ scope as s \{ scope \{ val t = spawn f(); s.spawn \{ t.join(); \}; \} \} \}",
+        "E0903 R0922 t",
+    ),
+    (
+        "fn m() -> () \{ scope as s \{ scope \{ val t = id(spawn f()); s.spawn \{ t.join(); \}; \} \} \}",
+        "E0903 R0922 t",
+    ),
+    (
+        "fn m() -> () \{ scope as s \{ scope \{ spawn f(); \} val t = id(spawn f()); s.spawn \{ t.join(); \}; \} \}",
+        "",
+    ),
+    ("fn m(s: Spawner) -> () \{ scope \{ s.spawn f(); spawn \{ s.spawn f(); \}; \} \}", ""),
+    ("fn m(s: Spawner) -> () \{ scope as t \{ s.spawn \{ t.spawn f(); \}; \} \}", "E0903 R0922 t"),
+    ("fn m(s: Spawner, t: Spawner) -> () \{ s.spawn \{ t.spawn f(); \}; \}", "E0903 R0922 t"),
+    ("fn m(s: Spawner) -> () \{ s.spawn \{ s.spawn f(); \}; \}", ""),
+    (
+        "impl T for Spawner \{ fn t(self) -> Int => 1; \} fn m() -> () \{ scope as s \{ val x: T = s; \} \}",
+        "E0903 R0905 s",
+    ),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "what a task takes and gives is `Send`" for (text, error) in [
+    ("fn m() -> () \{ val a = r(); scope \{ spawn \{ a.r; \}; \} \}", "E0902 R0926 a"),
+    ("fn m() -> () \{ scope \{ spawn \{ val a = r(); \}; \} \}", ""),
+    ("fn m() -> () \{ scope \{ spawn id(r()); \} \}", "E0902 R0926 spawn id(r())"),
+    ("fn m() -> () \{ scope \{ val t = spawn \{ r() \}; \} \}", "E0902 R0926 spawn \{ r() \}"),
+    (
+        "fn k() -> Int fails Kept => 1; fn m() -> () \{ scope \{ spawn k(); \} catch x \{\}; \}",
+        "E0902 R0926 spawn k()",
+    ),
+    ("fn m<T>(x: T) -> () \{ scope \{ spawn \{ x; \}; \} \}", "E0902 R0926 x"),
+    ("fn m<T: Send>(x: T) -> () \{ scope \{ spawn \{ x; \}; \} \}", ""),
+    ("fn m(g: fn() -> Int) -> () \{ scope \{ spawn \{ g(); \}; \} \}", "E0902 R0932 g"),
+    ("fn m(own g: fn() -> Int) -> () \{ scope \{ spawn \{ g(); \}; \} \}", ""),
+    (
+        "fn m() -> () \{ val a = r(); val g = fn() => \{ a.r; 1 \}; scope \{ spawn \{ g(); \}; \} \}",
+        "E0902 R0931 g",
+    ),
+    ("fn m() -> () \{ val a = r(); parallel for i in 0..2 \{ a.r; \} \}", "E0902 R0970 a"),
+    ("fn m() -> () with Clock \{ val a = r(); timeout(1s) \{ a.r; \} catch x \{\}; \}", ""),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "`race`" for (text, error) in [
+    ("fn m() -> Int => race \{ spawn f(); spawn \{ 2 \} \};", ""),
+    ("fn m() -> Int fails E => try race \{ spawn e(); spawn \{ 2 \} \};", ""),
+    (
+        "fn m() -> Int => race \{ spawn e(); spawn \{ 2 \} \};",
+        "E0701 R0715 race \{ spawn e(); spawn \{ 2 \} \}",
+    ),
+    ("fn m() -> () \{ race \{\}; \}", "E0904 R0955 race \{\}"),
+    ("fn m() -> () \{ race \{ f(); spawn f() \}; \}", "E0904 R0955 f();"),
+    (
+        "fn m() -> () \{ scope as s \{ race \{ s.spawn f(); spawn f() \}; \} \}",
+        "E0904 R0955 s.spawn f();",
+    ),
+    ("fn m() -> () \{ val x = race \{ spawn f(); spawn \{ \"\" \} \}; \}", "E0201 R0643 \"\""),
+    ("fn m() -> () \{ val a = r(); race \{ spawn \{ a.r; 1 \}; spawn f() \}; \}", "E0902 R0926 a"),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "`timeout`" for (text, error) in [
+    ("fn m() -> () with Clock \{ val x: Int = timeout(1s) \{ 5 \} catch 1; \}", ""),
+    (
+        "fn m() -> () \{ val x: Int = timeout(1s) \{ 5 \} catch 1; \}",
+        "E1001 R0952 timeout(1s) \{ 5 \}",
+    ),
+    ("fn m() -> () with Clock \{ timeout(1s) \{ 5 \}; \}", "E0701 R0715 timeout(1s) \{ 5 \}"),
+    ("fn m() -> () with Clock \{ timeout(1) \{ 5 \} catch 1; \}", "E0201 R0643 1"),
+    ("fn m() -> () with Clock \{ timeout() \{ 5 \} catch 1; \}", "E0203 R0416 timeout() \{ 5 \}"),
+    ("fn m() -> Int fails TimedOut, E with Clock => try timeout(1s) \{ try e() \};", ""),
+    (
+        "fn m() -> Int fails TimedOut with Clock => try timeout(1s) \{ spawn e(); 1 \};",
+        "E0702 R0710 try timeout(1s) \{ spawn e(); 1 \}",
+    ),
+    ("fn m() -> () with Clock \{ timeout(1s) \{ return; \} catch x \{\}; \}", ""),
+    ("fn m() -> () with Clock \{ timeout(1s) \{ spawn f() \} catch x \{\}; \}", ""),
+    (
+        "fn m() -> () with Clock \{ loop \{ timeout(1s) \{ break; \} catch x \{\}; \} \}",
+        "E0207 R0951 break",
+    ),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "`select`" for (text, error) in [
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ val x: Int = select \{ v = rx.recv() => 1, after(1s) => 2, default => 3 \}; \}",
+        "",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ select \{ _ = tx.send(1) => \{\}, v = rx.recv() => \{\} \} \}",
+        "",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ select \{\} \}",
+        "E0904 R0964 select \{\}",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ select \{ default => 1, default => 2 \}; \}",
+        "E0904 R0964 default => 2",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ select \{ x = f() => 1 \}; \}",
+        "E0904 R0964 f()",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ select \{ some(x) = rx.recv() => 1 \}; \}",
+        "E0208 R0977 some(x)",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ val x = select \{ v = rx.recv() => 1, default => \"\" \}; \}",
+        "E0201 R0643 \"\"",
+    ),
+    (
+        "fn m(rx: Receiver<Int>, tx: Sender<Int>) -> () with Clock \{ select \{ after(1) => 1 \}; \}",
+        "E0201 R0643 1",
+    ),
+    ("fn m() -> () \{ select \{ after(1s) => 1 \}; \}", "E1001 R0966 after(1s) => 1"),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}
+
+test "the options of `parallel for`" for (text, error) in [
+    ("fn m() -> () \{ parallel(chunk: 1, workers: 2) for i in 0..2 \{ f(); \} \}", ""),
+    ("fn m() -> () \{ parallel(workers: 2) for i in 0..2 \{ f(); \} \}", ""),
+    ("fn m() -> () \{ parallel(1) for i in 0..2 \{ f(); \} \}", "E0203 R0973 1"),
+    ("fn m() -> () \{ parallel(size: 1) for i in 0..2 \{ f(); \} \}", "E0203 R0973 size"),
+    ("fn m() -> () \{ parallel(chunk: 1, chunk: 2) for i in 0..2 \{ f(); \} \}", "E0203 R0416 2"),
+    ("fn m() -> () \{ parallel(chunk: \"\") for i in 0..2 \{ f(); \} \}", "E0201 R0643 \"\""),
+] {
+    expect((text, found_about_tasks(text)) == (text, error));
+}

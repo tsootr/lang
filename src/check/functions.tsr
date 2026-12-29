@@ -4,6 +4,29 @@ import ~/names.{DeclaredFunction};
 import ~/syntax.{Argument, ClosureForm, ClosureParam, Convention, Name, Node};
 import ~/types.{FunctionType, Generics, Program, twice_in_fails, Type};
 
+/// What `return` ends.
+@derive(Plain, Eq, Debug)
+enum OwnBody {
+    Function,
+    Closure,
+    Task,
+    /// The block of a `timeout`.
+    Timeout,
+    /// An iteration of a `parallel for`.
+    Iteration,
+}
+
+impl OwnBody {
+    /// What a message says about it, and the rule for leaving it with `break`.
+    fn described(self) -> (Str, Str) => match self {
+        .Function => ("the function", "R0257"),
+        .Closure => ("a closure", "R0261"),
+        .Task => ("a task", "R0911"),
+        .Timeout => ("the block of a `timeout`", "R0951"),
+        .Iteration => ("an iteration of a `parallel for`", "R0969"),
+    };
+}
+
 // Functions as values, and closures.
 impl Checker {
     /// The type, if it is one of functions.
@@ -162,14 +185,8 @@ impl Checker {
     fn closure(mut self, p: Program, form: ClosureForm, at: Span, context: Context) -> Id<Expr> {
         val wanted = self.wanted_function(p, form.params, context);
         val visible = self.here.visible.copy();
-        val loops = self.here.loops.copy();
-        val left = self.here.left.copy();
         val hidden = self.here.hidden.copy();
-        val lends = self.here.lends;
         val captures = self.captures(p, form.captures, context);
-        self.here.left.extend(loops.filter_map(fn(l) => l.label.copy()).map(fn(x) => x.text));
-        self.here.loops = [];
-        self.here.lends = none;
         mut params: List<(Convention, Id<Type>)> = [];
         mut patterns: List<Id<Pattern>> = [];
         val known = wanted.copy().map(fn(f) => f.params) ?? [];
@@ -185,27 +202,22 @@ impl Checker {
                 ?? self.solver.open.fresh(&self.solver.types, .Any),
         };
         // The errors of a closure go to the code that calls it (R0718).
-        val marks = self.here.marks.copy();
-        val collected = self.here.collected.copy();
-        self.here.marks = [];
-        self.here.collected = [];
         val exit = self.exit_of_closure(p, form, wanted);
-        val inside = Context { wanted: .Type(result), result: some(result), exit, reads: false };
-        val value = if context.keeps_errors {
-            self.all_passed_on(p, form.body, inside)
-        } else {
-            self.expr(p, form.body, inside)
-        };
-        val leaving = self.solver.types.errors(p.names, self.here.collected);
-        self.here.collected = collected;
-        self.here.marks = marks;
+        val (value, leaving) = self.own_body(
+            p,
+            .Closure,
+            result,
+            exit,
+            fn(mut c, inside) => if context.keeps_errors {
+                c.all_passed_on(p, form.body, inside)
+            } else {
+                c.expr(p, form.body, inside)
+            },
+        );
         val gone = self.here.visible.filter(fn(l) => !visible.contains(l));
         self.here.gone.extend(gone);
         self.here.visible = visible;
-        self.here.loops = loops;
-        self.here.left = left;
         self.here.hidden = hidden;
-        self.here.lends = lends;
         val errors = match exit {
             .Closure(t) | .Function(t) => t,
             .Collected | .Nowhere => leaving,
@@ -213,6 +225,43 @@ impl Checker {
         val ty = self.solver.types.add(.Function(FunctionType { params, result, errors }));
         val kind: ExprKind = .Closure(Closure { captures, params: patterns, value });
         self.made(p, kind, ty, at, context)
+    }
+
+    /// Checks a body in the function that `return` ends and that no `break` leaves. The errors that
+    /// leave it are the second part of the result, if `exit` collects them.
+    fn own_body(
+        mut self,
+        p: Program,
+        of: OwnBody,
+        result: Id<Type>,
+        exit: Exit,
+        check: fn(mut Checker, Context) -> Id<Expr>,
+    ) -> (Id<Expr>, Id<Type>) {
+        val body = self.here.body;
+        val loops = self.here.loops.copy();
+        val left = self.here.left.copy();
+        val lends = self.here.lends;
+        val marks = self.here.marks.copy();
+        val collected = self.here.collected.copy();
+        val scopes_outside = self.here.scopes_outside;
+        self.here.body = of;
+        self.here.left.extend(loops.filter_map(fn(l) => l.label.copy()).map(fn(x) => x.text));
+        self.here.loops = [];
+        self.here.lends = none;
+        self.here.marks = [];
+        self.here.collected = [];
+        self.here.scopes_outside = self.here.scopes.len();
+        val inside = Context { wanted: .Type(result), result: some(result), exit, reads: false };
+        val value = check(&self, inside);
+        val leaving = self.solver.types.errors(p.names, self.here.collected);
+        self.here.body = body;
+        self.here.loops = loops;
+        self.here.left = left;
+        self.here.lends = lends;
+        self.here.marks = marks;
+        self.here.collected = collected;
+        self.here.scopes_outside = scopes_outside;
+        (value, leaving)
     }
 
     /// Where the errors of a closure go: to those that it lists, or those that the wanted type

@@ -1,0 +1,349 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{Argument, Name, Node, SelectArm as ArmForm};
+import ~/types.{Program, Type};
+
+/// The options of a `parallel for` (R0973), in the order of their positions.
+val PARALLEL_OPTIONS: List<Str> = ["chunk", "workers"];
+
+/// A scope around the place that is checked.
+@derive(Copy)
+struct OpenScope {
+    /// Its `Spawner`, for `scope as name`.
+    name: Option<Id<Local>>,
+    /// The tasks that were started in it so far.
+    tasks: List<Id<Expr>>,
+}
+
+// Tasks: what starts one, and where its errors go. Passes of `rules` find out what can go into
+// a task, and where a `Task` or a `Spawner` can be.
+impl Checker {
+    // ---- Scopes --------------------------------------------------------------------
+
+    /// `scope as name { … }` (R0904, R0907). `n` is the form, if a `try` or a `catch` can stand
+    /// around it.
+    fn with_scope(
+        mut self,
+        p: Program,
+        name: Option<Name>,
+        body: Id<Node>,
+        at: Span,
+        context: Context,
+        n: Option<Id<Node>>,
+    ) -> Id<Expr> {
+        val is_handled = n.is_some() && n == self.here.handled;
+        val outside = self.here.visible.len();
+        val spawner = name.copy().map(fn(x) => self.declare(x, self.type_known(p, .Spawner), .Val));
+        self.here.scopes.push(OpenScope { name: spawner, tasks: [] });
+        // If nobody knows yet what is wanted, a `Task` at the end doesn't say it.
+        val is_open = context.wanted is .Type(t) && self.is_unknown(t);
+        val inner = if is_open { context.wants(.Any) } else { context };
+        val value = self.expr(p, body, inner);
+        val tasks = self.here.scopes.pop().map(fn(s) => s.tasks) ?? [];
+        self.leave(outside);
+        val is_task = self.arguments_of_known(p, self.type_of(value), .Task).is_some();
+        val ty = if is_task { self.solver.types.known.unit } else { self.type_of(value) };
+        val new = self.here.exprs.add(Expr { kind: .Scope(spawner, value), ty, at });
+        val errors = self.not_joined(p, value, tasks).map(fn(t) => t.1);
+        if is_handled {
+            // R0937: the `catch` behind it gets them.
+            for t in errors { self.may_fail(p, t, "scope", at); }
+            return if is_open { self.given(p, new, context) } else { new };
+        }
+        val whole = self.sent_on(p, new, errors, context.exit);
+        if is_open { self.given(p, whole, context) } else { whole }
+    }
+
+    /// The expression with a `try` around it, if tasks in it can fail with something (R0937).
+    fn sent_on(mut self, p: Program, e: Id<Expr>, errors: List<Id<Type>>, exit: Exit) -> Id<Expr> {
+        val some_can_fail = errors.any(
+            fn(t) => self.is_unknown(t) || !self.solver.types.members(self.now(p, t)).is_empty(),
+        );
+        if !some_can_fail { return e; }
+        val (ty, at) = (self.type_of(e), self.here.exprs[e].at);
+        val new = self.here.exprs.add(Expr { kind: .Try(e, [], context: none), ty, at });
+        self.leave_with(p, errors, new, at, exit);
+        new
+    }
+
+    /// The tasks whose errors go to their scope, each with the errors. The others are marked: the
+    /// code in `value` surely joins them (R0936).
+    fn not_joined(mut self, p: Program, value: Id<Expr>, tasks: List<Id<Expr>>) -> List<
+        (Id<Expr>, Id<Type>),
+    > {
+        if tasks.is_empty() { return []; }
+        val joined = self.surely_joined(p, value);
+        mut others: List<(Id<Expr>, Id<Type>)> = [];
+        for t in tasks {
+            if joined.contains(t) {
+                if &self.here.exprs[t].kind is .Spawn(mut s) { s.is_joined = true; }
+            } else if self.arguments_of_known(p, self.type_of(t), .Task) is some(parts) {
+                others.push((t, parts[1]));
+            }
+        }
+        others
+    }
+
+    /// Reports the tasks of a scope in another function that can fail (R0941).
+    fn report_tasks_of_others(mut self, p: Program, value: Id<Expr>) -> () {
+        val tasks = self.here.of_others.copy();
+        for (t, errors) in self.not_joined(p, value, tasks) {
+            val now = self.now(p, errors);
+            val members = self.solver.types.members(now);
+            if members.is_empty() || !self.type_is_right(now) || self.is_unknown(now) { continue; }
+            val at = self.here.exprs[t].at;
+            val message = "the task can fail with {self.listed(p, members)}, and nothing handles it";
+            self.problems.push(Diagnostic.error("E0701", "R0941", at, message).note(
+                at,
+                "its scope is in the function that gave the `Spawner`, and doesn't know its errors",
+            ).with_help("handle them in the task: `s.spawn \{ … catch e \{ … \} \}`"));
+        }
+    }
+
+    // ---- Starting a task -----------------------------------------------------------
+
+    /// `spawn value`, or `on.spawn value` (R0901, R0903).
+    fn spawned(
+        mut self,
+        p: Program,
+        on: Option<Id<Node>>,
+        body: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val spawner = on.map(
+            fn(n) => self.expr(p, n, context.wants(.Type(self.type_known(p, .Spawner)))),
+        );
+        val place = match spawner {
+            some(e) => match self.here.exprs[e].kind {
+                .Local(l) => self.here.scopes.position(fn(s) => s.name == some(l)),
+                _ => none,
+            }
+            none if self.here.scopes.len() > self.here.scopes_outside => {
+                some(self.here.scopes.len() - 1)
+            }
+            none => {
+                self.outside_of_scope(at);
+                none
+            }
+        };
+        val result = self.solver.open.fresh(&self.solver.types, .Any);
+        val new = self.task(p, spawner, body, result, at);
+        match place {
+            some(i) => self.here.scopes[i].tasks.push(new),
+            none => if spawner.is_some() { self.here.of_others.push(new); }
+        }
+        self.given(p, new, context)
+    }
+
+    /// Reports a `spawn` without a scope (R0903, R0913).
+    fn outside_of_scope(mut self, at: Span) -> () {
+        val word = Span { end: at.start + "spawn".len(), ..at };
+        val message = "`spawn` stands outside of a `scope`";
+        self.problems.push(
+            if self.here.scopes.is_empty() {
+                Diagnostic.error("E0903", "R0903", word, message).with_help(
+                    "write `scope \{ … \}` around the tasks",
+                )
+            } else {
+                val (what, _) = self.here.body.described();
+                Diagnostic.error("E0903", "R0913", word, message).note(
+                    word,
+                    "{what} has no scope of its own",
+                ).with_help("name the scope with `scope as s \{ … \}`, and write `s.spawn …`")
+            },
+        );
+    }
+
+    /// A task that computes a value of the type `result` (R0911).
+    fn task(
+        mut self,
+        p: Program,
+        on: Option<Id<Expr>>,
+        body: Id<Node>,
+        result: Id<Type>,
+        at: Span,
+    ) -> Id<Expr> {
+        val is_block = p[self.here.file].expr(body) is .Block(_);
+        // The task fails with its call, as if `try` stood before it.
+        val (value, errors) = self.own_body(
+            p,
+            .Task,
+            result,
+            .Collected,
+            fn(mut c, inside) => if is_block {
+                c.expr(p, body, inside)
+            } else {
+                c.all_passed_on(p, body, inside)
+            },
+        );
+        val ty = match p.names.known.get(.Task) {
+            some(d) => self.solver.types.add(.Declared(d, [result, errors])),
+            none => self.solver.types.known.wrong,
+        };
+        val kind: ExprKind = .Spawn(Spawn { on, value, is_joined: false });
+        self.here.exprs.add(Expr { kind, ty, at })
+    }
+
+    // ---- `race` and `timeout` --------------------------------------------------------
+
+    /// `race { spawn a; spawn b }` (R0954 to R0956)
+    fn race(mut self, p: Program, body: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        val forms = match p[self.here.file].expr(body) {
+            .Block(b) => {
+                mut all = b.statements.map(
+                    fn(n) => match p[self.here.file].statement(n) {
+                        .Expression(e) => (n, p[self.here.file].expr(e)),
+                        _ => (n, .Wrong),
+                    },
+                );
+                if b.value is some(v) { all.push((v, p[self.here.file].expr(v))); }
+                all
+            }
+            _ => return self.silent(p, at),
+        };
+        if forms.is_empty() {
+            val message = "this `race` has no tasks";
+            val problem = Diagnostic.error("E0904", "R0955", at, message);
+            return self.wrong(p, at, problem.with_help("start each task with `spawn`"));
+        }
+        // Only the value of the whole `race` becomes one of a trait type.
+        val result = match context.wanted {
+            .Type(t) if self.trait_parts(t).is_none() => t,
+            _ => self.solver.open.fresh(&self.solver.types, .Any),
+        };
+        mut tasks: List<Id<Expr>> = [];
+        mut errors: List<Id<Type>> = [];
+        for (n, form) in forms {
+            val place = p[self.here.file].at(n);
+            match form {
+                .Spawn(none, inside) => {
+                    val t = self.task(p, none, inside, result, place);
+                    if &self.here.exprs[t].kind is .Spawn(mut s) { s.is_joined = true; }
+                    if self.arguments_of_known(p, self.type_of(t), .Task) is some(parts) {
+                        errors.push(parts[1]);
+                    }
+                    tasks.push(t);
+                }
+                _ => {
+                    val message = "a `race` contains only tasks: `spawn …`";
+                    self.problems.push(Diagnostic.error("E0904", "R0955", place, message).with_help(
+                        "do this before the `race`, or in one of its tasks",
+                    ));
+                }
+            }
+        }
+        for t in errors { self.may_fail(p, t, "race", at); }
+        self.made(p, .Race(tasks), result, at, context)
+    }
+
+    /// `timeout(time) { … }`: a scope that is a body of its own (R0950, R0951).
+    fn timed(
+        mut self,
+        p: Program,
+        arguments: List<Argument>,
+        body: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val time = self.time_limit(p, "timeout", arguments, at, context);
+        val result = self.solver.open.fresh(&self.solver.types, .Any);
+        val place = p[self.here.file].at(body);
+        val (value, errors) = self.own_body(
+            p,
+            .Timeout,
+            result,
+            .Collected,
+            fn(mut c, inside) => c.with_scope(p, none, body, place, inside, none),
+        );
+        self.may_fail(p, errors, "timeout", at);
+        self.may_fail(p, self.type_known(p, .TimedOut), "timeout", at);
+        self.made(p, .Timeout(time, value), result, at, context)
+    }
+
+    /// The only argument of `timeout` or `after`.
+    fn time_limit(
+        mut self,
+        p: Program,
+        callee: Str,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val ty = self.solver.types.add(.Simple(.Duration));
+        val slot = Slot { name: "d", wanted: .Type(ty), convention: .Borrow, has_default: false };
+        val given = self.arguments(p, callee, [slot], at, arguments, context);
+        given.first().map(fn(g) => g.1) ?? self.silent(p, at)
+    }
+
+    // ---- `select` ------------------------------------------------------------------
+
+    /// `select { x = rx.recv() => …, after(time) => …, default => … }` (R0963, R0978)
+    fn selected(mut self, p: Program, arms: List<ArmForm>, at: Span, context: Context) -> Id<Expr> {
+        val known = self.solver.types.known;
+        val unused = context.wanted is .Nothing || context.wanted is .Type(t) && t == known.unit;
+        mut inner = if unused { context.wants(.Nothing) } else { context };
+        mut found: List<SelectArm> = [];
+        mut all_end = true;
+        for a in arms {
+            val outside = self.here.visible.len();
+            val waits: Waits = match a.waits {
+                .Operation(pattern, operation) => {
+                    // Nothing around the `select` handles its errors (R0965).
+                    val (e, calls) = self.with_failing(p, operation, context.wants(.Any));
+                    self.here.unmarked.extend(calls);
+                    .Operation(self.declared_by(p, pattern, self.type_of(e), .Val), e)
+                }
+                .After(arguments) => {
+                    .After(self.time_limit(p, "after", arguments, a.at, context))
+                }
+                .Nothing => .Nothing,
+            };
+            val body = self.expr(p, a.body, inner);
+            self.leave(outside);
+            val ty = self.type_of(body);
+            all_end = all_end && ty == known.never;
+            if inner.wanted is .Any | .Likely(_) && !self.fits_everywhere(ty) {
+                inner = context.wants(.Type(ty));
+            }
+            found.push(SelectArm { waits, body, at: a.at });
+        }
+        val ty = if all_end { known.never } else { self.type_of_arms(inner) };
+        self.here.exprs.add(Expr { kind: .Select(found), ty, at })
+    }
+
+    // ---- `parallel for` ------------------------------------------------------------
+
+    /// The `chunk` and the `workers` of a `parallel for` (R0973).
+    fn parallel_options(
+        mut self,
+        p: Program,
+        options: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> List<(Int, Id<Expr>)> {
+        val is_known = fn(a: Argument) => a.name.copy().map_or(
+            false,
+            fn(n) => PARALLEL_OPTIONS.contains(n.text),
+        );
+        for a in options {
+            if !is_known(a) {
+                val place = a.name.copy().map_or(p[self.here.file].at(a.value), fn(n) => n.at);
+                val message = "`parallel` takes only `chunk:` and `workers:`";
+                self.wrong_argument("R0973", place, message);
+            }
+        }
+        val int = self.solver.types.known.int;
+        val slots = PARALLEL_OPTIONS.map(
+            fn(name) => Slot { name, wanted: .Type(int), convention: .Borrow, has_default: true },
+        );
+        val named = options.filter(is_known);
+        self.arguments(p, "parallel", slots, at, named, context)
+    }
+
+    /// The block of a `parallel for`, and the errors that leave it (R0969).
+    fn iteration(mut self, p: Program, body: Id<Node>) -> (Id<Expr>, Id<Type>) {
+        val unit = self.solver.types.known.unit;
+        self.own_body(p, .Iteration, unit, .Collected, fn(mut c, inside) => c.expr(p, body, inside))
+    }
+}

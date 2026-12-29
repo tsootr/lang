@@ -73,9 +73,11 @@ impl Checker {
 
     /// `for x in xs` (R0242 to R0251).
     fn each(mut self, p: Program, form: ForForm, at: Span, context: Context) -> Id<Expr> {
-        if form.parallel {
-            return self.wrong(p, at, Diagnostic.not_yet(at, "loops that run in parallel"));
-        }
+        val options = if form.parallel {
+            some(self.parallel_options(p, form.options, at, context))
+        } else {
+            none
+        };
         val whole = self.expr(p, form.values, context.wants(.Any));
         val e = self.unwrapped(p, whole);
         val place = p[self.here.file].at(form.values);
@@ -93,7 +95,11 @@ impl Checker {
         val outside = self.here.visible.len();
         val pattern = self.each_pattern(p, form, item, is_entry && !form.takes, place);
         val id = self.enter(form.label, is_loop: false);
-        val body = self.expr(p, form.body, context.wants(.Nothing));
+        val (body, errors) = if form.parallel {
+            self.iteration(p, form.body)
+        } else {
+            (self.expr(p, form.body, context.wants(.Nothing)), self.solver.types.known.never)
+        };
         _ = self.here.loops.pop();
         self.leave(outside);
         val unit = self.solver.types.known.unit;
@@ -107,9 +113,12 @@ impl Checker {
             source,
             takes: form.takes,
             changes: form.changes,
+            parallel: options,
             body,
         });
-        self.made(p, kind, unit, at, context)
+        val loop_expr = self.here.exprs.add(Expr { kind, ty: unit, at });
+        val whole_loop = self.sent_on(p, loop_expr, [errors], context.exit);
+        self.given(p, whole_loop, context)
     }
 
     /// The pattern of a `for`. `is_entry` is true for the entries of a map that stay there.
@@ -220,8 +229,10 @@ impl Checker {
     fn no_label(self, word: Str, name: Name, at: Span) -> Diagnostic {
         val shown = name.text.copy();
         if self.here.left.contains(shown) {
-            val message = "`{word} {shown}` is inside a closure; it can't leave the loop `{shown}`";
-            return Diagnostic.error("E0215", "R0261", at, message);
+            val (what, rule) = self.here.body.described();
+            val message = "`{word} {shown}` is inside {what}; it can't leave the loop `{shown}`";
+            val code = if self.here.body == .Closure { "E0215" } else { "E0207" };
+            return Diagnostic.error(code, rule, at, message);
         }
         val message = "no loop around this has the label `{shown}`";
         Diagnostic.error("E0124", "R0259", name.at, message)
@@ -254,7 +265,7 @@ impl Checker {
         }
         if self.here.loops.is_empty() {
             if given is some(v) { _ = self.expr(p, v, context.wants(.Any)); }
-            return self.wrong_leave(outside("break", at), at);
+            return self.wrong_leave(self.no_loop("break", at), at);
         }
         val i = by_name ?? self.here.loops.len() - 1;
         val unit = self.solver.types.known.unit;
@@ -298,7 +309,7 @@ impl Checker {
             some(name) => self.labelled(name)
                 ?? return self.wrong_leave(self.no_label("continue", name, at), at),
             none if self.here.loops.is_empty() => return self.wrong_leave(
-                outside("continue", at),
+                self.no_loop("continue", at),
                 at,
             ),
             none => self.here.loops.len() - 1,
@@ -306,9 +317,15 @@ impl Checker {
         val kind: ExprKind = .Continue(self.here.loops[i].id);
         self.made(p, kind, self.solver.types.known.never, at, context)
     }
-}
 
-/// R0257
-fn outside(word: Str, at: Span) -> Diagnostic {
-    Diagnostic.error("E0207", "R0257", at, "`{word}` stands outside of a loop")
+    /// The error for a `break` or a `continue` without a loop (R0257).
+    fn no_loop(self, word: Str, at: Span) -> Diagnostic {
+        if self.here.body == .Function || self.here.body == .Closure {
+            return Diagnostic.error("E0207", "R0257", at, "`{word}` stands outside of a loop");
+        }
+        val (what, rule) = self.here.body.described();
+        Diagnostic.error("E0207", rule, at, "`{word}` can't leave {what}").with_help(
+            "`return` ends it",
+        )
+    }
 }

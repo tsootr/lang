@@ -118,7 +118,7 @@ error[E0608]: `next` can't be called on `Iterator`: the type doesn't say what `I
   help: give it in the type: `Iterator<Item = …>`
 ```
 
-- Rules: R0645, R0647, R0651
+- Rules: R0645, R0647, R0651, R1002
 
 ### E0609
 

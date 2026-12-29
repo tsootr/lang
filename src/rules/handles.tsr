@@ -1,0 +1,268 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies, Body, Expr, Local, Spawn};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/types.{Program, Type};
+
+/// R0905, R0909, R0922: a `Task` and a `Spawner`, the handles of a scope, are used only inside
+/// it. The types in declarations are checked where they are read, so this is about the values.
+fn wrong_handles(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        if !bodies.all[b].exprs.ids().any(
+            fn(e) => handle_in(p, bodies.all[b].exprs[e].ty).is_some(),
+        ) {
+            continue;
+        }
+        val h = Handles.new(p, bodies.all[b]);
+        mut found: List<Diagnostic> = [];
+        if h.stored(p, bodies.all[b]) is some(d) { found.push(d); }
+        for e in bodies.all[b].exprs.ids() {
+            found.extend(h.assigned(p, bodies.all[b], e));
+            found.extend(h.captured(p, bodies.all[b], e));
+            if h.left(p, bodies.all[b], e) is some(d) { found.push(d); }
+        }
+        for d in own found { if !out.any(fn(o) => o.at == d.at) { out.push(d); } }
+    }
+    out
+}
+
+/// Which handle a value of the type is or has in it.
+fn handle_in(p: Program, t: Id<Type>) -> Option<Known> => [Known.Task, .Spawner].find(
+    fn(k) => p.names.known.get(k).map_or(false, fn(d) => p.types.holds(t, d)),
+);
+
+/// The error for a handle that can't be used in this way.
+fn wrong_handle(k: Known, how: Str, at: Span) -> Diagnostic {
+    val (rule, help) = match k {
+        .Task => ("R0909", "join the task in its scope, and use its result"),
+        _ => ("R0905", "pass it as an argument to the function that starts the tasks"),
+    };
+    Diagnostic.error("E0903", rule, at, "a `{k:?}` can't be {how}").note(
+        at,
+        "it is used only inside its scope",
+    ).with_help(help)
+}
+
+/// The scope that a handle belongs to.
+@derive(Plain, Eq, Debug)
+enum ScopeOf {
+    /// One of this body.
+    Here(Id<Expr>),
+    /// The one of a `Spawner` that the function got.
+    Given(Id<Local>),
+}
+
+/// What is needed to follow the handles of a body.
+struct Handles {
+    /// The scopes of the body.
+    scopes: List<Id<Expr>>,
+    /// The values that each variable with a handle gets.
+    values: Map<Id<Local>, List<Id<Expr>>>,
+    /// The closures that only the function which gets them calls.
+    lent: Set<Id<Expr>>,
+    /// The tasks of a `race`, which ends before its handles do.
+    racers: Set<Id<Expr>>,
+}
+
+impl Handles {
+    /// Looks at the whole body once.
+    fn new(p: Program, body: Body) -> Handles {
+        mut h = Handles { scopes: [], values: [:], lent: chained(p, body), racers: Set.new() };
+        for e in body.exprs.ids() {
+            match body.exprs[e].kind {
+                .Scope(_, _) => h.scopes.push(e),
+                .Race(all) => { for t in all { _ = h.racers.insert(t); } }
+                .Block(statements, _) => {
+                    for s in statements {
+                        match s {
+                            .Let(q, v) if body.patterns[q].kind is .Name(l) => h.give(l, v),
+                            .Assign(to, v) if body.exprs[to].kind is .Local(l) => h.give(l, v),
+                            _ => {}
+                        }
+                    }
+                }
+                .Call(f, _, _, _, arguments) => {
+                    for (i, a) in arguments {
+                        val q = p.functions[f].params[i].copy();
+                        if q.convention != .Own && p.types[q.ty] is .Function(_) {
+                            _ = h.lent.insert(a);
+                        }
+                    }
+                }
+                .CallValue(_, arguments) => {
+                    for (convention, a) in arguments {
+                        if convention != .Own { _ = h.lent.insert(a); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        h
+    }
+
+    /// Notes a value of a variable.
+    fn give(mut self, l: Id<Local>, v: Id<Expr>) -> () {
+        mut all = self.values.get(l) ?? [];
+        all.push(v);
+        self.values[l] = all;
+    }
+
+    /// The innermost scope around a place.
+    fn around(self, body: Body, at: Span) -> Option<Id<Expr>> {
+        mut found: Option<Id<Expr>> = none;
+        for s in self.scopes {
+            val place = body.exprs[s].at;
+            val is_inside = found.map_or(true, fn(f) => body.exprs[f].at.contains(place));
+            if place != at && place.contains(at) && is_inside { found = some(s); }
+        }
+        found
+    }
+
+    /// The scope of the handle that a variable has. `seen` are the variables on the way here.
+    fn scope_of(self, body: Body, l: Id<Local>, seen: List<Id<Local>>) -> Option<ScopeOf> {
+        val named = self.scopes.find(
+            fn(s) => match body.exprs[s].kind {
+                .Scope(some(name), _) => name == l,
+                _ => false,
+            },
+        );
+        if named is some(s) { return some(.Here(s)); }
+        val values = match self.values.get(l) {
+            some(values) => values,
+            none if !body.locals[l].kind.is_variable() => return some(.Given(l)),
+            // Something else made it. Its scope is around the variable.
+            none => return self.around(body, body.locals[l].at).map(fn(s) => .Here(s)),
+        };
+        mut found: Option<ScopeOf> = none;
+        for v in values {
+            val next = match body.exprs[v].kind {
+                .Local(other) if seen.contains(other) => none,
+                .Local(other) => {
+                    mut before = seen.copy();
+                    before.push(l);
+                    self.scope_of(body, other, before)
+                }
+                .Spawn(t) => self.scope_of_task(body, v, t),
+                _ => self.around(body, body.exprs[v].at).map(fn(s) => .Here(s)),
+            };
+            // Of several, the innermost.
+            if next is some(n) && found.map_or(true, fn(f) => self.is_inside(body, n, f)) {
+                found = some(n);
+            }
+        }
+        found
+    }
+
+    /// The scope of the task that starts at `e`.
+    fn scope_of_task(self, body: Body, e: Id<Expr>, task: Spawn) -> Option<ScopeOf> {
+        if task.on is some(s) && body.exprs[s].kind is .Local(l) {
+            return self.scope_of(body, l, []);
+        }
+        self.around(body, body.exprs[e].at).map(fn(s) => .Here(s))
+    }
+
+    /// Whether the scope `inner` ends before `outer`, or is the same one.
+    fn is_inside(self, body: Body, inner: ScopeOf, outer: ScopeOf) -> Bool => match (inner, outer) {
+        (.Here(a), .Here(b)) => body.exprs[b].at.contains(body.exprs[a].at),
+        (.Here(_), .Given(_)) => true,
+        (.Given(a), .Given(b)) => a == b,
+        (.Given(_), .Here(_)) => false,
+    };
+
+    /// The first value that keeps a handle in it: `[spawn f()]`. The others follow from it.
+    fn stored(self, p: Program, body: Body) -> Option<Diagnostic> {
+        mut found: List<(Id<Expr>, Known)> = [];
+        mut with_one: List<(Id<Expr>, Known)> = [];
+        for e in body.exprs.ids() {
+            val k = handle_in(p, body.exprs[e].ty)
+                ?? match body.exprs[e].kind {
+                    // A trait type doesn't show what is in it.
+                    .AsTrait(v) => handle_in(p, body.exprs[v].ty) ?? continue,
+                    _ => continue,
+                };
+            val leaves = body.exprs[e].kind is .Loop(_, _) | .Timeout(_, _) | .AsTrait(_);
+            if !leaves && is_handle(p, body.exprs[e].ty) { continue; }
+            found.push((e, k));
+            if leaves || body.exprs[e].parts().any(fn(v) => is_handle(p, body.exprs[v].ty)) {
+                with_one.push((e, k));
+            }
+        }
+        // Another variable, or `[]`, has its type only because of a value that gets a handle.
+        val those = if with_one.is_empty() { found } else { with_one };
+        val (e, k) = try those.min_by_key(fn(x) => body.exprs[x.0].at.start);
+        some(wrong_handle(k, "stored", body.exprs[e].at))
+    }
+
+    /// An assignment of a handle to something outside of the innermost scope.
+    fn assigned(self, p: Program, body: Body, e: Id<Expr>) -> List<Diagnostic> {
+        mut out: List<Diagnostic> = [];
+        if body.exprs[e].kind is .Block(statements, _) {
+            for s in statements {
+                match s {
+                    .Assign(to, v) | .Put(to, _, v) => {
+                        val k = handle_in(p, body.exprs[v].ty) ?? continue;
+                        if self.stays(body, to, body.exprs[v].at) { continue; }
+                        out.push(wrong_handle(k, "stored outside its scope", body.exprs[v].at));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a place is a variable of the innermost scope around `at`.
+    fn stays(self, body: Body, place: Id<Expr>, at: Span) -> Bool => match body.exprs[place].kind {
+        .Local(l) => self.around(body, at).map_or(
+            true,
+            fn(s) => body.exprs[s].at.contains(body.locals[l].at),
+        ),
+        _ => false,
+    };
+
+    /// The handles that a closure or a task captures, and that end before it.
+    fn captured(self, p: Program, body: Body, e: Id<Expr>) -> List<Diagnostic> {
+        match body.exprs[e].kind {
+            .Closure(c) if !self.lent.contains(e) => {
+                captured_by(body, e, c).filter_map(fn((l, at)) {
+                    val k = try handle_in(p, body.locals[l].ty);
+                    some(wrong_handle(k, "captured by a closure that is kept", at))
+                })
+            }
+            .Spawn(t) if !self.racers.contains(e) => {
+                val of_task = self.scope_of_task(body, e, t) ?? return [];
+                used_from_outside(body, t.value, body.exprs[t.value].at).filter_map(fn((l, at)) {
+                    val k = try handle_in(p, body.locals[l].ty);
+                    val of_handle = try self.scope_of(body, l, []);
+                    if self.is_inside(body, of_task, of_handle) { return none; }
+                    val how = "captured by a task of another scope, which can end later";
+                    val problem = wrong_handle(k, how, at);
+                    some(Diagnostic { rule: "R0922", ..problem })
+                })
+            }
+            _ => [],
+        }
+    }
+
+    /// A handle that is the value of its scope. For a `Task`, that value is `()` (R0907).
+    fn left(self, p: Program, body: Body, e: Id<Expr>) -> Option<Diagnostic> {
+        val value = match body.exprs[e].kind {
+            .Scope(_, value) => value,
+            _ => return none,
+        };
+        if !is_handle(p, body.exprs[e].ty) { return none; }
+        val at = match body.exprs[value].kind {
+            .Block(_, some(last)) => body.exprs[last].at,
+            _ => body.exprs[value].at,
+        };
+        some(wrong_handle(.Spawner, "used outside its scope", at))
+    }
+}
+
+/// Whether the type is `Task` or `Spawner` itself, with no other handle in it.
+fn is_handle(p: Program, t: Id<Type>) -> Bool => match p.types[t] {
+    .Declared(d, inside) => [Known.Task, .Spawner].any(fn(k) => p.names.known.get(k) == some(d))
+        && inside.all(fn(x) => handle_in(p, x).is_none()),
+    _ => false,
+};

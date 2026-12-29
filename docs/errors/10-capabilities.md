@@ -39,7 +39,7 @@ error[E1002]: `with` is written on an `impl` of a trait only
   help: write it on the functions that need it
 ```
 
-- Rules: R1026
+- Rules: R0457, R1001, R1026
 - Example: [chapter 12](https://github.com/tsootr/book/blob/main/12-capabilities.md#rules)
 
 ### E1003

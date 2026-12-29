@@ -1,0 +1,65 @@
+import ~/base.{Id};
+import ~/check.{Bodies, Body, Expr, SelectArm};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/types.{Program};
+
+/// R0964: a `select` has an arm, at most one `default`, and each arm waits for something that it
+/// can wait for.
+fn wrong_operations(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        for e in bodies.all[b].exprs.ids() {
+            if bodies.all[b].exprs[e].kind is .Select(arms) {
+                out.extend(wrong_select(p, bodies.all[b], e, arms));
+            }
+        }
+    }
+    out
+}
+
+/// What is wrong with the arms of one `select`.
+fn wrong_select(p: Program, body: Body, e: Id<Expr>, arms: List<SelectArm>) -> List<Diagnostic> {
+    val at = body.exprs[e].at;
+    if arms.is_empty() {
+        return [
+            Diagnostic.error("E0904", "R0964", at, "this `select` has no arms").with_help(
+                "without an arm, it would wait forever",
+            ),
+        ];
+    }
+    mut out: List<Diagnostic> = [];
+    mut has_default = false;
+    for a in arms {
+        match a.waits {
+            .Operation(_, operation) if !is_of_channel(p, body, operation) => {
+                val place = body.exprs[operation].at;
+                val message = "an arm of `select` waits for `recv` or `send` of a channel";
+                out.push(Diagnostic.error("E0904", "R0964", place, message).with_help(
+                    "do this in a task that sends its result through a channel",
+                ));
+            }
+            .Nothing if has_default => {
+                val message = "this `select` has a second `default`";
+                out.push(Diagnostic.error("E0904", "R0964", a.at, message).with_help(
+                    "only the first one could run: remove one of them",
+                ));
+            }
+            .Nothing => has_default = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether an expression calls `recv` or `send` of a channel, also in a `try` or before a `catch`.
+fn is_of_channel(p: Program, body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Try(of, _, _) | .Catch(of, _, _) => is_of_channel(p, body, of),
+    .Call(f, _, _, some(of), _) if p.types[body.exprs[of].ty] is .Declared(d, _) => {
+        val k = if p.functions[f].name.text == "recv" { Known.Receiver } else { .Sender };
+        ["recv", "send"].contains(p.functions[f].name.text) && p.names.known.get(k) == some(d)
+    }
+    // It was reported.
+    .Wrong => true,
+    _ => false,
+};

@@ -180,7 +180,8 @@ impl Follower {
         }
         .AsFunction(v) => self.doubt(body, v),
         .Block(_, some(v)) => self.doubt(body, v),
-        .Using(_, v) => self.doubt(body, v),
+        .Using(_, v) | .Scope(_, v) => self.doubt(body, v),
+        .Select(arms) => arms.filter_map(fn(a) => self.doubt(body, a.body)).first(),
         .If(_, a, b) => self.doubt(body, a).or(b.map_or(none, fn(x) => self.doubt(body, x))),
         .Match(_, arms, _) => arms.filter_map(fn(a) => self.doubt(body, a.body)).first(),
         .Loop(id, _) => body.exprs
@@ -238,6 +239,11 @@ impl Follower {
                 }
                 .Return(some(v)) | .Yield(v) => self.moved(p, s, body, v),
                 .Closure(c) => self.moved(p, s, body, c.value),
+                .Spawn(t) => {
+                    self.moved(p, s, body, t.value);
+                    self.shared(p, s, body, t.value);
+                }
+                .For(l) if l.parallel.is_some() => self.shared(p, s, body, l.body),
                 .Block(statements, _) => {
                     for x in statements {
                         match x {
@@ -253,6 +259,26 @@ impl Follower {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Reports the variables from outside that a task uses, and that may hold a closure which isn't
+    /// `Send` (R0931, R0932).
+    fn shared(mut self, p: Program, s: Solver, body: Body, task: Id<Expr>) -> () {
+        for (l, at) in used_from_outside(body, task, body.exprs[task].at) {
+            val name = body.locals[l].name.copy();
+            match self.doubts.get(l) {
+                some(.Lent(_)) => self.report(lent(name, "used in a task", "R0932", at)),
+                some(.Captured(captured, ty, why, _)) => {
+                    val (note, help) = blocked(p, s, ty, why);
+                    val message = "the closure `{name}` can't be sent to another task: it captured `{captured}` of type `{s.types.show(p.names, ty)}`";
+                    self.report(Diagnostic.error("E0902", "R0931", at, message).note(
+                        at,
+                        note,
+                    ).with_help(help));
+                }
+                none => {}
             }
         }
     }
@@ -273,13 +299,8 @@ impl Follower {
         } else if !takes {
             match self.doubt(body, v) {
                 some(.Lent(name)) => {
-                    val at = body.exprs[v].at;
-                    val message = "`{name}` can't be given to a parameter that isn't a function";
-                    val why = "`{name}` is borrowed, and may have captured something that isn't `Send`";
-                    self.report(Diagnostic.error("E0902", "R0931", at, message).note(
-                        at,
-                        why,
-                    ).with_help("declare the parameter as `own {name}`"));
+                    val how = "given to a parameter that isn't a function";
+                    self.report(lent(name, how, "R0931", body.exprs[v].at));
                 }
                 some(_) => self.moved(p, s, body, v),
                 none => {}
@@ -309,6 +330,14 @@ impl Follower {
     }
 }
 
+/// The error for a parameter that only borrows a function.
+fn lent(name: Str, how: Str, rule: Str, at: Span) -> Diagnostic {
+    val why = "`{name}` is borrowed, and may have captured something that isn't `Send`";
+    Diagnostic.error("E0902", rule, at, "`{name}` can't be {how}").note(at, why).with_help(
+        "declare the parameter as `own {name}`",
+    )
+}
+
 /// The variable that a pattern gives the whole value.
 fn whole(body: Body, q: Id<Pattern>) -> Option<Id<Local>> => match body.patterns[q].kind {
     .Name(l) | .Bound(l, _) => some(l),
@@ -321,15 +350,17 @@ fn is_own_variable(body: Body, place: Id<Expr>) -> Bool => match body.exprs[plac
     _ => false,
 };
 
-/// The variables that a closure captures, each with where its body names it first. Without a
-/// capture list, they are those that are declared outside.
+/// The variables that a closure captures, each with where its body names it first.
 fn captured_by(body: Body, e: Id<Expr>, c: Closure) -> List<(Id<Local>, Span)> {
+    if c.captures.is_empty() { return used_from_outside(body, c.value, body.exprs[e].at); }
     val used = variables_used(body, c.value);
-    if c.captures.is_empty() {
-        val around = body.exprs[e].at;
-        return used.filter(fn(u) => !around.contains(body.locals[u.0].at));
-    }
     c.captures.map(fn((l, _)) => used.find(fn(u) => u.0 == l) ?? (l, body.locals[l].at))
+}
+
+/// The variables that an expression uses and that are declared outside of `around`, each with
+/// where it stands first.
+fn used_from_outside(body: Body, e: Id<Expr>, around: Span) -> List<(Id<Local>, Span)> {
+    variables_used(body, e).filter(fn(u) => !around.contains(body.locals[u.0].at))
 }
 
 /// The variables that an expression uses, each with where it stands first.

@@ -341,9 +341,9 @@ An implementation of `Iterator` gives only `Item` and `next`.
 
 ### R0457 How a function type is written
 
-It is `fn(T1, T2) -> R`, always with the return type. It can have conventions and a `fails` clause: `fn(mut List<Int>) -> ()`, `fn(Str) -> Int fails ParseError`.
+It is `fn(T1, T2) -> R`, always with the return type. It can have conventions and a `fails` clause: `fn(mut List<Int>) -> ()`, `fn(Str) -> Int fails ParseError`. It has no `with`, because a closure keeps the capabilities that it needs ([R1034](10-capabilities.md#r1034-a-closure-keeps-the-implementations-that-it-needs)).
 
-- Error: E0002
+- Error: E0002, E1002
 
 ### R0458 When a function fits a function type
 

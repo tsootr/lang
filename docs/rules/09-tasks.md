@@ -24,7 +24,7 @@ A function that gets it as an argument can start tasks in the scope.
 
 ### R0905 A `Spawner` can't be kept
 
-It is passed as an argument, but not stored or returned.
+It is passed as an argument, but not stored or returned. No type of a parameter has one inside, such as `List<Spawner>`.
 
 - Error: E0903
 
@@ -42,7 +42,7 @@ When the block ends with a `Task`, the value is `()`.
 
 ### R0909 A `Task` can't leave its scope
 
-It can't be stored in a type, returned, or put into a variable from outside.
+It can't be stored in a type, returned, or put into a variable from outside. A parameter can be a `Task`, but not something with one inside, such as `List<Task<Int, Never>>`.
 
 - Error: E0903
 
@@ -135,7 +135,9 @@ Each task of a `for mut` loop changes its own item.
 
 ### R0926 Only a `Send` value goes from one task to another
 
-This holds for what a task captures, for the arguments of a function that is started as a task, for what is sent through a channel, and for the result of a task. The error names the type, and the field that is the reason.
+This holds for what a task captures, and for its result. A `Sender` or a `Receiver` is `Send` only if its values are. The error names the type, and the field that is the reason.
+
+What a task makes itself and keeps can have any type, as the argument in `spawn f(Rc.new(1))` ([R0902](#r0902-the-whole-expression-runs-in-the-task)). So can the values of a channel that only one task uses.
 
 - Error: E0902
 
@@ -183,7 +185,7 @@ So only an error whose type is `Send` converts to it.
 
 ### R0935 When a task is surely joined
 
-The block of the scope calls `join()` on it in a statement that isn't in an `if`, an arm, a loop or a closure, and nothing before it leaves the scope.
+The block of the scope calls `join()` on it in a statement that isn't in an `if`, an arm, a loop or a closure, and nothing before it leaves the scope. A `return` in another task, in a closure, in the block of a `timeout` or in a `parallel for` leaves only that.
 
 ### R0936 The errors of a task that is surely joined go to its `join`
 
