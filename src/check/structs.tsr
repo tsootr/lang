@@ -1,0 +1,250 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, Known};
+import ~/syntax.{Argument, FieldValue, Name, Node};
+import ~/types.{Field as FieldType, Program, Type};
+
+// What makes a value of a struct or an enum.
+impl Checker {
+    /// `of { x: 1, y, ..rest }`
+    fn literal(
+        mut self,
+        p: Program,
+        of: Id<Node>,
+        values: List<FieldValue>,
+        rest: Option<Id<Node>>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val name = Name { text: p.text(p[self.here.file].at(of)), at: p[self.here.file].at(of) };
+        val meant = self.meant(p, of, context);
+        val found = match meant {
+            .Type(t) if t != self.solver.types.known.wrong => {
+                self.fields(p, t).map(fn(f) => (t, f.0, f.1))
+            }
+            _ => none,
+        };
+        val (ty, d, fields) = match found {
+            some((t, d, fields)) if !fields.is_empty() || self.is_marker(p, t) => (t, d, fields),
+            _ => {
+                for v in values {
+                    if v.value is some(e) { _ = self.expr(p, e, context.wants(.Any)); }
+                }
+                if rest is some(e) { _ = self.expr(p, e, context.wants(.Any)); }
+                return match meant {
+                    .Wrong => self.silent(p, at),
+                    .Variant(_, _) => {
+                        val message = "`{name.text}` is a variant, not a struct";
+                        val problem = Diagnostic.error("E0124", "R0144", name.at, message);
+                        self.wrong(p, at, problem.with_help("write `{name.text}(…)`"))
+                    }
+                    _ => {
+                        val message = "`{name.text}` isn't a struct";
+                        self.wrong(p, at, Diagnostic.error("E0124", "R0144", name.at, message))
+                    }
+                };
+            }
+        };
+        mut out: List<(Int, Id<Expr>)> = [];
+        for v in values {
+            val text = v.name.text;
+            val i = fields.position(fn(f) => f.name.text == text)
+                ?? {
+                    val all = fields.map(fn(f) => f.name.text.copy());
+                    self.problems.push(missing_member(v.name, "field", "`{name.text}`", all));
+                    if v.value is some(e) { _ = self.expr(p, e, context.wants(.Any)); }
+                    continue;
+                };
+            self.look_at_field(p, d, fields[i], v.name);
+            if out.any(fn(o) => o.0 == i) {
+                val message = "field `{text}` is given twice";
+                self.problems.push(Diagnostic.error("E0210", "R0505", v.name.at, message));
+            }
+            val wanted = context.wants(.Type(fields[i].ty));
+            val value = match v.value {
+                some(e) => self.expr(p, e, wanted),
+                none => {
+                    val named = self.meant_by_name(p, v.name, wanted);
+                    self.value(p, named, v.name, wanted)
+                }
+            };
+            out.push((i, value));
+        }
+        val others = rest.map(fn(e) => self.expr(p, e, context.wants(.Type(ty))));
+        self.all_given(p, d, fields, out.map(fn(o) => o.0), others.is_some(), name);
+        self.made(p, .Struct(ty, out, others), ty, at, context)
+    }
+
+    /// Whether a literal gives every field that needs a value (R0505), and doesn't leave out
+    /// one that it can't see (R0508).
+    fn all_given(
+        mut self,
+        p: Program,
+        d: Id<Declared>,
+        fields: List<FieldType>,
+        given: List<Int>,
+        has_rest: Bool,
+        name: Name,
+    ) -> () {
+        val hidden = fields.enumerate().filter(fn((_, f)) => !self.sees_field(p, d, f));
+        if hidden.first() is some((_, f)) && !hidden.any(fn((i, _)) => given.contains(i)) {
+            self.look_at_field(p, d, f, name);
+        }
+        if has_rest { return; }
+        val missing = fields
+            .enumerate()
+            .filter(fn((i, f)) => !f.has_default && !given.contains(i) && self.sees_field(p, d, f))
+            .map(fn((_, f)) => "`{f.name.text}`");
+        if missing.is_empty() { return; }
+        val word = if missing.len() == 1 { "field" } else { "fields" };
+        val message = "missing {word} {missing.join(", ")} in the literal of `{name.text}`";
+        self.problems.push(Diagnostic.error("E0210", "R0505", name.at, message));
+    }
+
+    /// `Pair(1, "a")` for a struct whose fields have positions (R0509).
+    fn call_struct(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val name = Name { text: p.text(place), at: place };
+        val (d, fields) = self.fields(p, t) ?? return self.silent(p, at);
+        // R0510: all of them are private to the module.
+        if fields.first() is some(f) { self.look_at_field(p, d, f, name); }
+        val slots = fields.map(fn(f) => Slot.plain(f.name.text, f.ty));
+        val given = self.arguments(p, name.text, slots, place, arguments, context);
+        self.made(p, .Struct(t, given, none), t, at, context)
+    }
+
+    /// `Shape.Circle(r: 2)`
+    fn call_variant(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        i: Int,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val variant = self.variants(p, t)[i].copy();
+        val name = variant.name.text.copy();
+        if variant.fields.is_empty() {
+            self.only_check(p, arguments, context);
+            val message = "variant `{name}` has no fields: write it without `(…)`";
+            return self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message));
+        }
+        mut slots: List<Slot> = [];
+        for n, f in variant.fields.enumerate() {
+            slots.push(Slot.plain(f.0.copy().map_or("{n}", fn(x) => x.text), f.1));
+        }
+        val given = self.arguments(p, name, slots, place, arguments, context);
+        self.made(p, .Variant(t, i, given), t, at, context)
+    }
+
+    /// `.Circle(r: 2)`: a variant of the type that is wanted (R0517).
+    fn short_variant(
+        mut self,
+        p: Program,
+        name: Name,
+        arguments: Option<List<Argument>>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val given = arguments.copy() ?? [];
+        val wanted = match context.wanted {
+            .Type(t) => some(self.solver.open.outer(self.solver.types, t)),
+            .Any | .Nothing => none,
+        };
+        val ty = match wanted {
+            some(t) if t == self.solver.types.known.wrong => {
+                self.only_check(p, given, context);
+                return self.silent(p, at);
+            }
+            some(t) if !(self.solver.types[t] is .Open(_)) => self.enum_with(p, t, name.text),
+            _ => {
+                self.only_check(p, given, context);
+                val message = "nothing says which enum `.{name.text}` belongs to";
+                val problem = Diagnostic.error("E0218", "R0517", name.at, message);
+                return self.wrong(p, at, problem.with_help("write the enum before the dot"));
+            }
+        };
+        val all = self.variants(p, ty);
+        if all.position(fn(v) => v.name.text == name.text) is some(i) {
+            if some(ty) != wanted {
+                return self.wrong(
+                    p,
+                    at,
+                    Diagnostic.not_yet(at, "a value that becomes an `Option`"),
+                );
+            }
+            if arguments is some(those) {
+                return self.call_variant(p, ty, i, name.at, those, at, context);
+            }
+            if all[i].fields.is_empty() {
+                return self.made(p, .Variant(ty, i, []), ty, at, context);
+            }
+            val message = "variant `{name.text}` has fields: write `.{name.text}(…)`";
+            return self.wrong(p, at, Diagnostic.error("E0201", "R0516", name.at, message));
+        }
+        self.only_check(p, given, context);
+        val shown = self.shown(p, ty);
+        if self.solver.types[ty] is .Declared(d, _) && p.items[d] is .Enum(_, _) {
+            val others = all.map(fn(v) => v.name.text.copy());
+            return self.wrong(p, at, missing_member(name, "variant", shown, others));
+        }
+        val message = "`.{name.text}` needs an enum here, found {shown}";
+        self.wrong(p, at, Diagnostic.error("E0201", "R0517", name.at, message))
+    }
+
+    /// The enum that has a variant: the wanted type, or the one inside an `Option`.
+    fn enum_with(mut self, p: Program, wanted: Id<Type>, name: Str) -> Id<Type> {
+        match self.solver.types[wanted].copy() {
+            .Declared(d, inside) if p.names.known.get(Known.Option) == some(d) => {
+                if self.variants(p, wanted).any(fn(v) => v.name.text == name) {
+                    wanted
+                } else {
+                    inside[0]
+                }
+            }
+            _ => wanted,
+        }
+    }
+
+    /// `(a, b)`. If a tuple is wanted, its parts say what is wanted of these.
+    fn tuple(mut self, p: Program, parts: List<Id<Node>>, at: Span, context: Context) -> Id<Expr> {
+        val wanted = match context.wanted {
+            .Type(t) => match self.solver.types[
+                self.solver.open.outer(self.solver.types, t),
+            ].copy() {
+                .Tuple(all) if all.len() == parts.len() => all,
+                _ => [],
+            }
+            .Any | .Nothing => [],
+        };
+        mut values: List<Id<Expr>> = [];
+        mut types: List<Id<Type>> = [];
+        for i, n in parts.enumerate() {
+            val inner: Wanted = match wanted.get(i) {
+                some(t) => .Type(t),
+                none => .Any,
+            };
+            val e = self.expr(p, n, context.wants(inner));
+            values.push(e);
+            // What leaves or was reported fits, whatever is wanted there.
+            types.push(
+                if self.fits_everywhere(self.type_of(e)) {
+                    wanted.get(i) ?? self.type_of(e)
+                } else {
+                    self.type_of(e)
+                },
+            );
+        }
+        val ty = self.solver.types.add(.Tuple(types));
+        self.made(p, .Tuple(values), ty, at, context)
+    }
+}

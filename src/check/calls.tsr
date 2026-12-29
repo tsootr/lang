@@ -1,8 +1,19 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, DeclaredFunction};
-import ~/syntax.{Argument, Name, Node};
-import ~/types.{misplaced, Program, Type};
+import ~/names.{DeclaredFunction, Known};
+import ~/syntax.{Argument, Convention, Name, Node};
+import ~/types.{Program, Type};
+
+/// What a call wants for one parameter.
+@derive(Copy)
+struct Slot { name: Str, wanted: Wanted, convention: Convention, has_default: Bool }
+
+impl Slot {
+    /// The one of a field, whose value is moved in.
+    fn plain(name: Str, ty: Id<Type>) -> Slot {
+        Slot { name: name.copy(), wanted: .Type(ty), convention: .Own, has_default: false }
+    }
+}
 
 impl Checker {
     /// `callee(arguments)`
@@ -14,82 +25,114 @@ impl Checker {
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val known = self.solver.types.known;
-        val place = p[self.file].at(callee);
-        match self.meaning_of(p, callee).and_then(fn(m) => m) {
-            some(.Item(d)) => match p.names.declared[d].item {
-                .Function(_) if p.names.known.get(.Println) == some(d) => {
-                    self.call_println(p, place, arguments, at, context)
-                }
-                .Function(f) if later_in_call(p.names.functions[f].item) is some(what) => {
-                    self.wrong(p, at, Diagnostic.not_yet(place, what))
-                }
-                .Function(f) => self.call_function(p, f, place, arguments, at, context),
-                .Struct(_) | .Alias(_) if self.number_type(p, d) is some(to) => {
-                    self.conversion(p, to, place, arguments, at, context)
-                }
-                .Struct(s) if s.positional => {
-                    self.wrong(p, at, Diagnostic.not_yet(place, "fields with positions"))
-                }
-                .Struct(_) | .Enum(_) | .Alias(_) => {
-                    val message = "the type `{p.text(place)}` can't be called";
-                    self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message))
-                }
-                .Trait(_, _) | .Constant(_) | .Contract(_) | .Derive(_) => {
-                    self.wrong(p, at, Diagnostic.not_yet(place, "this call"))
+        val place = p[self.here.file].at(callee);
+        val meant = match p[self.here.file].expr(callee) {
+            .Member(of, name) => {
+                val before = self.meant(p, of, context);
+                match self.receiver(p, before, name, of, context) {
+                    some(e) => {
+                        return self.call_method(p, e, name, place, arguments, at, context);
+                    }
+                    none => self.member(p, before, name, place, context),
                 }
             }
-            some(.Module(_)) => {
-                val message = "`{p.text(place)}` is a module, which can't be called";
+            _ => self.meant(p, callee, context),
+        };
+        match meant {
+            .Function(f) if self.is_known(p, f, .Println) => {
+                self.call_println(p, place, arguments, at, context)
+            }
+            .Function(f) => self.call_function(p, f, none, place, arguments, at, context),
+            .Variant(t, i) => self.call_variant(p, t, i, place, arguments, at, context),
+            .Type(t) if self.is_number(t) => self.conversion(p, t, place, arguments, at, context),
+            .Type(t) if self.is_positional(p, t) => {
+                self.call_struct(p, t, place, arguments, at, context)
+            }
+            .Wrong => {
+                self.only_check(p, arguments, context);
+                self.silent(p, at)
+            }
+            .Type(_) | .Trait(_) | .Module(_) => {
+                self.only_check(p, arguments, context);
+                val what = match meant {
+                    .Type(_) => "type",
+                    .Trait(_) => "trait",
+                    _ => "module",
+                };
+                val message = "the {what} `{p.text(place)}` can't be called";
                 self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message))
             }
-            some(meaning) => {
-                val name = Name { text: p.text(place), at: place };
-                match misplaced(p.names, some(meaning), name, "function") {
-                    some(problem) => self.wrong(p, at, problem),
-                    none => self.silent(p, at),
-                }
-            }
-            none => {
-                val e = self.expr(p, callee, context.wants(.Any));
+            .Value(e) => {
+                self.only_check(p, arguments, context);
                 val ty = self.type_of(e);
-                if ty == known.wrong { return self.silent(p, at); }
-                val text = p.text(place);
-                val message = "`{text}` has type `{self.show(p, ty)}`, not a function type";
+                if ty == self.solver.types.known.wrong { return self.silent(p, at); }
+                if self.solver.types[ty] is .Function(_) {
+                    return self.wrong(p, at, Diagnostic.not_yet(place, "functions as values"));
+                }
+                val message = "`{p.text(place)}` has type {self.shown(p, ty)}, not a function type";
                 self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message))
             }
         }
     }
 
-    /// The type of numbers that a declaration is, or that an alias stands for.
-    fn number_type(self, p: Program, d: Id<Declared>) -> Option<Id<Type>> {
-        val t = match p.items[d] {
-            .Alias(_, of) => of,
-            _ => p.simple.get(d) ?? self.solver.types.known.wrong,
+    /// The value before the dot of a call, if what stands there is one. The name of a struct
+    /// without fields calls both kinds of functions (R0533).
+    fn receiver(
+        mut self,
+        p: Program,
+        before: Meant,
+        name: Name,
+        of: Id<Node>,
+        context: Context,
+    ) -> Option<Id<Expr>> {
+        val is_value = match before {
+            .Value(_) => true,
+            .Variant(t, i) => self.variants(p, t)[i].fields.is_empty(),
+            .Type(t) if self.is_marker(p, t) => match self.own_member(p, t, name.text) {
+                some(.Function(f)) => p.functions[f].receiver.is_some(),
+                _ => false,
+            }
+            _ => false,
         };
-        if self.is_number(t) { some(t) } else { none }
+        if !is_value { return none; }
+        val at = p[self.here.file].at(of);
+        some(self.value(p, before, Name { text: p.text(at), at }, context.wants(.Any)))
     }
 
-    /// A call of a function of the program. The arguments are matched with the
-    /// parameters first, and then checked in the order in which they are written.
+    /// Whether a function is the one that the compiler knows by this name.
+    fn is_known(self, p: Program, f: Id<DeclaredFunction>, k: Known) -> Bool {
+        val d = p.names.known.get(k) ?? return false;
+        p.names.declared[d].item is .Function(g) && g == f
+    }
+
+    /// A call of a function of the program, or of a method with its receiver. The arguments
+    /// are matched with the parameters first, and then checked in the order in which they
+    /// are written.
     fn call_function(
         mut self,
         p: Program,
         f: Id<DeclaredFunction>,
+        receiver: Option<Id<Expr>>,
         place: Span,
         arguments: List<Argument>,
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val params = p.functions[f].params.map(fn(a) => (a.name.text.copy(), Wanted.Type(a.ty)));
-        val given = self.arguments(p, p.functions[f].name.text, params, place, arguments, context);
-        self.made(
-            p,
-            .Call(function: f, at: place, arguments: given),
-            p.functions[f].result,
-            at,
-            context,
-        )
+        if later_in_call(p, p.names.functions[f]) is some(what) {
+            self.only_check(p, arguments, context);
+            return self.wrong(p, at, Diagnostic.not_yet(place, what));
+        }
+        val slots = p.functions[f].params.map(
+            fn(a) => Slot {
+                name: a.name.text.copy(),
+                wanted: .Type(a.ty),
+                convention: a.convention,
+                has_default: a.has_default,
+            },
+        );
+        val given = self.arguments(p, p.functions[f].name.text, slots, place, arguments, context);
+        val kind: ExprKind = .Call(function: f, at: place, receiver, arguments: given);
+        self.made(p, kind, p.functions[f].result, at, context)
     }
 
     /// `println(x)`. The argument can have any type that has a text.
@@ -101,7 +144,8 @@ impl Checker {
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val given = self.arguments(p, "println", [("x", .Any)], place, arguments, context);
+        val slot = Slot { name: "x", wanted: .Any, convention: .Borrow, has_default: false };
+        val given = self.arguments(p, "println", [slot], place, arguments, context);
         val (_, argument) = given.first() ?? return self.silent(p, at);
         self.shows(p, argument, debug: false, at: place);
         val kind: ExprKind = .CallKnown(known: .Println, at: place, argument);
@@ -115,7 +159,7 @@ impl Checker {
         mut self,
         p: Program,
         callee: Str,
-        params: List<(Str, Wanted)>,
+        slots: List<Slot>,
         place: Span,
         arguments: List<Argument>,
         context: Context,
@@ -127,11 +171,17 @@ impl Checker {
         mut complete = true;
         for n in 0..arguments.len() {
             val value = arguments[n].value;
-            val at = p[self.file].at(value);
-            val found = match arguments[n].name {
+            val at = p[self.here.file].at(value);
+            // R0415: behind an argument with a name, a variable stands for the parameter with
+            // its name.
+            val called = match p[self.here.file].expr(value) {
+                .Name(variable) if named => arguments[n].name.copy().or(some(variable)),
+                _ => arguments[n].name.copy(),
+            };
+            val found = match called {
                 some(name) => {
                     named = true;
-                    val i = params.position(fn(x) => x.0 == name.text);
+                    val i = slots.position(fn(x) => x.name == name.text);
                     if i.is_none() {
                         self.wrong_argument(
                             "R0416",
@@ -150,8 +200,8 @@ impl Checker {
                     );
                     none
                 }
-                none if n >= params.len() => {
-                    val message = "`{callee}` takes {count(params.len())}, found more";
+                none if n >= slots.len() => {
+                    val message = "`{callee}` takes {count(slots.len())}, found more";
                     self.wrong_argument("R0416", at, message);
                     none
                 }
@@ -160,21 +210,75 @@ impl Checker {
             match found {
                 some(i) => {
                     if given.any(fn(g) => g.0 == i) {
-                        self.wrong_argument("R0416", at, "`{params[i].0}` is given twice");
+                        self.wrong_argument("R0416", at, "`{slots[i].name}` is given twice");
                     }
-                    given.push((i, self.expr(p, value, context.wants(params[i].1))));
+                    val slot = slots[i].copy();
+                    val e = self.argument(
+                        p,
+                        value,
+                        slot.wanted,
+                        slot.convention,
+                        slot.name,
+                        context,
+                    );
+                    given.push((i, e));
                 }
                 // Its own mistakes are still found.
-                none => { _ = self.expr(p, value, context.wants(.Any)); }
+                none => { _ = self.argument(p, value, .Any, .Borrow, "", context); }
             }
         }
-        val names = params.map(fn(x) => "`{x.0}`");
-        val missing = names.enumerate().filter(fn((i, _)) => !given.any(fn(g) => g.0 == i));
+        val missing = slots
+            .enumerate()
+            .filter(fn((i, s)) => !s.has_default && !given.any(fn(g) => g.0 == i))
+            .map(fn((_, s)) => "`{s.name}`");
         if complete && !missing.is_empty() {
-            val all = missing.map(fn((_, name)) => name).join(" and ");
+            val all = missing.join(" and ");
             self.wrong_argument("R0416", place, "missing {all} in the call of `{callee}`");
         }
         given
+    }
+
+    /// One argument, written as its parameter wants it (R0339, R0340). Without a name, the
+    /// parameter isn't known, and `&` can stand there or not.
+    fn argument(
+        mut self,
+        p: Program,
+        n: Id<Node>,
+        wanted: Wanted,
+        convention: Convention,
+        name: Str,
+        context: Context,
+    ) -> Id<Expr> {
+        val at = p[self.here.file].at(n);
+        val inside = match p[self.here.file].expr(n) {
+            .Unary(.Change, of) => some(of),
+            _ => none,
+        };
+        if convention != .Change || name == "" {
+            if inside.is_some() && name != "" {
+                val message = "parameter `{name}` isn't `mut`, so its argument has no `&`";
+                self.problems.push(Diagnostic.error("E0211", "R0340", at, message));
+            }
+            return self.expr(p, inside ?? n, context.wants(wanted));
+        }
+        // R0341: it has exactly the type of the parameter.
+        val e = self.expr(p, inside ?? n, context.wants(.Any));
+        if !self.is_place(e) && !self.fits_everywhere(self.type_of(e)) {
+            val message = "parameter `{name}` is `mut`, so its argument is a variable or a part of one";
+            return self.wrong(p, at, Diagnostic.error("E0211", "R0339", at, message));
+        }
+        if inside.is_none() {
+            val message = "parameter `{name}` is `mut`, so its argument is written with `&`";
+            self.problems.push(Diagnostic.error("E0211", "R0340", at, message).with_help(
+                "write `&{p.text(at)}`",
+            ));
+        } else {
+            _ = self.must_change(p, e, "R0339", self.here.exprs[e].at);
+        }
+        match wanted {
+            .Type(t) => self.fitted(p, e, t, self.here.exprs[e].at),
+            .Any | .Nothing => e,
+        }
     }
 
     fn wrong_argument(mut self, rule: Str, at: Span, message: Str) -> () {

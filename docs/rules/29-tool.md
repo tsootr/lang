@@ -273,7 +273,7 @@ Every command that checks a program runs them.
 |---|---|---|---|
 | `unread-variable` | warn | a variable that nothing reads | R2946 |
 | `prefer-val` | warn | a `mut` that never changes | R2947 |
-| `unused-label` | warn | a label that nothing names | R0258 |
+| `unused-label` | warn | a label that nothing names | R0264 |
 | `deprecated` | warn | a use of something with `@deprecated` | R1350 |
 | `needless-catch` | warn | a `catch` that nothing needs | R0731 |
 | `unnamed-literal-arg` | warn | a `true` or a number without a name in a call | R0420 |

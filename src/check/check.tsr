@@ -27,17 +27,13 @@
 //! 2. a function that makes it, called from `Checker.expr` or
 //!    `Checker.statement`.
 
-import ~/base.{Id, Partly, Span, Table};
+import ~/base.{Id, Span, Table};
 import ~/diag.{Diagnostic};
-import ~/names.{DeclaredFunction};
+import ~/names.{Declared, DeclaredFunction};
 import ~/package.{File};
-import ~/syntax.{FunctionItem, Name};
+import ~/syntax.{Convention, FunctionItem, Name};
 import ~/traits.{Implementations, OpenTypes, Solver};
-import ~/types.{already_declared, Program, Type, Types};
-
-/// The bodies that were checked: those of the program, without the ones that have
-/// something the compiler can't do yet.
-pub type Bodies = Partly<DeclaredFunction, Body>;
+import ~/types.{already_declared, Place, Program, Type, Types};
 
 /// Checks the bodies of a program. The types are those of the program and the new ones
 /// that only bodies have.
@@ -49,23 +45,38 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
     mut c = Checker {
         solver: Solver.new(p),
         implementations,
-        file: p.packages.files.ids()[0],
-        locals: Table.new(),
-        exprs: Table.new(),
-        visible: [],
-        coming: [],
-        problems: [],
+        of_traits: names_in_traits(p),
+        here: Here.new(p.packages.files.ids()[0], .Declared(p.names.declared.id(0))),
+        constants: [:],
+        bodies: Bodies { all: Table.new(), of_functions: [:] },
+        problems: later_declarations(p),
     };
-    val bodies = Partly.new(p.names.functions, fn(id, f) {
-        // Bodies of the library are its own matter.
-        if !p.is_own(id) { return none; }
-        if later(f) is some((at, what)) {
+    for id in p.names.functions.ids() {
+        // Bodies of the library are its own matter, and a trait can leave one out.
+        if !p.is_own(id) || p.is_required(id) { continue; }
+        if later(p, p.names.functions[id]) is some((at, what)) {
             c.problems.push(Diagnostic.not_yet(at, what));
-            return none;
+            continue;
         }
-        some(c.body(p, id, f.item))
-    });
-    (bodies, c.solver.types, c.problems)
+        c.body(p, id, p.names.functions[id].item);
+    }
+    c.values(p);
+    (c.bodies, c.solver.types, c.problems)
+}
+
+/// The names of all functions and constants that traits declare.
+fn names_in_traits(p: Program) -> Set<Str> {
+    mut found: Set<Str> = Set.new();
+    for d in p.names.declared.ids() {
+        match p.items[d] {
+            .Trait(t) => {
+                for f in t.members.functions { _ = found.insert(p.functions[f].name.text.copy()); }
+                for c in t.members.constants { _ = found.insert(c.name.text.copy()); }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// Makes the typed trees, one after the other.
@@ -74,25 +85,77 @@ struct Checker {
     /// all types, which grows from body to body.
     solver: Solver,
     implementations: Implementations,
+    /// The names of everything that a trait declares.
+    of_traits: Set<Str>,
+    /// The tree that is being made.
+    here: Here,
+    /// The types of the constants that were needed so far.
+    constants: Map<Id<Declared>, Id<Type>>,
+    /// The finished trees.
+    bodies: Bodies,
+    problems: List<Diagnostic>,
+}
+
+/// A tree that isn't finished, and what is known at the place that is being checked.
+struct Here {
     /// Where the function is, which decides what a name means.
     file: Id<File>,
+    /// The declaration around the place.
+    place: Place,
+    /// What `Self` is.
+    self_type: Option<Id<Type>>,
     locals: Table<Local>,
     exprs: Table<Expr>,
+    all_loops: Table<Loop>,
     /// The variables that can be used at this place. The last one is the
     /// newest.
     visible: List<Id<Local>>,
     /// The variables that the open blocks declare later, the next one last. A
     /// variable is still among them while its own value is computed.
     coming: List<Name>,
-    problems: List<Diagnostic>,
+    /// The loops around the place, the innermost last.
+    loops: List<Around>,
+}
+
+impl Here {
+    /// An empty tree.
+    fn new(file: Id<File>, place: Place) -> Here => Here {
+        file,
+        place,
+        self_type: none,
+        locals: Table.new(),
+        exprs: Table.new(),
+        all_loops: Table.new(),
+        visible: [],
+        coming: [],
+        loops: [],
+    };
+
+    /// Everything in it. It is empty afterwards.
+    fn take(mut self) -> Here {
+        val (visible, coming, loops) = (self.visible.copy(), self.coming.copy(), self.loops.copy());
+        self.visible.clear();
+        self.coming.clear();
+        self.loops.clear();
+        Here {
+            locals: self.locals.take(),
+            exprs: self.exprs.take(),
+            all_loops: self.all_loops.take(),
+            self_type: self.self_type,
+            visible,
+            coming,
+            loops,
+            ..Here.new(self.file, self.place),
+        }
+    }
 }
 
 /// What surrounds an expression.
 @derive(Plain)
 struct Context {
     wanted: Wanted,
-    /// What the function gives, for `return`.
-    result: Id<Type>,
+    /// What the function gives, for `return`. `none` outside of a function.
+    result: Option<Id<Type>>,
 }
 
 /// What the code around an expression does with its value.
@@ -112,39 +175,79 @@ impl Context {
 }
 
 impl Checker {
-    /// Checks one body on its own. The parameters are its first variables.
-    fn body(mut self, p: Program, id: Id<DeclaredFunction>, f: FunctionItem) -> Body {
-        self.file = p.functions[id].file;
-        self.solver.at(p, .Function(id));
-        self.locals = Table.new();
-        self.exprs = Table.new();
-        self.visible = [];
-        self.coming = [];
-        self.solver.open = OpenTypes.new();
+    /// Checks one body on its own. `self` and the parameters are its first variables.
+    fn body(mut self, p: Program, id: Id<DeclaredFunction>, f: FunctionItem) -> () {
+        self.begin(p, p.functions[id].file, .Function(id));
+        if f.params.find(fn(q) => q.name.text == "self") is some(q) {
+            // One at a wrong place is reported there (R0530).
+            self.here.visible.push(self.here.locals.add(Local {
+                name: "self",
+                at: q.name.at,
+                ty: self.here.self_type ?? self.solver.types.known.wrong,
+                kind: kind_of_param(p.functions[id].receiver ?? .Borrow),
+            }));
+        }
         for param in p.functions[id].params {
-            self.visible.push(self.locals.add(Local {
+            self.here.visible.push(self.here.locals.add(Local {
                 name: param.name.text.copy(),
                 at: param.name.at,
                 ty: param.ty,
-                kind: if param.convention == .Own { .Owned } else { .Borrowed },
+                kind: kind_of_param(param.convention),
             }));
         }
         val result = p.functions[id].result;
         val body = f.body ?? panic("`later` lets only functions with a body through");
-        val value = self.expr(p, body, Context { wanted: .Type(result), result });
+        val value = self.expr(p, body, Context { wanted: .Type(result), result: some(result) });
+        _ = self.finish(p, .Function(id), value);
+    }
+
+    /// Begins an empty tree. `place` says which bounds hold there, and what `Self` is.
+    fn begin(mut self, p: Program, file: Id<File>, place: Place) -> () {
+        self.here = Here.new(file, place);
+        val block = match place {
+            .Declared(_) => none,
+            .Block(b) => some(b),
+            .Function(f) => match p.names.functions[f].owner {
+                .Block(b) => some(b),
+                .Module | .Trait(_) => none,
+            }
+        };
+        self.here.self_type = block.map(fn(b) => p.blocks[b].for_type);
+        self.solver.at(p, place);
+        self.solver.open = OpenTypes.new();
+    }
+
+    /// Puts the finished tree into the table of all, and gives the type of its value.
+    fn finish(mut self, p: Program, of: BodyOf, value: Id<Expr>) -> Id<Type> {
         self.close(p);
-        Body { locals: self.locals.take(), exprs: self.exprs.take(), value }
+        val ty = self.here.exprs[value].ty;
+        val id = self.bodies.all.add(Body {
+            of,
+            locals: self.here.locals.take(),
+            exprs: self.here.exprs.take(),
+            loops: self.here.all_loops.take(),
+            value,
+        });
+        if of is .Function(f) { self.bodies.of_functions[f] = id; }
+        ty
+    }
+
+    /// A `return`, `break` or `continue` that can't leave anything. Nothing after it runs, as
+    /// if it were right.
+    fn wrong_leave(mut self, own problem: Diagnostic, at: Span) -> Id<Expr> {
+        self.problems.push(problem);
+        self.here.exprs.add(Expr { kind: .Wrong, ty: self.solver.types.known.never, at })
     }
 
     /// Fills in the types that were open, so the finished tree has none.
     fn close(mut self, p: Program) -> () {
-        for e in self.exprs.ids() {
-            val ty = self.closed(p, self.exprs[e].ty);
-            self.exprs[e].ty = ty;
+        for e in self.here.exprs.ids() {
+            val ty = self.closed(p, self.here.exprs[e].ty);
+            self.here.exprs[e].ty = ty;
         }
-        for l in self.locals.ids() {
-            val ty = self.closed(p, self.locals[l].ty);
-            self.locals[l].ty = ty;
+        for l in self.here.locals.ids() {
+            val ty = self.closed(p, self.here.locals[l].ty);
+            self.here.locals[l].ty = ty;
         }
     }
 
@@ -176,28 +279,37 @@ impl Checker {
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        if context.wanted is .Type(wanted) && !self.fits(ty, wanted) {
-            if self.converts(p, kind, ty, wanted) {
-                val what = "a value that becomes {self.shown(p, wanted)}";
-                return self.wrong(p, at, Diagnostic.not_yet(at, what));
-            }
-            return self.mismatch(p, wanted, ty, "R0643", at);
+        val e = self.here.exprs.add(Expr { kind, ty, at });
+        self.given(p, e, context)
+    }
+
+    /// An expression of the tree as its surroundings want it.
+    fn given(mut self, p: Program, e: Id<Expr>, context: Context) -> Id<Expr> {
+        val wanted = match context.wanted {
+            .Type(t) => t,
+            .Any | .Nothing => return e,
+        };
+        val (ty, at) = (self.type_of(e), self.here.exprs[e].at);
+        if self.fits(ty, wanted) { return e; }
+        if self.converts(p, self.here.exprs[e].kind.is_literal(), ty, wanted) {
+            val what = "a value that becomes {self.shown(p, wanted)}";
+            return self.wrong(p, at, Diagnostic.not_yet(at, what));
         }
-        self.exprs.add(Expr { kind, ty, at })
+        self.mismatch(p, wanted, ty, "R0643", at)
     }
 
     /// Whether the value can become the type that is wanted: as the value in an `Option`
     /// (R0702), as one of a trait type (R0640), or because it is a literal (R2108).
-    fn converts(mut self, p: Program, kind: ExprKind, found: Id<Type>, wanted: Id<Type>) -> Bool {
+    fn converts(mut self, p: Program, is_literal: Bool, found: Id<Type>, wanted: Id<Type>) -> Bool {
         match self.solver.types[wanted].copy() {
             .Any(_) => true,
             .Declared(d, inside) if p.names.known.get(.Option) == some(d) => {
                 val mark = self.solver.open.mark();
                 val fits = self.fits(found, inside[0]);
                 self.solver.open.undo(mark);
-                fits || self.converts(p, kind, found, inside[0])
+                fits || self.converts(p, is_literal, found, inside[0])
             }
-            .Declared(_, _) if kind.is_literal() => self.has(p, wanted, .From, [found]) != .No,
+            .Declared(_, _) if is_literal => self.has(p, wanted, .From, [found]) != .No,
             _ => false,
         }
     }
@@ -218,7 +330,7 @@ impl Checker {
 
     /// The same for something that was reported before.
     fn silent(mut self, p: Program, at: Span) -> Id<Expr> {
-        self.exprs.add(Expr { kind: .Wrong, ty: self.solver.types.known.wrong, at })
+        self.here.exprs.add(Expr { kind: .Wrong, ty: self.solver.types.known.wrong, at })
     }
 
     /// The expression where `wanted` is needed: itself, or an error at `at`.
@@ -229,28 +341,30 @@ impl Checker {
 
     /// The type of an expression. If it isn't known yet, it is `Open`.
     fn type_of(self, e: Id<Expr>) -> Id<Type> {
-        self.solver.open.outer(self.solver.types, self.exprs[e].ty)
+        self.solver.open.outer(self.solver.types, self.here.exprs[e].ty)
     }
 
     /// The variable with this name at this place.
     fn variable(self, name: Str) -> Option<Id<Local>> {
-        self.visible.find(fn(l) => self.locals[l].name == name)
+        self.here.visible.find(fn(l) => self.here.locals[l].name == name)
     }
 
     /// Where a variable with this name was declared whose block has ended.
     fn ended(self, name: Str) -> Option<Span> {
         if self.variable(name).is_some() { return none; }
-        val all = self.locals.ids().map(fn(l) => (self.locals[l].name.copy(), self.locals[l].at));
+        val all = self.here.locals.ids().map(
+            fn(l) => (self.here.locals[l].name.copy(), self.here.locals[l].at),
+        );
         all.reversed().find(fn(l) => l.0 == name).map(fn(l) => l.1)
     }
 
     /// Declares a variable for the rest of the block.
     fn declare(mut self, name: Name, ty: Id<Type>, kind: LocalKind) -> Id<Local> {
         if self.variable(name.text) is some(other) {
-            self.problems.push(already_declared(name, self.locals[other].at));
+            self.problems.push(already_declared(name, self.here.locals[other].at));
         }
-        val new = self.locals.add(Local { name: name.text.copy(), at: name.at, ty, kind });
-        self.visible.push(new);
+        val new = self.here.locals.add(Local { name: name.text.copy(), at: name.at, ty, kind });
+        self.here.visible.push(new);
         new
     }
 
@@ -269,3 +383,10 @@ impl Checker {
         t == self.solver.types.known.never || t == self.solver.types.known.wrong
     }
 }
+
+/// What a function can do with a parameter.
+fn kind_of_param(c: Convention) -> LocalKind => match c {
+    .Borrow => .Borrowed,
+    .Change => .Lent,
+    .Own => .Owned,
+};

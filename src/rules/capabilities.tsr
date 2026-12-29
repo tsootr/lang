@@ -1,19 +1,26 @@
 import ~/base.{Id, Span};
 import ~/check.{Bodies};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, Known};
+import ~/names.{Declared, DeclaredFunction, Known};
 import ~/types.{Program};
 
 /// R1006, R1007: a function has only the capabilities that its `with` names, and
-/// can't call a function that requires others.
+/// can't call a function that requires others. A value outside of functions has none (R1303).
 fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
     mut out: List<Diagnostic> = [];
-    for f in bodies.ids() {
-        // Without a `with`, `main` has every capability (R1038).
-        if p.names.is_main(f) && p.functions[f].needs.is_empty() { continue; }
-        for e in bodies[f].exprs.ids() {
-            val (callee, at, needs) = match bodies[f].exprs[e].kind {
-                .Call(g, at, _) => (
+    for b in bodies.all.ids() {
+        val (caller, held): (Str, List<Id<Declared>>) = match bodies.all[b].of {
+            // Without a `with`, `main` has every capability (R1038).
+            .Function(f) if p.names.is_main(f) && p.functions[f].needs.is_empty() => continue,
+            .Function(f) => (p.functions[f].name.text.copy(), held_by(p, f)),
+            .Constant(d) => (p.names.declared[d].name.text.copy(), []),
+            .BlockConstant(id, i) => (p.blocks[id].members.constants[i].name.text.copy(), []),
+            .Default(f) => (p.functions[f].name.text.copy(), held_by(p, f)),
+            .Field => ("this value", []),
+        };
+        for e in bodies.all[b].exprs.ids() {
+            val (callee, at, needs) = match bodies.all[b].exprs[e].kind {
+                .Call(g, at, _, _) => (
                     p.functions[g].name.text.copy(),
                     at,
                     p.functions[g].needs.copy(),
@@ -21,13 +28,35 @@ fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
                 .CallKnown(k, at, _) => ("println", at, needs_of(p, k)),
                 _ => continue,
             };
-            for n in needs {
-                if p.functions[f].needs.contains(n) { continue; }
-                out.push(missing(p, n, p.functions[f].name.text, callee, at));
-            }
+            for n in needs { if !held.contains(n) { out.push(missing(p, n, caller, callee, at)); } }
         }
     }
     out
+}
+
+/// The capabilities that the body of a function can use. Those after the `with` of its block
+/// come from the value (R1022).
+fn held_by(p: Program, f: Id<DeclaredFunction>) -> List<Id<Declared>> {
+    mut held = p.functions[f].needs.copy();
+    if p.names.functions[f].owner is .Block(b) { held.extend(p.blocks[b].needs.copy()); }
+    held
+}
+
+/// R0151: only the system provides the capabilities of `main`.
+fn unknown_capabilities(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    p.names.functions
+        .ids()
+        .filter(fn(f) => p.names.is_main(f))
+        .flat_map(fn(f) {
+            val unknown = p.functions[f].needs.filter(fn(d) => !p.names.is_library(p.packages, d));
+            unknown.map(fn(d) {
+                val name = p.names.declared[d].name.text;
+                val message = "the system has no `{name}` that `main` could hold";
+                Diagnostic.error("E0125", "R0151", p.functions[f].name.at, message).with_help(
+                    "provide it in `main` with `using {name} = … \{ … \}`",
+                )
+            })
+        })
 }
 
 /// What something of the prelude requires.

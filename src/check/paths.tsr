@@ -1,0 +1,330 @@
+import ~/base.{Id, Span};
+import ~/diag.{closest, Diagnostic};
+import ~/names.{Declared, DeclaredFunction, is_visible, show_visibility};
+import ~/package.{Module};
+import ~/syntax.{Name, Node, Visibility};
+import ~/types.{misplaced, not_found, Program, Type, Variant};
+
+/// What a name stands for, or several with dots between them: `users.User.new`.
+@derive(Plain)
+enum Meant {
+    /// A value. It is in the tree already.
+    Value(Id<Expr>),
+    Module(Id<Module>),
+    Type(Id<Type>),
+    Trait(Id<Declared>),
+    Function(Id<DeclaredFunction>),
+    /// A variant of this type, by its position.
+    Variant(Id<Type>, Int),
+    /// What was reported.
+    Wrong,
+}
+
+impl Checker {
+    /// What an expression stands for. Every one that isn't a name is a value.
+    fn meant(mut self, p: Program, n: Id<Node>, context: Context) -> Meant => match p[
+        self.here.file,
+    ].expr(n) {
+        .Name(name) => self.meant_by_name(p, name, context),
+        .Member(of, name) => {
+            val before = self.meant(p, of, context);
+            self.member(p, before, name, p[self.here.file].at(n), context)
+        }
+        _ => .Value(self.expr(p, n, context.wants(.Any))),
+    };
+
+    /// What a name alone stands for.
+    fn meant_by_name(mut self, p: Program, name: Name, context: Context) -> Meant {
+        if self.variable(name.text) is some(l) {
+            val ty = self.here.locals[l].ty;
+            return .Value(self.made(p, .Local(l), ty, name.at, context.wants(.Any)));
+        }
+        if name.text == "self" {
+            val message = "there is no `self` here";
+            return self.meant_wrong(Diagnostic.error("E0124", "R0530", name.at, message).with_help(
+                "only a method with a parameter `self` has one",
+            ));
+        }
+        if name.text == "Self" {
+            if self.here.self_type is some(t) { return .Type(t); }
+            val message = "`Self` stands only in an `impl` block or a trait";
+            return self.meant_wrong(Diagnostic.error("E0124", "R0535", name.at, message));
+        }
+        match p.names.find(p.packages, self.here.file, name.text) {
+            some(.Item(d)) => self.item(p, d, name.at, context),
+            some(.Module(m)) => .Module(m),
+            none => {
+                val coming = self.here.coming.find(fn(c) => c.text == name.text).map(fn(c) => c.at);
+                if self.ended(name.text).or(coming) is some(at) {
+                    val message = "`{name.text}` is not in scope here";
+                    val problem = Diagnostic.error("E0121", "R0135", name.at, message);
+                    return self.meant_wrong(problem.note(at, "declared here"));
+                }
+                if VARIANTS_OF_PRELUDE.contains(name.text) {
+                    return self.meant_wrong(Diagnostic.not_yet(name.at, "`{name.text}`"));
+                }
+                self.meant_wrong(not_found(name, "value"))
+            }
+            some(other) => {
+                if misplaced(p.names, some(other), name, "value") is some(d) {
+                    self.problems.push(d);
+                }
+                .Wrong
+            }
+        }
+    }
+
+    /// Reports a mistake in a path.
+    fn meant_wrong(mut self, own problem: Diagnostic) -> Meant {
+        self.problems.push(problem);
+        .Wrong
+    }
+
+    /// What a declaration of a module stands for. Its name ends at `at`.
+    fn item(mut self, p: Program, d: Id<Declared>, at: Span, context: Context) -> Meant {
+        match p.names.declared[d].item {
+            .Function(f) => .Function(f),
+            .Struct(_) | .Enum(_) | .Alias(_) => match self.type_of_item(p, d) {
+                some(t) if t == self.solver.types.known.wrong => .Wrong,
+                some(t) => .Type(t),
+                none => self.meant_wrong(Diagnostic.not_yet(at, "type parameters")),
+            }
+            .Trait(_, _) => .Trait(d),
+            .Constant(_) => {
+                val ty = self.constant_type(p, d)
+                    ?? return self.meant_wrong(Diagnostic.not_yet(at, "constants without a type"));
+                .Value(self.made(p, .Constant(d), ty, at, context.wants(.Any)))
+            }
+            .Contract(_) => self.meant_wrong(Diagnostic.not_yet(at, "contracts")),
+            .Derive(_) => {
+                val name = Name { text: p.names.declared[d].name.text.copy(), at };
+                if misplaced(p.names, some(.Item(d)), name, "value") is some(problem) {
+                    self.problems.push(problem);
+                }
+                .Wrong
+            }
+        }
+    }
+
+    /// The type that a declaration is. `none` if it has type parameters.
+    fn type_of_item(self, p: Program, d: Id<Declared>) -> Option<Id<Type>> => match p.items[d] {
+        .Alias(generics, of) => if generics.params.is_empty() { some(of) } else { none }
+        _ => p.simple.get(d).or(self.solver.types.find(.Declared(d, []))),
+    };
+
+    /// `before.name`
+    fn member(
+        mut self,
+        p: Program,
+        before: Meant,
+        name: Name,
+        at: Span,
+        context: Context,
+    ) -> Meant {
+        match before {
+            .Wrong => .Wrong,
+            .Module(m) => {
+                val (meaning, problem) = p.names.member(p.packages, self.here.file, m, name);
+                if problem is some(d) { self.problems.push(d); }
+                match meaning {
+                    .Item(d) => self.item(p, d, at, context),
+                    _ => .Wrong,
+                }
+            }
+            .Type(t) => self.member_of_type(p, t, name, at, context),
+            .Trait(_) => self.meant_wrong(Diagnostic.not_yet(name.at, "functions of traits")),
+            .Value(e) => .Value(self.field(p, e, name, at, context.wants(.Any))),
+            .Variant(t, i) => {
+                val shown = self.variants(p, t)[i].name.text.copy();
+                self.no_member(name, "field", "`{shown}`", [])
+            }
+            .Function(f) => {
+                val shown = p.functions[f].name.text.copy();
+                self.no_member(name, "field", "the function `{shown}`", [])
+            }
+        }
+    }
+
+    /// `T.name`: a variant, a function or a constant of the type.
+    fn member_of_type(
+        mut self,
+        p: Program,
+        t: Id<Type>,
+        name: Name,
+        at: Span,
+        context: Context,
+    ) -> Meant {
+        val variants = self.variants(p, t);
+        if variants.position(fn(v) => v.name.text == name.text) is some(i) {
+            return .Variant(t, i);
+        }
+        val shown = self.show(p, t);
+        match self.own_member(p, t, name.text) {
+            some(.Function(f)) if p.functions[f].receiver.is_some() => {
+                val message = "`{name.text}` is called on a value of `{shown}`, not on the type";
+                return self.meant_wrong(Diagnostic.error(
+                    "E0204",
+                    "R0532",
+                    name.at,
+                    message,
+                ).with_help("write the value before `.{name.text}`"));
+            }
+            some(.Function(f)) => {
+                self.look_at_member(p, f, name);
+                return .Function(f);
+            }
+            some(.Constant(b, i)) => {
+                val constant = p.blocks[b].members.constants[i].copy();
+                val file = p.names.blocks[b].file;
+                self.look_at(
+                    p,
+                    constant.visibility,
+                    p.packages.files[file].module,
+                    name,
+                    "constant",
+                );
+                val kind: ExprKind = .BlockConstant(b, i);
+                return .Value(self.made(p, kind, constant.ty, at, context.wants(.Any)));
+            }
+            some(.Later) => return self.meant_wrong(Diagnostic.not_yet(name.at, "type parameters")),
+            none => {}
+        }
+        if self.of_traits.contains(name.text) || self.numbered(p, t, name.text) {
+            return self.meant_wrong(Diagnostic.not_yet(name.at, "functions of traits"));
+        }
+        if variants.is_empty() || !starts_large(name.text) {
+            return self.no_member(name, "function", "`{shown}`", []);
+        }
+        self.no_member(name, "variant", "`{shown}`", variants.map(fn(v) => v.name.text.copy()))
+    }
+
+    /// Reports that nothing has this name.
+    fn no_member(mut self, name: Name, what: Str, shown: Str, others: List<Str>) -> Meant {
+        self.problems.push(missing_member(name, what, shown, others));
+        .Wrong
+    }
+
+    /// Reports the use of a member that this file doesn't see (R1223).
+    fn look_at(mut self, p: Program, v: Visibility, m: Id<Module>, name: Name, what: Str) -> () {
+        if is_visible(p.packages, v, m, self.here.file) { return; }
+        val shown = show_visibility(p.packages, v, m, self.here.file);
+        val message = "{what} `{name.text}` is {shown}";
+        self.problems.push(Diagnostic.error("E1202", "R1223", name.at, message).with_help(
+            "add `pub` to `{name.text}`",
+        ));
+    }
+
+    /// The value of a path. A type or a module isn't one (R0144).
+    fn value(mut self, p: Program, m: Meant, name: Name, context: Context) -> Id<Expr> {
+        val what = match m {
+            .Value(e) => return self.given(p, e, context),
+            .Wrong => return self.silent(p, name.at),
+            .Variant(t, i) if self.variants(p, t)[i].fields.is_empty() => {
+                return self.made(p, .Variant(t, i, []), t, name.at, context);
+            }
+            // An implementation of the system needs a capability (R1040).
+            .Type(t) if self.is_marker(p, t) && self.is_of_library(p, t) => {
+                val what = "the implementations of the system";
+                return self.wrong(p, name.at, Diagnostic.not_yet(name.at, what));
+            }
+            .Type(t) if self.is_marker(p, t) => {
+                return self.made(p, .Struct(t, [], none), t, name.at, context);
+            }
+            .Type(t) if self.is_positional(p, t) => {
+                return self.wrong(p, name.at, Diagnostic.not_yet(name.at, "functions as values"));
+            }
+            .Function(_) | .Variant(_, _) => {
+                return self.wrong(p, name.at, Diagnostic.not_yet(name.at, "functions as values"));
+            }
+            .Type(_) if self.wants_a_type(p, context) => {
+                return self.wrong(p, name.at, Diagnostic.not_yet(name.at, "types as values"));
+            }
+            .Type(_) => "a type",
+            .Trait(_) => "a trait",
+            .Module(_) => "a module",
+        };
+        val message = "`{name.text}` is {what}, not a value";
+        self.wrong(p, name.at, Diagnostic.error("E0124", "R0144", name.at, message))
+    }
+
+    /// Whether a value of `Type` is wanted, which code that runs during compilation has.
+    fn wants_a_type(self, p: Program, context: Context) -> Bool => match context.wanted {
+        .Type(t) => match self.solver.types[t] {
+            .Declared(d, _) => p.names.known.get(.Type) == some(d),
+            _ => false,
+        }
+        .Any | .Nothing => false,
+    };
+
+    /// The variants of an enum, with the types that its arguments make of them. An empty
+    /// list for every other type.
+    fn variants(mut self, p: Program, t: Id<Type>) -> List<Variant> {
+        val (d, arguments) = match self.solver.types[t].copy() {
+            .Declared(d, arguments) => (d, arguments),
+            _ => return [],
+        };
+        mut all = match p.items[d] {
+            .Enum(_, variants) => variants.copy(),
+            _ => return [],
+        };
+        if arguments.is_empty() { return all; }
+        val those = p.params[d].zip(arguments);
+        for mut v in all {
+            for mut f in v.fields { f.1 = self.solver.types.replace(p.names, f.1, those); }
+        }
+        all
+    }
+
+    /// Whether it is a struct without fields, whose name is its only value (R0511). What
+    /// the compiler knows, such as `Str`, only looks like one.
+    fn is_marker(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[t] {
+        .Declared(d, _) => match p.items[d] {
+            .Struct(_, fields) => fields.is_empty()
+                && !p.names.declared[d].attributes.any(fn(a) => a.name.text == "builtin"),
+            _ => false,
+        }
+        _ => false,
+    };
+
+    /// Whether the library declares it.
+    fn is_of_library(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[t] {
+        .Declared(d, _) => p.names.is_library(p.packages, d),
+        _ => false,
+    };
+
+    /// Whether it is a struct whose fields have positions (R0509).
+    fn is_positional(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[t] {
+        .Declared(d, _) => match p.names.declared[d].item {
+            .Struct(s) => s.positional,
+            _ => false,
+        }
+        _ => false,
+    };
+
+    /// Whether it is one of the functions that `@repr(Int)` gives an enum (R0524).
+    fn numbered(self, p: Program, t: Id<Type>, name: Str) -> Bool {
+        val is_enum = self.solver.types[t] is .Declared(d, _) && p.items[d] is .Enum(_, _);
+        is_enum && (name == "from_int" || name == "to_int")
+    }
+}
+
+/// The variants that need neither their enum nor a dot (R0701).
+val VARIANTS_OF_PRELUDE: List<Str> = ["some", "ok", "err"];
+
+/// Whether a name starts like that of a variant.
+fn starts_large(name: Str) -> Bool => name.chars().next().map_or(false, fn(c) => c.is_uppercase());
+
+/// The error for a name behind a dot that nothing has.
+fn missing_member(name: Name, what: Str, shown: Str, others: List<Str>) -> Diagnostic {
+    val rule = match what {
+        "field" => "R0515",
+        "variant" => "R0518",
+        _ => "R0636",
+    };
+    val message = "no {what} `{name.text}` on {shown}";
+    val problem = Diagnostic.error("E0204", rule, name.at, message);
+    match closest(name.text, others) {
+        some(near) => problem.with_help("did you mean `{near}`?"),
+        none => problem,
+    }
+}

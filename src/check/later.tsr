@@ -1,25 +1,22 @@
 import ~/base.{Span};
-import ~/names.{DeclaredFunction};
-import ~/syntax.{Expr as Form, FunctionItem, ParamItem};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction, Member};
+import ~/syntax.{Attribute, Expr as Form, ParamItem};
+import ~/types.{Program};
 
 /// What the compiler can't do yet in an expression, for the message. Each part of
 /// the language that it learns goes away here.
 fn later_form(form: Form) -> Str => match form {
     .None | .MaybeMember(_, _) => "`Option`",
-    .Tuple(_) => "tuples",
     .List(_) | .Repeated(_, _) | .Index(_, _) => "lists",
     .Map(_) => "maps",
-    .ShortVariant(_, _) => "enums",
     .Closure(_) => "closures",
-    .Unary(_, _) => "`mut` arguments",
     .Range(_, _, _) => "ranges",
     .Is(_, _) | .Match(_, _) => "patterns",
     .Catch(_, _) | .Try(_, _) | .Fail(_) => "errors",
     .Assign(_, _, _) => "assignments in this place",
     .WithTypes(_, _) => "type arguments",
-    .Literal(_, _, _) => "this struct literal",
-    .Loop(_, _) | .For(_) | .While(_, _, _) => "this loop",
-    .Break(_, _) | .Continue(_) => "`break` and `continue`",
+    .For(_) => "`for`",
     .Scope(_, _) | .Race(_) | .Timeout(_, _) | .Select(_) | .Spawn(_, _) => "tasks",
     .Using(_, _) => "`using`",
     .System(_) => "system code",
@@ -29,20 +26,29 @@ fn later_form(form: Form) -> Str => match form {
     .Float(_) | .Duration(_) | .Char(_) | .Byte(_) | .Bytes(_) | .Text(_) => {
         panic("the compiler can do this")
     }
-    .Name(_) | .Number(_) | .Bool(_) | .Group(_) | .Binary(_, _, _, _) | .Call(_, _) => {
+    .Name(_) | .Number(_) | .Bool(_) | .Tuple(_) | .Group(_) | .ShortVariant(_, _) => {
         panic("the compiler can do this")
     }
-    .Member(_, _) | .Block(_) | .If(_, _, _) | .Return(_) | .Wrong => {
+    .Unary(_, _) | .Binary(_, _, _, _) | .Call(_, _) | .Member(_, _) | .Literal(_, _, _) => {
         panic("the compiler can do this")
     }
+    .Block(_) | .If(_, _, _) | .Loop(_, _) | .While(_, _, _) | .Return(_) => {
+        panic("the compiler can do this")
+    }
+    .Break(_, _) | .Continue(_) | .Wrong => panic("the compiler can do this"),
 };
 
-/// The same for the signature of a function whose body has to be checked, and where it
-/// is.
-fn later(f: DeclaredFunction) -> Option<(Span, Str)> {
+/// The same for a function whose body has to be checked, and where it is.
+fn later(p: Program, f: DeclaredFunction) -> Option<(Span, Str)> {
     val at = f.item.name.at;
     if !f.attributes.is_empty() { return some((f.attributes[0].name.at, "attributes")); }
-    if f.owner != .Module { return some((at, "methods")); }
+    match f.owner {
+        .Trait(_) => return some((at, "methods of traits")),
+        .Block(b) if !p.blocks[b].generics.params.is_empty() => {
+            return some((at, "type parameters"));
+        }
+        .Block(_) | .Module => {}
+    }
     if f.item.compile_time { return some((at, "functions that run during compilation")); }
     if !f.item.generics.is_empty() { return some((at, "type parameters")); }
     if f.item.params.filter_map(later_in_param).first() is some(what) { return some((at, what)); }
@@ -52,25 +58,90 @@ fn later(f: DeclaredFunction) -> Option<(Span, Str)> {
 }
 
 /// The same for a function that is called.
-fn later_in_call(f: FunctionItem) -> Option<Str> {
-    if !f.generics.is_empty() { return some("type parameters"); }
-    if !f.errors.is_empty() { return some("`fails`"); }
-    f.params.filter_map(later_in_param).first()
+fn later_in_call(p: Program, f: DeclaredFunction) -> Option<Str> {
+    val in_generic = match f.owner {
+        .Block(b) => !p.blocks[b].generics.params.is_empty(),
+        .Trait(_) => true,
+        .Module => false,
+    };
+    if in_generic || !f.item.generics.is_empty() { return some("type parameters"); }
+    if !f.item.errors.is_empty() { return some("`fails`"); }
+    f.item.params.filter_map(later_in_param).first()
 }
 
 /// The same for a parameter.
 fn later_in_param(q: ParamItem) -> Option<Str> {
-    if q.form.is_none() {
-        some("methods")
-    } else if !q.attributes.is_empty() {
+    if !q.attributes.is_empty() {
         some("attributes")
     } else if q.compile_time {
         some("`comptime` parameters")
-    } else if q.convention == .Change {
-        some("`mut` parameters")
-    } else if q.default.is_some() {
-        some("default values")
     } else {
         none
     }
 }
+
+/// What the compiler can't check yet in the declarations of the program.
+fn later_declarations(p: Program) -> List<Diagnostic> {
+    mut found: List<Diagnostic> = [];
+    for d in p.names.declared.ids() {
+        if p.names.is_library(p.packages, d) { continue; }
+        found.extend(later_attributes(p.names.declared[d].attributes));
+        for a in p.names.declared[d].attributes {
+            if a.arguments.any(
+                fn(x) => p.text(p[p.names.declared[d].file].at(x.value)) == "Error",
+            ) {
+                found.push(Diagnostic.not_yet(a.name.at, "`@derive(Error)`"));
+            }
+        }
+        match p.names.declared[d].item {
+            .Struct(s) => {
+                for f in s.fields { found.extend(later_attributes(f.attributes)); }
+                if s.invariants.first() is some(i) {
+                    found.push(Diagnostic.not_yet(i.at, "invariants"));
+                }
+            }
+            .Enum(e) => {
+                for v in e.variants {
+                    found.extend(later_attributes(v.attributes));
+                    if v.number is some(n) {
+                        found.push(Diagnostic.not_yet(n.at, "the numbers of variants"));
+                    }
+                }
+            }
+            .Trait(_, members) => found.extend(later_members(members)),
+            .Contract(_) => {
+                found.push(Diagnostic.not_yet(p.names.declared[d].name.at, "contracts"));
+            }
+            .Derive(_) => {
+                val what = "derives written in Tsootr";
+                found.push(Diagnostic.not_yet(p.names.declared[d].name.at, what));
+            }
+            .Function(_) | .Alias(_) | .Constant(_) => {}
+        }
+    }
+    for b in p.names.blocks.ids() {
+        if p.packages.package_of(p.names.blocks[b].file) == p.packages.library { continue; }
+        found.extend(later_attributes(p.names.blocks[b].attributes));
+        if p.names.blocks[b].item.needs_at is some(at) {
+            found.push(Diagnostic.not_yet(at, "`with` on an `impl`"));
+        }
+        found.extend(later_members(p.names.blocks[b].members));
+    }
+    found
+}
+
+/// The same for the members of a trait or a block. Functions are looked at with their bodies.
+fn later_members(all: List<Member>) -> List<Diagnostic> => all.flat_map(
+    fn(m) => match m.item {
+        .Function(_) => [],
+        .Type(_) | .Constant(_) => later_attributes(m.attributes),
+        .Subscript(_) => [Diagnostic.not_yet(m.at, "subscripts")],
+        .Contract(_) => [Diagnostic.not_yet(m.at, "contracts")],
+    },
+);
+
+/// The attributes that nothing has looked at. `@derive` and `@open` are known to earlier
+/// stages.
+fn later_attributes(all: List<Attribute>) -> List<Diagnostic> => all.filter(
+    fn(a) => a.name.text != "derive" && a.name.text != "open",
+).map(fn(a) => Diagnostic.not_yet(a.name.at, "the attribute `{a.name.text}`"));

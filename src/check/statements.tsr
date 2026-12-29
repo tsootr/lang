@@ -1,23 +1,22 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/package.{File};
 import ~/syntax.{BinaryOperator, Block, Name, Node};
 import ~/types.{Program};
 
 impl Checker {
     /// `{ … }`: its variables disappear at the end.
     fn block(mut self, p: Program, b: Block, at: Span, context: Context) -> Id<Expr> {
-        val outside = self.visible.len();
+        val outside = self.here.visible.len();
         val declared = b.statements.filter_map(
-            fn(n) => match p[self.file].statement(n) {
-                .Let(pattern, _, _, _) => match p[self.file].pattern(pattern) {
+            fn(n) => match p[self.here.file].statement(n) {
+                .Let(pattern, _, _, _) => match p[self.here.file].pattern(pattern) {
                     .Name(name) => some(name),
                     _ => none,
                 }
                 .Expression(_) | .Defer(_, _) | .Guard(_, _) | .Declaration(_) | .Wrong => none,
             },
         );
-        self.coming.extend(declared.reversed());
+        self.here.coming.extend(declared.reversed());
         mut statements: List<Statement> = [];
         mut ends = false;
         for n in b.statements {
@@ -31,7 +30,7 @@ impl Checker {
         val unused = context.wanted is .Type(wanted) && wanted == self.solver.types.known.unit;
         val inner = if unused { context.wants(.Nothing) } else { context };
         val value = b.value.map(fn(v) => self.expr(p, v, inner));
-        self.visible.truncate(outside);
+        self.here.visible.truncate(outside);
         val ty = match value {
             some(v) if unused
                 && self.type_of(v) != self.solver.types.known.never => self.solver.types.known.unit,
@@ -41,30 +40,34 @@ impl Checker {
         };
         if value.is_none() && context.wanted is .Type(wanted) && !self.fits(ty, wanted) {
             // The last statement stands where the value is missing.
-            val end = b.statements.last().map(fn(s) => p[self.file].at(s)) ?? at;
+            val end = b.statements.last().map(fn(s) => p[self.here.file].at(s)) ?? at;
             return self.mismatch(p, wanted, ty, "R0107", end);
         }
-        self.exprs.add(Expr { kind: .Block(statements, value), ty, at })
+        self.here.exprs.add(Expr { kind: .Block(statements, value), ty, at })
     }
 
     /// One statement. `none` if so much is wrong that nothing of it is left.
     fn statement(mut self, p: Program, n: Id<Node>, context: Context) -> Option<Statement> {
-        match p[self.file].statement(n) {
+        match p[self.here.file].statement(n) {
             .Let(pattern, changes, form, value) => {
                 val v = value
                     ?? {
                         val what = "variables without a value";
-                        self.problems.push(Diagnostic.not_yet(p[self.file].at(n), what));
+                        self.problems.push(Diagnostic.not_yet(p[self.here.file].at(n), what));
                         return none;
                     };
-                if p[self.file].pattern(pattern) is .Name(name) {
+                if p[self.here.file].pattern(pattern) is .Name(name) {
                     return some(self.declaration(p, name, changes, form, v, context));
                 }
-                self.problems.push(Diagnostic.not_yet(p[self.file].at(pattern), "patterns"));
+                self.problems.push(Diagnostic.not_yet(p[self.here.file].at(pattern), "patterns"));
                 _ = self.expr(p, v, context.wants(.Any));
                 none
             }
-            .Expression(e) => match p[self.file].expr(e) {
+            .Expression(e) => match p[self.here.file].expr(e) {
+                .Assign(to, none, value) if p[self.here.file].expr(to) is .Name(name)
+                    && name.text == "_" => some(
+                    .Expression(self.expr(p, value, context.wants(.Any))),
+                ),
                 .Assign(to, operator, value) => { self.assignment(p, to, operator, value, context) }
                 _ => some(.Expression(self.expr(p, e, context.wants(.Nothing)))),
             }
@@ -77,7 +80,7 @@ impl Checker {
 
     /// A statement that the compiler can't do yet.
     fn later_statement(mut self, p: Program, n: Id<Node>, what: Str) -> Option<Statement> {
-        self.problems.push(Diagnostic.not_yet(p[self.file].at(n), what));
+        self.problems.push(Diagnostic.not_yet(p[self.here.file].at(n), what));
         none
     }
 
@@ -91,13 +94,13 @@ impl Checker {
         value: Id<Node>,
         context: Context,
     ) -> Statement {
-        val written = form.map(fn(f) => p.written_type(self.file, f));
+        val written = form.map(fn(f) => p.written_type(self.here.file, f));
         val wanted: Wanted = match written {
             some(t) => .Type(t),
             none => .Any,
         };
         val e = self.expr(p, value, context.wants(wanted));
-        _ = self.coming.pop();
+        _ = self.here.coming.pop();
         val ty = written ?? self.type_of(e);
         .Let(self.declare(name, ty, if changes { .Mut } else { .Val }), e)
     }
@@ -125,13 +128,13 @@ impl Checker {
                 panic("the grammar has no other operator with `=`")
             }
         };
-        val sign = p[self.file].at(to);
+        val sign = p[self.here.file].at(to);
         val (e, result) = try self.computed(p, place, first, sign, value, context);
         // R2155: `x op= e` puts the result into `x`.
         val fitting = if self.fits(result, ty) {
             e
         } else {
-            self.mismatch(p, ty, result, "R0643", p[self.file].at(value))
+            self.mismatch(p, ty, result, "R0643", p[self.here.file].at(value))
         };
         some(.Change(to: place, operator: arithmetic, value: fitting))
     }
@@ -139,44 +142,71 @@ impl Checker {
     /// The left side of an assignment: a variable that can change, or a part
     /// of one.
     fn place(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
-        val at = p[self.file].at(n);
-        val name = root(p, self.file, n);
-        val local = match name {
-            some(r) => self.variable(r.text),
-            none => none,
-        };
-        if p[self.file].expr(n) is .Name(only)
-            && local.is_none()
-            && self.ended(only.text).is_none() {
-            val message = "`{only.text}` is not declared";
-            return self.wrong(p, at, Diagnostic.error("E0122", "R0128", at, message));
+        val at = p[self.here.file].at(n);
+        if p[self.here.file].expr(n) is .Name(name) && self.variable(name.text).is_none() {
+            match p.names.find(p.packages, self.here.file, name.text) {
+                some(.Item(d)) if p.names.declared[d].item is .Function(_) => {
+                    val message = "`{name.text}` is a function, so it can't be assigned";
+                    return self.wrong(p, at, Diagnostic.error("E0120", "R0123", at, message));
+                }
+                none if self.ended(name.text).is_none() => {
+                    val message = "`{name.text}` is not declared";
+                    return self.wrong(p, at, Diagnostic.error("E0122", "R0128", at, message));
+                }
+                _ => {}
+            }
         }
-        val e = self.expr(p, n, context.wants(.Any));
-        if name.is_none() {
-            if self.type_of(e) == self.solver.types.known.wrong { return e; }
+        val e = match p[self.here.file].expr(n) {
+            .Member(of, name) => {
+                val before = self.meant(p, of, context);
+                if before is .Value(o) && self.is_place(o) && !self.must_change(p, o, "R0125", at) {
+                    // A wrong name behind it is another mistake.
+                    _ = self.member(p, before, name, at, context);
+                    return self.silent(p, at);
+                }
+                val part = self.member(p, before, name, at, context);
+                self.value(p, part, Name { text: p.text(at), at }, context.wants(.Any))
+            }
+            _ => self.expr(p, n, context.wants(.Any)),
+        };
+        if self.type_of(e) == self.solver.types.known.wrong { return e; }
+        if !self.is_place(e) {
             val message = "`{p.text(at)}` isn't a variable or a part of one, so it can't be assigned";
             return self.wrong(p, at, Diagnostic.error("E0120", "R0129", at, message));
         }
-        // A root that isn't a variable was reported with the expression.
-        val l = local ?? return e;
-        val kind = self.locals[l].kind;
-        if kind.can_change() { return e; }
-        val shown = self.locals[l].name.copy();
+        if self.must_change(p, e, "R0123", at) { e } else { self.silent(p, at) }
+    }
+
+    /// Whether an expression is a variable, a constant, or a part of one.
+    fn is_place(self, e: Id<Expr>) -> Bool => match self.here.exprs[e].kind {
+        .Local(_) | .Constant(_) | .BlockConstant(_, _) => true,
+        .Field(of, _) => self.is_place(of),
+        _ => false,
+    };
+
+    /// Whether a place can change. If it can't, that is reported at `at`.
+    fn must_change(mut self, p: Program, e: Id<Expr>, rule: Str, at: Span) -> Bool {
+        mut root = e;
+        while self.here.exprs[root].kind is .Field(of, _) { root = of; }
+        val l = match self.here.exprs[root].kind {
+            .Local(l) => l,
+            .Constant(_) | .BlockConstant(_, _) => {
+                val message = "`{p.text(self.here.exprs[root].at)}` is a constant, so it can't be changed";
+                self.problems.push(Diagnostic.error("E0120", "R0127", at, message));
+                return false;
+            }
+            _ => return true,
+        };
+        val kind = self.here.locals[l].kind;
+        if kind.can_change() { return true; }
+        val shown = self.here.locals[l].name.copy();
         val message = if kind == .Val {
             "`{shown}` is a `val`"
         } else {
             "parameter `{shown}` can't be changed"
         };
-        val rule = if p[self.file].expr(n) is .Name(_) { "R0123" } else { "R0125" };
         val problem = Diagnostic.error("E0120", rule, at, message);
-        self.wrong(p, at, problem.note(self.locals[l].at, "declared here"))
+        self.problems.push(problem.note(self.here.locals[l].at, "declared here"));
+        false
     }
 }
-
-/// The name at the start of a place, such as `o` in `o.p.x`. `none` for an
-/// expression that isn't a place.
-fn root(p: Program, file: Id<File>, n: Id<Node>) -> Option<Name> => match p[file].expr(n) {
-    .Name(name) => some(name),
-    .Group(of) | .Member(of, _) => root(p, file, of),
-    _ => none,
-};

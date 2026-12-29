@@ -1,0 +1,165 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{Name, Node};
+import ~/types.{Program, Type};
+
+/// A loop around the place that is checked.
+@derive(Copy)
+struct Around {
+    id: Id<Loop>,
+    label: Option<Name>,
+    /// Whether it is a `loop`, which can have a value.
+    is_loop: Bool,
+    /// The type of the values that `break` gave it.
+    ty: Option<Id<Type>>,
+}
+
+impl Checker {
+    /// Begins the block of a loop. Its label is different from those around it (R0260).
+    fn enter(mut self, label: Option<Name>, is_loop: Bool) -> Id<Loop> {
+        if label is some(name) {
+            val other = self.here.loops.find(
+                fn(l) => l.label.copy().map(fn(x) => x.text) == some(name.text),
+            );
+            if other.and_then(fn(l) => l.label.copy()) is some(first) {
+                val message = "a loop around this one has the label `{name.text}` too";
+                val problem = Diagnostic.error("E0123", "R0260", name.at, message);
+                self.problems.push(problem.note(first.at, "the first one is here"));
+            }
+        }
+        val id = self.here.all_loops.add(Loop { label: label.copy(), is_named: false });
+        self.here.loops.push(Around { id, label: label.copy(), is_loop, ty: none });
+        id
+    }
+
+    /// `loop`. Its type is that of its `break` values, or `Never` without one (R0255).
+    fn endless(
+        mut self,
+        p: Program,
+        label: Option<Name>,
+        body: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val id = self.enter(label, is_loop: true);
+        val b = self.expr(p, body, context.wants(.Nothing));
+        val ty = self.here.loops.pop().and_then(fn(l) => l.ty) ?? self.solver.types.known.never;
+        self.made(p, .Loop(id, b), ty, at, context)
+    }
+
+    /// `while`. It has the value `()` (R0254), and nobody uses the value of its block.
+    fn repeated(
+        mut self,
+        p: Program,
+        label: Option<Name>,
+        condition: Id<Node>,
+        body: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val c = self.expr(p, condition, context.wants(.Type(self.solver.types.known.bool)));
+        val id = self.enter(label, is_loop: false);
+        val b = self.expr(p, body, context.wants(.Nothing));
+        _ = self.here.loops.pop();
+        val unit = self.solver.types.known.unit;
+        if context.wanted is .Type(wanted) && !self.fits(unit, wanted) {
+            return self.mismatch(p, wanted, unit, "R0254", at);
+        }
+        self.made(p, .While(id, condition: c, body: b), unit, at, context)
+    }
+
+    /// The position of the loop with this label among those around, and that it is named.
+    fn labelled(mut self, name: Name) -> Option<Int> {
+        val i = try self.here.loops.position(
+            fn(l) => l.label.copy().map(fn(x) => x.text) == some(name.text),
+        );
+        self.here.all_loops[self.here.loops[i].id].is_named = true;
+        some(i)
+    }
+
+    /// `break label value`
+    fn break_out(
+        mut self,
+        p: Program,
+        label: Option<Name>,
+        value: Option<Id<Node>>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val never = self.solver.types.known.never;
+        // A name alone is a label if a loop has it, and otherwise a value (R2729).
+        val alone = match value.map(fn(v) => p[self.here.file].expr(v)) {
+            some(.Name(name)) if label.is_none() => some(name),
+            _ => none,
+        };
+        val by_name = label.copy().or(alone).and_then(fn(name) => self.labelled(name));
+        mut given = value;
+        if label.is_none() && by_name.is_some() { given = none; }
+        if label is some(name) && by_name.is_none() {
+            if given is some(v) { _ = self.expr(p, v, context.wants(.Any)); }
+            return self.wrong_leave(no_label(name), at);
+        }
+        if self.here.loops.is_empty() {
+            if given is some(v) { _ = self.expr(p, v, context.wants(.Any)); }
+            return self.wrong_leave(outside("break", at), at);
+        }
+        val i = by_name ?? self.here.loops.len() - 1;
+        val unit = self.solver.types.known.unit;
+        val v = given
+            ?? {
+                if self.here.loops[i].is_loop {
+                    val ty = self.here.loops[i].ty ?? unit;
+                    if !self.fits(unit, ty) { _ = self.mismatch(p, ty, unit, "R0255", at); }
+                    self.here.loops[i].ty = some(ty);
+                }
+                return self.made(p, .Break(self.here.loops[i].id, none), never, at, context);
+            };
+        if !self.here.loops[i].is_loop {
+            _ = self.expr(p, v, context.wants(.Any));
+            val message = "a `for` or a `while` has no value, so `break` can't give it one";
+            val place = p[self.here.file].at(v);
+            return self.wrong_leave(Diagnostic.error("E0207", "R0262", place, message), at);
+        }
+        val wanted: Wanted = match self.here.loops[i].ty {
+            some(t) => .Type(t),
+            none => .Any,
+        };
+        val e = self.expr(p, v, context.wants(wanted));
+        val ty = self.type_of(e);
+        // A `break` inside the value can have given the loop its type.
+        val fitting = match self.here.loops[i].ty {
+            some(t) => self.fitted(p, e, t, p[self.here.file].at(v)),
+            none => {
+                if ty != never { self.here.loops[i].ty = some(ty); }
+                e
+            }
+        };
+        self.made(p, .Break(self.here.loops[i].id, some(fitting)), never, at, context)
+    }
+
+    /// `continue label`
+    fn next_pass(mut self, p: Program, label: Option<Name>, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        val i = match label {
+            some(name) => self.labelled(name) ?? return self.wrong_leave(no_label(name), at),
+            none if self.here.loops.is_empty() => return self.wrong_leave(
+                outside("continue", at),
+                at,
+            ),
+            none => self.here.loops.len() - 1,
+        };
+        val kind: ExprKind = .Continue(self.here.loops[i].id);
+        self.made(p, kind, self.solver.types.known.never, at, context)
+    }
+}
+
+/// R0259: no loop has the label.
+fn no_label(name: Name) -> Diagnostic {
+    Diagnostic.error("E0124", "R0259", name.at, "no loop around this has the label `{name.text}`")
+}
+
+/// R0257
+fn outside(word: Str, at: Span) -> Diagnostic {
+    Diagnostic.error("E0207", "R0257", at, "`{word}` stands outside of a loop")
+}

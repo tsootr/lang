@@ -1,12 +1,14 @@
 import ~/base.{Id, Span};
 import ~/diag.{closest, Diagnostic};
 import ~/names.{Block, Declared, Known};
-import ~/types.{Program};
+import ~/types.{Program, Simple, Type};
 
 /// What implements the traits of a program.
 pub struct Implementations {
     /// The `impl` blocks of each trait, in the order of the files.
     blocks: Map<Id<Declared>, List<Id<Block>>>,
+    /// The blocks without a trait, by what their type begins with.
+    own_blocks: Map<Head, List<Id<Block>>>,
     /// The blocks whose trait is an error. One of them may be what seems to be missing.
     broken: List<Id<Block>>,
     pub derived: List<Derived>,
@@ -15,6 +17,10 @@ pub struct Implementations {
     /// What each trait of `Known` is.
     known: Map<Id<Declared>, Known>,
 }
+
+/// What a type begins with: `List` in `List<Int>`.
+@derive(Plain, Eq, Hash)
+enum Head { Simple(Simple), Declared(Id<Declared>) }
 
 /// `@derive(trait_id)` on the type `of`.
 @derive(Plain)
@@ -30,6 +36,11 @@ impl Implementations {
     /// The blocks that implement a trait.
     pub fn of(self, trait_id: Id<Declared>) -> List<Id<Block>> => self.blocks.get(trait_id) ?? [];
 
+    /// The blocks without a trait that can be for a type.
+    pub fn own_blocks(self, t: Type) -> List<Id<Block>> {
+        self.own_blocks.get(beginning(t) ?? return []) ?? []
+    }
+
     /// The traits that a block implements.
     fn traits(self) -> List<Id<Declared>> => self.blocks.keys().map(fn(d) => d).collect();
 
@@ -42,17 +53,34 @@ impl Implementations {
     pub fn known(self, trait_id: Id<Declared>) -> Option<Known> => self.known.get(trait_id);
 }
 
+/// What a type begins with, if an `impl` block can be for it.
+fn beginning(t: Type) -> Option<Head> => match t {
+    .Simple(s) => some(.Simple(s)),
+    .Declared(d, _) => some(.Declared(d)),
+    _ => none,
+};
+
 /// Lists all implementations, and finds derives that don't exist.
 fn index(p: Program) -> (Implementations, List<Diagnostic>) {
     mut all = Implementations {
         blocks: [:],
+        own_blocks: [:],
         broken: [],
         derived: [],
         derives: Set.new(),
         known: p.names.known.iter().map(fn((what, d)) => (d, what)).collect().to_map(),
     };
     for id in p.names.blocks.ids() {
-        match p.types[p.blocks[id].of ?? continue] {
+        val of = p.blocks[id].of
+            ?? {
+                if beginning(p.types[p.blocks[id].for_type]) is some(h) {
+                    mut those = all.own_blocks.remove(h) ?? [];
+                    those.push(id);
+                    all.own_blocks[h] = those;
+                }
+                continue;
+            };
+        match p.types[of] {
             .Trait(d, _) => {
                 mut those = all.blocks.remove(d) ?? [];
                 those.push(id);
@@ -68,7 +96,10 @@ fn index(p: Program) -> (Implementations, List<Diagnostic>) {
             match derive_named(p, d, name, at) {
                 ok(some(trait_id)) => {
                     all.derived.push(Derived { trait_id, of: d, at });
-                    _ = all.derives.insert((trait_id, d));
+                    if !all.derives.insert((trait_id, d)) {
+                        val message = "`{name}` is derived twice";
+                        problems.push(Diagnostic.error("E1301", "R1328", at, message));
+                    }
                     // It writes the message, too (R0728).
                     val show = p.names.known.get(.Show) ?? continue;
                     if all.known(trait_id) == some(.Error) { _ = all.derives.insert((show, d)); }

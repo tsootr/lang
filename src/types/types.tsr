@@ -35,7 +35,7 @@ pub struct Program {
     pub functions: Along<DeclaredFunction, Signature>,
     pub blocks: Along<Block, BlockType>,
     /// The type parameters of each declaration.
-    params: Along<Declared, List<Id<Parameter>>>,
+    pub params: Along<Declared, List<Id<Parameter>>>,
     /// The declarations of the library that are types of the compiler, such as `Int`.
     pub simple: Map<Id<Declared>, Id<Type>>,
     /// The types that are written in the bodies of the program.
@@ -75,6 +75,11 @@ impl Program {
     /// The type of a declaration without type parameters.
     pub fn type_of(self, d: Id<Declared>) -> Id<Type> {
         self.types.find(.Declared(d, [])) ?? panic("the types of a program are in its table")
+    }
+
+    /// Whether a function is one of a trait that every implementation has to write (R0601).
+    pub fn is_required(self, f: Id<DeclaredFunction>) -> Bool {
+        self.names.functions[f].owner is .Trait(_) && self.names.functions[f].item.body.is_none()
     }
 
     /// Whether a function belongs to the program, and not to the standard library.
@@ -145,6 +150,12 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
             in_bodies[(f, n)] = w.type_at(packages, names, inside, n);
         }
     }
+    for (f, value, place, inside) in outer_values(packages, names, scopes, around) {
+        w.place = place;
+        for n in packages.files[f].tree.types_inside(value) {
+            in_bodies[(f, n)] = w.type_at(packages, names, inside, n);
+        }
+    }
     mut problems = w.problems;
     mut program = Program {
         packages,
@@ -161,6 +172,49 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
     problems.extend(endless(&program));
     problems.extend(program.names.functions.ids().filter_map(fn(f) => wrong_main(program, f)));
     (program, problems)
+}
+
+/// The values of the program that stand outside of functions: those of constants, and the
+/// default values of fields and parameters. Each with its declaration, and what the names in
+/// it can mean.
+fn outer_values(
+    p: Packages,
+    names: Names,
+    scopes: Along<DeclaredFunction, Scope>,
+    around: Map<Id<Block>, Scope>,
+) -> List<(Id<File>, Id<Node>, Place, Scope)> {
+    mut found: List<(Id<File>, Id<Node>, Place, Scope)> = [];
+    for d in names.declared.ids() {
+        val f = names.declared[d].file;
+        if p.package_of(f) == p.library { continue; }
+        val values = match names.declared[d].item {
+            .Constant(c) => [c.value],
+            .Struct(s) => s.fields.map(fn(x) => x.default),
+            _ => [],
+        };
+        for v in values { if v is some(n) { found.push((f, n, .Declared(d), Scope.of_file(f))); } }
+    }
+    for b in names.blocks.ids() {
+        val f = names.blocks[b].file;
+        if p.package_of(f) == p.library { continue; }
+        for m in names.blocks[b].members {
+            val value = match m.item {
+                .Constant(c) => c.value,
+                _ => none,
+            };
+            if value is some(n) && around.get(b) is some(inside) {
+                found.push((f, n, .Block(b), inside));
+            }
+        }
+    }
+    for id in names.functions.ids() {
+        val f = names.functions[id].file;
+        if p.package_of(f) == p.library { continue; }
+        for q in names.functions[id].item.params {
+            if q.default is some(n) { found.push((f, n, .Function(id), scopes[id].copy())); }
+        }
+    }
+    found
 }
 
 /// The error for a name that can't stand where a `wanted` has to be: a "value", a "type"
@@ -186,7 +240,7 @@ pub fn misplaced(names: Names, meaning: Option<Meaning>, name: Name, wanted: Str
 }
 
 /// The error for a name that nothing has.
-fn not_found(name: Name, wanted: Str) -> Diagnostic {
+pub fn not_found(name: Name, wanted: Str) -> Diagnostic {
     Diagnostic.error("E0124", "R0143", name.at, "no {wanted} `{name.text}` in scope")
 }
 

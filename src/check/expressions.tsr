@@ -1,16 +1,14 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, is_visible, Meaning, show_visibility};
-import ~/package.{Module};
-import ~/syntax.{FieldValue, Name, Node};
-import ~/types.{Field as FieldType, misplaced, Program, Type};
+import ~/syntax.{Name, Node};
+import ~/types.{Program};
 
 impl Checker {
     /// Checks one expression, and all in it.
     fn expr(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
-        val at = p[self.file].at(n);
+        val at = p[self.here.file].at(n);
         val known = self.solver.types.known;
-        match p[self.file].expr(n) {
+        match p[self.here.file].expr(n) {
             .Tuple(parts) if parts.is_empty() => { self.made(p, .Unit, known.unit, at, context) }
             .Bool(b) => self.made(p, .Bool(b), known.bool, at, context),
             .Number(_)
@@ -20,7 +18,10 @@ impl Checker {
                 | .Byte(_)
                 | .Bytes(_)
                 | .Text(_) => self.plain_literal(p, n, at, context) ?? panic("it is a literal"),
-            .Name(name) => self.name(p, name, context),
+            .Name(_) | .Member(_, _) => {
+                val meant = self.meant(p, n, context);
+                self.value(p, meant, Name { text: p.text(at), at }, context)
+            }
             .Group(inner) => self.expr(p, inner, context),
             .Unary(.Not, of) => {
                 val e = self.expr(p, of, context.wants(.Type(known.bool)));
@@ -32,40 +33,37 @@ impl Checker {
                 self.binary(p, left, operator, sign, right, at, context)
             }
             .Call(callee, arguments) => self.call(p, callee, arguments, at, context),
-            .Member(of, name) => match self.module(p, of) {
-                some(_) => {
-                    val meaning = self.meaning_of(p, n).and_then(fn(m) => m);
-                    self.named(p, meaning, Name { text: p.text(at), at }, context)
-                }
-                none => self.member(p, of, name, at, context),
+            .Tuple(parts) => self.tuple(p, parts, at, context),
+            .Literal(of, values, rest) => self.literal(p, of, values, rest, at, context),
+            .ShortVariant(name, arguments) => {
+                self.short_variant(p, name, arguments, at, context)
             }
-            .Literal(of, values, none) if p[self.file].expr(of) is .Name(_) | .Member(_, _) => {
-                self.literal(p, of, values, at, context)
+            .Unary(.Change, of) => {
+                _ = self.expr(p, of, context.wants(.Any));
+                val message = "`&` stands only before the argument of a `mut` parameter, and before a value that is matched";
+                self.wrong(
+                    p,
+                    at,
+                    Diagnostic.error("E0211", "R0343", at, message).with_help(
+                        "a borrow can't be kept in a variable or returned",
+                    ),
+                )
             }
             .If(condition, then, other) => self.condition(p, condition, then, other, at, context),
-            .While(none, condition, body) => self.repeated(p, condition, body, at, context),
-            .Block(b) => self.block(p, b, at, context),
-            .Return(value) => {
-                val e = match value {
-                    some(v) => some(self.expr(p, v, context.wants(.Type(context.result)))),
-                    none => {
-                        if !self.fits(known.unit, context.result) {
-                            _ = self.mismatch(p, context.result, known.unit, "R0265", at);
-                        }
-                        none
-                    }
-                };
-                self.made(p, .Return(e), known.never, at, context)
+            .Loop(label, body) => self.endless(p, label, body, at, context),
+            .While(label, condition, body) => {
+                self.repeated(p, label, condition, body, at, context)
             }
+            .Break(label, value) => self.break_out(p, label, value, at, context),
+            .Continue(label) => self.next_pass(p, label, at, context),
+            .Block(b) => self.block(p, b, at, context),
+            .Return(value) => self.return_value(p, value, at, context),
             .Wrong => self.silent(p, at),
             .None
-                | .Tuple(_)
                 | .List(_)
                 | .Map(_)
                 | .Repeated(_, _)
-                | .ShortVariant(_, _)
                 | .Closure(_)
-                | .Unary(_, _)
                 | .Range(_, _, _)
                 | .Is(_, _)
                 | .Catch(_, _)
@@ -73,10 +71,7 @@ impl Checker {
                 | .Index(_, _)
                 | .MaybeMember(_, _)
                 | .WithTypes(_, _)
-                | .Literal(_, _, _)
                 | .Match(_, _)
-                | .Loop(_, _)
-                | .While(_, _, _)
                 | .For(_)
                 | .Scope(_, _)
                 | .Race(_)
@@ -89,176 +84,36 @@ impl Checker {
                 | .Comptime(_)
                 | .Try(_, _)
                 | .Fail(_)
-                | .Break(_, _)
-                | .Continue(_)
                 | .Spawn(_, _)
                 | .Yield(_) => {
-                self.wrong(p, at, Diagnostic.not_yet(at, later_form(p[self.file].expr(n))))
+                self.wrong(p, at, Diagnostic.not_yet(at, later_form(p[self.here.file].expr(n))))
             }
         }
     }
 
-    /// A name that stands for a value.
-    fn name(mut self, p: Program, name: Name, context: Context) -> Id<Expr> {
-        if self.variable(name.text) is some(l) {
-            return self.made(p, .Local(l), self.locals[l].ty, name.at, context);
-        }
-        self.named(p, p.names.find(p.packages, self.file, name.text), name, context)
-    }
-
-    /// What a name or `module.name` gives where a value is wanted, if it isn't a
-    /// variable.
-    fn named(mut self, p: Program, meaning: Option<Meaning>, name: Name, context: Context) -> Id<
-        Expr,
-    > {
-        val problem = match meaning {
-            some(.Item(d)) => match p.names.declared[d].item {
-                .Function(_) => some(Diagnostic.not_yet(name.at, "functions as values")),
-                .Constant(_) => some(Diagnostic.not_yet(name.at, "constants")),
-                _ => misplaced(p.names, meaning, name, "value"),
-            }
-            none => {
-                val coming = self.coming.find(fn(c) => c.text == name.text).map(fn(c) => c.at);
-                match self.ended(name.text).or(coming) {
-                    some(at) => {
-                        val message = "`{name.text}` is not in scope here";
-                        some(Diagnostic.error("E0121", "R0135", name.at, message).note(
-                            at,
-                            "declared here",
-                        ))
-                    }
-                    none => misplaced(p.names, none, name, "value"),
-                }
-            }
-            some(_) => misplaced(p.names, meaning, name, "value"),
-        };
-        match problem {
-            some(d) => self.wrong(p, name.at, d),
-            none => self.silent(p, name.at),
-        }
-    }
-
-    /// What a name or `module.name` stands for, if it isn't a variable. The outer `none`
-    /// is for every other expression, and the inner one for a name that nothing has.
-    fn meaning_of(mut self, p: Program, n: Id<Node>) -> Option<Option<Meaning>> {
-        match p[self.file].expr(n) {
-            .Name(name) if self.variable(name.text).is_none() => {
-                some(p.names.find(p.packages, self.file, name.text))
-            }
-            .Member(of, name) => match self.module(p, of) {
-                some(m) => {
-                    val (meaning, problem) = p.names.member(p.packages, self.file, m, name);
-                    if problem is some(d) { self.problems.push(d); }
-                    some(some(meaning))
-                }
-                none => none,
-            }
-            _ => none,
-        }
-    }
-
-    /// The module that an expression names.
-    fn module(self, p: Program, n: Id<Node>) -> Option<Id<Module>> {
-        match p[self.file].expr(n) {
-            .Name(name) if self.variable(name.text).is_none() => {
-                match p.names.find(p.packages, self.file, name.text) {
-                    some(.Module(m)) => some(m),
-                    _ => none,
-                }
-            }
-            _ => none,
-        }
-    }
-
-    /// `of.name`
-    fn member(mut self, p: Program, of: Id<Node>, name: Name, at: Span, context: Context) -> Id<
-        Expr,
-    > {
-        val e = self.expr(p, of, context.wants(.Any));
-        val ty = self.type_of(e);
-        if ty == self.solver.types.known.wrong { return self.silent(p, at); }
-        if self.solver.types[ty].copy() is .Declared(d, arguments) {
-            if !arguments.is_empty() && p.items[d] is .Struct(_, _) {
-                return self.wrong(p, at, Diagnostic.not_yet(name.at, "type parameters"));
-            }
-            val fields = if arguments.is_empty() { p.fields(ty) ?? [] } else { [] };
-            if fields.position(fn(f) => f.name.text == name.text) is some(i) {
-                self.look_at_field(p, d, fields[i], name);
-                return self.made(p, .Field(e, i), fields[i].ty, at, context);
-            }
-        }
-        val message = "no field `{name.text}` on `{self.show(p, ty)}`";
-        self.wrong(p, at, Diagnostic.error("E0204", "R0515", name.at, message))
-    }
-
-    /// R0504: a field that this file doesn't see is an error.
-    fn look_at_field(mut self, p: Program, d: Id<Declared>, field: FieldType, name: Name) -> () {
-        val m = p.names.module_of(p.packages, d);
-        val visibility = field.visibility;
-        if is_visible(p.packages, visibility, m, self.file) { return; }
-        val shown = show_visibility(p.packages, visibility, m, self.file);
-        val message = "field `{name.text}` of `{p.names.declared[d].name.text}` is {shown}";
-        self.problems.push(Diagnostic.error("E1202", "R0504", name.at, message).note(
-            field.name.at,
-            "declared here",
-        ).with_help("add `pub` to the field `{name.text}`"));
-    }
-
-    /// `of { x: 1, y }`
-    fn literal(
+    /// `return value` (R0265, R0266)
+    fn return_value(
         mut self,
         p: Program,
-        of: Id<Node>,
-        values: List<FieldValue>,
+        value: Option<Id<Node>>,
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val place = p[self.file].at(of);
-        val name = Name { text: p.text(place), at: place };
-        val id = match self.meaning_of(p, of) {
-            some(some(.Item(d))) if p.names.declared[d].item is .Struct(_) => d,
-            other => {
-                return match misplaced(p.names, other.and_then(fn(m) => m), name, "struct") {
-                    some(problem) => self.wrong(p, at, problem),
-                    none => self.silent(p, at),
-                };
+        val result = context.result
+            ?? {
+                if value is some(v) { _ = self.expr(p, v, context.wants(.Any)); }
+                val message = "`return` can't leave a value outside of a function";
+                return self.wrong_leave(Diagnostic.error("E0207", "R0266", at, message), at);
+            };
+        val e = match value {
+            some(v) => some(self.expr(p, v, context.wants(.Type(result)))),
+            none => {
+                val unit = self.solver.types.known.unit;
+                if !self.fits(unit, result) { _ = self.mismatch(p, result, unit, "R0265", at); }
+                none
             }
         };
-        val ty = self.solver.types.find(.Declared(id, []))
-            ?? return self.wrong(p, at, Diagnostic.not_yet(place, "type parameters"));
-        val fields = p.fields(ty) ?? [];
-        mut out: List<(Int, Id<Expr>)> = [];
-        for v in values {
-            val text = v.name.text;
-            val i = fields.position(fn(f) => f.name.text == text)
-                ?? {
-                    val message = "no field `{text}` on `{name.text}`";
-                    self.problems.push(Diagnostic.error("E0204", "R0515", v.name.at, message));
-                    continue;
-                };
-            self.look_at_field(p, id, fields[i], v.name);
-            if out.any(fn(o) => o.0 == i) {
-                val message = "field `{text}` is given twice";
-                self.problems.push(Diagnostic.error("E0210", "R0505", v.name.at, message));
-            }
-            val wanted = context.wants(.Type(fields[i].ty));
-            out.push(
-                (
-                    i,
-                    match v.value {
-                        some(e) => self.expr(p, e, wanted),
-                        none => self.name(p, v.name, wanted),
-                    },
-                ),
-            );
-        }
-        for i, field in fields.map(fn(f) => f.name.text.copy()).enumerate() {
-            if fields[i].has_default || out.any(fn(o) => o.0 == i) { continue; }
-            val message = "missing field `{field}` in the literal of `{name.text}`";
-            self.problems.push(Diagnostic.error("E0210", "R0505", name.at, message));
-            break;
-        }
-        self.made(p, .Struct(id, out), ty, at, context)
+        self.made(p, .Return(e), self.solver.types.known.never, at, context)
     }
 
     /// `if`. Both branches give the value, unless there is no `else` (R0211 to
@@ -305,27 +160,10 @@ impl Checker {
         val both_end = first == self.solver.types.known.never
             && self.type_of(o) == self.solver.types.known.never;
         val kind: ExprKind = .If(condition: c, then: t, other: some(o));
-        self.exprs.add(Expr {
+        self.here.exprs.add(Expr {
             kind,
             ty: if both_end { self.solver.types.known.never } else { ty },
             at,
         })
-    }
-
-    /// R0254: `while` has the value `()`. Nobody uses the value of its block.
-    fn repeated(
-        mut self,
-        p: Program,
-        condition: Id<Node>,
-        body: Id<Node>,
-        at: Span,
-        context: Context,
-    ) -> Id<Expr> {
-        val c = self.expr(p, condition, context.wants(.Type(self.solver.types.known.bool)));
-        val b = self.expr(p, body, context.wants(.Nothing));
-        if context.wanted is .Type(wanted) && !self.fits(self.solver.types.known.unit, wanted) {
-            return self.mismatch(p, wanted, self.solver.types.known.unit, "R0254", at);
-        }
-        self.made(p, .While(condition: c, body: b), self.solver.types.known.unit, at, context)
     }
 }

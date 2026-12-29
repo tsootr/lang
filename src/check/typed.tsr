@@ -1,5 +1,6 @@
 import ~/base.{Id, Span, Table};
-import ~/names.{Declared, DeclaredFunction, Known};
+import ~/names.{Block, Declared, DeclaredFunction, Known};
+import ~/syntax.{Name};
 import ~/types.{Type, WholeNumber};
 
 /// The body of a function after checking: the typed tree.
@@ -7,10 +8,35 @@ import ~/types.{Type, WholeNumber};
 /// Nothing in it needs the syntax again. Names are replaced by what they mean,
 /// arguments by the parameters that get them, and every expression has a type.
 pub struct Body {
+    pub of: BodyOf,
     pub locals: Table<Local>,
     pub exprs: Table<Expr>,
+    pub loops: Table<Loop>,
     /// What the function gives.
     pub value: Id<Expr>,
+}
+
+/// What a tree belongs to.
+@derive(Plain, Eq, Debug)
+pub enum BodyOf {
+    Function(Id<DeclaredFunction>),
+    Constant(Id<Declared>),
+    BlockConstant(Id<Block>, Int),
+    /// The default value of a parameter of the function.
+    Default(Id<DeclaredFunction>),
+    /// The default value of a field.
+    Field,
+}
+
+/// The trees of a program, without those that have something the compiler can't do yet. A
+/// pass that looks at all code goes through `all`.
+pub struct Bodies { pub all: Table<Body>, pub of_functions: Map<Id<DeclaredFunction>, Id<Body>> }
+
+/// A loop.
+pub struct Loop {
+    pub label: Option<Name>,
+    /// Whether a `break` or a `continue` names the label.
+    pub is_named: Bool,
 }
 
 /// A variable or a parameter.
@@ -25,6 +51,8 @@ pub enum LocalKind {
     Mut,
     /// A parameter, which the function only borrows.
     Borrowed,
+    /// `mut x`: the function changes the variable of its caller.
+    Lent,
     /// `own x`
     Owned,
 }
@@ -33,12 +61,12 @@ impl LocalKind {
     /// Whether `val` or `mut` declares it, and not the list of parameters.
     pub fn is_variable(self) -> Bool => match self {
         .Val | .Mut => true,
-        .Borrowed | .Owned => false,
+        .Borrowed | .Lent | .Owned => false,
     };
 
     /// Whether it can be assigned (R0123, R0124).
     pub fn can_change(self) -> Bool => match self {
-        .Mut | .Owned => true,
+        .Mut | .Lent | .Owned => true,
         .Val | .Borrowed => false,
     };
 }
@@ -61,11 +89,20 @@ pub enum ExprKind {
     /// A text with values in it: one part more than there are values.
     Text(List<Str>, List<TextValue>),
     Local(Id<Local>),
-    /// A field, by its position in the struct.
+    /// A constant of a module.
+    Constant(Id<Declared>),
+    /// A constant of an `impl` block, by its position there.
+    BlockConstant(Id<Block>, Int),
+    /// `(a, b)`
+    Tuple(List<Id<Expr>>),
+    /// A field, by its position in the struct or the tuple.
     Field(Id<Expr>, Int),
-    /// A struct literal: the values in the order in which they are computed,
-    /// each with the position of its field.
-    Struct(Id<Declared>, List<(Int, Id<Expr>)>),
+    /// A struct: the values in the order in which they are computed, each with the
+    /// position of its field. The others come from `rest` (R0507), and without one, they
+    /// have their default values.
+    Struct(Id<Type>, List<(Int, Id<Expr>)>, rest: Option<Id<Expr>>),
+    /// A variant of an enum, by its position, with its values as in a struct.
+    Variant(Id<Type>, Int, List<(Int, Id<Expr>)>),
     /// `-x`. The operator stands at the span.
     Negate(Id<Expr>, Span),
     Not(Id<Expr>),
@@ -83,12 +120,22 @@ pub enum ExprKind {
     /// `a || b`: the right side is computed only if the left one is false.
     Either(Id<Expr>, Id<Expr>),
     /// The arguments in the order in which they are computed, each with the
-    /// position of its parameter. The name of the function stands at `at`.
-    Call(function: Id<DeclaredFunction>, at: Span, arguments: List<(Int, Id<Expr>)>),
+    /// position of its parameter, where `self` doesn't count. Those that are missing have
+    /// their default values. The name of the function stands at `at`.
+    Call(
+        function: Id<DeclaredFunction>,
+        at: Span,
+        receiver: Option<Id<Expr>>,
+        arguments: List<(Int, Id<Expr>)>,
+    ),
     /// Something that the compiler provides, such as `println`.
     CallKnown(known: Known, at: Span, argument: Id<Expr>),
     If(condition: Id<Expr>, then: Id<Expr>, other: Option<Id<Expr>>),
-    While(condition: Id<Expr>, body: Id<Expr>),
+    Loop(Id<Loop>, body: Id<Expr>),
+    While(Id<Loop>, condition: Id<Expr>, body: Id<Expr>),
+    /// It leaves the loop, with a value for a `loop`.
+    Break(Id<Loop>, Option<Id<Expr>>),
+    Continue(Id<Loop>),
     Block(List<Statement>, Option<Id<Expr>>),
     Return(Option<Id<Expr>>),
     /// Something that was reported.
@@ -180,20 +227,28 @@ impl Expr {
     /// else.
     pub fn parts(self) -> List<Id<Expr>> => match self.kind {
         .Unit | .Number(_) | .Fraction(_) | .Bool(_) | .Char(_) | .Duration(_) => [],
-        .Bytes(_) | .Local(_) | .Wrong => [],
+        .Bytes(_) | .Local(_) | .Constant(_) | .BlockConstant(_, _) => [],
+        .Continue(_) | .Wrong => [],
+        .Tuple(parts) => parts.copy(),
         .Text(_, values) => values.map(fn(v) => v.value),
         .Field(of, _) => [of],
-        .Struct(_, values) => values.map(fn(v) => v.1),
+        .Struct(_, values, rest) => and(values.map(fn(v) => v.1), rest),
+        .Variant(_, _, values) => values.map(fn(v) => v.1),
         .Negate(of, _) | .Not(of) | .Invert(of) | .Convert(of) => [of],
         .Arithmetic(left, _, right) => [left, right],
         .Compare(left, _, right) => [left, right],
         .Both(left, right) | .Either(left, right) => [left, right],
-        .Call(_, _, arguments) => arguments.map(fn(a) => a.1),
+        .Call(_, _, receiver, arguments) => {
+            mut all = and([], receiver);
+            all.extend(arguments.map(fn(a) => a.1));
+            all
+        }
         .CallKnown(_, _, argument) => [argument],
         .If(condition, then, other) => and([condition, then], other),
-        .While(condition, body) => [condition, body],
+        .Loop(_, body) => [body],
+        .While(_, condition, body) => [condition, body],
         .Block(statements, value) => and(statements.flat_map(fn(s) => s.parts()), value),
-        .Return(value) => and([], value),
+        .Return(value) | .Break(_, value) => and([], value),
     };
 }
 

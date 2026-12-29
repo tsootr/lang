@@ -1,0 +1,165 @@
+import ~/base.{Id};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, Known};
+import ~/package.{File};
+import ~/syntax.{Node};
+import ~/types.{Place, Program, Type};
+
+// The values that stand outside of functions: those of constants, and the default values
+// of fields and parameters. Each has a tree of its own.
+impl Checker {
+    /// Checks all of them that belong to the program.
+    fn values(mut self, p: Program) -> () {
+        for d in p.names.declared.ids() {
+            if p.names.is_library(p.packages, d) { continue; }
+            val file = p.names.declared[d].file;
+            match p.names.declared[d].item {
+                .Constant(_) => { _ = self.constant_type(p, d); }
+                .Struct(s) => {
+                    val fields = self.fields_of_item(p, d);
+                    for i in 0..s.fields.len() {
+                        val n = s.fields[i].default ?? continue;
+                        self.outer_value(p, file, n, .Type(fields[i]), .Declared(d), .Field);
+                    }
+                }
+                .Trait(_, members) => {
+                    for m in members {
+                        match m.item {
+                            .Constant(c) if c.value.is_some() => {
+                                val what = "constants of traits";
+                                self.problems.push(Diagnostic.not_yet(c.name.at, what));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for b in p.names.blocks.ids() {
+            val file = p.names.blocks[b].file;
+            if p.packages.package_of(file) == p.packages.library { continue; }
+            val constants = p.names.blocks[b].members.filter_map(
+                fn(m) => match m.item {
+                    .Constant(c) => some(c.value),
+                    _ => none,
+                },
+            );
+            for i, value in constants.enumerate() {
+                val n = value ?? continue;
+                val ty = p.blocks[b].members.constants[i].ty;
+                self.outer_value(p, file, n, .Type(ty), .Block(b), .BlockConstant(b, i));
+            }
+        }
+        for f in p.names.functions.ids() {
+            if !p.is_own(f) { continue; }
+            val params = p.names.functions[f].item.params.filter(fn(q) => q.form.is_some());
+            for i, q in params.enumerate() {
+                val n = q.default ?? continue;
+                val ty = p.functions[f].params[i].ty;
+                self.outer_value(
+                    p,
+                    p.names.functions[f].file,
+                    n,
+                    .Type(ty),
+                    .Function(f),
+                    .Default(f),
+                );
+            }
+        }
+    }
+
+    /// The types of the fields of a struct, as they are declared.
+    fn fields_of_item(self, p: Program, d: Id<Declared>) -> List<Id<Type>> => match p.items[d] {
+        .Struct(_, fields) => fields.map(fn(f) => f.ty),
+        _ => [],
+    };
+
+    /// The type of a constant. If it isn't written, it is that of the value (R0130), which
+    /// is checked now. `none` for one of the library.
+    fn constant_type(mut self, p: Program, d: Id<Declared>) -> Option<Id<Type>> {
+        val written = match p.items[d] {
+            .Constant(t) => t,
+            _ => none,
+        };
+        if self.constants.get(d) is some(t) { return some(t); }
+        if p.names.is_library(p.packages, d) { return written; }
+        // One that needs itself is reported by a pass of `rules`.
+        self.constants[d] = written ?? self.solver.types.known.wrong;
+        val value = match p.names.declared[d].item {
+            .Constant(c) => try c.value,
+            _ => return none,
+        };
+        val wanted: Wanted = match written {
+            some(t) => .Type(t),
+            none => .Any,
+        };
+        val file = p.names.declared[d].file;
+        val found = self.outer_value(p, file, value, wanted, .Declared(d), .Constant(d));
+        val ty = written ?? found;
+        self.constants[d] = ty;
+        some(ty)
+    }
+
+    /// Checks a value on its own, and gives its type. What is being checked now goes on
+    /// afterwards.
+    fn outer_value(
+        mut self,
+        p: Program,
+        file: Id<File>,
+        n: Id<Node>,
+        wanted: Wanted,
+        place: Place,
+        of: BodyOf,
+    ) -> Id<Type> {
+        val outside = self.here.take();
+        val open = self.solver.open.copy();
+        self.begin(p, file, place);
+        val value = self.expr(p, n, Context { wanted, result: none });
+        if of is .Constant(_) | .BlockConstant(_, _) {
+            for e in self.here.exprs.ids() {
+                if self.here.exprs[e].kind is .Call(_, at, _, _) {
+                    self.problems.push(Diagnostic.not_yet(at, "a call in the value of a constant"));
+                }
+            }
+        }
+        val ty = self.finish(p, of, value);
+        if of is .Constant(_) | .BlockConstant(_, _) && self.kept_out(p, ty, []) is some(what) {
+            val at = p[file].at(n);
+            self.problems.push(Diagnostic.error(
+                "E1304",
+                "R1311",
+                at,
+                "a constant can't contain {what}",
+            ));
+        }
+        self.here = outside;
+        self.solver.at(p, self.here.place);
+        self.solver.open = open;
+        ty
+    }
+
+    /// What a type has that no constant can contain (R1311). `outer` has the types around it.
+    fn kept_out(mut self, p: Program, t: Id<Type>, outer: List<Id<Type>>) -> Option<Str> {
+        if outer.contains(t) { return none; }
+        mut inside = self.solver.types.parts(t);
+        match self.solver.types[t].copy() {
+            .Function(_) => return some("a function value"),
+            .Any(_) => return some("a value of a trait type"),
+            .Declared(d, arguments) => {
+                val known = [Known.Cell, .Rc, .Arc, .Weak, .Type];
+                if known.any(fn(k) => p.names.known.get(k) == some(d)) {
+                    return some("a value of `{self.show(p, t)}`");
+                }
+                if self.has(p, t, .Drop, []) == .Yes {
+                    return some("a value of `{self.show(p, t)}`, which has a method `drop`");
+                }
+                inside.extend(self.solver.stored_in(p, d, arguments));
+            }
+            _ => {}
+        }
+        mut around = outer.copy();
+        around.push(t);
+        inside.filter_map(fn(part) => self.kept_out(p, part, around)).first()
+    }
+}

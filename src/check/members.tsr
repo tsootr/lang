@@ -1,0 +1,204 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, Declared, DeclaredFunction, is_visible, show_visibility};
+import ~/syntax.{Argument, Name};
+import ~/types.{Field as FieldType, Program, Type};
+
+/// What the `impl` blocks of a type declare under a name.
+@derive(Plain)
+enum OwnMember {
+    Function(Id<DeclaredFunction>),
+    /// A constant, by its position in the block.
+    Constant(Id<Block>, Int),
+    /// One of a block with type parameters.
+    Later,
+}
+
+impl Checker {
+    /// What the blocks of a type itself have under a name (R0528), without its traits.
+    fn own_member(self, p: Program, t: Id<Type>, name: Str) -> Option<OwnMember> {
+        for b in self.implementations.own_blocks(self.solver.types[t]) {
+            val found = match p.blocks[b].members.functions.find(
+                fn(f) => p.functions[f].name.text == name,
+            ) {
+                some(f) => some(OwnMember.Function(f)),
+                none => p.blocks[b].members.constants.position(fn(c) => c.name.text == name).map(
+                    fn(i) => OwnMember.Constant(b, i),
+                ),
+            };
+            if found.is_none() { continue; }
+            if !p.blocks[b].generics.params.is_empty() { return some(.Later); }
+            // R0537: another block can be for other arguments of the type.
+            if p.blocks[b].for_type == t { return found; }
+        }
+        none
+    }
+
+    /// Reports the use of a function that this file doesn't see.
+    fn look_at_member(mut self, p: Program, f: Id<DeclaredFunction>, name: Name) -> () {
+        val m = p.packages.files[p.functions[f].file].module;
+        val what = if p.functions[f].receiver.is_some() { "method" } else { "function" };
+
+        self.look_at(p, p.names.functions[f].visibility, m, name, what);
+    }
+
+    /// The fields of a struct, with the types that its arguments make of them. `none` for
+    /// every other type.
+    fn fields(mut self, p: Program, t: Id<Type>) -> Option<(Id<Declared>, List<FieldType>)> {
+        val (d, arguments) = match self.solver.types[t].copy() {
+            .Declared(d, arguments) => (d, arguments),
+            _ => return none,
+        };
+        mut all = match p.items[d] {
+            .Struct(_, fields) => fields.copy(),
+            _ => return none,
+        };
+        val those = p.params[d].zip(arguments);
+        for mut f in all { f.ty = self.solver.types.replace(p.names, f.ty, those); }
+        some((d, all))
+    }
+
+    /// `e.name`, where `e` is a value.
+    fn field(mut self, p: Program, e: Id<Expr>, name: Name, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        val ty = self.type_of(e);
+        if self.fits_everywhere(ty) { return self.silent(p, at); }
+        if self.solver.types[ty].copy() is .Tuple(parts) {
+            val i = Int.parse(name.text) catch { _ => -1 };
+            if parts.get(i) is some(part) { return self.made(p, .Field(e, i), part, at, context); }
+        }
+        if self.fields(p, ty) is some((d, fields)) {
+            val is_method = self.own_member(p, ty, name.text).is_some();
+            if fields.position(fn(f) => f.name.text == name.text) is some(i) {
+                // R0539: a hidden field doesn't hide a method with its name.
+                if !is_method || self.sees_field(p, d, fields[i]) {
+                    self.look_at_field(p, d, fields[i], name);
+                    return self.made(p, .Field(e, i), fields[i].ty, at, context);
+                }
+            }
+        }
+        val shown = self.shown(p, ty);
+        if self.reads_through(p, ty) {
+            return self.wrong(p, at, Diagnostic.not_yet(name.at, "fields of {shown}"));
+        }
+        if self.own_member(p, ty, name.text).is_some() || self.of_traits.contains(name.text) {
+            val message = "`{name.text}` is a method of {shown}, not a field";
+            val problem = Diagnostic.error("E0204", "R0515", name.at, message);
+            return self.wrong(p, at, problem.with_help("call it: `.{name.text}(…)`"));
+        }
+        val others = self.fields(p, ty).map(fn(f) => f.1.map(fn(x) => x.name.text.copy())) ?? [];
+        self.wrong(p, at, missing_member(name, "field", shown, others))
+    }
+
+    /// Whether a value of the type gives what is in the value that it contains (R2024), or
+    /// stands for one that has more than the type says.
+    fn reads_through(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[t] {
+        .Declared(d, _) => p.names.is_library(p.packages, d) && !p.params[d].is_empty(),
+        .Array(_, _) | .Any(_) | .Function(_) | .Param(_) | .SelfType | .Associated(_, _) => true,
+        _ => false,
+    };
+
+    /// Whether this file sees a field.
+    fn sees_field(self, p: Program, d: Id<Declared>, field: FieldType) -> Bool {
+        is_visible(p.packages, field.visibility, p.names.module_of(p.packages, d), self.here.file)
+    }
+
+    /// R0504: a field that this file doesn't see is an error.
+    fn look_at_field(mut self, p: Program, d: Id<Declared>, field: FieldType, name: Name) -> () {
+        if self.sees_field(p, d, field) { return; }
+        val m = p.names.module_of(p.packages, d);
+        val shown = show_visibility(p.packages, field.visibility, m, self.here.file);
+        val of = p.names.declared[d].name.text.copy();
+        val message = "field `{field.name.text}` of `{of}` is {shown}";
+        self.problems.push(Diagnostic.error("E1202", "R0504", name.at, message).note(
+            field.name.at,
+            "declared here",
+        ).with_help("add `pub` to the field `{field.name.text}`"));
+    }
+
+    /// `e.name(arguments)`, where `e` is a value. The callee stands at `place`.
+    fn call_method(
+        mut self,
+        p: Program,
+        e: Id<Expr>,
+        name: Name,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        // The methods of a number without a type are those of `Int` or `Float`.
+        val before = self.type_of(e);
+        self.solver.open.decide(&self.solver.types, before);
+        val ty = self.type_of(e);
+        if self.fits_everywhere(ty) {
+            self.only_check(p, arguments, context);
+            return self.silent(p, at);
+        }
+        match self.own_member(p, ty, name.text) {
+            some(.Function(f)) => {
+                self.look_at_member(p, f, name);
+                return self.call_on(p, f, e, name, place, arguments, at, context);
+            }
+            some(.Later) => {
+                self.only_check(p, arguments, context);
+                return self.wrong(p, at, Diagnostic.not_yet(name.at, "type parameters"));
+            }
+            some(.Constant(_, _)) | none => {}
+        }
+        self.only_check(p, arguments, context);
+        val shown = self.shown(p, ty);
+        val of_trait = self.of_traits.contains(name.text) || self.numbered(p, ty, name.text);
+        if of_trait || self.reads_through(p, ty) {
+            return self.wrong(p, at, Diagnostic.not_yet(name.at, "this method of {shown}"));
+        }
+        val fields = self.fields(p, ty).map(fn(f) => f.1) ?? [];
+        if fields.find(fn(f) => f.name.text == name.text) is some(f) {
+            if self.solver.types[f.ty] is .Function(_) {
+                return self.wrong(p, at, Diagnostic.not_yet(name.at, "functions as values"));
+            }
+            val message = "`{p.text(place)}` has type {self.shown(p, f.ty)}, not a function type";
+            return self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message));
+        }
+        val others = self.implementations.own_blocks(self.solver.types[ty]).flat_map(
+            fn(b) => p.blocks[b].members.functions.map(fn(f) => p.functions[f].name.text.copy()),
+        );
+        self.wrong(p, at, missing_member(name, "method", shown, others))
+    }
+
+    /// The call of a function that is found, with the value before the dot.
+    fn call_on(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        e: Id<Expr>,
+        name: Name,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val receiver = p.functions[f].receiver
+            ?? {
+                self.only_check(p, arguments, context);
+                val message = "`{name.text}` has no `self`, so it isn't called on a value";
+                val shown = self.show(p, self.type_of(e));
+                return self.wrong(
+                    p,
+                    at,
+                    Diagnostic.error("E0204", "R0531", name.at, message).with_help(
+                        "write the type before the dot: `{shown}.{name.text}(…)`",
+                    ),
+                );
+            };
+        // R0345
+        if receiver == .Change { _ = self.must_change(p, e, "R0345", self.here.exprs[e].at); }
+        self.call_function(p, f, some(e), place, arguments, at, context)
+    }
+
+    /// Finds the mistakes in the arguments of a call that isn't understood.
+    fn only_check(mut self, p: Program, arguments: List<Argument>, context: Context) -> () {
+        for a in arguments { _ = self.argument(p, a.value, .Any, .Borrow, "", context); }
+    }
+}
