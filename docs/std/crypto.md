@@ -1,0 +1,332 @@
+# Cryptography: `std/crypto`
+
+Hashing, message authentication, encryption, password storage, secure random tokens and JSON Web Tokens. The module offers **one recommended choice per task**, with safe defaults, so that the obvious code is also the secure code. Low-level primitives are in `std/crypto/raw` for protocols that need them.
+
+```tsootr
+import std/crypto;
+import std/crypto.{sha256, hmac, password, token, aead, jwt, totp, oidc};
+```
+
+```tsootr
+import std/crypto.{PasswordHash};
+
+struct User { email: Str, password_hash: PasswordHash }
+
+@derive(Error, Debug)
+enum AuthError {
+    @{ msg: "wrong email or password" }
+    WrongPassword,
+}
+
+fn register(email: Str, plain: Str) -> User with Rand {
+    val hash = password.hash(plain);                // argon2id with a random salt
+    User { email: email, password_hash: hash }
+}
+
+fn login(user: User, plain: Str) -> Str fails AuthError with Rand {
+    if !password.verify(plain, user.password_hash) { fail .WrongPassword; }
+    token.url_safe(32)                              // the new session id
+}
+
+val ada = register("ada@example.com", "correct horse battery");
+println((try login(ada, "correct horse battery")).len());
+println(login(ada, "guess") catch { e => "{e}" });
+println("{ada.password_hash}");                    // hashes are redacted when shown
+// Output:
+// 43
+// wrong email or password
+// ***
+```
+
+Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md) and [18 — Constant-time code](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#constant-time-code).
+
+## Which function to use
+
+| Task | Use | Notes |
+|---|---|---|
+| store a password | `password.hash`, `password.verify` | argon2id; never a plain hash |
+| a session id, API key, reset link | `token.url_safe(32)` | 32 random bytes is plenty |
+| check that a message wasn't changed and comes from you | `hmac.sign`, `hmac.verify` | HMAC-SHA-256 |
+| encrypt data at rest | `aead.encrypt`, `aead.decrypt` | XChaCha20-Poly1305 |
+| a checksum or content id | `sha256` | not for passwords |
+| signed tokens for other services | `jwt.sign`, `jwt.verify` | short-lived, with an expiry; HS256 between your own services, Ed25519 or ES256 when others verify |
+| compare secrets | `crypto.equal` | takes the same time whether or not they match |
+| two-factor codes from an authenticator app | `totp.new_secret`, `totp.verify` | 6 digits, 30 seconds |
+| "sign in with" an identity provider | `oidc.Client` | OpenID Connect, with PKCE |
+
+## Hashing
+
+| Signature | Description |
+|---|---|
+| `sha256(data: Bytes) -> Digest` | `data` can be a string literal, or `text.to_bytes()`; `sha512`, `blake3` have the same shape |
+| `Sha256.new() -> Sha256` | incremental: `fn update(mut self, data: Bytes) -> ()`, `fn finish(own self) -> Digest` |
+| `fn to_hex(self) -> Str`, `fn to_bytes(self) -> Bytes` | on `Digest` |
+
+```tsootr
+println(sha256("abc").to_hex());
+// Output: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+```
+
+## Passwords
+
+| Signature | Description |
+|---|---|
+| `password.hash(plain: Str) -> PasswordHash with Rand` | argon2id with recommended parameters and a random salt |
+| `password.verify(plain: Str, hash: PasswordHash) -> Bool` | constant time |
+| `password.needs_rehash(hash: PasswordHash) -> Bool` | `true` if the hash used older parameters: rehash at the next login |
+| `PasswordHash.parse(s: Str) -> PasswordHash fails CryptoError` | from the stored text form |
+
+`PasswordHash` stores as a string (`$argon2id$v=19$…`) and is redacted in `Show`/`Debug`.
+
+## Random tokens
+
+| Signature | Description |
+|---|---|
+| `token.url_safe(bytes: Int) -> Str with Rand` | base64url without padding |
+| `token.hex(bytes: Int) -> Str with Rand` | `bytes` random bytes as lowercase hexadecimal (twice as many characters) |
+| `token.bytes(n: Int) -> Bytes with Rand` | `n` random bytes, for keys and nonces |
+
+`Rand` is a cryptographically secure generator in production ([os](os.md#randomness-rand-capability-rand)); with `SeededRand` in tests, tokens are repeatable.
+
+## Message authentication
+
+| Signature | Description |
+|---|---|
+| `hmac.sign(key: SecretKey, data: Bytes) -> Bytes` | HMAC-SHA-256 |
+| `hmac.verify(key: SecretKey, data: Bytes, tag: Bytes) -> Bool` | constant time |
+| `crypto.equal(a: Bytes, b: Bytes) -> Bool` | constant-time comparison |
+
+## Encryption
+
+| Signature | Description |
+|---|---|
+| `SecretKey.generate() -> SecretKey with Rand` | 256 bits |
+| `SecretKey.from_bytes(b: Bytes) -> SecretKey fails CryptoError` | must be 32 bytes; redacted in `Show`/`Debug` |
+| `aead.encrypt(key: SecretKey, plain: Bytes, context: Bytes = b"") -> Bytes with Rand` | the result contains a random nonce; `context` is authenticated but not encrypted (a record id, for example) |
+| `aead.decrypt(key: SecretKey, sealed: Bytes, context: Bytes = b"") -> Bytes fails CryptoError` | fails if the data or context was changed |
+
+```tsootr
+import std/crypto.{SecretKey};
+
+val key = SecretKey.generate();
+val sealed = aead.encrypt(key, b"IBAN FR76 3000 6000", context: b"customer-42");
+println(try Str.from_utf8(try aead.decrypt(key, sealed, context: b"customer-42")));
+println(aead.decrypt(key, sealed, context: b"customer-43").is_err());   // moved to another record
+// Output:
+// IBAN FR76 3000 6000
+// true
+```
+
+## JSON Web Tokens
+
+```tsootr
+import std/crypto.{JwtKey, SecretKey};
+
+@derive(Data)
+struct Claims { sub: Str, role: Str }
+
+val signing_key = JwtKey.hs256(SecretKey.generate());
+val t = jwt.sign(Claims { sub: "user-7", role: "admin" }, key: signing_key, ttl: 15m);
+val claims = try jwt.verify<Claims>(t, key: signing_key);     // checks signature, expiry and algorithm
+println(claims.role);
+sleep(16m);                                                    // the clock of doc examples is fake
+println(jwt.verify<Claims>(t, key: signing_key) catch { e => "{e}" }.starts_with("token expired"));
+// Output:
+// admin
+// true
+```
+
+| Signature | Description |
+|---|---|
+| `jwt.sign<T: Data>(claims: T, key: JwtKey, ttl: Duration) -> Str with Clock` | adds `iat` and `exp` |
+| `jwt.verify<T: Data>(token: Str, key: JwtKey) -> T fails JwtError with Clock` | only the key's algorithm is accepted |
+| `JwtKey.hs256(secret: SecretKey) -> JwtKey`, `JwtKey.ed25519(…)`, `JwtKey.es256(…)`, `JwtKey.from_jwks(json: Str) -> List<JwtKey> fails JwtError` | a shared-secret key; public-key keys; the keys an identity provider publishes |
+
+## One-time codes (TOTP)
+
+Time-based one-time passwords are the 6-digit codes that authenticator apps show for two-factor sign-in. The server and the app share a secret; each derives the code of the current 30-second window from it and the time.
+
+```tsootr
+// Enrolment: show the QR code, then confirm with a first code before enabling.
+val secret = totp.new_secret();
+val uri = totp.uri(secret, issuer: "Shop", account: "ada@example.com");
+println(uri.starts_with("otpauth://totp/Shop:ada%40example.com?secret="));
+
+// Sign-in: each code is accepted once.
+val code = totp.code(secret);                      // what the app shows now
+val step = totp.verify_step(secret, code);
+println(step.is_some());
+println(totp.verify(secret, code, last_used: step));
+// Output:
+// true
+// true
+// false
+```
+
+The secret is stored encrypted with `aead.encrypt` ([encryption](#encryption)), and the matched step with the user, so the same code can't be used twice.
+
+| Signature | Description |
+|---|---|
+| `totp.new_secret() -> TotpSecret with Rand` | 160 random bits; redacted in `Show`/`Debug`. Store it encrypted ([encryption](#encryption)) |
+| `TotpSecret.from_bytes(b: Bytes) -> TotpSecret fails CryptoError` | `fn to_bytes(self) -> Bytes`, `fn to_base32(self) -> Str` (for typing the secret in by hand) |
+| `totp.uri(secret: TotpSecret, issuer: Str, account: Str) -> Str` | the `otpauth://` link that authenticator apps read from a QR code |
+| `totp.code(secret: TotpSecret) -> Str with Clock` | the current code |
+| `totp.verify(secret: TotpSecret, code: Str, last_used: Option<Int> = none, window: Int = 1) -> Bool with Clock` | constant time; accepts the codes of `window` steps before and after the current one, for clock drift |
+| `totp.verify_step(secret: TotpSecret, code: Str, last_used: Option<Int> = none, window: Int = 1) -> Option<Int> with Clock` | the matched time step: store it as `last_used`, so each code works only once |
+
+Rate-limit code checks ([http](http.md#middleware)): a 6-digit code can be guessed with enough attempts.
+
+## Signing in with an identity provider (OpenID Connect)
+
+`oidc.Client` implements the browser sign-in flow of OpenID Connect, which identity providers (company directories, social accounts) offer: the user is sent to the provider, signs in there, and comes back with a code that the server exchanges for a verified identity. The client uses PKCE and checks `state` and `nonce`, so a stolen or replayed code can't be used.
+
+```tsootr fragment
+// in a web service: `cfg` and the `Auth` session type belong to the application
+val google = try oidc.Client.discover("https://accounts.google.com",
+    client_id: cfg.oidc_id, client_secret: cfg.oidc_secret,
+    redirect: url"https://shop.example/auth/callback");
+
+fn start(mut session: Session<Auth>) -> Response with Rand {
+    val (url, pending) = google.authorize(scopes: ["openid", "email"]);
+    session.data.pending = some(pending);           // state, nonce and PKCE verifier
+    Response.redirect(url.to_str())
+}
+
+fn callback(req: Request, mut session: Session<Auth>) -> Response fails oidc.Error with Net, Clock {
+    val pending = session.data.pending.take() ?? fail oidc.Error.NoPendingLogin;
+    val id = try google.finish(req.uri(), pending);
+    session.renew();
+    session.data.subject = some(id.subject);
+    Response.redirect("/")
+}
+```
+
+| Signature | Description |
+|---|---|
+| `oidc.Client.discover(issuer: Str, client_id: Str, client_secret: Option<Str>, redirect: Url) -> Client fails oidc.Error with Net` | reads the provider's configuration and signing keys from `{issuer}/.well-known/openid-configuration`; keys are refreshed when they rotate |
+| `fn authorize(self, scopes: List<Str>, extra: Map<Str, Str> = [:]) -> (Url, Pending) with Rand` | the URL to send the browser to, and the values to keep in the session until it comes back |
+| `fn finish(self, callback: Uri, pending: Pending) -> Identity fails oidc.Error with Net, Clock` | checks `state`, exchanges the code, verifies the ID token's signature, issuer, audience, expiry and nonce |
+| `fn refresh(self, refresh_token: Str) -> Tokens fails oidc.Error with Net` | new access token |
+
+`Identity` has `subject: Str` (the provider's stable user id: use it, not the email, to find the user), `email: Option<Str>`, `email_verified: Bool`, `name: Option<Str>`, `claims: Json` (everything else) and `tokens: Tokens`. `Tokens` has `access: Str`, `refresh: Option<Str>` and `expires_at: Time`; tokens are redacted in `Show`/`Debug`. `Pending` is `Data`, so it can be stored in any session store.
+
+For server-to-server calls with no user present, `oidc.client_credentials(token_url: Url, client_id: Str, client_secret: Str, scopes: List<Str>) -> Tokens fails oidc.Error with Net` gets an access token directly.
+
+## Constant-time operations
+
+Code that handles secrets (keys, tokens, password hashes) can leak them through **timing**: if comparing a token stops at the first wrong byte, an attacker who measures response times learns how many leading bytes were right, and can guess the token one byte at a time. The same happens when a branch (`if`, `match`) or a list index depends on a secret value, because the processor takes different paths or touches different memory.
+
+The functions of `std/crypto/ct` take the same time whatever the values. The compiler guarantees that their results are computed without branches and without memory accesses that depend on the inputs, and it doesn't turn them back into branches when optimising. The functions above (`password.verify`, `hmac.verify`, `crypto.equal`) are built on them; use them directly when writing cryptographic code yourself ([18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#constant-time-code)).
+
+```tsootr
+import std/crypto/ct;
+
+val stored = b"a1b2c3d4";
+val given = b"a1b2c3d5";
+if ct.eq(stored, given).reveal() { println("match"); } else { println("no match"); }
+println(ct.select(ct.less(3, 5), 10, 20));
+// Output:
+// no match
+// 10
+```
+
+| Signature | Description |
+|---|---|
+| `ct.eq(a: Bytes, b: Bytes) -> ct.Choice` | the inputs are equal; takes time proportional to the length only. Also for any integer type |
+| `ct.less(a: T, b: T) -> ct.Choice` | `a < b` for integers |
+| `ct.is_zero(a: T) -> ct.Choice` | `a == 0` for integers, or every byte zero |
+| `ct.select(c: ct.Choice, a: T, b: T) -> T` | `a` if `c` is true, otherwise `b`, without a branch; for integers, `[Byte; N]` and `Bytes` of equal length |
+| `ct.lookup(table: [T; N], i: Int) -> T` | reads `table[i]` by reading every entry, so the position read doesn't show |
+| `fn and(self, o: Choice) -> Choice`, `or`, `not` | combine results without branching |
+| `fn reveal(self) -> Bool` | turns the result into an ordinary `Bool`, at the point where branching on it is safe (usually the final answer) |
+
+`ct.Choice` is a separate type so that a secret comparison can't be used in an `if` by accident: `if ct.eq(a, b) { … }` is a type error, `if ct.eq(a, b).reveal() { … }` says where the secret becomes public. The lint `secret-branch` warns when a value of a type marked `@secret` (such as `SecretKey`) is used in a condition or as an index.
+
+`BigInt` from [math](math.md#bigint) is not constant time; cryptographic libraries implement their field arithmetic on fixed-size integers with these functions.
+
+## Building blocks
+
+Everything in this module is written in Tsootr. The few processor instructions it needs (AES, carry-less multiplication for GCM, SHA) come from [crypto/raw](crypto-raw.md), which also serves packages that implement other algorithms.
+
+## Errors
+
+```tsootr fragment
+// declared in std/crypto
+@derive(Error, Debug)
+enum CryptoError {
+    @{ msg: "decryption failed: the data was changed or the key is wrong" }
+    DecryptFailed,
+
+    @{ msg: "invalid key: {reason}" }
+    InvalidKey(reason: Str),
+
+    @{ msg: "invalid password hash format" }
+    BadHash,
+}
+
+@derive(Error, Problem, Debug)
+enum Error {                                   // oidc.Error
+    @{ status: 400, msg: "no sign-in in progress for this session" }
+    NoPendingLogin,
+
+    @{ status: 400, msg: "the sign-in response does not match the request (state)" }
+    StateMismatch,
+
+    @{ status: 401, msg: "the identity provider refused the sign-in: {error}" }
+    Denied(error: Str, description: Option<Str>),
+
+    @{ status: 401, msg: "invalid ID token: {reason}" }
+    InvalidToken(reason: Str),
+
+    @{ status: 502, msg: "could not reach the identity provider: {cause}", source: cause }
+    Provider(cause: http.Error),
+}
+
+@derive(Error, Problem, Debug)
+enum JwtError {
+    @{ status: 401, msg: "malformed token" }
+    Malformed,
+
+    @{ status: 401, msg: "invalid token signature" }
+    BadSignature,
+
+    @{ status: 401, msg: "token expired at {at}" }
+    Expired(at: Time),
+
+    @{ status: 401, msg: "token not valid before {at}" }
+    NotYetValid(at: Time),
+}
+```
+
+## Testing
+
+With `SeededRand` ([testing](testing.md#fakes)) keys, salts and tokens are repeatable, so a test can compare them; with `FakeClock`, token expiry and TOTP windows are tested without waiting:
+
+```tsootr
+import std/testing.{FakeClock, SeededRand};
+import std/crypto.{JwtKey, SecretKey};
+
+test "tokens expire after their ttl" {
+    val clock = FakeClock.at("2026-03-01T00:00:00Z");
+    using Rand = SeededRand.new(7), Clock = clock {
+        val key = JwtKey.hs256(SecretKey.generate());
+        val t = jwt.sign(Claims { sub: "u1", role: "user" }, key: key, ttl: 15m);
+        clock.advance(16m);
+        expect_err(jwt.verify<Claims>(t, key: key), .Expired(..));
+    }
+}
+```
+
+## See also
+
+- [crypto-raw](crypto-raw.md) for the primitives this module is built from.
+- [tls](tls.md) for encrypted connections.
+- [http](http.md#sessions) for sessions and CSRF protection, and [hash](hash.md) for fast non-cryptographic hashes.
+- [18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#constant-time-code) for writing constant-time code.
+
+## Design rationale
+
+- **One recommended choice per task.** Most security failures come from choosing or combining primitives, not from the primitives themselves. Offering one safe default per task (argon2id, XChaCha20-Poly1305, HMAC-SHA-256) makes the short code the safe code.
+- **Secrets have their own types.** `SecretKey`, `PasswordHash` and `TotpSecret` are redacted when shown, and `ct.Choice` can't be used in an `if` without `reveal()`, so leaks through logs and timing are visible in the code.
+- **Written in Tsootr.** The algorithms are ordinary code, checked like the rest of the program; only a handful of processor instructions come from [crypto-raw](crypto-raw.md).
+- **Verification fixes the algorithm.** `jwt.verify` accepts only the algorithm of the key it is given, which closes a class of attacks where a token chooses its own algorithm.

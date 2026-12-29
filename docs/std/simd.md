@@ -1,0 +1,184 @@
+# Vector instructions: `std/simd`
+
+> **Not frozen.** This module doesn't belong to [the core](https://github.com/tsootr/lang/blob/main/docs/rules/30-versions.md#the-core), and can change with every version.
+
+Modern processors have instructions that work on several numbers at once: one addition instruction can add 8 pairs of 32-bit floats, or compare 32 bytes with 32 others. This is called SIMD ("single instruction, multiple data"). Code that processes large amounts of bytes or numbers (searching a buffer, checksums, image filters, statistics) can run several times faster with it.
+
+`std/simd` gives a portable vector type, `Simd`: the same code compiles to the vector instructions of each target processor, or to ordinary loops on a processor without them. Like everything else in Tsootr, it is checked: loads and stores are bounds-checked and integer lanes follow the overflow rules.
+
+```tsootr
+import std/simd.{Simd, Mask, U8x32, F32x8};
+```
+
+```tsootr
+/// Counts how many times `needle` appears in `data`, 32 bytes at a time.
+fn count_byte(data: Bytes, needle: Byte) -> Int {
+    val target = U8x32.splat(needle);
+    val full = data.len() - data.len() % 32;
+    mut count = 0;
+    for chunk in data.slice(0..full).chunks_exact(32) {
+        count += U8x32.load(chunk, 0).lanes_eq(target).count();
+    }
+    for b in data.slice(full..data.len()).iter() {        // the last, shorter part
+        if b == needle { count += 1; }
+    }
+    count
+}
+
+println(count_byte(Bytes.from("a,b,c\n".repeat(20)), b','));
+// Output: 40
+```
+
+Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md) for fast, checked library code.
+
+## The `Simd` type
+
+A `Simd<T, N>` holds `N` values of the number type `T`, called *lanes*. `T` is any integer or float type, `N` is 2, 4, 8, 16, 32 or 64, and the whole vector is at most 512 bits. It is a plain value, like a `[T; N]` array. `N` is a length parameter ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)), so a function can be generic over the width: `fn count_eq<comptime N: Int>(a: Simd<UInt8, N>, b: Simd<UInt8, N>) -> Int`.
+
+`Simd` and `Mask` are implemented by the compiler, because each operation is one instruction of the target ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#types-the-compiler-implements)). Everything else in this module, and every library that uses it, is ordinary Tsootr.
+
+Aliases name the common shapes: `U8x16`, `U8x32`, `U8x64`, `I8x16`, `I8x32`, `U16x8`, `U16x16`, `I16x8`, `I16x16`, `I32x4`, `I32x8`, `U32x4`, `U32x8`, `U64x2`, `U64x4`, `F32x4`, `F32x8`, `F32x16`, `F64x2`, `F64x4`, `F64x8`.
+
+| Signature | Description |
+|---|---|
+| `Simd.splat(x: T) -> Simd<T, N>` | every lane set to `x`; `N` comes from the expected type or the alias |
+| `Simd.from_array(a: [T; N]) -> Simd<T, N>` / `fn to_array(self) -> [T; N]` | a vector holding the array's values; the lanes as an array |
+| `Simd.load(src: S, at: Int) -> Simd<T, N>` | reads `N` values starting at index `at`; `src` is a `List<T>`, a `[T; M]` or, for `T = Byte`, `Bytes`. Panics if out of bounds |
+| `Simd.try_load(src: S, at: Int) -> Option<Simd<T, N>>` | the same as `load`, with `none` instead of a panic |
+| `fn store(self, mut dst: List<T>, at: Int) -> ()` | writes the lanes into `dst`; also into a `mut [T; M]`. Panics if out of bounds |
+| `fn append_to(self, mut out: BytesBuilder) -> ()` | for `T = Byte`: appends the lanes; encoders write their output this way |
+| `fn lane(self, i: Int) -> T`, `fn with_lane(self, i: Int, x: T) -> Simd<T, N>` | one lane |
+| `fn cast<U>(self) -> Simd<U, N>` | converts each lane, with the rules of the scalar conversion `U(x)` (range-checked) |
+| `fn cast_saturating<U>(self) -> Simd<U, N>` | converts each lane, clamping to the range of `U`; floats to integers round to nearest |
+| `fn bitcast<U, comptime M: Int>(self) -> Simd<U, M>` | the same bits seen as other lanes (`U8x32` as `U32x8`); `M` must make the same total size |
+
+## Arithmetic
+
+Operators work lane by lane: `a + b` adds lane 0 to lane 0, lane 1 to lane 1, and so on.
+
+| Operation | Lanes | Notes |
+|---|---|---|
+| `+ - *`, unary `-` | all | integer lanes panic on overflow, like scalars |
+| `+% -% *%` | integers | wrap around |
+| `/` | floats | for integers, divide the lanes one by one: integer vector division isn't faster |
+| `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl(n)`, `shr(n)`, `rotate_left(n)`, `rotate_right(n)` | integers | the same shift for every lane |
+| `shl_lanes(b)`, `shr_lanes(b)` | integers | lane `i` shifted by lane `i` of `b` |
+| `mul_high(b)` | integers | the upper half of each double-width product: division by a constant, fixed-point scaling |
+| `average(b)` | unsigned integers | `(a + b + 1) / 2` per lane, without overflow: image scaling |
+| `count_ones()` | integers | per lane |
+| `lanes_min(b)`, `lanes_max(b)`, `abs()`, `saturating_add(b)`, `saturating_sub(b)` | all | lane by lane: the smaller, the larger, the absolute value, addition and subtraction that stop at the type's limits |
+| `sqrt()`, `floor()`, `ceil()`, `round()`, `fma(a, b)` | floats | lane by lane, for float vectors, with the same results as the scalar methods ([math](math.md#floats)) |
+
+```tsootr
+val a = F32x4.from_array([1.0, 4.0, 9.0, 16.0]);
+val b = F32x4.splat(2.0);
+println((a.sqrt() * b).to_array());
+println(a.lanes_max(F32x4.splat(5.0)).to_array());
+println(a.max());
+// Output:
+// [2.0, 4.0, 6.0, 8.0]
+// [5.0, 5.0, 9.0, 16.0]
+// 16.0
+```
+
+## Comparisons and masks
+
+`==` compares whole vectors and gives one `Bool`. To compare lane by lane, use the `lanes_` methods, which give a `Mask<N>`: one true-or-false value per lane.
+
+| Signature | Description |
+|---|---|
+| `fn lanes_eq(self, b: Simd<T, N>) -> Mask<N>` | also `lanes_ne`, `lanes_lt`, `lanes_le`, `lanes_gt`, `lanes_ge` |
+| `fn any(self) -> Bool`, `fn all(self) -> Bool` | on `Mask` |
+| `fn count(self) -> Int` | the number of true lanes |
+| `fn first_set(self) -> Option<Int>` | the lowest true lane: where a searched byte is |
+| `fn select(self, a: Simd<T, N>, b: Simd<T, N>) -> Simd<T, N>` | lane by lane, from `a` where the mask is true and from `b` elsewhere |
+| `fn and(self, m: Mask<N>) -> Mask<N>`, `or`, `not` | combine masks lane by lane |
+| `fn to_bits(self) -> UInt64`, `Mask.from_bits(b: UInt64) -> Mask<N>` | one bit per lane, lane 0 in the lowest bit. Parsers combine the masks of several characters with integer operations (`trailing_zeros` finds the next one) |
+
+## Widening and narrowing
+
+Image and audio code reads 8-bit samples, computes in 16 or 32 bits so sums don't overflow, and writes 8-bit results again.
+
+| Signature | Description |
+|---|---|
+| `fn widen_low<U, comptime M: Int>(self) -> Simd<U, M>`, `widen_high` | the lower or upper half of the lanes, converted to a type twice as wide (`U8x32` → `Simd<UInt16, 16>`); `M` is `N / 2` |
+| `fn narrow<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the lanes of `self` then `b`, each converted to a type half as wide; panics if a value doesn't fit. `M` is `N * 2` |
+| `fn narrow_saturating<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the same, clamping values that don't fit: the last step of an image filter |
+| `fn dot_pairs<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | for 8- and 16-bit integers: multiplies lane by lane and adds neighbouring pairs into lanes twice as wide; also `dot_quads` for 8-bit lanes into 32-bit lanes. Matrix code and image convolutions on the CPU |
+
+The result length is written as a parameter because types can't compute with lengths; the compiler checks it ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)) and the aliases make it rarely needed: `val lo: U16x16 = px.widen_low();`.
+
+## Table lookup
+
+Parsers and encoders classify bytes by looking each one up in a small table: "is this a JSON special character", "which base64 value is this letter". A lookup instruction does it for 16 or 32 bytes at once.
+
+| Signature | Description |
+|---|---|
+| `fn lookup(self, table: U8x16) -> Simd<Byte, N>` | for byte lanes: lane `i` of the result is `table.lane(self.lane(i))`, or 0 if that index is 16 or more. The indices come from the data, at run time |
+| `fn lookup32(self, table: U8x32) -> Simd<Byte, N>`, `lookup64(table: U8x64)` | the same with larger tables |
+| `fn permute(self, idx: Simd<Byte, N>) -> Simd<T, N>` | rearranges the lanes with indices known only at run time; an index of `N` or more gives 0 |
+
+## Reductions and rearranging
+
+| Signature | Description |
+|---|---|
+| `fn sum(self) -> T`, `fn product(self) -> T` | all lanes combined; integers panic on overflow, `wrapping_sum()` wraps. Float sums are added in a fixed tree order, so the result is the same on every target |
+| `fn min(self) -> T`, `fn max(self) -> T` | the smallest or largest lane |
+| `fn shuffle(self, comptime idx: [Int; N]) -> Simd<T, N>` | lane `i` of the result is lane `idx[i]` of `self`; `idx` is a compile-time parameter ([04](https://github.com/tsootr/book/blob/main/04-functions.md#compile-time-parameters)), which lets the compiler pick the cheapest instruction. For indices computed at run time, use `permute` |
+| `fn reverse(self) -> Simd<T, N>` | the lanes in reverse order |
+| `fn interleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>)` | `(a0, b0, a1, b1, …)` split into two vectors; `deinterleave` does the reverse |
+| `Simd.load_deinterleave3(src: S, at: Int) -> (Simd<T, N>, Simd<T, N>, Simd<T, N>)` | reads `3 × N` values stored as `r0, g0, b0, r1, …` into one vector per channel: RGB pixels. Also `load_deinterleave2` and `load_deinterleave4` (RGBA) |
+| `fn store_interleave3(v: (Simd<T, N>, Simd<T, N>, Simd<T, N>), mut dst: List<T>, at: Int) -> ()` | the reverse; also `store_interleave2`, `store_interleave4`, and `append_interleave3` into a `BytesBuilder` |
+
+## Processor levels and `@multiversion`
+
+Processors of one family gain instructions over the years: an x86-64 processor from 2015 has 256-bit vector instructions that the oldest x86-64 processors lack. A program built for the oldest level runs everywhere but can't use the newer instructions; a program built for a newer level crashes on older machines.
+
+- `[build] cpu = "x86-64-v2"` in `tsootr.toml` sets the lowest level the program requires ([10](https://github.com/tsootr/book/blob/main/10-modules-and-packages.md#packages)). The default is the baseline of each target (`x86-64`, `arm64`). Vector types wider than the level supports still work, as several narrower instructions.
+- `@multiversion(levels: ["x86-64-v3", "x86-64-v4"])` on a function compiles it once per listed level, plus once for the build's level. When the program starts, each such function is bound to the best version the machine supports. Calls cost the same as an ordinary call afterwards.
+
+```tsootr
+@multiversion(levels: ["x86-64-v3", "x86-64-v4"])
+pub fn count_newlines(data: Bytes) -> Int => count_byte(data, b'\n');
+
+println(count_newlines(b"one\ntwo\nthree\n"));
+// Output: 3
+```
+
+Levels for another target family are ignored, so the same source builds for `arm64` (where `"arm64-sve"` can be listed).
+
+On processors whose vector length isn't fixed (`arm64-sve`), `Simd<T, N>` still has exactly `N` lanes: the compiler uses as much of each hardware vector as `N` needs. Code doesn't depend on the hardware length, so results are the same on every processor.
+
+At startup, the runtime asks the processor which instructions it has ([system layer](https://github.com/tsootr/reference/blob/main/system-layer.md#processor-and-kernel-built-ins)) and binds each `@multiversion` function.
+
+## Testing
+
+- `tsootr test --cpu=all` runs the tests once for each version of every `@multiversion` function that the machine can execute, so every version is tested, not only the fastest.
+- `tsootr test --cpu=baseline` runs them on the plain fallback, as on a processor without vector instructions.
+- A property test that compares the vector code with a simple loop on random input is the usual way to test it ([11](https://github.com/tsootr/book/blob/main/11-testing.md#property-based-tests), [18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#worked-example-crc-32c)).
+
+## What libraries build on it
+
+The operations above are chosen so that the fast paths of the standard library can be written with them, in Tsootr:
+
+| Library | Operations it relies on |
+|---|---|
+| [str](str.md) (UTF-8 validation), [json](json.md) (finding quotes, backslashes and structural characters) | `lookup`, `lanes_eq`, `Mask.to_bits`, `trailing_zeros` |
+| [encoding](encoding.md) (base64, hex) | `lookup`, `shl_lanes`, `shuffle`, `permute`, `append_to` |
+| [compress](compress.md) (match finding, Huffman decoding, checksums) | `load`, `lanes_eq`, `first_set`, `Mask.to_bits`, wrapping arithmetic |
+| [image](image.md) (resizing, colour conversion, filters) | `load_deinterleave3`/`4`, `widen_low`, `dot_pairs`, `mul_high`, `narrow_saturating`, `store_interleave4` |
+| [crypto](crypto.md) | ChaCha20, Poly1305 and SHA-2 with ordinary lanes and rotations; AES, carry-less multiplication (GCM, CRC) and SHA instructions from [crypto/raw](crypto-raw.md) |
+
+There is no way to issue a specific processor instruction from Tsootr code, and no inline assembly. When a library needs an instruction that these operations don't cover, the instruction is added to this module or to `std/crypto/raw` as a new operation with a portable fallback.
+
+## See also
+
+- [19 — GPU programming](https://github.com/tsootr/book/blob/main/19-gpu-programming.md): for work parallel enough to use thousands of GPU threads instead of a few vector lanes.
+
+## Design rationale
+
+- **One portable type instead of per-processor instructions.** Code written with `Simd` stays readable, compiles for every target, and can't execute an instruction the processor lacks. Libraries that need a specific instruction (carry-less multiply for some checksums, AES rounds) get it through dedicated std functions, those of [crypto/raw](crypto-raw.md), not through raw processor instructions.
+- **`N` is a length parameter**, the one kind of value a generic can take ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)). It lets libraries be generic over the vector width without making values general type parameters. The aliases keep everyday code short.
+- **Run-time table lookup is an operation, not a shuffle.** `shuffle` with a compile-time pattern compiles to the cheapest instruction; `lookup` and `permute` take indices from the data, which byte-classification code needs. Keeping them apart makes the cost visible.
+- **Lanes keep the scalar rules.** Integer lanes panic on overflow and loads are bounds-checked, so vector code is as safe as the loop it replaces; the explicit wrapping operators are there when wrapping is the intent.
+- Prior art: portable vector types of several languages and compilers, and function multiversioning in C compilers ([design and research](https://github.com/tsootr/bootstrap/blob/main/docs/internals/research/design-and-research.md#prior-art-behind-each-decision)).
