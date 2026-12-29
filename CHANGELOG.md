@@ -10,9 +10,14 @@ What changed in the language, the standard library and the compiler, for each [v
 - `tsootr build --release` makes a [release build](docs/reference/tool.md#building), which checks no [contract](docs/rules/17-contracts.md#checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.
 - The capability `Programs` of [std/os](https://github.com/tsootr/std-docs/blob/main/os.md#other-programs-command-capability-programs) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
 - `fs.set_executable`, and `executable` in `Metadata`.
+- [std/toml](https://github.com/tsootr/std-docs/blob/main/toml.md) reads and writes TOML files.
 
 ### Corrected
 
+- A type or trait that another module hides is an error also when it is written with its module, as in `p: shapes.Hidden` ([R1222](docs/rules/12-modules.md#r1222-who-can-see-an-item)). It was accepted before.
+- A mistake in `tsootr.toml` is one error, and doesn't lead to others.
+- `../lib` can be a member of a workspace.
+- `tsootr build` and `run` end with the code 2 if the package has no program to build.
 - `tsootr fmt` keeps the code as it is when comments stand in unusual places. After a `/* … */` with several lines, it could write spaces into the middle of a line, and it could write `pub(pkg,)`.
 - A type, a trait or another declaration inside a function is an error, except for a function ([R0464](docs/rules/04-functions.md#r0464-no-other-declaration-can-be-inside-a-function)). It was accepted before, but nothing could use it.
 - A reserved word can be a name behind `?.` as well: `child?.spawn()`.

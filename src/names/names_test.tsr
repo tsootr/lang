@@ -1,0 +1,90 @@
+import ~/package.{load_texts, SMALL_MANIFEST};
+
+/// The mistakes in the names of a package with these files, as `code rule part of the
+/// source`.
+fn mistakes(files: Map<Str, Str>) -> List<Str> {
+    val (p, wrong) = load_texts(files);
+    assert(wrong == [], "the package can't be loaded");
+    val (_, problems) = collect_names(p);
+    problems.map(fn(d) => "{d.code} {d.rule} {p.sources.text(d.at)}")
+}
+
+/// The same for a file `main.tsr` beside some modules.
+fn mistakes_in(main: Str) -> List<Str> {
+    mistakes([
+        "tsootr.toml": "{SMALL_MANIFEST}[dependencies]\nfar = \"1\"\n\"acme/lib\" = \{ path = \"../lib\" \}\n[dev-dependencies]\nfake = \{ path = \"../fake\" \}\n",
+        "../lib/tsootr.toml": SMALL_MANIFEST.replace("\"app\"", "\"acme/lib\""),
+        "../lib/src/lib.tsr": "pub fn all() -> () \{\}\npub(pkg) fn near() -> () \{\}",
+        "../fake/tsootr.toml": SMALL_MANIFEST.replace("\"app\"", "\"fake\""),
+        "../fake/src/fake.tsr": "",
+        "src/a/a.tsr": "pub fn one() -> () \{\}\nfn two() -> () \{\}\npub(pkg) struct Three;",
+        "src/a/a_test.tsr": "fn only_tests() -> () \{\}",
+        "src/my-own/b.tsr": "",
+        "src/main.tsr": main,
+    ])
+}
+
+test "an import without a mistake" for text in [
+    "import ~/a;\nfn f() -> () \{ a.one(); \}",
+    "import ~/a as b;\nfn f() -> () \{ b.one(); \}",
+    "import ~/a.\{one, Three as T\};\nfn f(t: T) -> () \{ one(); \}",
+    "import ~/my-own as own_one;\nfn f() -> () \{ own_one; \}",
+    "import acme/lib.\{all\};\nfn f() -> () \{ all(); \}",
+    "import std/fs;",
+] {
+    expect(mistakes_in(text) == []);
+}
+
+test "a wrong import is reported once" for (text, found) in [
+    ("import ~/b;", "E1206 R1207 ~/b"),
+    ("import std/no;", "E1206 R1207 std/no"),
+    ("import app/a;", "E1201 R1213 app/a"),
+    ("import other/a;", "E1205 R1206 other/a"),
+    ("import far;", "E1205 R1239 far"),
+    ("import fake;\nval X: Int = fake;", "E1205 R1244 fake"),
+    ("import ~/a.\{three\};", "E1207 R1212 three"),
+    ("import ~/a.\{only_tests\};", "E1207 R1212 only_tests"),
+    ("import ~/a.\{two\};", "E1202 R1222 two"),
+    ("import acme/lib.\{near\};", "E1202 R1222 near"),
+    ("import ~/my-own;", "E1211 R1210 ~/my-own"),
+    ("import std/sys;", "E1901 R1901 std/sys"),
+    ("import std/runtime;", "E1901 R1906 std/runtime"),
+    ("import ~/a;", "E1208 R1216 import ~/a;"),
+    ("import ~/a.\{one, Three\};\nfn f(t: Three) -> () \{\}", "E1208 R1216 one"),
+    ("import ~/a;\nfn a() -> () \{\}", "E1210 R1221 ~/a"),
+    ("import ~/a;\nimport ~/a.\{one as a\};\nfn f() -> () \{ a.one(); \}", "E1210 R1221 a"),
+] {
+    val problems = mistakes_in(text).filter(fn(p) => !p.starts_with("not-yet"));
+    expect(problems.first() == some(found));
+}
+
+test "a name is declared once in a module" {
+    val problems = mistakes([
+        "src/a.tsr": "fn f() -> () \{\}\nstruct P \{ x: Int, x: Int \}",
+        "src/b.tsr": "struct f \{\}\nfn g() -> () \{\}",
+        "src/c/c.tsr": "fn f() -> () \{\}",
+        "src/a_test.tsr": "fn g() -> () \{\}",
+    ]);
+    expect(problems.sorted() == ["E1210 R0503 x", "E1210 R1203 f", "E1210 R1203 g"]);
+}
+
+test "R1217: modules that import each other" for (imports, found) in [
+    ([("a", "b"), ("b", "c")], []),
+    ([("a", "b"), ("b", "a")], ["~/a -> ~/b -> ~/a"]),
+    ([("a", "b"), ("b", "c"), ("c", "a"), ("c", "d")], ["~/a -> ~/b -> ~/c -> ~/a"]),
+    // The shorter one of two that share a module.
+    ([("a", "b"), ("b", "c"), ("c", "a"), ("a", "c")], ["~/a -> ~/c -> ~/a"]),
+    ([("a", "b"), ("b", "a"), ("c", "d"), ("d", "c")], ["~/a -> ~/b -> ~/a", "~/c -> ~/d -> ~/c"]),
+    // `a` only leads to one.
+    ([("a", "b"), ("b", "c"), ("c", "b")], ["~/b -> ~/c -> ~/b"]),
+] {
+    mut files: Map<Str, Str> = [:];
+    for name in ["a", "b", "c", "d"] { files["src/{name}/{name}.tsr"] = ""; }
+    for (from, to) in imports {
+        val file = "src/{from}/{from}.tsr";
+        files[file] = "import ~/{to};\n{files.get(file) ?? ""}";
+    }
+    val (p, _) = load_texts(files);
+    val shown = import_circles(p).map(fn(d) => d.message.replace("import cycle: ", ""));
+    expect(shown == found);
+}

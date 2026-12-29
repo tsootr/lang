@@ -232,9 +232,11 @@ Capital letters count only between names that are otherwise the same.
 
 The comments above the first import stay at the top of the file.
 
-### R3146 Imports that nothing uses are removed
+### R3146 An import that nothing uses stays
 
-- Planned: the formatter doesn't know yet what names mean.
+It is an error (R1216). It is planned that `tsootr fix` removes it.
+
+- Why: the formatter looks at one file and doesn't know what a name means.
 
 ## What is never changed
 

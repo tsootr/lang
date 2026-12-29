@@ -2,7 +2,7 @@
 
 A compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself, and the documents that define the language.
 
-The compiler is at its beginning. It reads every form of the language, and goes the whole way from a text to an executable for Linux on x86-64, but it can compile only a small part: functions, structs, `Int`, `Bool`, variables, `if`, `while`, operators and `println`. The other parts come [step by step](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr). Until then, use [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust and also builds this one.
+The compiler is at its beginning. It reads every form of the language, and goes the whole way from a text to an executable for Linux on x86-64, but it can compile only a small part: functions, structs, `Int`, `Bool`, variables, `if`, `while`, operators and `println`, in packages with any number of modules. The other parts come [step by step](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr). Until then, use [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust and also builds this one.
 
 | Folder | What is in it |
 |---|---|
@@ -20,7 +20,10 @@ The compiler is at its beginning. It reads every form of the language, and goes 
 ```bash
 tsootr build                      # target/debug/tsootr
 tsootr test                       # the tests of each stage
+
+export TSOOTR_STD=…/bootstrap/std # the standard library, which isn't part of the compiler yet
 target/debug/tsootr check a.tsr   # the errors of a program
+target/debug/tsootr check .       # the errors of a package or workspace
 target/debug/tsootr build a.tsr   # target/debug/a
 
 cd tools/compare
