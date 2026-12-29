@@ -1,88 +1,233 @@
 import ~/base.{Id, Span};
-import ~/check.{Bodies, Body, Expr};
+import ~/check.{Bodies, Body, BodyOf, Expr};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, DeclaredFunction, Known};
-import ~/types.{Program};
+import ~/types.{Program, Type};
 
 /// R1006, R1007: a function has only the capabilities that its `with` names, and
-/// can't call a function that requires others. A value outside of functions has none (R1303).
+/// can't do what requires others. A value outside of functions has none (R1303).
 fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    val system = implementations_of_the_system(p);
     mut out: List<Diagnostic> = [];
     for b in bodies.all.ids() {
-        val name = match bodies.all[b].of {
-            .Function(f) | .Default(f) => p.functions[f].name.text.copy(),
-            .Constant(d) => p.names.declared[d].name.text.copy(),
-            .BlockConstant(id, i) => p.blocks[id].members.constants[i].name.text.copy(),
-            .TraitConstant(d, i) => match p.items[d] {
-                .Trait(t) => t.members.constants[i].name.text.copy(),
-                _ => continue,
-            }
-            .Subscript(_, _) => "subscript",
-            .Field | .Message(_, _) => "this value",
+        val f = match bodies.all[b].of {
+            .Function(f) | .Default(f) => some(f),
+            _ => none,
         };
-        val held = match bodies.all[b].of {
-            .Function(f) | .Default(f) => held_by(p, f),
-            _ => [],
+        val h = Holder {
+            name: who_has(p, bodies.all[b].of),
+            function: f,
+            real: f.filter(fn(g) => p.names.is_main(g)).map(fn(g) => required_by(p, g)),
         };
-        look(p, bodies.all[b], bodies.all[b].value, name, held, &out);
+        h.look(p, system, bodies.all[b], bodies.all[b].value, held_by(p, f), &out);
     }
     out
 }
 
-/// Looks for what an expression of `caller` requires and doesn't hold, and all in it.
-fn look(
-    p: Program,
-    body: Body,
-    e: Id<Expr>,
-    caller: Str,
-    held: List<Id<Declared>>,
-    mut out: List<Diagnostic>,
-) -> () {
-    val at = body.exprs[e].at;
-    match body.exprs[e].kind {
-        .Call(f, _, place, receiver, _) => {
-            if receiver is some(r) && body.exprs[r].kind is .Implementation(d) {
-                requires(p, caller, held, [d], p.functions[f].name.text, place, &out);
-            }
-            requires(p, caller, held, required_by(p, f), p.functions[f].name.text, place, &out);
-        }
-        // R1035: a function as a value works like a closure.
-        .Function(f, _) => {
-            requires(p, caller, held, required_by(p, f), p.functions[f].name.text, at, &out);
-        }
-        .Provided(f, _) => {
-            if p.names.functions[f].owner is .Trait(d) {
-                requires(p, caller, held, [d], p.functions[f].name.text, at, &out);
-            }
-            requires(p, caller, held, required_by(p, f), p.functions[f].name.text, at, &out);
-        }
-        .CallKnown(k, place, _) => {
-            requires(p, caller, held, needs_of(p, k), "println", place, &out);
-        }
-        .Using(all, value) => {
-            // R1013: a value uses the implementations from outside.
-            for (_, v) in all { look(p, body, v, caller, held, &out); }
-            mut inside = held.copy();
-            inside.extend(all.map(fn(x) => x.0));
-            look(p, body, value, caller, inside, &out);
-            return;
-        }
-        _ => {}
+/// How messages name what has a body.
+fn who_has(p: Program, of: BodyOf) -> Str => match of {
+    .Function(f) | .Default(f) => p.functions[f].name.text.copy(),
+    .Subscript(_, _) => "subscript",
+    .Constant(_) | .BlockConstant(_, _) | .TraitConstant(_, _) => VALUE,
+    .Field | .Message(_, _) => VALUE,
+};
+
+/// How messages name a value that stands outside of functions.
+val VALUE: Str = "this value";
+
+/// The types of the library that implement a capability with the system (R1040), each with the
+/// capability.
+fn implementations_of_the_system(p: Program) -> Map<Id<Declared>, Id<Declared>> {
+    mut all: Map<Id<Declared>, Id<Declared>> = [:];
+    for c in p.names.capabilities(p.packages) {
+        val name = "System{p.names.declared[c].name.text}";
+        val d = p.names.in_module(p.names.module_of(p.packages, c), name) ?? continue;
+        all[d] = c;
     }
-    for part in body.exprs[e].parts() { look(p, body, part, caller, held, &out); }
+    all
 }
 
-/// Reports the capabilities of `needs` that aren't held.
-fn requires(
-    p: Program,
-    caller: Str,
-    held: List<Id<Declared>>,
-    needs: List<Id<Declared>>,
-    callee: Str,
-    at: Span,
-    mut out: List<Diagnostic>,
-) -> () {
-    for n in needs { if !held.contains(n) { out.push(missing(p, n, caller, callee, at)); } }
+/// Code that holds capabilities.
+struct Holder {
+    name: Str,
+    /// The function that the code stands in.
+    function: Option<Id<DeclaredFunction>>,
+    /// Those that are the ones of the system, which only `main` knows (R1040).
+    real: Option<List<Id<Declared>>>,
+}
+
+impl Holder {
+    /// Looks for what an expression requires and doesn't hold, and for all in it.
+    fn look(
+        self,
+        p: Program,
+        system: Map<Id<Declared>, Id<Declared>>,
+        body: Body,
+        e: Id<Expr>,
+        held: List<Id<Declared>>,
+        mut out: List<Diagnostic>,
+    ) -> () {
+        val at = body.exprs[e].at;
+        match body.exprs[e].kind {
+            .Call(f, _, place, receiver, _) => {
+                if receiver is some(r) && body.exprs[r].kind is .Implementation(d) {
+                    self.requires(p, held, [d], p.functions[f].name.text, place, &out);
+                }
+                self.requires(p, held, required_by(p, f), p.functions[f].name.text, place, &out);
+            }
+            // R1035: a function as a value works like a closure.
+            .Function(f, _) => {
+                self.requires(p, held, required_by(p, f), p.functions[f].name.text, at, &out);
+            }
+            .Provided(f, _) => {
+                if p.names.functions[f].owner is .Trait(d) {
+                    self.requires(p, held, [d], p.functions[f].name.text, at, &out);
+                }
+                self.requires(p, held, required_by(p, f), p.functions[f].name.text, at, &out);
+            }
+            .CallKnown(k, place, _) => {
+                self.requires(p, held, needs_of(p, k), "println", place, &out);
+            }
+            .Struct(_, _) | .Variant(_, _) | .Maker(_) => {
+                self.makes(p, system, body.exprs[e].ty, held, at, &out);
+            }
+            .Using(all, value) => {
+                // R1013: a value uses the implementations from outside.
+                for (_, v) in all { self.look(p, system, body, v, held, &out); }
+                mut inside = held.copy();
+                inside.extend(all.map(fn(x) => x.0));
+                self.look(p, system, body, value, inside, &out);
+                return;
+            }
+            _ => {}
+        }
+        for part in body.exprs[e].parts() { self.look(p, system, body, part, held, &out); }
+    }
+
+    /// Reports the capabilities that `callee` needs and that aren't held.
+    fn requires(
+        self,
+        p: Program,
+        held: List<Id<Declared>>,
+        needs: List<Id<Declared>>,
+        callee: Str,
+        at: Span,
+        mut out: List<Diagnostic>,
+    ) -> () {
+        val missing = needs.filter(fn(n) => !held.contains(n));
+        // `main` has many, so one error is about all of them.
+        if callee == "main" && missing.len() > 1 {
+            val names = missing.map(fn(n) => "`{p.names.declared[n].name.text}`").join(", ");
+            val message = "`main` requires all it holds";
+            out.push(Diagnostic.error("E1001", "R1039", at, message).note(
+                at,
+                "missing here: {names}",
+            ).with_help("move what both need into a function with a smaller `with` clause"));
+            return;
+        }
+        for n in missing {
+            val name = p.names.declared[n].name.text.copy();
+            val message = "`{self.name}` requires capability `{name}`";
+            out.push(Diagnostic.error("E1001", "R1006", at, message).note(
+                at,
+                "`{callee}` uses `{name}`",
+            ).with_help(self.help(p, n)));
+        }
+    }
+
+    /// Reports what making a value requires and isn't held (R1022, R1040). `made` is its type,
+    /// or that of the function that makes it.
+    fn makes(
+        self,
+        p: Program,
+        system: Map<Id<Declared>, Id<Declared>>,
+        made: Id<Type>,
+        held: List<Id<Declared>>,
+        at: Span,
+        mut out: List<Diagnostic>,
+    ) -> () {
+        val ty = match p.types[made] {
+            .Function(f) => f.result,
+            _ => made,
+        };
+        val d = match p.types[ty] {
+            .Declared(d, _) => d,
+            _ => return,
+        };
+        val name = p.names.declared[d].name.text.copy();
+        if system.get(d) is some(c) { self.needs_the_real(p, name, c, at, &out); }
+        for c in p.kept.get(d) ?? [] {
+            if held.contains(c) { continue; }
+            val needed = p.names.declared[c].name.text.copy();
+            val message = "creating `{name}` requires capability `{needed}`";
+            mut problem = Diagnostic.error("E1001", "R1022", at, message);
+            for b in p.names.blocks.ids() {
+                val clause = p.names.blocks[b].item.needs_at ?? continue;
+                if p.types[p.blocks[b].for_type] is .Declared(other, _)
+                    && other == d
+                    && p.blocks[b].needs.contains(c) {
+                    val keeps = "a `{name}` keeps the `{needed}` it is created with";
+                    problem = problem.note(clause, keeps);
+                    break;
+                }
+            }
+            out.push(problem.with_help(self.help(p, c)));
+        }
+    }
+
+    /// Reports an implementation of the system where the capability may be another one (R1040):
+    /// a `with` isn't enough, because the caller decides what it is.
+    fn needs_the_real(
+        self,
+        p: Program,
+        name: Str,
+        c: Id<Declared>,
+        at: Span,
+        mut out: List<Diagnostic>,
+    ) -> () {
+        val needed = p.names.declared[c].name.text.copy();
+        val (why, help) = match self.real {
+            some(real) if real.contains(c) => return,
+            some(_) => (
+                "its `with` clause doesn't name `{needed}`",
+                "add `{needed}` to the clause",
+            ),
+            none => (
+                "only `main` and `@integration` tests hold the real `{needed}`",
+                "call `{needed}`, which is what the caller provides",
+            ),
+        };
+        val message = "`{self.name}` can't use `{name}`: {why}";
+        out.push(Diagnostic.error("E1001", "R1040", at, message).with_help(help));
+    }
+
+    /// Where the code can get a capability from.
+    fn help(self, p: Program, c: Id<Declared>) -> Str {
+        val name = p.names.declared[c].name.text.copy();
+        val provide = "provide it with `using {name} = … \{ … \}`";
+        val f = match self.function {
+            some(f) => f,
+            none if self.name == VALUE => {
+                return "give the value where it is used, instead of here";
+            }
+            none => {
+                return "a `subscript` can't have a `with` clause: do this in a method, or {provide}";
+            }
+        };
+        match p.names.functions[f].owner {
+            // The method of a trait can't need more than the trait says (R1027).
+            .Block(b) if p.blocks[b].of is some(of) => {
+                val t = p.blocks[b].for_type;
+                val keeps = p.functions[f].receiver.is_some()
+                    && p.types[t] is .Declared(d, _)
+                    && p.names.module_of(p.packages, d)
+                        == p.packages.files[p.functions[f].file].module;
+                if !keeps { return provide; }
+                "write `impl {p.show(of)} for {p.show(t)} with {name} \{ … \}`"
+            }
+            _ => "add `with {name}` to the signature of `{self.name}`",
+        }
+    }
 }
 
 /// The capabilities that the callers of a function need. Without a `with`, `main` has all of the
@@ -96,11 +241,37 @@ fn required_by(p: Program, f: Id<DeclaredFunction>) -> List<Id<Declared>> {
 }
 
 /// The capabilities that the body of a function can use. Those after the `with` of its block
-/// come from the value (R1022).
-fn held_by(p: Program, f: Id<DeclaredFunction>) -> List<Id<Declared>> {
-    mut held = required_by(p, f);
-    if p.names.functions[f].owner is .Block(b) { held.extend(p.blocks[b].needs.copy()); }
+/// come from the value, so only a method with `self` has them (R1021).
+fn held_by(p: Program, f: Option<Id<DeclaredFunction>>) -> List<Id<Declared>> {
+    val g = f ?? return [];
+    mut held = required_by(p, g);
+    if p.names.functions[g].owner is .Block(b) && p.functions[g].receiver.is_some() {
+        held.extend(p.blocks[b].needs.copy());
+    }
     held
+}
+
+/// R1022: a derived `Default` makes a value, and nothing would say where it gets the
+/// capabilities from that the value keeps.
+fn derives_that_make(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for d in p.names.declared.ids() {
+        val c = p.kept.get(d).map_or(none, fn(all) => all.first()) ?? continue;
+        for a in p.names.declared[d].attributes {
+            if a.name.text != "derive" { continue; }
+            for x in a.arguments {
+                val at = p[p.names.declared[d].file].at(x.value);
+                if p.text(at) != "Default" { continue; }
+                val name = p.names.declared[d].name.text;
+                val needed = p.names.declared[c].name.text;
+                val message = "creating `{name}` requires capability `{needed}`";
+                out.push(Diagnostic.error("E1001", "R1022", at, message).with_help(
+                    "write a function with a `with` clause that makes the value",
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// R0151: only the system provides the capabilities of `main`.
@@ -127,13 +298,4 @@ fn needs_of(p: Program, k: Known) -> List<Id<Declared>> {
         .Function(f) => p.functions[f].needs.copy(),
         _ => [],
     }
-}
-
-/// The error for a call that needs more than its function has.
-fn missing(p: Program, needed: Id<Declared>, caller: Str, callee: Str, at: Span) -> Diagnostic {
-    val name = p.names.declared[needed].name.text.copy();
-    Diagnostic.error("E1001", "R1006", at, "`{caller}` requires capability `{name}`").note(
-        at,
-        "`{callee}` uses `{name}`",
-    ).with_help("add `with {name}` to the signature of `{caller}`")
 }
