@@ -1,12 +1,30 @@
-import ~/base.{Span};
+import ~/base.{Id, Span};
 import ~/check.{Bodies, Local};
 import ~/diag.{Diagnostic};
+import ~/names.{Declared};
 import ~/syntax.{Name};
-import ~/types.{Program};
+import ~/types.{Generics, Members, Program, Signature};
 
 /// What a name can stand for, and how it is written (R0113).
 @derive(Plain)
-enum Named { Module, Type, Function, Field, Parameter, Variable }
+enum Named {
+    Module,
+    Type,
+    Trait,
+    Derive,
+    Variant,
+    TypeParameter,
+    Constant,
+    Function,
+    Contract,
+    Field,
+    Parameter,
+    Variable,
+}
+
+/// How a name is written.
+@derive(Plain)
+enum Style { UpperCamel, SnakeCase, ScreamingSnake }
 
 /// R0113, R0114: the style of a name says what it names.
 fn wrong_styles(p: Program, bodies: Bodies) -> List<Diagnostic> {
@@ -20,26 +38,27 @@ fn wrong_styles(p: Program, bodies: Bodies) -> List<Diagnostic> {
         names.push((.Module, Name { text: last, at }));
     }
     for d in p.names.declared.ids() {
-        if p.names.is_library(p.packages, d) { continue; }
-        val name = p.names.declared[d].name.copy();
-        match p.items[d] {
-            .Struct(_, fields) => {
-                names.push((.Type, name));
-                for f in fields { names.push((.Field, f.name.copy())); }
-            }
-            .Enum(_, _) | .Trait(_) | .Alias(_, _) => names.push((.Type, name)),
-            .Function | .Constant(_) | .Contract(_) | .Derive => {}
-        }
+        if !p.names.is_library(p.packages, d) { names.extend(names_of(p, d)); }
+    }
+    for b in p.names.blocks.ids() {
+        if p.packages.is_library(p.names.blocks[b].at) { continue; }
+        names.extend(parameters_of(p, p.blocks[b].generics));
+        names.extend(members_of(p.blocks[b].members));
     }
     for f in p.names.functions.ids() {
-        if !p.is_own(f) { continue; }
-        names.push((.Function, p.functions[f].name.copy()));
+        if p.is_own(f) { names.extend(names_in(p, .Function, p.functions[f])); }
     }
     for f in bodies.ids() {
-        for l in bodies[f].locals.ids() { names.push(name_of(bodies[f].locals[l])); }
+        for l in bodies[f].locals.ids() {
+            val at = bodies[f].locals[l].at;
+            // The signature has the parameters of the function itself.
+            if p.functions[f].params.any(fn(q) => q.name.at == at) { continue; }
+            names.push(name_of(bodies[f].locals[l]));
+        }
     }
-    names.filter(fn((what, name)) => !what.allows(name.text)).map(fn((what, name)) {
-        val message = "`{name.text}` isn't in the style of a {what.show()}";
+    names.filter(fn((what, name)) => !what.style().fits(name.text)).map(fn((what, name)) {
+        val style = what.style().show();
+        val message = "`{name.text}` isn't in the style of a {what.show()}, which is {style}";
         Diagnostic.error("E0126", "R0113", name.at, message)
     })
 }
@@ -53,23 +72,119 @@ fn name_of(l: Local) -> (Named, Name) {
     (what, Name { text: l.name.copy(), at: l.at })
 }
 
+/// The names in a declaration, except for those of its functions.
+fn names_of(p: Program, d: Id<Declared>) -> List<(Named, Name)> {
+    val name = p.names.declared[d].name.copy();
+    match p.items[d] {
+        .Struct(generics, fields) => {
+            mut names = parameters_of(p, generics);
+            // The tag of a template is written like a function (R0115).
+            if !is_tag(p, d) { names.push((.Type, name)); }
+            for f in fields { names.push((.Field, f.name.copy())); }
+            names
+        }
+        .Enum(generics, variants) => {
+            mut names = parameters_of(p, generics);
+            names.push((.Type, name));
+            for v in variants {
+                names.push((.Variant, v.name.copy()));
+                names.extend(v.fields.filter_map(
+                    fn(f) => f.0.copy().map(fn(n) => (Named.Field, n)),
+                ));
+            }
+            names
+        }
+        .Trait(t) => {
+            mut names = parameters_of(p, t.generics);
+            names.push((.Trait, name));
+            names.extend(members_of(t.members));
+            names
+        }
+        .Alias(generics, _) => {
+            mut names = parameters_of(p, generics);
+            names.push((.Type, name));
+            names
+        }
+        .Contract(c) => names_in(p, .Contract, c),
+        .Constant(_) => [(.Constant, name)],
+        .Derive => [(.Derive, name)],
+        .Function => [],
+    }
+}
+
+/// The names of type parameters.
+fn parameters_of(p: Program, g: Generics) -> List<(Named, Name)> => g.params.map(
+    fn(q) => (.TypeParameter, p.types.parameter(q.0)),
+);
+
+/// The names of what stands in a trait or an `impl`, except for its functions.
+fn members_of(m: Members) -> List<(Named, Name)> {
+    mut names: List<(Named, Name)> = m.types.map(fn(t) => (.Type, t.name.copy()));
+    names.extend(m.constants.map(fn(c) => (Named.Constant, c.name.copy())));
+    names
+}
+
+/// The names in a signature.
+fn names_in(p: Program, what: Named, s: Signature) -> List<(Named, Name)> {
+    mut names = parameters_of(p, s.generics);
+    names.push((what, s.name.copy()));
+    names.extend(s.params.map(fn(q) => (Named.Parameter, q.name.copy())));
+    names
+}
+
+/// Whether a type implements `TemplateFormat`.
+fn is_tag(p: Program, d: Id<Declared>) -> Bool {
+    val format = p.names.known.get(.TemplateFormat) ?? return false;
+    p.names.blocks.ids().any(fn(b) {
+        val of = p.blocks[b].of ?? return false;
+        val is_format = p.types[of] is .Trait(t, _) && t == format;
+        is_format && p.types[p.blocks[b].for_type] is .Declared(s, _) && s == d
+    })
+}
+
 impl Named {
+    /// How it is called in a message.
     fn show(self) -> Str => match self {
-        .Module => "module, which is `snake_case`",
-        .Type => "type, which is `UpperCamel`",
-        .Function => "function, which is `snake_case`",
-        .Field => "field, which is `snake_case`",
-        .Parameter => "parameter, which is `snake_case`",
-        .Variable => "variable, which is `snake_case`",
+        .Module => "module",
+        .Type => "type",
+        .Trait => "trait",
+        .Derive => "derive",
+        .Variant => "variant",
+        .TypeParameter => "type parameter",
+        .Constant => "constant",
+        .Function => "function",
+        .Contract => "contract",
+        .Field => "field",
+        .Parameter => "parameter",
+        .Variable => "variable",
+    };
+
+    /// The style of its name.
+    fn style(self) -> Style => match self {
+        .Type | .Trait | .Derive | .Variant | .TypeParameter => .UpperCamel,
+        .Constant => .ScreamingSnake,
+        .Module | .Function | .Contract | .Field | .Parameter | .Variable => .SnakeCase,
+    };
+}
+
+impl Style {
+    /// How it is called in a message.
+    fn show(self) -> Str => match self {
+        .UpperCamel => "`UpperCamel`",
+        .SnakeCase => "`snake_case`",
+        .ScreamingSnake => "`SCREAMING_SNAKE`",
     };
 
     /// Whether a name is in the style. A `_` at the start doesn't count.
-    fn allows(self, name: Str) -> Bool {
+    fn fits(self, name: Str) -> Bool {
         mut rest = name.copy();
         while rest.strip_prefix("_") is some(r) { rest = r; }
         match self {
-            .Type => !rest.contains("_") && !rest.chars().take(1).any(fn(c) => c.is_lowercase()),
-            .Module | .Function | .Field | .Parameter | .Variable => rest == rest.to_lower(),
+            .UpperCamel => {
+                !rest.contains("_") && !rest.chars().take(1).any(fn(c) => c.is_lowercase())
+            }
+            .SnakeCase => rest == rest.to_lower(),
+            .ScreamingSnake => rest == rest.to_upper(),
         }
     }
 }

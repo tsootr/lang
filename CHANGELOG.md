@@ -18,6 +18,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - A type or trait that another module hides is an error also when it is written with its module, as in `p: shapes.Hidden` ([R1222](docs/rules/12-modules.md#r1222-who-can-see-an-item)). It was accepted before.
 - A member of a workspace without a package is an error also when the workspace is a package itself ([R1250](docs/rules/12-modules.md#r1250-each-member-of-a-workspace-has-a-package)).
 - The arguments of a type are checked also where the type stands behind an alias, as in `type Many<T> = List<Shown<T>>`, and where an alias is one of them ([R2324](docs/rules/23-generics.md#r2324-an-alias-needs-no-bounds)). Some wrong types were accepted before.
+- What isn't the name of a derive in `@derive(…)`, such as `List<Int>` or `5`, is an error ([R1326](docs/rules/13-compile-time.md#r1326-the-names-of-derives-are-only-in-derive)). It was ignored before.
 - An import with an empty list, `import ~/users.{};`, is an unused import ([R1216](docs/rules/12-modules.md#r1216-an-import-that-the-file-doesnt-use-is-an-error)).
 - A mistake in `tsootr.toml` is one error, and doesn't lead to others.
 - A loop in the action of a `defer` works also when a panic runs the action, and the loop declares a value that is dropped.
