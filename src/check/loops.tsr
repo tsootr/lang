@@ -1,6 +1,7 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/syntax.{Name, Node};
+import ~/names.{Known};
+import ~/syntax.{ForForm, Name, Node};
 import ~/types.{Program, Type};
 
 /// A loop around the place that is checked.
@@ -66,6 +67,128 @@ impl Checker {
             return self.mismatch(p, wanted, unit, "R0254", at);
         }
         self.made(p, .While(id, condition: c, body: b), unit, at, context)
+    }
+
+    /// `for x in xs` (R0242 to R0251).
+    fn each(mut self, p: Program, form: ForForm, at: Span, context: Context) -> Id<Expr> {
+        if form.parallel {
+            return self.wrong(p, at, Diagnostic.not_yet(at, "loops that run in parallel"));
+        }
+        val whole = self.expr(p, form.values, context.wants(.Any));
+        val e = self.unwrapped(p, whole);
+        val place = p[self.here.file].at(form.values);
+        val (item, source) = self.items_of(p, e, place);
+        val is_entry = source is .Entries;
+        if form.changes {
+            // R0244, R0246: the elements of these change where they lie.
+            val in_place = !form.takes && source is .Elements | .Entries;
+            if in_place || self.is_new_by_index(e) {
+                _ = self.must_change(p, e, "R0244", place);
+            } else {
+                _ = self.changes_shared(p, e, place);
+            }
+        }
+        val outside = self.here.visible.len();
+        val variable = match p[self.here.file].pattern(form.pattern) {
+            .Any => none,
+            .Name(name) => {
+                if is_entry && !form.takes {
+                    self.whole_entry(p, item, form.changes, name.at, place);
+                }
+                val kind: LocalKind = if form.changes { .Mut } else { .Each };
+                some(self.declare(name, item, kind))
+            }
+            _ => {
+                val pattern = p[self.here.file].at(form.pattern);
+                return self.wrong(p, at, Diagnostic.not_yet(pattern, "patterns"));
+            }
+        };
+        val id = self.enter(form.label, is_loop: false);
+        val body = self.expr(p, form.body, context.wants(.Nothing));
+        _ = self.here.loops.pop();
+        self.here.visible.truncate(outside);
+        val unit = self.solver.types.known.unit;
+        if context.wanted is .Type(wanted) && !self.fits(unit, wanted) {
+            return self.mismatch(p, wanted, unit, "R0254", at);
+        }
+        val kind: ExprKind = .For(ForLoop {
+            id,
+            variable,
+            values: e,
+            source,
+            takes: form.takes,
+            changes: form.changes,
+            body,
+        });
+        self.made(p, kind, unit, at, context)
+    }
+
+    /// One name for an entry of a map gets copies (R0250), so changing it would change
+    /// nothing (R0251). The name stands at `at`, and the map at `of`.
+    fn whole_entry(mut self, p: Program, entry: Id<Type>, changes: Bool, at: Span, of: Span) -> () {
+        if changes {
+            val message = "an entry of a map can't be changed as a whole";
+            self.problems.push(Diagnostic.error("E0120", "R0251", at, message).with_help(
+                "name its parts: `for mut (key, value) in map`",
+            ));
+            return;
+        }
+        for t in self.solver.types.parts(entry) { self.needs(p, t, .Copy, of, "R0250"); }
+    }
+
+    /// The type of what a loop goes through, and how it gets there (R0242).
+    fn items_of(mut self, p: Program, e: Id<Expr>, at: Span) -> (Id<Type>, Source) {
+        val wrong = self.solver.types.known.wrong;
+        val ty = self.known_type(p, e);
+        if ty == wrong { return (wrong, .Elements); }
+        if self.array_parts(ty) is some((item, _)) { return (item, .Elements); }
+        if self.arguments_of_known(p, ty, .List) is some(inside) { return (inside[0], .Elements); }
+        if self.arguments_of_known(p, ty, .Map) is some(inside) {
+            return (self.solver.types.add(.Tuple(inside)), .Entries);
+        }
+        if self.is_unknown(ty) {
+            val message = "the type of the value that this `for` goes through isn't known here";
+            self.problems.push(Diagnostic.error("E0218", "R0133", at, message));
+            return (wrong, .Elements);
+        }
+        if ty != self.solver.types.known.never {
+            val is_iterator = self.has(p, ty, .Iterator, []);
+            val is_iterable = self.has(p, ty, .Iterable, []);
+            // `0..3` is an iterator if its numbers get a type that has steps.
+            if is_iterator == .Yes || is_iterator == .Unknown && is_iterable == .No {
+                self.needs(p, ty, .Iterator, at, "R0242");
+                val item = self.gives_items(p, ty, .Iterator, "Item", at);
+                return (item, .Iterator);
+            }
+            if is_iterable != .No {
+                self.needs(p, ty, .Iterable, at, "R0242");
+                val iterator = self.gives_items(p, ty, .Iterable, "Iter", at);
+                if iterator == wrong { return (wrong, .Iterable(iterator)); }
+                val item = self.gives_items(p, iterator, .Iterator, "Item", at);
+                return (item, .Iterable(iterator));
+            }
+        }
+        val message = "{self.shown(p, ty)} doesn't implement `Iterable`";
+        self.problems.push(Diagnostic.error("E0604", "R0242", at, message).with_help(
+            "`for` goes through a type that implements `Iterable` or `Iterator`",
+        ));
+        (wrong, .Elements)
+    }
+
+    /// An associated type that a loop needs. A trait type has to say what it is (R0651).
+    fn gives_items(mut self, p: Program, t: Id<Type>, k: Known, name: Str, at: Span) -> Id<Type> {
+        val d = p.names.known.get(k) ?? return self.solver.types.known.wrong;
+        val trait_type = self.solver.types.add(.Trait(d, []));
+        val found = self.output(p, t, trait_type, name, at);
+        if self.solver.types[found] is .Associated(of, _) && self.solver.types[of] is .Any(_) {
+            val shown = self.show(p, t);
+            val message = "`for` can't go through `{shown}`: the type doesn't say what `{name}` is";
+            self.problems.push(Diagnostic.error("E0608", "R0651", at, message).with_help(
+                "give it in the type: `{p.names.declared[d].name.text}<{name} = …>`",
+            ));
+            return self.solver.types.known.wrong;
+        }
+        found
     }
 
     /// The position of the loop with this label among those around, and that it is named.

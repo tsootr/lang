@@ -1,7 +1,7 @@
 import ~/base.{Id, Span, Table};
 import ~/names.{Block, Declared, DeclaredFunction, Known};
 import ~/syntax.{Name};
-import ~/types.{Parameter, Type, WholeNumber};
+import ~/types.{Parameter, Program, Type, WholeNumber};
 
 /// The body of a function after checking: the typed tree.
 ///
@@ -26,6 +26,8 @@ pub enum BodyOf {
     BlockConstant(Id<Block>, Int),
     /// The value that a trait gives a constant, by its position there.
     TraitConstant(Id<Declared>, Int),
+    /// A `subscript`, by its position in the block.
+    Subscript(Id<Block>, Int),
     /// The default value of a parameter of the function.
     Default(Id<DeclaredFunction>),
     /// The default value of a field.
@@ -69,6 +71,8 @@ pub enum LocalKind {
     Val,
     /// `mut x`
     Mut,
+    /// The variable of a `for` without `mut`.
+    Each,
     /// A parameter, which the function only borrows.
     Borrowed,
     /// `mut x`: the function changes the variable of its caller.
@@ -80,14 +84,14 @@ pub enum LocalKind {
 impl LocalKind {
     /// Whether `val` or `mut` declares it, and not the list of parameters.
     pub fn is_variable(self) -> Bool => match self {
-        .Val | .Mut => true,
+        .Val | .Mut | .Each => true,
         .Borrowed | .Lent | .Owned => false,
     };
 
     /// Whether it can be assigned (R0123, R0124).
     pub fn can_change(self) -> Bool => match self {
         .Mut | .Lent | .Owned => true,
-        .Val | .Borrowed => false,
+        .Val | .Each | .Borrowed => false,
     };
 }
 
@@ -123,6 +127,34 @@ pub enum ExprKind {
     Field(Id<Expr>, Int),
     /// The value in a `Box`, an `Rc` or an `Arc` (R2031).
     Inside(Id<Expr>),
+    /// `[a, b]`: a list, or an array if `ty` is one.
+    List(List<Id<Expr>>),
+    /// `[value; count]`. The type has the length.
+    Repeated(Id<Expr>),
+    /// `[key: value]`, with the entries in the order in which they are computed.
+    Map(List<(Id<Expr>, Id<Expr>)>),
+    /// `from..to`, or `from..=to`, which is closed.
+    Range(from: Id<Expr>, to: Id<Expr>, closed: Bool),
+    /// An array that is read as a list (R0630).
+    AsList(Id<Expr>),
+    /// `xs[i]`: an element of a list or an array.
+    Element(Id<Expr>, Id<Expr>),
+    /// `xs[a..b]`: a new list, or a part of a text.
+    Slice(of: Id<Expr>, from: Option<Id<Expr>>, to: Option<Id<Expr>>, closed: Bool),
+    /// `map[key]`: an `Option` with the value of the key.
+    Entry(Id<Expr>, Id<Expr>),
+    /// `of[…]` by a `subscript`, with the arguments as in a call.
+    Subscript(
+        block: Id<Block>,
+        position: Int,
+        types: Id<TypeArguments>,
+        of: Id<Expr>,
+        arguments: List<(Int, Id<Expr>)>,
+    ),
+    /// `of[key]` by the function of `Index`, which computes a new value.
+    Indexed(of: Id<Expr>, function: Id<DeclaredFunction>, types: Id<TypeArguments>, key: Id<Expr>),
+    /// `value in of`, by the function of `Contains`.
+    In(value: Id<Expr>, of: Id<Expr>, function: Id<DeclaredFunction>, types: Id<TypeArguments>),
     /// A struct: the values in the order in which they are computed, each with the
     /// position of its field. The others come from `rest` (R0507), and without one, they
     /// have their default values. The type of the struct is `ty`.
@@ -163,13 +195,45 @@ pub enum ExprKind {
     If(condition: Id<Expr>, then: Id<Expr>, other: Option<Id<Expr>>),
     Loop(Id<Loop>, body: Id<Expr>),
     While(Id<Loop>, condition: Id<Expr>, body: Id<Expr>),
+    For(ForLoop),
     /// It leaves the loop, with a value for a `loop`.
     Break(Id<Loop>, Option<Id<Expr>>),
     Continue(Id<Loop>),
     Block(List<Statement>, Option<Id<Expr>>),
     Return(Option<Id<Expr>>),
+    /// It lends a place to the code that uses the `subscript`.
+    Yield(Id<Expr>),
     /// Something that was reported.
     Wrong,
+}
+
+/// `for x in xs`
+@derive(Copy)
+pub struct ForLoop {
+    pub id: Id<Loop>,
+    /// `none` for `_`.
+    pub variable: Option<Id<Local>>,
+    pub values: Id<Expr>,
+    pub source: Source,
+    /// `own`: the items are taken out.
+    pub takes: Bool,
+    /// `mut`: the variable is the item itself in a list, an array or a map, and otherwise a
+    /// variable of its own.
+    pub changes: Bool,
+    pub body: Id<Expr>,
+}
+
+/// How a loop gets its items.
+@derive(Plain, Eq, Debug)
+pub enum Source {
+    /// Those of a list or an array.
+    Elements,
+    /// Those of a map, each with its key.
+    Entries,
+    /// The value gives them with `next`.
+    Iterator,
+    /// `iter` gives an iterator of this type.
+    Iterable(Id<Type>),
 }
 
 /// A value in a text, and how it is shown.
@@ -181,6 +245,8 @@ pub enum Statement {
     Let(Id<Local>, Id<Expr>),
     /// `to` is a variable or a part of one.
     Assign(to: Id<Expr>, value: Id<Expr>),
+    /// `map[key] = value`
+    Put(map: Id<Expr>, key: Id<Expr>, value: Id<Expr>),
     /// `to += value`
     Change(to: Id<Expr>, operator: Arithmetic, value: Id<Expr>),
     /// The same with the function of a trait, whose result is put into `to`.
@@ -261,6 +327,19 @@ impl ExprKind {
 }
 
 impl ExprKind {
+    /// What this is a part of, if it is the place of a part: `a` for `a.b` and `a[1]`.
+    pub fn part_of(self) -> Option<Id<Expr>> => match self {
+        .Field(of, _) | .Inside(of) | .Element(of, _) => some(of),
+        .Subscript(_, _, _, of, _) => some(of),
+        _ => none,
+    };
+
+    /// Whether it is written as an index, but computes a new value (R0277).
+    pub fn is_new_by_index(self) -> Bool => match self {
+        .Slice(_, _, _, _) | .Entry(_, _) | .Indexed(_, _, _, _) => true,
+        _ => false,
+    };
+
     /// What it uses that can have type parameters: which function, if it is one, what the
     /// parameters are, and where it is named.
     pub fn generic(self) -> Option<
@@ -268,6 +347,8 @@ impl ExprKind {
     > => match self {
         .Call(f, types, at, _, _) => some((some(f), types, some(at))),
         .BlockConstant(_, _, types) | .TraitConstant(_, _, types) => some((none, types, none)),
+        .Subscript(_, _, types, _, _) => some((none, types, none)),
+        .Indexed(_, f, types, _) | .In(_, _, f, types) => some((some(f), types, none)),
         _ => none,
     };
 }
@@ -288,6 +369,18 @@ impl Expr {
         .Tuple(parts) => parts.copy(),
         .Text(_, values) => values.map(fn(v) => v.value),
         .Field(of, _) | .Inside(of) | .Order(of, _) => [of],
+        .AsList(of) | .Repeated(of) | .Yield(of) => [of],
+        .List(all) => all.copy(),
+        .Map(entries) => entries.flat_map(fn(entry) => [entry.0, entry.1]),
+        .Range(from, to, _) => [from, to],
+        .Element(of, i) | .Entry(of, i) | .Indexed(of, _, _, i) | .In(of, i, _, _) => [of, i],
+        .Slice(of, from, to, _) => [some(of), from, to].filter_map(fn(e) => e),
+        .Subscript(_, _, _, of, arguments) => {
+            mut all = [of];
+            all.extend(arguments.map(fn(a) => a.1));
+            all
+        }
+        .For(l) => [l.values, l.body],
         .Struct(values, rest) => and(values.map(fn(v) => v.1), rest),
         .Variant(_, values) => values.map(fn(v) => v.1),
         .Negate(of, _) | .Not(of) | .Invert(of) | .Convert(of) => [of],
@@ -312,6 +405,7 @@ impl Statement {
     /// The expressions directly inside, in the order in which they are computed.
     fn parts(self) -> List<Id<Expr>> => match self {
         .Let(_, value) => [value],
+        .Put(map, key, value) => [map, key, value],
         .Assign(to, value) => [to, value],
         .Change(to, _, value) | .ChangeBy(to, _, _, value) => [to, value],
         .Expression(e) => [e],
@@ -323,4 +417,36 @@ fn and(own all: List<Id<Expr>>, last: Option<Id<Expr>>) -> List<Id<Expr>> {
     mut out = all;
     if last is some(e) { out.push(e); }
     out
+}
+
+impl Body {
+    /// The places that something in the body changes: what is assigned, what stands before or
+    /// in a call that changes it, and what a `for mut` goes through.
+    pub fn changed_places(self, p: Program) -> List<Id<Expr>> {
+        mut found: List<Id<Expr>> = [];
+        for e in self.exprs.ids() {
+            match self.exprs[e].kind {
+                .Call(f, _, _, receiver, arguments) => {
+                    if p.functions[f].receiver == some(.Change) && receiver is some(r) {
+                        found.push(r);
+                    }
+                    for (i, a) in arguments {
+                        if p.functions[f].params[i].convention == .Change { found.push(a); }
+                    }
+                }
+                .For(l) if l.changes && !l.takes => found.push(l.values),
+                .Block(statements, _) => {
+                    for s in statements {
+                        match s {
+                            .Assign(to, _) | .Change(to, _, _) => found.push(to),
+                            .ChangeBy(to, _, _, _) | .Put(to, _, _) => found.push(to),
+                            .Let(_, _) | .Expression(_) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        found
+    }
 }

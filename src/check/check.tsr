@@ -62,6 +62,16 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
         }
         c.body(p, id, p.names.functions[id].item);
     }
+    for b in p.names.blocks.ids() {
+        if p.packages.package_of(p.names.blocks[b].file) == p.packages.library { continue; }
+        val bodies = p.names.blocks[b].members.filter_map(
+            fn(m) => match m.item {
+                .Subscript(s) => some(s.body),
+                _ => none,
+            },
+        );
+        for i, body in bodies.enumerate() { c.subscript_body(p, b, i, body); }
+    }
     c.values(p);
     (c.bodies, c.solver.types, c.problems)
 }
@@ -128,6 +138,8 @@ struct Here {
     waiting: List<Need>,
     /// Open types with what they are if nothing says more (R2313).
     defaults: List<(Id<Type>, Id<Type>)>,
+    /// What a `yield` lends here. `none` outside of a `subscript`.
+    lends: Option<Id<Type>>,
     /// The types of calls whose value nothing uses.
     unused: List<Id<Type>>,
     /// The functions that are named through a trait and have no `self`, each with the type
@@ -155,6 +167,7 @@ impl Here {
         arguments: Table.new(),
         waiting: [],
         defaults: [],
+        lends: none,
         unused: [],
         without_type: [],
         chosen: [],
@@ -177,6 +190,7 @@ impl Here {
             arguments: self.arguments.take(),
             waiting: self.waiting.copy(),
             defaults: self.defaults.copy(),
+            lends: self.lends,
             unused: self.unused.copy(),
             without_type: self.without_type.copy(),
             chosen: self.chosen.copy(),
@@ -223,20 +237,12 @@ impl Checker {
         self.begin(p, p.functions[id].file, .Function(id));
         if f.params.find(fn(q) => q.name.text == "self") is some(q) {
             // One at a wrong place is reported there (R0530).
-            self.here.visible.push(self.here.locals.add(Local {
-                name: "self",
-                at: q.name.at,
-                ty: self.here.self_type ?? self.solver.types.known.wrong,
-                kind: kind_of_param(p.functions[id].receiver ?? .Borrow),
-            }));
+            val ty = self.here.self_type ?? self.solver.types.known.wrong;
+            self.add_param("self", q.name.at, ty, p.functions[id].receiver ?? .Borrow);
         }
         for param in p.functions[id].params {
-            self.here.visible.push(self.here.locals.add(Local {
-                name: param.name.text.copy(),
-                at: param.name.at,
-                ty: self.instance(p, param.ty, TypeArguments.of([]), param.name.at),
-                kind: kind_of_param(param.convention),
-            }));
+            val ty = self.instance(p, param.ty, TypeArguments.of([]), param.name.at);
+            self.add_param(param.name.text, param.name.at, ty, param.convention);
         }
         val result = self.instance(
             p,
@@ -378,7 +384,7 @@ impl Checker {
     /// Whether the value can become the type that is wanted: as the value in an `Option`
     /// (R0702), as one of a trait type (R0640), or because it is a literal (R2108).
     fn converts(mut self, p: Program, is_literal: Bool, found: Id<Type>, wanted: Id<Type>) -> Bool {
-        match self.solver.types[wanted].copy() {
+        match self.solver.types[self.solver.open.outer(self.solver.types, wanted)].copy() {
             .Any(_) => true,
             .Declared(d, inside) if p.names.known.get(.Option) == some(d) => {
                 val mark = self.solver.open.mark();
@@ -416,6 +422,12 @@ impl Checker {
         if self.fits(found, wanted) { e } else { self.mismatch(p, wanted, found, "R0643", at) }
     }
 
+    /// Gives up on an open type, because what would say what it is was wrong. Nothing more is
+    /// reported about it.
+    fn give_up(mut self, t: Id<Type>) -> () {
+        self.solver.open.give_up(self.solver.types, t);
+    }
+
     /// The type of an expression. If it isn't known yet, it is `Open`.
     fn type_of(self, e: Id<Expr>) -> Id<Type> {
         self.solver.open.outer(self.solver.types, self.here.exprs[e].ty)
@@ -448,7 +460,7 @@ impl Checker {
     /// Whether a value of the type `found` can stand where `wanted` is needed.
     /// Nothing is converted (R0643). A yes can say what open types are.
     fn fits(mut self, found: Id<Type>, wanted: Id<Type>) -> Bool {
-        if self.fits_everywhere(found) || wanted == self.solver.types.known.wrong { return true; }
+        if self.fits_everywhere(found) { return true; }
         val mark = self.solver.open.mark();
         if self.solver.open.unify(self.solver.types, found, wanted) { return true; }
         self.solver.open.undo(mark);

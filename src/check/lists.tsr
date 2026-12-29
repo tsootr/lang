@@ -1,0 +1,226 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/syntax.{Node};
+import ~/types.{Program, Type};
+
+// Lists, arrays, maps and ranges, and `none`.
+impl Checker {
+    /// A type of the library with these arguments, such as `List<Int>`.
+    fn known_with(mut self, p: Program, k: Known, own arguments: List<Id<Type>>) -> Id<Type> {
+        match p.names.known.get(k) {
+            some(d) => self.solver.types.add(.Declared(d, arguments)),
+            none => self.solver.types.known.wrong,
+        }
+    }
+
+    /// The type arguments of a type, if it is this one of the library: `[Int]` for a
+    /// `List<Int>`.
+    fn arguments_of_known(self, p: Program, t: Id<Type>, k: Known) -> Option<List<Id<Type>>> {
+        match self.solver.types[self.solver.open.outer(self.solver.types, t)] {
+            .Declared(d, inside) if p.names.known.get(k) == some(d) => some(inside.map(
+                fn(a) => self.solver.open.outer(self.solver.types, a),
+            )),
+            _ => none,
+        }
+    }
+
+    /// The type of the items and the length, if a type is an array.
+    fn array_parts(self, t: Id<Type>) -> Option<(Id<Type>, Id<Type>)> => match self.solver.types[
+        self.solver.open.outer(self.solver.types, t),
+    ] {
+        .Array(item, length) => some((item, length)),
+        _ => none,
+    };
+
+    /// `none`
+    fn nothing(mut self, p: Program, at: Span, context: Context) -> Id<Expr> {
+        val inside = self.solver.open.fresh(&self.solver.types, .Any);
+        val ty = self.known_with(p, .Option, [inside]);
+        self.expect(ty, context);
+        val i = self.variants(p, ty).position(fn(v) => v.name.text == "none")
+            ?? return self.silent(p, at);
+        self.made(p, .Variant(i, []), ty, at, context)
+    }
+
+    /// Whether something else than a list or a map is wanted, which this literal can become.
+    /// Its items have the types that the conversion needs (R2110).
+    fn converts_whole(mut self, p: Program, ty: Id<Type>, context: Context) -> Option<Id<Type>> {
+        val wanted = match context.wanted {
+            .Type(t) => self.solver.open.outer(self.solver.types, t),
+            .Any | .Nothing => return none,
+        };
+        if self.fits_everywhere(wanted) || self.is_unknown(wanted) { return none; }
+        val mark = self.solver.open.mark();
+        val fits = self.fits(ty, wanted);
+        self.solver.open.undo(mark);
+        if !fits && self.converts(p, is_literal: true, found: ty, wanted) {
+            some(wanted)
+        } else {
+            none
+        }
+    }
+
+    /// `[a, b]`: a list, or an array where one is wanted. The first item says the type of the
+    /// others (R0152), if nothing else does.
+    fn list(mut self, p: Program, items: List<Id<Node>>, at: Span, context: Context) -> Id<Expr> {
+        val item = self.solver.open.fresh(&self.solver.types, .Any);
+        val array = match context.wanted {
+            .Type(t) => self.array_parts(t),
+            .Any | .Nothing => none,
+        };
+        val ty = match array {
+            some((_, length)) => self.solver.types.add(.Array(item, length)),
+            none => self.known_with(p, .List, [item]),
+        };
+        if self.converts_whole(p, ty, context) is some(wanted) {
+            val what = "a value that becomes {self.shown(p, wanted)}";
+            return self.wrong(p, at, Diagnostic.not_yet(at, what));
+        }
+        self.expect(ty, context);
+        mut all: List<Id<Expr>> = [];
+        for n in items { all.push(self.item_value(p, n, item, context)); }
+        if array is some((_, length)) {
+            val count = self.solver.types.add(.Length(items.len()));
+            if !self.fits(count, length) {
+                val wanted = self.show(p, length);
+                val message = "expected an array of {wanted} items, found {items.len()}";
+                return self.wrong(p, at, Diagnostic.error("E0201", "R0643", at, message));
+            }
+        }
+        self.made(p, .List(all), ty, at, context)
+    }
+
+    /// A value in a list or a map, whose items have the type `ty`. If it is wrong and nothing
+    /// says yet what `ty` is, that isn't a second mistake.
+    fn item_value(mut self, p: Program, n: Id<Node>, ty: Id<Type>, context: Context) -> Id<Expr> {
+        val e = self.expr(p, n, context.wants(.Type(ty)));
+        if self.type_of(e) == self.solver.types.known.wrong && self.is_unknown(ty) {
+            self.give_up(ty);
+        }
+        e
+    }
+
+    /// `[value; count]`: an array of copies of one value (R0267 to R0269).
+    fn repeated_value(
+        mut self,
+        p: Program,
+        value: Id<Node>,
+        count: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val length = self.length(p, count, context);
+        val item = self.solver.open.fresh(&self.solver.types, .Any);
+        val ty = self.solver.types.add(.Array(item, length ?? self.solver.types.known.wrong));
+        self.expect(ty, context);
+        val e = self.item_value(p, value, item, context);
+        if length.is_none() { return self.silent(p, at); }
+        if !(p[self.here.file].expr(value) is .None) {
+            self.needs(p, item, .Copy, self.here.exprs[e].at, "R0267");
+        }
+        self.made(p, .Repeated(e), ty, at, context)
+    }
+
+    /// The length that an expression stands for. `none` if it is none, which is reported
+    /// (R0268).
+    fn length(mut self, p: Program, n: Id<Node>, context: Context) -> Option<Id<Type>> {
+        val before = self.problems.len();
+        val int = self.solver.types.add(.Simple(.Int));
+        _ = self.expr(p, n, context.wants(.Type(int)));
+        if self.problems.len() > before { return none; }
+        val at = p[self.here.file].at(n);
+        val found = p.length_in_body(self.here.file, n);
+        if found is some(t) && t != self.solver.types.known.wrong { return found; }
+        val text = p.text(at);
+        // A length that is known and wrong is a negative one.
+        val is_negative = found.is_some() || text.starts_with("-");
+        val message = if is_negative {
+            "`{text}` is negative, so it can't be the length of an array"
+        } else {
+            "`{text}` can't be the length of an array"
+        };
+        self.problems.push(Diagnostic.error("E0410", "R0268", at, message).with_help(
+            "a length is an integer, a module-level `val`, or a length or `comptime` parameter; `List.from_fn` makes a list of any length",
+        ));
+        none
+    }
+
+    /// `[key: value]`
+    fn map(
+        mut self,
+        p: Program,
+        entries: List<(Id<Node>, Id<Node>)>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val key = self.solver.open.fresh(&self.solver.types, .Any);
+        val value = self.solver.open.fresh(&self.solver.types, .Any);
+        val ty = self.known_with(p, .Map, [key, value]);
+        if self.converts_whole(p, ty, context) is some(wanted) {
+            val what = "a value that becomes {self.shown(p, wanted)}";
+            return self.wrong(p, at, Diagnostic.not_yet(at, what));
+        }
+        self.expect(ty, context);
+        mut all: List<(Id<Expr>, Id<Expr>)> = [];
+        for (k, v) in entries {
+            val first = self.item_value(p, k, key, context);
+            all.push((first, self.item_value(p, v, value, context)));
+        }
+        if all.first() is some((k, _)) {
+            self.needs(p, key, .Hash, self.here.exprs[k].at, "R2212");
+        }
+        self.made(p, .Map(all), ty, at, context)
+    }
+
+    /// `from..to`. Only between brackets, an end can be missing (R0276).
+    fn range(
+        mut self,
+        p: Program,
+        from: Option<Id<Node>>,
+        to: Option<Id<Node>>,
+        closed: Bool,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val item = self.solver.open.fresh(&self.solver.types, .Any);
+        val ty = self.known_with(p, .Range, [item]);
+        self.expect(ty, context);
+        val start = from.map(fn(n) => self.item_value(p, n, item, context));
+        val end = to.map(fn(n) => self.item_value(p, n, item, context));
+        if start is some(a) && end is some(b) {
+            return self.made(p, .Range(from: a, to: b, closed), ty, at, context);
+        }
+        val text = p.text(at);
+        if closed && end.is_none() { return self.wrong(p, at, no_end(text, at)); }
+        val what = match (start.is_some(), end.is_some()) {
+            (false, false) => "no start and no end",
+            (true, _) => "no end",
+            (_, true) => "no start",
+        };
+        val message = "`{text}` has {what}, which only an index such as `xs[{text}]` allows";
+        self.wrong(
+            p,
+            at,
+            Diagnostic.error("E0201", "R0276", at, message).with_help(
+                "write both ends of the range",
+            ),
+        )
+    }
+
+    /// Asks that a type implements a trait of the library, because of something that stands
+    /// at `at`.
+    fn needs(mut self, p: Program, t: Id<Type>, k: Known, at: Span, rule: Str) -> () {
+        if self.fits_everywhere(t) { return; }
+        val d = p.names.known.get(k) ?? return;
+        val trait_type = self.solver.types.add(.Trait(d, []));
+        self.ask(p, Need { what: .Implements(t, trait_type), at, of: "", rule });
+    }
+}
+
+/// The error for `a..=` (R0276).
+fn no_end(text: Str, at: Span) -> Diagnostic {
+    Diagnostic.error("E0201", "R0276", at, "`{text}` has no end to include").with_help(
+        "write the end after `..=`, or `..` without one",
+    )
+}

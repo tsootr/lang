@@ -1,0 +1,269 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, is_visible, MemberItem, show_visibility};
+import ~/syntax.{Argument, Convention, Node, Visibility};
+import ~/types.{Program, Type};
+
+// What stands between brackets: `xs[i]`, `xs[a..b]`, `map[key]`, a `subscript` and `Index`.
+impl Checker {
+    /// `of[…]`. `copies` says that the entry of a map is used as a value, and not only the
+    /// place where it is (R0355).
+    fn index(
+        mut self,
+        p: Program,
+        of: Id<Node>,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+        copies: Bool,
+    ) -> Id<Expr> {
+        val whole = self.expr(p, of, context.wants(.Any));
+        val e = self.unwrapped(p, whole);
+        val ty = self.known_type(p, e);
+        if self.fits_everywhere(ty) {
+            self.only_check(p, arguments, context);
+            return self.silent(p, at);
+        }
+        if self.is_unknown(ty) {
+            self.only_check(p, arguments, context);
+            val message = "the type of the value before `[…]` isn't known here";
+            return self.wrong(p, at, Diagnostic.error("E0218", "R0133", at, message));
+        }
+        if self.subscript_of(p, ty, arguments.len()) is some((b, i)) {
+            return self.subscript(p, e, b, i, arguments, at, context);
+        }
+        if arguments.len() != 1 || arguments[0].name.is_some() {
+            self.only_check(p, arguments, context);
+            val message = "{self.shown(p, ty)} takes one value without a name between the brackets";
+            return self.wrong(p, at, Diagnostic.error("E0203", "R0359", at, message));
+        }
+        val key = arguments[0].value;
+        val item = match self.array_parts(ty) {
+            some((t, _)) => some(t),
+            none => self.arguments_of_known(p, ty, .List).map(fn(a) => a[0]),
+        };
+        val int = self.solver.types.add(.Simple(.Int));
+        if p[self.here.file].expr(key) is .Range(from, to, closed)
+            && (item.is_some() || self.is_known_type(p, ty, .Str)) {
+            return self.slice(p, e, item, from, to, closed, at, context);
+        }
+        if item is some(t) {
+            val i = self.expr(p, key, context.reads(int));
+            return self.made(p, .Element(e, i), t, at, context);
+        }
+        if self.arguments_of_known(p, ty, .Map) is some(inside) {
+            val k = self.expr(p, key, context.reads(inside[0]));
+            self.needs(p, inside[0], .Hash, self.here.exprs[k].at, "R2212");
+            if copies { self.needs(p, inside[1], .Copy, at, "R0355"); }
+            val found = self.known_with(p, .Option, [inside[1]]);
+            return self.made(p, .Entry(e, k), found, at, context);
+        }
+        val k = self.expr(p, key, context.wants(.Any));
+        val (f, types) = self.operator_function(p, ty, .Index, [self.type_of(k)], at)
+            ?? return self.silent(p, at);
+        val result = self.instance(p, p.functions[f].result, self.here.arguments[types].copy(), at);
+        self.made(p, .Indexed(of: e, function: f, types, key: k), result, at, context)
+    }
+
+    /// `xs[a..b]`: a new list with copies (R0273), or a part of a text (R0274). Both ends can
+    /// be missing (R0276).
+    fn slice(
+        mut self,
+        p: Program,
+        e: Id<Expr>,
+        item: Option<Id<Type>>,
+        from: Option<Id<Node>>,
+        to: Option<Id<Node>>,
+        closed: Bool,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val int = self.solver.types.add(.Simple(.Int));
+        val start = from.map(fn(n) => self.expr(p, n, context.reads(int)));
+        val end = to.map(fn(n) => self.expr(p, n, context.reads(int)));
+        if closed && end.is_none() { return self.wrong(p, at, no_end(p.text(at), at)); }
+        val ty = match item {
+            some(t) => {
+                self.needs(p, t, .Copy, at, "R0273");
+                self.known_with(p, .List, [t])
+            }
+            none => self.type_of(e),
+        };
+        self.made(p, .Slice(of: e, from: start, to: end, closed), ty, at, context)
+    }
+
+    // ---- `subscript` -------------------------------------------------------------
+
+    /// The `subscript` of a type for so many values (R0359). If none has this number, it is
+    /// the first one, whose parameters the message is about.
+    fn subscript_of(mut self, p: Program, t: Id<Type>, count: Int) -> Option<(Id<Block>, Int)> {
+        mut first: Option<(Id<Block>, Int)> = none;
+        for b in self.implementations.own_blocks(self.solver.types[t]) {
+            val all = p.blocks[b].members.subscripts.map(fn(s) => s.params.len());
+            if all.is_empty() || !self.is_block_for(p, b, t) { continue; }
+            if all.position(fn(n) => n == count) is some(i) { return some((b, i)); }
+            first = first.or(some((b, 0)));
+        }
+        first
+    }
+
+    /// `of[…]` by a `subscript` of the type of `of`.
+    fn subscript(
+        mut self,
+        p: Program,
+        of: Id<Expr>,
+        b: Id<Block>,
+        i: Int,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val signature = p.blocks[b].members.subscripts[i].copy();
+        self.look_at_subscript(p, b, i, at);
+        val those = TypeArguments.of(self.block_arguments(p, b, self.type_of(of)));
+        val result = self.instance(p, signature.result, those, at);
+        self.expect(result, context);
+        mut slots: List<Slot> = [];
+        for q in signature.params {
+            slots.push(Slot {
+                name: q.name.text.copy(),
+                wanted: .Type(self.instance(p, q.ty, those, at)),
+                convention: q.convention,
+                has_default: q.has_default,
+            });
+        }
+        val given = self.arguments(p, "subscript", slots, at, arguments, context);
+        self.require(p, p.blocks[b].generics, those, "[…]", at);
+        val types = self.keep(those);
+        val kind: ExprKind = .Subscript(block: b, position: i, types, of, arguments: given);
+        self.made(p, kind, result, at, context)
+    }
+
+    /// Reports a `subscript` that this file doesn't see.
+    fn look_at_subscript(mut self, p: Program, b: Id<Block>, i: Int, at: Span) -> () {
+        val visibility = subscripts_of(p, b)[i];
+        val m = p.packages.files[p.names.blocks[b].file].module;
+        if is_visible(p.packages, visibility, m, self.here.file) { return; }
+        val shown = show_visibility(p.packages, visibility, m, self.here.file);
+        val message = "the subscript of `{self.show(p, p.blocks[b].for_type)}` is {shown}";
+        self.problems.push(Diagnostic.error("E1202", "R1223", at, message).with_help(
+            "add `pub` to the `subscript`",
+        ));
+    }
+
+    /// Checks the body of a `subscript`, which gives access to a part of a value.
+    fn subscript_body(mut self, p: Program, b: Id<Block>, i: Int, body: Id<Node>) -> () {
+        val signature = p.blocks[b].members.subscripts[i].copy();
+        self.begin(p, signature.file, .Block(b));
+        self.add_param(
+            "self",
+            signature.name.at,
+            p.blocks[b].for_type,
+            signature.receiver ?? .Borrow,
+        );
+        for q in signature.params { self.add_param(q.name.text, q.name.at, q.ty, q.convention); }
+        self.here.lends = some(signature.result);
+        // R0368: `return` gives no value.
+        val unit = self.solver.types.known.unit;
+        val value = self.expr(
+            p,
+            body,
+            Context { wanted: .Type(unit), result: some(unit), reads: false },
+        );
+        _ = self.finish(p, .Subscript(b, i), value);
+    }
+
+    /// Adds a parameter of what is being checked to its variables.
+    fn add_param(mut self, name: Str, at: Span, ty: Id<Type>, convention: Convention) -> () {
+        self.here.visible.push(self.here.locals.add(Local {
+            name: name.copy(),
+            at,
+            ty,
+            kind: kind_of_param(convention),
+        }));
+    }
+
+    /// `yield place` (R0360, R0369). That one runs on every path is checked by a pass of
+    /// `rules`.
+    fn yielded(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        val lent = self.here.lends
+            ?? {
+                _ = self.expr(p, n, context.wants(.Any));
+                val message = "`yield` outside the body of a `subscript`";
+                return self.wrong(p, at, Diagnostic.error("E0212", "R0369", at, message));
+            };
+        val e = self.place_of(p, n, context);
+        val place = p[self.here.file].at(n);
+        val found = self.type_of(e);
+        // The place itself is lent, so its type can't be converted.
+        if !self.fits(found, lent) { return self.mismatch(p, lent, found, "R0360", place); }
+        if self.fits_everywhere(found) { return self.silent(p, at); }
+        if self.not_lent(p, e) is some((message, help)) {
+            return self.wrong(
+                p,
+                at,
+                Diagnostic.error("E0212", "R0360", place, message).with_help(help),
+            );
+        }
+        self.made(p, .Yield(e), self.solver.types.known.unit, at, context)
+    }
+
+    /// Why a `subscript` can't lend this, and what helps.
+    fn not_lent(self, p: Program, e: Id<Expr>) -> Option<(Str, Str)> {
+        val needs = "`yield` needs a part of a value";
+        val computed = "a computed value has no place to lend: use a method instead";
+        if self.here.exprs[e].kind is .Entry(_, _) {
+            return some(
+                (
+                    "{needs}, and the entry of a map may be missing",
+                    "match it, and yield the name in `some(v)`",
+                ),
+            );
+        }
+        match self.here.exprs[self.root_of(e)].kind {
+            .Local(l) if self.here.locals[l].kind.is_variable() => some(
+                (
+                    "`yield` needs a part of `self` or of another parameter, and `{self.here.locals[l].name}` is a variable of the `subscript`",
+                    "name the part from the parameter on, such as `self.items[i]`",
+                ),
+            ),
+            .Local(_) => none,
+            kind if kind.is_new_by_index() => some(
+                ("{needs}, and this `[…]` gives a new one", computed.copy()),
+            ),
+            _ => some(("{needs}, such as `self.items[i]`", computed.copy())),
+        }
+    }
+
+    // ---- Places ------------------------------------------------------------------
+
+    /// An expression whose place is used, and not its value: the entry of a map isn't copied.
+    fn place_of(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
+        match p[self.here.file].expr(n) {
+            .Index(of, arguments) => self.index(
+                p,
+                of,
+                arguments,
+                p[self.here.file].at(n),
+                context.wants(.Any),
+                copies: false,
+            ),
+            .Group(inner) => self.place_of(p, inner, context),
+            _ => self.expr(p, n, context.wants(.Any)),
+        }
+    }
+
+    /// The expression at the start of a place: `a` in `a.b[1].c`.
+    fn root_of(self, e: Id<Expr>) -> Id<Expr> {
+        mut now = e;
+        while self.here.exprs[now].kind.part_of() is some(of) { now = of; }
+        now
+    }
+}
+
+/// How visible each `subscript` of a block is.
+fn subscripts_of(p: Program, b: Id<Block>) -> List<Visibility> {
+    p.names.blocks[b].members.filter_map(
+        fn(m) => if m.item is MemberItem.Subscript(_) { some(m.visibility.copy()) } else { none },
+    )
+}

@@ -1,0 +1,233 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies, Body, BodyOf, Expr, Loop};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/types.{Program, Type};
+
+/// How many times a `yield` can have run at a place.
+@derive(Plain, Eq)
+struct Yields { can_be_none: Bool, can_be_one: Bool }
+
+/// A place that nothing reaches.
+val NOWHERE = Yields { can_be_none: false, can_be_one: false };
+
+impl Yields {
+    /// What holds where two ways meet.
+    fn or(self, other: Yields) -> Yields => Yields {
+        can_be_none: self.can_be_none || other.can_be_none,
+        can_be_one: self.can_be_one || other.can_be_one,
+    };
+}
+
+/// R0364: every path to the end of a `subscript` runs one `yield`.
+fn wrong_yields(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        val (block, i) = match bodies.all[b].of {
+            .Subscript(block, i) => (block, i),
+            _ => continue,
+        };
+        // A `yield` with a mistake isn't in the tree.
+        if bodies.all[b].exprs.ids().any(fn(e) => bodies.all[b].exprs[e].kind is .Wrong) {
+            continue;
+        }
+        mut paths = Paths { never: p.types.known.never, loops: [:], end: NOWHERE, twice: [] };
+        val start = Yields { can_be_none: true, can_be_one: false };
+        val end = paths.after(bodies.all[b], bodies.all[b].value, start);
+        for at in paths.twice {
+            val message = "this `yield` can run after another one, and a `subscript` gives access to one place";
+            out.push(Diagnostic.error("E0212", "R0364", at, message));
+        }
+        if end.or(paths.end).can_be_none {
+            val at = p.blocks[block].members.subscripts[i].name.at;
+            val message = "this `subscript` can end without a `yield`";
+            out.push(Diagnostic.error("E0212", "R0364", at, message).with_help(
+                "give access to a place on every path, or panic on the paths that have none",
+            ));
+        }
+    }
+    out
+}
+
+/// Goes along the paths of a body.
+struct Paths {
+    never: Id<Type>,
+    /// What holds at a `break` and at a `continue` of each loop.
+    loops: Map<Id<Loop>, (Yields, Yields)>,
+    /// What holds at a `return`.
+    end: Yields,
+    /// The `yield` expressions that can run after another one.
+    twice: List<Span>,
+}
+
+impl Paths {
+    /// What holds after an expression, if `before` holds at its start.
+    fn after(mut self, body: Body, e: Id<Expr>, before: Yields) -> Yields {
+        val end = match body.exprs[e].kind {
+            .Yield(place) => {
+                val now = self.after(body, place, before);
+                val at = body.exprs[e].at;
+                if now.can_be_one && !self.twice.contains(at) { self.twice.push(at); }
+                Yields { can_be_none: false, can_be_one: now != NOWHERE }
+            }
+            .If(condition, then, other) => {
+                val now = self.after(body, condition, before);
+                val first = self.after(body, then, now);
+                val second = match other {
+                    some(o) => self.after(body, o, now),
+                    none => now,
+                };
+                first.or(second)
+            }
+            .Both(left, right) | .Either(left, right) => {
+                val now = self.after(body, left, before);
+                now.or(self.after(body, right, now))
+            }
+            .Loop(l, inside) => self.passes(body, l, none, inside, before, ends: false),
+            .While(l, condition, inside) => {
+                self.passes(body, l, some(condition), inside, before, ends: true)
+            }
+            .For(l) => {
+                val now = self.after(body, l.values, before);
+                self.passes(body, l.id, none, l.body, now, ends: true)
+            }
+            .Break(l, value) => {
+                val now = value.map_or(before, fn(v) => self.after(body, v, before));
+                val (breaks, continues) = self.loops.get(l) ?? (NOWHERE, NOWHERE);
+                self.loops[l] = (breaks.or(now), continues);
+                NOWHERE
+            }
+            .Continue(l) => {
+                val (breaks, continues) = self.loops.get(l) ?? (NOWHERE, NOWHERE);
+                self.loops[l] = (breaks, continues.or(before));
+                NOWHERE
+            }
+            .Return(value) => {
+                val now = value.map_or(before, fn(v) => self.after(body, v, before));
+                self.end = self.end.or(now);
+                NOWHERE
+            }
+            _ => {
+                mut now = before;
+                for part in body.exprs[e].parts() { now = self.after(body, part, now); }
+                now
+            }
+        };
+        // What never has a value doesn't go on.
+        if body.exprs[e].ty == self.never { NOWHERE } else { end }
+    }
+
+    /// What holds after a loop. `ends` says that it can stop before a pass.
+    fn passes(
+        mut self,
+        body: Body,
+        l: Id<Loop>,
+        condition: Option<Id<Expr>>,
+        inside: Id<Expr>,
+        before: Yields,
+        ends: Bool,
+    ) -> Yields {
+        self.loops[l] = (NOWHERE, NOWHERE);
+        mut start = before;
+        loop {
+            val now = condition.map_or(start, fn(c) => self.after(body, c, start));
+            val end = self.after(body, inside, now);
+            val (breaks, continues) = self.loops.get(l) ?? (NOWHERE, NOWHERE);
+            val again = start.or(end).or(continues);
+            if again == start { return if ends { breaks.or(now) } else { breaks }; }
+            start = again;
+        }
+    }
+}
+
+/// Why nothing can be changed through a `subscript`.
+@derive(Copy)
+enum OnlyRead {
+    /// It lends a part of this parameter, which it only reads.
+    Param(Str),
+    /// It lends a part of a value of this type, which is shared.
+    Shared(Id<Type>),
+}
+
+/// R0363: nothing is changed through a `subscript` that lends what it only reads itself.
+fn changes_what_is_lent(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        for place in bodies.all[b].changed_places(p) {
+            mut now = place;
+            loop {
+                if bodies.all[b].exprs[now].kind is .Subscript(block, i, _, _, _)
+                    && only_read(p, bodies, .Subscript(block, i), []) is some(why) {
+                    out.push(cant_change(p, why, bodies.all[b].exprs[now].at));
+                    break;
+                }
+                now = bodies.all[b].exprs[now].kind.part_of() ?? break;
+            }
+        }
+    }
+    out
+}
+
+/// The error for it.
+fn cant_change(p: Program, why: OnlyRead, at: Span) -> Diagnostic {
+    val start = "nothing can be changed through this `[…]`: it gives access to";
+    match why {
+        .Param(name) => {
+            val message = "{start} its argument `{name}`, which it only reads";
+            Diagnostic.error("E0120", "R0363", at, message).with_help("change the variable itself")
+        }
+        .Shared(t) => {
+            val message = "{start} a part of a shared `{p.show(t)}`";
+            Diagnostic.error("E0120", "R0363", at, message).with_help(
+                "put what changes in a `Cell` or a `Mutex`",
+            )
+        }
+    }
+}
+
+/// Why what a `subscript` lends can't change. `outer` has those that are being looked at.
+fn only_read(p: Program, bodies: Bodies, of: BodyOf, outer: List<BodyOf>) -> Option<OnlyRead> {
+    if outer.contains(of) { return none; }
+    val b = try bodies.all.ids().find(fn(b) => bodies.all[b].of == of);
+    mut around = outer.copy();
+    around.push(of);
+    for e in bodies.all[b].exprs.ids() {
+        if bodies.all[b].exprs[e].kind is .Yield(place)
+            && only_read_place(p, bodies, bodies.all[b], place, around) is some(why) {
+            return some(why);
+        }
+    }
+    none
+}
+
+/// The same for a place in its body.
+fn only_read_place(
+    p: Program,
+    bodies: Bodies,
+    body: Body,
+    place: Id<Expr>,
+    outer: List<BodyOf>,
+) -> Option<OnlyRead> {
+    match body.exprs[place].kind {
+        .Local(l) => {
+            val name = body.locals[l].name.copy();
+            val is_read = body.locals[l].kind == .Borrowed && name != "self";
+            if is_read { some(.Param(name)) } else { none }
+        }
+        .Inside(of) if is_shared(p, body.exprs[of].ty) => some(.Shared(body.exprs[of].ty)),
+        .Subscript(block, i, _, of, _) => {
+            match only_read(p, bodies, .Subscript(block, i), outer) {
+                // Its own argument can be a value that changes here, but nothing says so.
+                some(why) => some(why),
+                none => only_read_place(p, bodies, body, of, outer),
+            }
+        }
+        kind => only_read_place(p, bodies, body, try kind.part_of(), outer),
+    }
+}
+
+/// Whether a type is an `Rc` or an `Arc`.
+fn is_shared(p: Program, t: Id<Type>) -> Bool => match p.types[t] {
+    .Declared(d, _) => [Known.Rc, .Arc].any(fn(k) => p.names.known.get(k) == some(d)),
+    _ => false,
+};

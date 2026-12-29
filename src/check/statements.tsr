@@ -80,8 +80,8 @@ impl Checker {
 
     /// A statement that the compiler can't do yet.
     fn later_statement(mut self, p: Program, n: Id<Node>, what: Str) -> Option<Statement> {
-        self.problems.push(Diagnostic.not_yet(p[self.here.file].at(n), what));
-        none
+        val at = p[self.here.file].at(n);
+        some(.Expression(self.wrong(p, at, Diagnostic.not_yet(at, what))))
     }
 
     /// `val` or `mut`. The variable exists only after its value (R0135).
@@ -116,6 +116,15 @@ impl Checker {
     ) -> Option<Statement> {
         val place = self.place(p, to, context);
         val ty = self.type_of(place);
+        if self.here.exprs[place].kind is .Entry(map, key) && operator.is_none() {
+            val inside = self.arguments_of_known(p, ty, .Option);
+            val wanted: Wanted = match inside {
+                some(t) => .Type(t[0]),
+                none => .Any,
+            };
+            val v = self.expr(p, value, context.wants(wanted));
+            return some(.Put(map, key, value: v));
+        }
         val first = operator
             ?? {
                 return some(
@@ -124,7 +133,7 @@ impl Checker {
             };
         val arithmetic = match meaning(first) {
             .Arithmetic(a, _) | .Whole(a) | .Shift(a) => a,
-            .Compare(_, _) | .Both | .Either | .Later => {
+            .Compare(_, _) | .Both | .Either | .In | .Later => {
                 panic("the grammar has no other operator with `=`")
             }
         };
@@ -178,9 +187,16 @@ impl Checker {
                 val part = self.member(p, before, name, at, context);
                 self.value(p, part, Name { text: p.text(at), at }, context.wants(.Any))
             }
-            _ => self.expr(p, n, context.wants(.Any)),
+            _ => self.place_of(p, n, context),
         };
         if self.type_of(e) == self.solver.types.known.wrong { return e; }
+        if self.here.exprs[e].kind is .Entry(map, _) {
+            return if self.must_change(p, map, "R0123", at) { e } else { self.silent(p, at) };
+        }
+        if self.is_new_by_index(e) {
+            _ = self.must_change(p, e, "R0277", at);
+            return self.silent(p, at);
+        }
         if !self.is_place(e) {
             val message = "`{p.text(at)}` isn't a variable or a part of one, so it can't be assigned";
             return self.wrong(p, at, Diagnostic.error("E0120", "R0129", at, message));
@@ -191,15 +207,26 @@ impl Checker {
     /// Whether an expression is a variable, a constant, or a part of one.
     fn is_place(self, e: Id<Expr>) -> Bool => match self.here.exprs[e].kind {
         .Local(_) | .Constant(_) | .BlockConstant(_, _, _) | .TraitConstant(_, _, _) => true,
-        .Field(of, _) | .Inside(of) => self.is_place(of),
-        _ => false,
+        kind => kind.part_of().map_or(false, fn(of) => self.is_place(of)),
     };
+
+    /// Whether a value is written as an index and is a new one, or a part of such a one.
+    fn is_new_by_index(self, e: Id<Expr>) -> Bool {
+        self.here.exprs[self.root_of(e)].kind.is_new_by_index()
+    }
 
     /// Whether a place can change. If it can't, that is reported at `at`.
     fn must_change(mut self, p: Program, e: Id<Expr>, rule: Str, at: Span) -> Bool {
         if self.changes_shared(p, e, at) { return false; }
-        mut root = e;
-        while self.here.exprs[root].kind is .Field(of, _) | .Inside(of) { root = of; }
+        val root = self.root_of(e);
+        if self.here.exprs[root].kind.is_new_by_index() {
+            val text = p.text(self.here.exprs[root].at);
+            val message = "`{text}` is a new value, so nothing can be changed through it";
+            self.problems.push(Diagnostic.error("E0120", "R0277", at, message).with_help(
+                "change the items one by one, or change a copy and put it back",
+            ));
+            return false;
+        }
         val l = match self.here.exprs[root].kind {
             .Local(l) => l,
             .Constant(_) | .BlockConstant(_, _, _) | .TraitConstant(_, _, _) => {
@@ -212,12 +239,13 @@ impl Checker {
         val kind = self.here.locals[l].kind;
         if kind.can_change() { return true; }
         val shown = self.here.locals[l].name.copy();
-        val message = if kind == .Val {
-            "`{shown}` is a `val`"
-        } else {
-            "parameter `{shown}` can't be changed"
+        val message = match kind {
+            .Val => "`{shown}` is a `val`",
+            .Each => "`{shown}` is the variable of a `for` without `mut`",
+            _ => "parameter `{shown}` can't be changed",
         };
-        val problem = Diagnostic.error("E0120", rule, at, message);
+        val reason = if kind == .Each { "R0247" } else { rule };
+        val problem = Diagnostic.error("E0120", reason, at, message);
         self.problems.push(problem.note(self.here.locals[l].at, "declared here"));
         false
     }
