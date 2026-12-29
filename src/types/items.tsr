@@ -1,6 +1,6 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{Block, Declared, DeclaredFunction, Member, Names};
+import ~/names.{Block, Declared, DeclaredFunction, Known, Member, Names};
 import ~/package.{File, Packages};
 import ~/syntax.{
     ContractItem,
@@ -11,6 +11,7 @@ import ~/syntax.{
     Node,
     ParamItem,
     Requirement,
+    StructItem,
     SubscriptItem,
     Visibility,
 };
@@ -241,7 +242,7 @@ impl Writer {
         // A bound after `where` can say what a type before it is.
         val generics = self.generics(p, names, &inside, params, f.generics, f.requirements);
         val (receiver, all) = self.params(p, names, &inside, f.params, is_method);
-        val result = self.type_at(p, names, inside, f.result);
+        val result = self.kept(p, names, inside, f.result, "returned");
         val errors = self.errors_at(p, names, inside, f.errors);
         Signature {
             name: f.name.copy(),
@@ -254,6 +255,24 @@ impl Writer {
             needs: self.needs(p, names, inside, f.needs),
             has_body: f.body.is_some(),
         }
+    }
+
+    /// The type of a field or a result, which can't have a task in it (R0905, R0909).
+    fn kept(mut self, p: Packages, names: Names, around: Scope, form: Id<Node>, how: Str) -> Id<
+        Type,
+    > {
+        val t = self.type_at(p, names, around, form);
+        for (known, rule) in [(Known.Task, "R0909"), (.Spawner, "R0905")] {
+            val d = names.known.get(known) ?? continue;
+            if !self.types.holds(t, d) { continue; }
+            val at = p.files[around.file].tree.at(form);
+            val message = "a `{known:?}` can't be {how}";
+            self.problems.push(Diagnostic.error("E0903", rule, at, message).with_help(
+                "a `{known:?}` is used only inside its scope",
+            ));
+            break;
+        }
+        t
     }
 
     /// The parameters of a function, and how it takes `self`.
@@ -396,13 +415,17 @@ impl Writer {
             .Derive(_) => .Derive,
             .Struct(s) => {
                 val generics = self.generics(p, names, &around, params, s.generics, s.requirements);
-                val open = names.declared[d].attributes.any(fn(a) => a.name.text == "open");
+                val mark = names.declared[d].attributes.find(fn(a) => a.name.text == "open").map(
+                    fn(a) => a.at,
+                );
+                val open = mark.is_some();
+                if mark is some(at) { self.problems.extend(wrong_open(names.declared[d], s, at)); }
                 mut fields: List<Field> = [];
                 for f in s.fields {
                     fields.push(Field {
                         name: f.name.copy(),
                         visibility: if open { names.declared[d].visibility } else { f.visibility },
-                        ty: self.type_at(p, names, around, f.form),
+                        ty: self.kept(p, names, around, f.form, "stored in a field"),
                         has_default: f.default.is_some(),
                     });
                 }
@@ -414,7 +437,8 @@ impl Writer {
                 for v in e.variants {
                     mut fields: List<(Option<Name>, Id<Type>)> = [];
                     for f in v.fields {
-                        fields.push((f.name.copy(), self.type_at(p, names, around, f.form)));
+                        val t = self.kept(p, names, around, f.form, "stored in a field");
+                        fields.push((f.name.copy(), t));
                     }
                     variants.push(Variant { name: v.name.copy(), fields });
                 }
@@ -480,15 +504,45 @@ impl Writer {
         around.self_type = some(written);
         val needs = self.needs(p, names, around, b.item.needs);
         // `Self.Item` is what the block says about it (R0614).
+        mut own_types: List<(Id<Type>, Id<Type>)> = [];
         for m in b.members {
             if m.item is .Type(a) && a.form is some(form) {
+                val asked = self.written.len();
                 val t = self.type_at(p, names, around, form);
+                self.written.truncate(asked);
                 val own_type = self.types.add(.Associated(of: written, name: a.name.text.copy()));
-                if t != own_type { around.given.push((own_type, t)); }
+                own_types.push((own_type, t));
+            }
+        }
+        for (own_type, t) in own_types {
+            val ends = !self.leads_to(own_types, t, own_type);
+            around.given.push((own_type, if ends { t } else { self.types.known.wrong }));
+        }
+        for m in b.members {
+            if m.item is .Type(a) && a.form is some(form) {
+                val own_type = self.types.add(.Associated(of: written, name: a.name.text.copy()));
+                if !around.given.contains((own_type, self.types.known.wrong)) { continue; }
+                val (name, at) = (a.name.text.copy(), p.files[b.file].tree.at(form));
+                val message = "the associated type `{name}` is made from itself";
+                self.problems.push(Diagnostic.error("E0216", "R0615", at, message));
             }
         }
         val members = self.members(p, names, around, b.members);
         (BlockType { generics, of, for_type, needs, members }, around)
+    }
+
+    /// Whether the associated type `wanted` is in `t`, directly or through others.
+    fn leads_to(self, given: List<(Id<Type>, Id<Type>)>, t: Id<Type>, wanted: Id<Type>) -> Bool {
+        mut found: List<Id<Type>> = [];
+        mut next = [t];
+        while next.pop() is some(now) {
+            if now == wanted { return true; }
+            if found.contains(now) { continue; }
+            found.push(now);
+            next.extend(self.types.parts(now));
+            if given.find(fn(g) => g.0 == now) is some((_, other)) { next.push(other); }
+        }
+        false
     }
 
     /// What the functions of a trait can use of it.
@@ -554,6 +608,32 @@ impl Writer {
         }
         out
     }
+}
+
+/// R0514: where `@open` can't stand. It is at `at`.
+fn wrong_open(d: Declared, s: StructItem, at: Span) -> List<Diagnostic> {
+    val name = d.name.text.copy();
+    mut problems: List<Diagnostic> = [];
+    if d.visibility == .Module {
+        val message = "`@open` struct `{name}` is private";
+        problems.push(Diagnostic.error("E1203", "R0514", at, message).with_help(
+            "make it `pub struct {name}`, or remove `@open`",
+        ));
+    }
+    for f in s.fields {
+        if f.visibility == .Module { continue; }
+        val message = "field `{f.name.text}` of `@open` struct `{name}` has its own visibility";
+        problems.push(Diagnostic.error("E1203", "R0514", f.at, message).with_help(
+            "remove it: `@open` already gives every field the one of the struct",
+        ));
+    }
+    for i in s.invariants {
+        val message = "`@open` struct `{name}` declares an invariant";
+        problems.push(Diagnostic.error("E1203", "R0514", i.at, message).with_help(
+            "any module can set an open field, so nothing keeps the invariant: remove `@open` and make the fields private",
+        ));
+    }
+    problems
 }
 
 /// R0530: `self` is the first parameter, and only of a method.

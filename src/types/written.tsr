@@ -1,6 +1,6 @@
 import ~/base.{Along, Id, Span};
 import ~/diag.{closest, Diagnostic};
-import ~/names.{Declared, Names};
+import ~/names.{Block, Declared, DeclaredFunction, Names};
 import ~/package.{File, Packages};
 import ~/syntax.{Convention, Name, Node, TypeArgument, whole_number};
 
@@ -42,6 +42,26 @@ impl Wants {
     fn word(self) -> Str => if self == .Trait { "trait" } else { "type" };
 }
 
+/// Something that is written where a type stands, and that is only right if a type
+/// implements a trait. The stage `traits` checks it, because it knows what implements what.
+@derive(Copy)
+pub struct Written { pub at: Span, pub place: Place, pub what: Asked }
+
+/// The declaration that something is written in. Its bounds hold there.
+@derive(Plain, Eq, Debug)
+pub enum Place { Declared(Id<Declared>), Block(Id<Block>), Function(Id<DeclaredFunction>) }
+
+/// What is asked.
+@derive(Copy)
+pub enum Asked {
+    /// The arguments of a declaration meet its bounds (R2323).
+    Bounds(Id<Declared>, List<Id<Type>>),
+    /// The type has this associated type (R2309).
+    Has(Id<Type>, Str),
+    /// The type can stand after `fails` (R0738).
+    IsError(Id<Type>),
+}
+
 /// Finds the types that are written in a program.
 ///
 /// It needs nothing but the names, so the declarations can stand in any order: what a
@@ -51,6 +71,9 @@ pub struct Writer {
     /// The parameters of each declaration, for the number of its arguments.
     pub params: Along<Declared, List<Id<Parameter>>>,
     pub problems: List<Diagnostic>,
+    pub written: List<Written>,
+    /// Where the types are that are looked at now.
+    pub place: Place,
     /// The declarations of the library that are types of the compiler.
     simple: Map<Id<Declared>, Id<Type>>,
     /// The aliases that are being resolved, the innermost last.
@@ -94,13 +117,38 @@ impl Writer {
             if names.in_prelude(name) is some(d) { simple[d] = all.add(.Simple(t)); }
         }
         if names.in_prelude("Never") is some(d) { simple[d] = all.known.never; }
-        Writer { types: all, params, problems: [], simple, open: [], endless: [] }
+        Writer {
+            types: all,
+            params,
+            problems: [],
+            written: [],
+            place: .Declared(names.declared.id(0)),
+            simple,
+            open: [],
+            endless: [],
+        }
     }
 
     /// Reports a mistake. What stands there is `Wrong`, so nothing else reports it.
     fn wrong(mut self, own d: Diagnostic) -> Id<Type> {
         self.problems.push(d);
         self.types.known.wrong
+    }
+
+    /// Leaves a question to the stage that knows the traits.
+    fn ask(mut self, at: Span, own what: Asked) -> () {
+        self.written.push(Written { at, place: self.place, what });
+    }
+
+    /// Asks for the bounds of all declarations in a type that an alias stands for.
+    fn ask_inside(mut self, t: Id<Type>, at: Span) -> () {
+        match self.types[t].copy() {
+            .Declared(d, arguments) | .Trait(d, arguments) if !arguments.is_empty() => {
+                self.ask(at, .Bounds(d, arguments));
+            }
+            _ => {}
+        }
+        for part in self.types.parts(t) { self.ask_inside(part, at); }
     }
 
     /// The type that is written at a node.
@@ -155,6 +203,9 @@ impl Writer {
         Type,
     > {
         val found = self.types_at(p, names, around, all);
+        for (form, t) in all.zip(found) {
+            self.ask(p.files[around.file].tree.at(form), .IsError(t));
+        }
         self.types.errors(names, found)
     }
 
@@ -304,8 +355,14 @@ impl Writer {
             return self.wrong(Diagnostic.error("E0124", "R0144", at, message));
         }
         mut t = base;
-        for name in path { t = self.types.add(.Associated(of: t, name: name.text.copy())); }
-        self.settle(names, around, t)
+        for name in path {
+            val next = self.types.add(.Associated(of: t, name: name.text.copy()));
+            val known = self.settle(names, around, next);
+            // What the scope says about it exists.
+            if known == next { self.ask(at, .Has(t, name.text.copy())); }
+            t = known;
+        }
+        t
     }
 
     /// The type with everything filled in that the scope says about associated types.
@@ -368,8 +425,13 @@ impl Writer {
         }
         val arguments = self.arguments(p, names, around, d, written, at)
             ?? return self.types.known.wrong;
+        if !arguments.is_empty() { self.ask(at, .Bounds(d, arguments.copy())); }
         match names.declared[d].item {
-            .Alias(_) => self.alias(p, names, d, arguments),
+            .Alias(_) => {
+                val t = self.alias(p, names, d, arguments);
+                self.ask_inside(t, at);
+                t
+            }
             .Trait(_, _) => {
                 val t = self.types.add(.Trait(d, arguments));
                 if wants == .Trait { return t; }
@@ -404,6 +466,7 @@ impl Writer {
         }
         // `Result<Int, A, B>`: the errors behind the first type are one set.
         if names.known.get(.Result) == some(of) && found.len() > 2 {
+            for (t, place) in found.slice(1..found.len()) { self.ask(place, .IsError(t)); }
             val errors = self.types.errors(names, found.slice(1..found.len()).map(fn(f) => f.0));
             found = [found[0], (errors, found[1].1)];
         }
@@ -482,11 +545,12 @@ impl Writer {
         };
         val params = self.params[d].copy();
         val around = Scope { params: params.copy(), ..Scope.of_file(names.declared[d].file) };
-        val before = self.problems.len();
+        val (before, asked) = (self.problems.len(), self.written.len());
         self.open.push(d);
         val t = self.type_at(p, names, around, form);
         _ = self.open.pop();
         self.problems.truncate(before);
+        self.written.truncate(asked);
         self.types.replace(names, t, params.zip(arguments))
     }
 
@@ -505,7 +569,7 @@ impl Writer {
                 val is_known = around.param(self.types, name.text).is_some()
                     || names.find(p, around.file, name.text).is_some();
                 if is_known { return none; }
-                val message = "no value `{name.text}` in around";
+                val message = "no value `{name.text}` in scope";
                 some(self.wrong(Diagnostic.error("E0124", "R0143", at, message)))
             }
             .Member(of, name) => match p.files[around.file].tree.expr(of) {

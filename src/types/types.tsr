@@ -39,6 +39,8 @@ pub struct Program {
     /// What each function can use of the declaration around it, for the types in its
     /// body.
     scopes: Along<DeclaredFunction, Scope>,
+    /// What is written outside of bodies and depends on traits.
+    pub written: List<Written>,
 }
 
 impl Program {
@@ -117,9 +119,13 @@ impl Program {
 /// Finds the types of all declarations, those of the standard library included.
 pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List<Diagnostic>) {
     mut w = Writer.new(names);
-    val items = Along.new(names.declared, fn(d, _) => w.item_type(packages, names, d));
+    val items = Along.new(names.declared, fn(d, _) {
+        w.place = .Declared(d);
+        w.item_type(packages, names, d)
+    });
     mut around: Map<Id<Block>, Scope> = [:];
     val blocks = Along.new(names.blocks, fn(id, b) {
+        w.place = .Block(id);
         val (block, inside) = w.block_type(packages, names, b);
         around[id] = inside;
         block
@@ -133,10 +139,11 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
         },
     );
     val functions = Along.new(names.functions, fn(id, f) {
+        w.place = .Function(id);
         w.signature(packages, names, scopes[id], f.item, is_method: f.owner != .Module)
     });
     mut problems = w.problems;
-    val program = Program {
+    mut program = Program {
         packages,
         names,
         types: w.types,
@@ -145,8 +152,9 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
         blocks,
         params: w.params,
         scopes,
+        written: w.written,
     };
-    problems.extend(endless(program));
+    problems.extend(endless(&program));
     problems.extend(program.names.functions.ids().filter_map(fn(f) => wrong_main(program, f)));
     (program, problems)
 }
@@ -189,42 +197,56 @@ pub fn already_declared(name: Name, other: Span) -> Diagnostic {
 }
 
 /// The structs and enums that contain themselves (R0525).
-fn endless(p: Program) -> List<Diagnostic> {
-    p.names.declared
-        .ids()
-        .filter(fn(d) => parts_of(p, d).contains(d))
-        .map(fn(d) {
-            val name = p.names.declared[d].name.copy();
-            val message = "`{name.text}` contains itself, so its size has no end";
-            Diagnostic.error("E0216", "R0525", name.at, message).with_help(
-                "store the part elsewhere: `Box<{name.text}>` or `List<{name.text}>`",
-            )
-        })
-}
-
-/// The structs and enums whose values are somewhere in a value of this one.
-fn parts_of(p: Program, d: Id<Declared>) -> List<Id<Declared>> {
-    mut found: List<Id<Declared>> = [];
-    mut next = stored_in(p, d);
-    while next.pop() is some(t) {
-        match p.types[t] {
-            .Tuple(_) | .Array(_, _) => next.extend(p.types.parts(t)),
-            .Declared(part, _) if !found.contains(part) => {
-                found.push(part);
-                next.extend(stored_in(p, part));
-            }
-            _ => {}
-        }
+fn endless(mut p: Program) -> List<Diagnostic> {
+    mut problems: List<Diagnostic> = [];
+    for d in p.names.declared.ids() {
+        if p.names.is_library(p.packages, d) || !p.contains_itself(d) { continue; }
+        val name = p.names.declared[d].name.copy();
+        val message = "`{name.text}` contains itself, so its size has no end";
+        problems.push(Diagnostic.error("E0216", "R0525", name.at, message).with_help(
+            "store the part elsewhere: `Box<{name.text}>` or `List<{name.text}>`",
+        ));
     }
-    found
+    problems
 }
 
-/// The types of all fields of a declaration.
-fn stored_in(p: Program, d: Id<Declared>) -> List<Id<Type>> => match p.items[d] {
-    .Struct(_, fields) => fields.map(fn(f) => f.ty),
-    .Enum(_, variants) => variants.flat_map(fn(v) => v.fields.map(fn(f) => f.1)),
-    _ => [],
-};
+/// How many types the search for a type in itself looks at. A generic type can contain
+/// itself with ever larger arguments.
+val MOST_PARTS: Int = 1000;
+
+impl Program {
+    /// Whether a value of a struct or an enum is somewhere in another one of it.
+    fn contains_itself(mut self, d: Id<Declared>) -> Bool {
+        mut arguments: List<Id<Type>> = [];
+        for q in self.params[d] { arguments.push(self.types.add(.Param(q))); }
+        mut found: Set<Id<Type>> = Set.new();
+        mut next = self.stored_in(d, arguments);
+        while next.pop() is some(t) {
+            if found.len() > MOST_PARTS || !found.insert(t) { continue; }
+            match self.types[t].copy() {
+                .Tuple(parts) => next.extend(parts),
+                .Array(item, _) => next.push(item),
+                .Declared(other, _) if other == d => return true,
+                .Declared(other, inside) => next.extend(self.stored_in(other, inside)),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// The types of all fields of a struct or an enum with these arguments.
+    fn stored_in(mut self, d: Id<Declared>, arguments: List<Id<Type>>) -> List<Id<Type>> {
+        val written = match self.items[d] {
+            .Struct(_, fields) => fields.map(fn(f) => f.ty),
+            .Enum(_, variants) => variants.flat_map(fn(v) => v.fields.map(fn(f) => f.1)),
+            _ => return [],
+        };
+        val those = self.params[d].zip(arguments);
+        mut found: List<Id<Type>> = [];
+        for t in written { found.push(self.types.replace(self.names, t, those)); }
+        found
+    }
+}
 
 /// A `main` has a fixed signature.
 fn wrong_main(p: Program, f: Id<DeclaredFunction>) -> Option<Diagnostic> {
@@ -232,7 +254,7 @@ fn wrong_main(p: Program, f: Id<DeclaredFunction>) -> Option<Diagnostic> {
     val takes = p.functions[f].params.map(fn(q) => p.show(q.ty));
     val rule = if !(takes.is_empty() || takes == ["List<Str>"]) {
         "R0148"
-    } else if p.functions[f].result != p.types.known.unit {
+    } else if ![p.types.known.unit, p.types.known.never].contains(p.functions[f].result) {
         "R0146"
     } else {
         return none;

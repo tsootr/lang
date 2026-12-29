@@ -1,0 +1,173 @@
+import ~/base.{Id};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/types.{Generics, Place, Program, Type, Written};
+
+/// Whether the types that are written in a program are right: their arguments meet the
+/// bounds (R2323), and associated types exist (R2309).
+fn check_written(p: Program, all: Implementations, mut s: Solver, written: List<Written>) -> List<
+    Diagnostic,
+> {
+    mut problems: List<Diagnostic> = [];
+    mut place: Option<Place> = none;
+    for w in written {
+        if place != some(w.place) {
+            place = some(w.place);
+            s.at(p, w.place);
+        }
+        // An alias is checked where it is used (R2324).
+        val is_alias = w.place is .Declared(d) && p.items[d] is .Alias(_, _);
+        val found = match w.what {
+            .Bounds(d, arguments) => {
+                if is_alias && arguments.any(fn(t) => has_param(s, t)) { continue; }
+                s.unmet(p, all, d, arguments, w)
+            }
+            .Has(of, name) => {
+                if is_alias && has_param(s, of) { continue; }
+                s.lacks_associated(p, all, of, name, w)
+            }
+            .IsError(t) => s.no_error(p, all, t, w),
+        };
+        val d = found ?? continue;
+        // What contains a type with a mistake isn't wrong because of it again.
+        if !problems.any(fn(o) => o.at == d.at && o.code == d.code) { problems.push(d); }
+    }
+    problems
+}
+
+/// Whether a type parameter is in a type.
+fn has_param(s: Solver, t: Id<Type>) -> Bool => s.types.any_part(t, fn(part) => part is .Param(_));
+
+/// The type parameters of a declaration and what is asked of them.
+fn generics_of(p: Program, d: Id<Declared>) -> Generics => match p.items[d] {
+    .Struct(g, _) | .Enum(g, _) | .Alias(g, _) => g.copy(),
+    .Trait(t) => t.generics.copy(),
+    .Contract(c) => c.generics.copy(),
+    .Function | .Constant(_) | .Derive => Generics.empty(),
+};
+
+impl Solver {
+    /// Begins a new place, where the bounds of the declarations around it hold.
+    pub fn at(mut self, p: Program, place: Place) -> () {
+        self.begin(Generics.empty());
+        match place {
+            .Declared(d) => self.inside(p, d),
+            .Block(b) => self.learn(p.blocks[b].generics),
+            .Function(f) => {
+                match p.names.functions[f].owner {
+                    .Module => {}
+                    .Trait(d) => self.inside(p, d),
+                    .Block(b) => self.learn(p.blocks[b].generics),
+                }
+                self.learn(p.functions[f].generics);
+            }
+        }
+    }
+
+    /// The bounds of a declaration hold. In a trait, `Self` implements it.
+    fn inside(mut self, p: Program, d: Id<Declared>) -> () {
+        val generics = generics_of(p, d);
+        self.learn(generics);
+        if !(p.items[d] is .Trait(_)) { return; }
+        mut arguments: List<Id<Type>> = [];
+        for (param, _) in generics.params { arguments.push(self.types.add(.Param(param))); }
+        val fact = (self.types.add(.SelfType), self.types.add(.Trait(d, arguments)));
+        self.bounds.push(fact);
+    }
+
+    /// The first bound of a declaration that these arguments don't meet.
+    fn unmet(
+        mut self,
+        p: Program,
+        all: Implementations,
+        d: Id<Declared>,
+        arguments: List<Id<Type>>,
+        w: Written,
+    ) -> Option<Diagnostic> {
+        val generics = generics_of(p, d);
+        val those = generics.params.map(fn(q) => q.0).zip(arguments);
+        val name = p.names.declared[d].name.text.copy();
+        for (t, b) in generics.bounds {
+            val written = self.types.replace(p.names, t, those);
+            val of = self.settled(p, all, written, steps: 0);
+            val bound = self.types.replace(p.names, b, those);
+            if self.implements(p, all, of, bound) != .No { continue; }
+            return some(lacks(p, self, of, self.full(p, bound, of), w.at, "R2322").with_help(
+                "`{name}` requires it of its type argument",
+            ));
+        }
+        for (t, b) in generics.given {
+            val of = self.types.replace(p.names, t, those);
+            val want = self.types.replace(p.names, b, those);
+            if self.is_same(p, all, of, want, steps: 0) != .No { continue; }
+            val message = "`{self.types.show(p.names, of)}` isn't `{self.types.show(p.names, want)}`";
+            return some(Diagnostic.error("E0604", "R2322", w.at, message).with_help(
+                "`{name}` requires it of its type argument",
+            ));
+        }
+        none
+    }
+
+    /// The error for an associated type that a type doesn't have, or has more than once.
+    fn lacks_associated(
+        mut self,
+        p: Program,
+        all: Implementations,
+        written: Id<Type>,
+        name: Str,
+        w: Written,
+    ) -> Option<Diagnostic> {
+        val of = self.settled(p, all, written, steps: 0);
+        val shown = self.types.show(p.names, of);
+        val is_param = match self.types[of] {
+            .Wrong | .Open(_) => return none,
+            .Param(_) | .SelfType | .Associated(_, _) => true,
+            _ => false,
+        };
+        val count = if is_param {
+            self.traits_of(p, of).filter(fn(t) => declares(p, self.types, t, name).is_some()).len()
+        } else {
+            // A block that is wrong itself may be the one that says it.
+            if all.broken.any(fn(b) => may_fit(self.types, p.blocks[b].for_type, of)) {
+                return none;
+            }
+            self.associated(p, all, of, name, steps: 0).len()
+        };
+        if count == 1 { return none; }
+        if count == 0 {
+            val message = "`{shown}` has no associated type `{name}`";
+            val help = if is_param {
+                "require a trait that declares `{name}`"
+            } else {
+                "a type has the associated types of the traits that it implements"
+            };
+            return some(Diagnostic.error("E0124", "R2309", w.at, message).with_help(help));
+        }
+        val (rule, help) = if is_param {
+            ("R2308", "use two type parameters, each with one of the bounds")
+        } else {
+            ("R2309", "write the type itself")
+        };
+        val message = "`{shown}.{name}` can be {count} different types";
+        some(Diagnostic.error("E0601", rule, w.at, message).with_help(help))
+    }
+
+    /// The error for a type after `fails` that is no error (R0738). One that depends on a
+    /// type parameter can stand there.
+    fn no_error(
+        mut self,
+        p: Program,
+        all: Implementations,
+        written: Id<Type>,
+        w: Written,
+    ) -> Option<Diagnostic> {
+        val t = self.settled(p, all, written, steps: 0);
+        val error = self.known_traits(p, [.Error]).first() ?? return none;
+        val depends = self.types.any_part(t, fn(part) => part is .Param(_) | .SelfType);
+        if depends || self.types[t] == .Never { return none; }
+        if self.implements(p, all, t, error) != .No { return none; }
+        some(lacks(p, self, t, error, w.at, "R0738").with_help(
+            "use a type of your own with `@derive(Error, Debug)` and a message",
+        ))
+    }
+}
