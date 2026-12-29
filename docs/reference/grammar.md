@@ -111,7 +111,7 @@ type_args    = '<' sep(type | int_lit | ident | ident '=' type, ',') '>' ;   (* 
 block        = '{' stmt* expr? '}' ;                  (* trailing expr = the tail value *)
 stmt         = ';'                                    (* does nothing *)
              | (decl_stmt | assign | expr | defer_kw expr) ';'
-             | block_like | defer_kw block | guard_stmt | item ;   (* without a visibility: R1249 *)
+             | block_like | defer_kw block | guard_stmt | attribute* fn_decl ;   (* R0464 *)
 block_like   = if_expr | match_expr | loop_expr | for_stmt | while_stmt
              | scope_expr | using_expr | select_expr | 'spawn' block | measure
              | system_block | block ;                    (* no ';' needed as a statement *)

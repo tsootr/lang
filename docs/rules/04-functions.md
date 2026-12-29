@@ -42,6 +42,12 @@ Such a function is visible in the block that declares it.
 
 - Error: E0124
 
+### R0464 No other declaration can be inside a function
+
+This means types, traits, `impl`, constants, contracts, derives and tests.
+
+- Error: E0002
+
 ### R0407 A nested function doesn't see the variables around it
 
 It sees the names of the file. Values come in as arguments, or a closure is used.
