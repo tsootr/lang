@@ -64,7 +64,7 @@ It uses `@system` blocks as well.
 
 ### R1912 Each mark has a `Safety:` text
 
-Before a block or an `impl`, a comment says why it is right. The documentation of a function says what the caller has to make sure of.
+Before a block or an `impl`, a comment says why it is right. For a block, it can also stand before the statement or the arm that the block is in. The documentation of a function says what the caller has to make sure of.
 
 - Error: E1905
 

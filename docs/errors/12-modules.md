@@ -137,7 +137,7 @@ error[E1210]: `User` is declared twice in module `~/users`
   note: the other declaration is at src/users/user.tsr:5:12
 ```
 
-- Rules: R0359, R0405, R0503, R0519, R0522, R0536, R0538, R0603, R1203, R1221, R2302, R2406
+- Rules: R0359, R0405, R0503, R0519, R0522, R0536, R0538, R0603, R1203, R1221, R2302, R2404, R2406
 
 ### E1211
 

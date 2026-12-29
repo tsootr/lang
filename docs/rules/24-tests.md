@@ -14,15 +14,15 @@ It stands in any file, and sees the private items of its module. Its name isn't 
 
 ### R2403 `test group "name" { … }` holds tests
 
-It can also have functions and other groups, but nothing else.
+It can also have functions and other groups, but nothing else. Its name isn't empty.
 
 - Error: E0002
 
 ### R2404 The functions of a group are visible only in it
 
-The groups inside it see them, too.
+The groups inside it see them, too. Two functions of the same group have different names.
 
-- Error: E0124
+- Error: E0124, E1210
 
 ### R2405 The full name of a test has the names of its groups
 
