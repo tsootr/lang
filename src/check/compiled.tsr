@@ -1,0 +1,210 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/syntax.{Name, Node, QuotePart};
+import ~/types.{number_of, Parameter, Program, small_number, Type};
+
+// Code that runs during compilation. Its types are found here like those of all code. A pass
+// of `rules` finds what such code can't do, and what only such code can. No value is computed
+// yet.
+impl Checker {
+    /// `comptime value`, which is a body of its own (R1301).
+    fn compiled(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        self.here.begins = p[self.here.file].first_variant(n);
+        val running = self.here.running.copy();
+        val old = self.here.old.copy();
+        self.here.running = self.here.visible.filter(
+            fn(l) => self.here.locals[l].kind != .Compiled,
+        );
+        if self.here.old is .First(_, _) { self.here.old = .NotIn("a `comptime` expression"); }
+        val unit = self.solver.types.known.unit;
+        // An error that leaves it ends the compilation (R1309).
+        val exit = Exit.Function(self.any_error(p));
+        val (value, _) = self.own_body(
+            p,
+            .Compiled,
+            unit,
+            exit,
+            fn(mut c, inside) => c.expr(
+                p,
+                n,
+                Context { result: none, ..inside }.wants(context.wanted),
+            ),
+        );
+        self.here.running = running;
+        self.here.old = old;
+        // The value was converted inside.
+        val ty = self.type_of(value);
+        self.here.exprs.add(Expr { kind: .Compiled(value), ty, at })
+    }
+
+    /// Reports a variable of the program in code that runs during compilation (R1302), and says
+    /// whether it is one.
+    fn is_running(mut self, l: Id<Local>, at: Span) -> Bool {
+        if !self.here.running.contains(l) { return false; }
+        val message = "`{self.here.locals[l].name}` isn't known during compilation";
+        self.problems.push(Diagnostic.error("E0410", "R1302", at, message).note(
+            self.here.locals[l].at,
+            "it gets its value while the program runs",
+        ));
+        true
+    }
+
+    /// The name of a type or a trait as a value (R1316).
+    fn type_as_value(mut self, p: Program, t: Id<Type>, at: Span, context: Context) -> Id<Expr> {
+        val now = self.now(p, t);
+        if self.solver.open.is_open(self.solver.types, now) {
+            val message = "`{p.text(at)}` needs its type arguments here";
+            return self.wrong(p, at, Diagnostic.error("E0201", "R1316", at, message));
+        }
+        val ty = self.type_known(p, .Type);
+        self.made(p, .Type(t), ty, at, context)
+    }
+
+    /// `quote { … }` (R1335). Only the values that it inserts are checked (R1336).
+    fn quoted(mut self, p: Program, parts: List<QuotePart>, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        mut values: List<Id<Expr>> = [];
+        for part in parts {
+            if part is .Value(n) { values.push(self.expr(p, n, context.wants(.Any))); }
+        }
+        val ty = self.type_known(p, .Code);
+        self.made(p, .Quote(values), ty, at, context)
+    }
+
+    /// `.embed_file("a.txt")` after `comptime` (R1304).
+    fn embedded(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        val call = p[self.here.file].embed(n) ?? return self.silent(p, at);
+        val ty = self.type_known(p, if call.as_text { .Str } else { .Bytes });
+        val path = call.path.copy()
+            ?? {
+                val message = "the path of an embedded file isn't one text without values";
+                self.problems.push(Diagnostic.error("E1309", "R1304", at, message).with_help(
+                    "the compiler reads the file before it runs any code",
+                ));
+                return self.made(p, .Wrong([]), ty, at, context);
+            };
+        val problem = p.packages.why_not_embedded(self.here.file, path, call.as_text);
+        if problem is some((message, help)) {
+            self.problems.push(Diagnostic.error("E1309", "R1304", at, message).with_help(help));
+        }
+        self.made(p, .Embedded(path, as_text: call.as_text), ty, at, context)
+    }
+
+    // ---- `comptime` parameters ---------------------------------------------------
+
+    /// An open length for each `comptime` parameter of a function: it is one in the types of the
+    /// signature (R0425).
+    fn open_lengths(mut self, p: Program, f: Id<DeclaredFunction>) -> List<
+        (Id<Parameter>, Id<Type>),
+    > {
+        mut found: List<(Id<Parameter>, Id<Type>)> = [];
+        for q in p.functions[f].params {
+            val param = q.length ?? continue;
+            found.push((param, self.solver.open.fresh(&self.solver.types, .Any)));
+        }
+        found
+    }
+
+    /// Makes the lengths of a call known: each is the value of its argument, or of the default
+    /// value.
+    fn decide_lengths(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        those: TypeArguments,
+        given: List<(Int, Id<Expr>)>,
+    ) -> () {
+        for i, q in p.functions[f].params.enumerate() {
+            val param = q.length ?? continue;
+            val open = those.all.find(fn(a) => a.0 == param).map(fn(a) => a.1) ?? continue;
+            val argument = given.find(fn(g) => g.0 == i).map(fn(g) => g.1);
+            val value = match argument {
+                some(e) => self.length_of(p, e),
+                none => self.default_length(p, f, i),
+            };
+            if self.fits(value, open) { continue; }
+            val e = argument ?? continue;
+            _ = self.mismatch(p, open, value, "R0422", self.here.exprs[e].at);
+        }
+    }
+
+    /// The length that an argument stands for in a type.
+    fn length_of(mut self, p: Program, e: Id<Expr>) -> Id<Type> {
+        val int = self.solver.types.known.int;
+        val new: Type = match self.here.exprs[e].kind {
+            .Number(n) if self.type_of(e) == int => match n.to_int() {
+                some(value) => .Length(value),
+                none => .Later,
+            }
+            .Length(q) => .Param(q),
+            .Local(l) if self.here.locals[l].kind == .Compiled => {
+                match self.param_of(p, self.here.locals[l].name) {
+                    some(q) => .Param(q),
+                    none => .Later,
+                }
+            }
+            .Constant(d) => match number_of(p.packages, p.names, d, depth: 0) {
+                some(n) => .Length(n),
+                none => .Constant(d),
+            }
+            .Wrong(_) => .Wrong,
+            _ => .Later,
+        };
+        self.solver.types.add(new)
+    }
+
+    /// The length that a `comptime` parameter of the function around the place is.
+    fn param_of(self, p: Program, name: Str) -> Option<Id<Parameter>> {
+        match self.here.place {
+            .Function(f) => p.functions[f].params.find(fn(q) => q.name.text == name).and_then(
+                fn(q) => q.length,
+            ),
+            _ => none,
+        }
+    }
+
+    /// The length that a default value is, by the position of its parameter.
+    fn default_length(mut self, p: Program, f: Id<DeclaredFunction>, i: Int) -> Id<Type> {
+        val params = p.names.functions[f].item.params.filter(fn(q) => q.form.is_some());
+        val file = p.names.functions[f].file;
+        val new: Type = match params[i].default {
+            some(n) => match p[file].expr(n) {
+                .Number(digits) => small_number(digits).map_or(Type.Later, fn(x) => .Length(x)),
+                _ => .Later,
+            }
+            none => .Wrong,
+        };
+        self.solver.types.add(new)
+    }
+}
+
+impl Body {
+    /// Whether an argument is known during compilation (R0422): a literal, a constant or a part
+    /// of one, a `comptime` parameter, a `comptime` expression, or some of these together.
+    pub fn is_constant(self, e: Id<Expr>) -> Bool => match self.exprs[e].kind {
+        .Unit | .Number(_) | .Fraction(_) | .Bool(_) | .Char(_) | .Duration(_) => true,
+        .Bytes(_) | .Compiled(_) | .Type(_) | .Length(_) | .Function(_, _) | .Wrong(_) => true,
+        .Constant(_) | .BlockConstant(_, _, _) | .TraitConstant(_, _, _) => true,
+        .Local(l) => self.locals[l].kind == .Compiled,
+        .Text(_, values) => values.is_empty(),
+        .Variant(_, values) => values.is_empty(),
+        .Tuple(_) | .List(_) | .Repeated(_) => { self.are_constant(e) }
+        .Field(_, _) | .Negate(_, _) | .Not(_) | .Invert(_) => self.are_constant(e),
+        _ => false,
+    };
+
+    /// Whether all parts of an expression are.
+    fn are_constant(self, e: Id<Expr>) -> Bool {
+        self.exprs[e].parts().all(fn(part) => self.is_constant(part))
+    }
+}
+
+/// The error for `comptime.name` where that isn't a variant either.
+fn no_such_function(name: Name) -> Diagnostic {
+    val message = "`comptime` has no function `{name.text}`";
+    Diagnostic.error("E0204", "R1304", name.at, message).with_help(
+        "it has `embed_file` and `embed_bytes`, which read a file",
+    )
+}

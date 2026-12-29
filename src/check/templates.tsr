@@ -1,0 +1,99 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{Name, TextForm};
+import ~/types.{Program, Type};
+
+// Texts with a tag, such as `html"…"` (R1358). The type that the tag names says what the values
+// become and what the text gives.
+impl Checker {
+    /// `tag"…"`
+    fn template(mut self, p: Program, form: TextForm, tag: Name, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        val named = self.format_of_tag(p, tag);
+        mut values: List<(TextValue, Inserted)> = [];
+        for v in form.values {
+            val value = self.expr(p, v.value, context.wants(.Any));
+            val place = p[self.here.file].at(v.value);
+            val (format, format_at) = self.format_of(v.format, place);
+            values.push((TextValue { value, format, format_at }, .Same));
+        }
+        val of = named ?? return self.silent(p, at);
+        if self.has(p, of, .TemplateFormat, []) == .No {
+            self.needs(p, of, .TemplateFormat, tag.at, "R1358");
+            return self.silent(p, at);
+        }
+        val output = self.associated_type(p, of, "Output") ?? self.solver.types.known.wrong;
+        val e = self.made(p, .Template(of, form.parts.copy(), values), output, at, context);
+        self.here.templates.push(e);
+        e
+    }
+
+    /// The type that a tag names: it, or the one with its name in the module that it names.
+    fn format_of_tag(mut self, p: Program, tag: Name) -> Option<Id<Type>> {
+        val found = match p.names.find(p.packages, self.here.file, tag.text) {
+            some(.Item(d)) => some(d),
+            some(.Module(m)) if p.names.in_module(m, tag.text) is some(d) => {
+                val (_, problem) = p.names.member(p.packages, self.here.file, m, tag);
+                if problem is some(hidden) { self.problems.push(hidden); }
+                some(d)
+            }
+            some(.Wrong) => return none,
+            _ => none,
+        };
+        if found is some(d) && p.names.declared[d].item is .Struct(_) | .Enum(_) {
+            self.note_use(p, d, tag.at);
+            return match self.type_of_item(p, d) {
+                .Type(t, _) => some(t),
+                _ => none,
+            };
+        }
+        val message = "no template format `{tag.text}` in scope";
+        self.problems.push(Diagnostic.error("E0124", "R1358", tag.at, message).with_help(
+            "the tag of a text is a type that implements `TemplateFormat`, or a module that declares one with its own name",
+        ));
+        none
+    }
+
+    /// Finds out how the values of all templates become values of their formats. Their types are
+    /// known now.
+    fn insert_all(mut self, p: Program) -> () {
+        for e in self.here.templates.copy() {
+            val (of, parts, values) = match self.here.exprs[e].kind {
+                .Template(of, parts, values) => (of, parts.copy(), values.map(fn(v) => v.0.copy())),
+                _ => continue,
+            };
+            val wanted = self.associated_type(p, of, "Value") ?? continue;
+            val inserted = values.map(fn(v) => (v.copy(), self.inserted(p, v, wanted)));
+            self.here.exprs[e].kind = .Template(of, parts, inserted);
+        }
+    }
+
+    /// How a value becomes one of the type `wanted`: as it is, with `From`, or as a text
+    /// (R1360, R1361).
+    fn inserted(mut self, p: Program, v: TextValue, wanted: Id<Type>) -> Inserted {
+        val ty = self.now(p, self.type_of(v.value));
+        val at = self.here.exprs[v.value].at;
+        if !self.type_is_right(ty) || !self.type_is_right(wanted) { return .Same; }
+        val has_format = v.format_at != at;
+        if !has_format {
+            val is_same = self.solver.is_same(p, self.bodies.implementations, ty, wanted, steps: 0)
+                == .Yes;
+            if is_same || self.has(p, wanted, .From, [ty]) == .Yes {
+                self.needs(p, ty, .Copy, at, "R1360");
+                return if is_same { .Same } else { .Converted };
+            }
+        }
+        val str = self.type_known(p, .Str);
+        // A format that takes no text takes only the types that it names.
+        if self.has(p, wanted, .From, [str]) != .Yes {
+            val from = p.names.known.get(.From) ?? return .Same;
+            val given = if has_format { str } else { ty };
+            val trait_type = self.solver.types.add(.Trait(from, [given]));
+            self.ask(p, Need { what: .Implements(wanted, trait_type), at, of: "", rule: "R1360" });
+            return .AsText;
+        }
+        self.shows(p, v.value, v.format.is_debug(), at);
+        .AsText
+    }
+}

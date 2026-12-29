@@ -6,7 +6,9 @@ What runs while a program is compiled: `comptime`, reflection, derives, attribut
 
 ### R1301 `comptime e` is evaluated during compilation
 
-The value of a `val` of a module is, too.
+The value of a `val` of a module is, too. `return`, `break` and `continue` can't leave a `comptime` expression.
+
+- Error: E0207
 
 ### R1302 What compile-time code can name
 
@@ -16,14 +18,16 @@ It uses the names of the module, `comptime` parameters, lengths, and names that 
 
 ### R1303 Any function without capabilities can run during compilation
 
+A `comptime fn` can't have a `with` clause.
+
 - Error: E1001
 - Why: a build gives the same result everywhere.
 
 ### R1304 `comptime.embed_file` puts a file into the program
 
-It gives the text as a `Str`, and `comptime.embed_bytes` gives any file as `Bytes`. The path is written as a text without values, and starts at the directory of `tsootr.toml`. The file is in the package, and for `embed_file` it is UTF-8.
+It gives the text as a `Str`, and `comptime.embed_bytes` gives any file as `Bytes`. The path is written as a text without values, and starts at the directory of `tsootr.toml`. The file is in the package, and for `embed_file` it is UTF-8. `comptime` has no other functions.
 
-- Error: E1309
+- Error: E1309, E0204
 
 ### R1305 Compile-time code has a budget of steps
 
@@ -92,7 +96,9 @@ At most 100 need each other in a row.
 
 ### R1316 The name of a type is a value of `Type`
 
-This is so in compile-time code, where a `Type` is expected. The name of a trait is one, too. In a generic function, `T` is the type of this copy.
+This is so in compile-time code, where a `Type` is expected. The name of a trait is one, too. In a generic function, `T` is the type of this copy. A generic type needs its type arguments: `List<Int>`.
+
+- Error: E0201
 
 ### R1317 Types are values only during compilation
 
@@ -364,7 +370,7 @@ In the form for a struct, `positional` alone means `positional: true`, and a fie
 
 `html"…"`. The tag names a type that implements `TemplateFormat`, or a module with such a type of the same name: after `import std/term;`, `term"…"` is one.
 
-- Error: E0124
+- Error: E0124, E0604
 - See: [std/template](../std/template.md)
 
 ### R1359 The text of a template is checked during compilation

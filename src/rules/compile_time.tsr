@@ -1,0 +1,175 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies, Body, Expr};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction, Known};
+import ~/types.{Program, Type};
+
+/// What code that runs in the program can't use (R1313, R1317, R1340), and arguments that aren't
+/// known during compilation (R0422).
+fn wrong_times(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        mut t = Times { body: b, problems: [] };
+        val value = bodies.all[b].value;
+        t.look(p, bodies, value, is_compiled(p, bodies.all[b]));
+        if bodies.all[b].of is .Default(f) && is_for_compiled(p, f, bodies.all[b].exprs[value].at) {
+            t.is_known(p, bodies.all[b], value);
+        }
+        out.extend(t.problems);
+    }
+    out
+}
+
+/// Whether a whole body runs during compilation. A function that takes or gives a type does,
+/// because nothing else can call it.
+fn is_compiled(p: Program, body: Body) -> Bool => match body.of {
+    .Function(f) | .Default(f) | .Before(f) | .After(f) => only_compiled(p, f),
+    .Constant(_) | .BlockConstant(_, _) | .TraitConstant(_, _) => true,
+    .Invariants(_) | .Subscript(_, _) | .Field | .Test(_) | .Message(_, _) => false,
+};
+
+/// Whether the default value at a place is the one of a `comptime` parameter.
+fn is_for_compiled(p: Program, f: Id<DeclaredFunction>, at: Span) -> Bool {
+    p.names.functions[f].item.params.any(
+        fn(q) => q.compile_time
+            && q.default is some(n)
+            && p[p.names.functions[f].file].at(n).start <= at.start
+            && at.end <= p[p.names.functions[f].file].at(n).end,
+    )
+}
+
+/// Whether only code that runs during compilation can call a function.
+fn only_compiled(p: Program, f: Id<DeclaredFunction>) -> Bool => p.names.functions[
+    f,
+].item.compile_time
+    || has_types(p, f);
+
+/// Whether a function takes a type or gives one (R1317).
+fn has_types(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    is_for_types(p, p.functions[f].result)
+        || p.functions[f].params.any(fn(q) => is_for_types(p, q.ty))
+}
+
+/// Whether the values of a type exist only during compilation: they are types or code, or have
+/// some in them.
+fn is_for_types(p: Program, t: Id<Type>) -> Bool => p.types.any_part(
+    t,
+    fn(part) => part is .Declared(d, _)
+        && [Known.Type, .Code].any(fn(k) => p.names.known.get(k) == some(d)),
+);
+
+/// The code of a body that is looked at.
+struct Times { body: Id<Body>, problems: List<Diagnostic> }
+
+impl Times {
+    /// Looks at an expression and all in it. `compiled` says when it runs.
+    fn look(mut self, p: Program, bodies: Bodies, e: Id<Expr>, compiled: Bool) -> () {
+        val at = bodies.all[self.body].exprs[e].at;
+        mut inside = compiled;
+        match bodies.all[self.body].exprs[e].kind {
+            .Compiled(_) => inside = true,
+            .Call(f, _, place, _, arguments) => {
+                self.reads_attribute(p, f, place);
+                inside = compiled
+                    || self.is_too_early(p, bodies.all[self.body], f, arguments, place);
+                for (i, a) in arguments {
+                    if p.functions[f].params[i].length.is_some() {
+                        self.is_known(p, bodies.all[self.body], a);
+                    }
+                }
+            }
+            .Function(f, _) if !compiled => {
+                _ = self.is_too_early(p, bodies.all[self.body], f, [], at);
+            }
+            .Type(_) if !compiled => {
+                val message = "`{p.text(at)}` is a type, not a value";
+                self.problems.push(Diagnostic.error("E1307", "R1317", at, message).with_help(
+                    "only code that runs during compilation can use types as values",
+                ));
+            }
+            .Quote(_) if !compiled => {
+                val message = "`quote` runs only during compilation";
+                self.problems.push(Diagnostic.error("E1307", "R1340", at, message).with_help(
+                    "use it in a derive or in a `comptime fn`",
+                ));
+            }
+            .Closure(c) if !compiled => {
+                for q in c.params {
+                    val (ty, place) = (
+                        bodies.all[self.body].patterns[q].ty,
+                        bodies.all[self.body].patterns[q].at,
+                    );
+                    if !is_for_types(p, ty) { continue; }
+                    val message = "a closure that runs in the program can't take a type";
+                    self.problems.push(Diagnostic.error("E1307", "R1317", place, message).with_help(
+                        "only code that runs during compilation has types as values",
+                    ));
+                    inside = true;
+                }
+            }
+            _ => {}
+        }
+        for part in bodies.all[self.body].exprs[e].parts() { self.look(p, bodies, part, inside); }
+    }
+
+    /// Reports the use of a function that the program can't call, and says whether it is one.
+    /// Where a variable among the arguments has a type as its value, that was reported.
+    fn is_too_early(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Id<DeclaredFunction>,
+        arguments: List<(Int, Id<Expr>)>,
+        at: Span,
+    ) -> Bool {
+        if !only_compiled(p, f) { return false; }
+        val is_marked = p.names.functions[f].item.compile_time;
+        val follows = arguments.any(
+            fn(a) => body.exprs[a.1].kind is .Local(_) && is_for_types(p, body.exprs[a.1].ty),
+        );
+        if follows && !is_marked { return true; }
+        val message = "`{p.functions[f].name.text}` runs only during compilation";
+        val rule = if is_marked { "R1313" } else { "R1317" };
+        self.problems.push(Diagnostic.error("E1307", rule, at, message).with_help(
+            "write `comptime` before the call",
+        ));
+        true
+    }
+
+    /// Reports a call that reads the attribute of a derive (R1357). The bodies of derives aren't
+    /// looked at.
+    fn reads_attribute(mut self, p: Program, f: Id<DeclaredFunction>, at: Span) -> () {
+        val name = p.functions[f].name.text.copy();
+        if p.is_own(f) || !["attr", "has_attr"].contains(name) { return; }
+        val message = "`{name}` can be called only in the body of a derive";
+        val of_name = Span { start: at.end - name.len(), ..at };
+        self.problems.push(Diagnostic.error("E1301", "R1357", of_name, message));
+    }
+
+    /// Reports the argument of a `comptime` parameter, or its default value, if it isn't known
+    /// during compilation (R0422).
+    fn is_known(mut self, p: Program, body: Body, e: Id<Expr>) -> () {
+        // The type parameters are known only where the function is called.
+        val is_open = body.of is .Default(_)
+            && body.exprs[e].kind.generic() is some((_, a, _))
+            && body.arguments[a].depends_on_types(p);
+        if body.is_constant(e) && !is_open { return; }
+        val at = body.exprs[e].at;
+        val message = "`{p.text(at)}` isn't known during compilation";
+        self.problems.push(Diagnostic.error("E0410", "R0422", at, message).with_help(
+            "write a literal, a constant or another `comptime` parameter, or an expression of those after `comptime`",
+        ));
+    }
+}
+
+/// R1303: a function that runs during compilation has no capabilities.
+fn capabilities_too_early(p: Program, _bodies: Bodies) -> List<Diagnostic> => p.names.functions
+    .ids()
+    .filter(fn(f) => p.is_own(f) && p.names.functions[f].item.compile_time)
+    .filter_map(fn(f) {
+        val at = try p.names.functions[f].item.needs_at;
+        val message = "a `comptime fn` can't have a `with` clause";
+        some(Diagnostic.error("E1001", "R1303", at, message).with_help(
+            "code that runs during compilation has no capabilities",
+        ))
+    });

@@ -74,6 +74,13 @@ impl TypeArguments {
     fn of(own all: List<(Id<Parameter>, Id<Type>)>) -> TypeArguments {
         TypeArguments { all, of_trait: none }
     }
+
+    /// Whether one of them is a type parameter or has one in it.
+    pub fn depends_on_types(self, p: Program) -> Bool {
+        mut all = self.all.map(fn(a) => a.1);
+        if self.of_trait is some((of, _)) { all.push(of); }
+        all.any(fn(t) => p.types.any_part(t, fn(part) => part is .Param(_) | .SelfType))
+    }
 }
 
 /// A loop.
@@ -122,19 +129,21 @@ pub enum LocalKind {
     Owned,
     /// What a condition sees, which it can't change (R1711).
     Fixed,
+    /// `comptime x`: a constant in the function (R0425).
+    Compiled,
 }
 
 impl LocalKind {
     /// Whether `val` or `mut` declares it, and not the list of parameters.
     pub fn is_variable(self) -> Bool => match self {
         .Val | .Once | .Mut | .Each | .Key | .Part | .Changed => true,
-        .Borrowed | .Lent | .Owned | .Fixed => false,
+        .Borrowed | .Lent | .Owned | .Fixed | .Compiled => false,
     };
 
     /// Whether it can be assigned (R0123, R0124).
     pub fn can_change(self) -> Bool => match self {
         .Mut | .Changed | .Lent | .Owned => true,
-        .Val | .Once | .Each | .Key | .Part | .Borrowed | .Fixed => false,
+        .Val | .Once | .Each | .Key | .Part | .Borrowed | .Fixed | .Compiled => false,
     };
 
     /// Whether it stands for a part of a value that a pattern tests.
@@ -408,9 +417,29 @@ pub enum ExprKind {
     Select(List<SelectArm>),
     /// It lends a place to the code that uses the `subscript`.
     Yield(Id<Expr>),
+    /// `comptime value`: a body of its own, which runs during compilation (R1301).
+    Compiled(Id<Expr>),
+    /// The file with this path, as a text or as bytes (R1304).
+    Embedded(path: Str, as_text: Bool),
+    /// `tag"…"`: a text of the format `of`, with its values (R1358).
+    Template(of: Id<Type>, parts: List<Str>, values: List<(TextValue, Inserted)>),
+    /// A type or a trait as a value (R1316).
+    Type(Id<Type>),
+    /// `quote { … }`, with the values that it inserts (R1335).
+    Quote(List<Id<Expr>>),
     /// Something that was reported, with what was checked in it: a pass finds other mistakes
     /// there.
     Wrong(List<Id<Expr>>),
+}
+
+/// How a value in a template becomes one of its format (R1360).
+@derive(Plain, Eq, Debug)
+pub enum Inserted {
+    Same,
+    /// `Value.from(x)`
+    Converted,
+    /// It is shown, and the text is converted.
+    AsText,
 }
 
 /// A function that `@repr(Int)` gives an enum.
@@ -531,6 +560,7 @@ pub enum Source {
 }
 
 /// A value in a text, and how it is shown.
+@derive(Copy)
 pub struct TextValue { pub value: Id<Expr>, pub format: Format, pub format_at: Span }
 
 /// The forms of a statement.
@@ -659,9 +689,13 @@ impl Expr {
             | .Constant(_)
             | .BlockConstant(_, _, _)
             | .TraitConstant(_, _, _)
-            | .Length(_) => [],
+            | .Length(_)
+            | .Embedded(_, _)
+            | .Type(_) => [],
+        .Template(_, _, values) => values.map(fn(v) => v.0.value),
         .Continue(_) | .Function(_, _) | .Maker(_) | .Numbered(_) => [],
-        .Wrong(all) => all.copy(),
+        .Wrong(all) | .Quote(all) => all.copy(),
+        .Compiled(of) => [of],
         .Implementation(_) | .Provided(_, _) => [],
         .Using(all, body) => and(all.map(fn(x) => x.1), some(body)),
         // It was computed before, as a part of the `IfSome` around it.

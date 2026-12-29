@@ -1,4 +1,4 @@
-import ~/base.{Id};
+import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, DeclaredFunction, Known, Place};
 import ~/package.{File};
@@ -128,35 +128,19 @@ impl Checker {
         // An error that leaves a constant ends the compilation (R1309).
         val exit: Exit = if is_constant { .Function(self.any_error(p)) } else { .Nowhere };
         val value = self.expr(p, n, Context { wanted, result: none, exit, reads: false });
-        if is_constant {
-            for e in self.here.exprs.ids() {
-                // An index can panic, so its value is needed (R0141).
-                val (at, what) = match self.here.exprs[e].kind {
-                    .Call(_, _, at, _, _) => (at, "a call"),
-                    .Fail(_, _) => (self.here.exprs[e].at, "`fail`"),
-                    kind if kind.is_new_by_index() || kind is .Element(_, _) => (
-                        self.here.exprs[e].at,
-                        "an index",
-                    ),
-                    _ => continue,
-                };
-                self.problems.push(Diagnostic.not_yet(at, "{what} in the value of a constant"));
-            }
-        }
         val ty = self.finish(p, of, value);
-        if is_constant && self.kept_out(p, ty, []) is some(what) {
-            val at = p[file].at(n);
-            self.problems.push(Diagnostic.error(
-                "E1304",
-                "R1311",
-                at,
-                "a constant can't contain {what}",
-            ));
-        }
+        if is_constant { self.can_be_constant(p, ty, p[file].at(n), "a constant"); }
         self.here = outside;
         self.solver.at(p, self.here.place);
         self.solver.open = open;
         ty
+    }
+
+    /// Reports a value that no constant can have (R1311).
+    fn can_be_constant(mut self, p: Program, t: Id<Type>, at: Span, named: Str) -> () {
+        val what = self.kept_out(p, t, []) ?? return;
+        val message = "{named} can't contain {what}";
+        self.problems.push(Diagnostic.error("E1304", "R1311", at, message));
     }
 
     /// What a type has that no constant can contain (R1311). `outer` has the types around it.
@@ -181,5 +165,43 @@ impl Checker {
         mut around = outer.copy();
         around.push(t);
         inside.filter_map(fn(part) => self.kept_out(p, part, around)).first()
+    }
+}
+
+impl Bodies {
+    /// How many values of the program aren't computed: constants that need the interpreter, and
+    /// `comptime` expressions.
+    pub fn not_computed(self, p: Program) -> Int {
+        mut count = 0;
+        for b in self.all.ids() {
+            val value = self.all[b].value;
+            if p.packages.is_library(self.all[b].exprs[value].at) { continue; }
+            count += if self.all[b].is_computed_value() {
+                1
+            } else {
+                self.all[b].exprs.ids().count(
+                    fn(e) => self.all[b].exprs[e].kind is .Compiled(_) | .Template(_, _, _),
+                )
+            };
+        }
+        count
+    }
+}
+
+impl Body {
+    /// Whether this is the value of a constant that needs the interpreter, because something in it
+    /// is called or can fail.
+    fn is_computed_value(self) -> Bool {
+        if !(self.of is .Constant(_) | .BlockConstant(_, _) | .TraitConstant(_, _)) {
+            return false;
+        }
+        self.exprs.ids().any(
+            fn(e) => match self.exprs[e].kind {
+                .Call(_, _, _, _, _) | .CallValue(_, _) | .Fail(_, _) | .Compiled(_) => true,
+                .Template(_, _, _) => true,
+                .Element(_, _) => true,
+                kind => kind.is_new_by_index(),
+            },
+        )
     }
 }

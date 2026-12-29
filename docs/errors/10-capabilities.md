@@ -11,7 +11,7 @@ error[E1001]: `fetch_rates` requires capability `Net`
   help: add `with Net` to the signature of `fetch_rates`
 ```
 
-A `subscript` can't have a `with` clause. Do the work that needs the capability in a method, or provide the capability with `using`.
+A `subscript` can't have a `with` clause. Do the work that needs the capability in a method, or provide the capability with `using`. A `comptime fn` can't have one either, because code that runs during compilation has no capabilities (R1303).
 
 Creating a value can require a capability too, when an `impl` block of its type has a `with` clause (R1022):
 
