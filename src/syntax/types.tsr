@@ -1,0 +1,129 @@
+impl Parser {
+    /// A type. `A + B` is a value that has both traits.
+    fn type_form(mut self) -> Option<Part> {
+        val first = try self.one_type();
+        if !self.is_at(.Plus) { return some(first); }
+        mut parts = [first];
+        while self.take_if(.Plus) is some(plus) {
+            parts.push(plus);
+            parts.push(try self.one_type());
+        }
+        some(self.node(.SumType, parts))
+    }
+
+    /// A type without a `+`, which separates the traits in a bound.
+    fn one_type(mut self) -> Option<Part> {
+        self.nested(fn(mut p) => p.any_type())
+    }
+
+    /// The same without counting how deep it is.
+    fn any_type(mut self) -> Option<Part> {
+        match self.token().kind {
+            .Name if self.is_word("extern") && self.ahead(1).kind == .Fn => self.function_type(),
+            .Name | .SelfType => self.named_type(),
+            .OpenParen => {
+                self.list(.TupleType, .OpenParen, .CloseParen, fn(mut p) => p.type_form())
+            }
+            .OpenBracket => self.array_type(),
+            .Fn => self.function_type(),
+            _ => {
+                self.expected("a type");
+                none
+            }
+        }
+    }
+
+    /// `List<Int>`, `http.Router`, `Self.Item`
+    fn named_type(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        while self.are_next([.Dot, .Name]) {
+            parts.push(self.take());
+            parts.push(self.take());
+        }
+        if self.is_at(.Less) { parts.push(try self.type_arguments()); }
+        some(self.node(.NamedType, parts))
+    }
+
+    /// `[Int; 4]`
+    fn array_type(mut self) -> Option<Part> {
+        val parts = [
+            self.take(),
+            try self.type_form(),
+            try self.expect(.Semicolon),
+            try self.expression(.Literal),
+            try self.expect(.CloseBracket),
+        ];
+        some(self.node(.ArrayType, parts))
+    }
+
+    /// `fn(Int, mut List<Int>) -> Str fails E with C` (R0457)
+    fn function_type(mut self) -> Option<Part> {
+        mut parts: List<Part> = [];
+        if !self.is_at(.Fn) { parts.push(self.take()); }
+        parts.push(self.take());
+        parts.push(
+            try self.list(.TypeParams, .OpenParen, .CloseParen, fn(mut p) => p.type_param()),
+        );
+        parts.push(try self.result());
+        if self.is_at(.Fails) { parts.push(try self.type_series(.Fails)); }
+        if self.is_at(.With) { parts.push(try self.type_series(.With)); }
+        some(self.node(.FunctionType, parts))
+    }
+
+    /// `mut Int`
+    fn type_param(mut self) -> Option<Part> {
+        mut parts = self.optional([.Mut, .Own]);
+        parts.push(try self.type_form());
+        some(self.node(.TypeParam, parts))
+    }
+
+    /// `-> Int`, which is always written (R0401).
+    fn result(mut self) -> Option<Part> {
+        val arrow = self.take_if(.Arrow)
+            ?? {
+                self.report(
+                    "R0401",
+                    "expected the type of the result, which is `-> ()` without one",
+                );
+                return none;
+            };
+        val form = try self.type_form();
+        some(self.node(.Result, [arrow, form]))
+    }
+
+    /// `fails A, B` or `with A, B`.
+    ///
+    /// R2728: In `f: fn() -> () fails A, n: Int`, the comma belongs to the
+    /// parameters. So does one before a closing bracket.
+    fn type_series(mut self, kind: NodeKind) -> Option<Part> {
+        self.series(
+            kind,
+            fn(mut p) => p.type_form(),
+            fn(p) => !(
+                p.ahead(1).kind.is_closing()
+                    || p.ahead(1).kind == .Greater
+                    || p.ahead(1).kind == .Name && p.ahead(2).kind == .Colon
+            ),
+        )
+    }
+
+    /// `<Int, 32, Item = Str>`
+    fn type_arguments(mut self) -> Option<Part> {
+        self.list(.TypeArguments, .Less, .Greater, fn(mut p) {
+            if p.is_at(.Number) { return p.constant(); }
+            if !p.are_next([.Name, .Assign]) { return p.type_form(); }
+            val parts = [p.take(), p.take(), try p.type_form()];
+            some(p.node(.Binding, parts))
+        })
+    }
+
+    /// `: A + B`
+    fn bounds(mut self) -> Option<Part> {
+        mut parts = [try self.expect(.Colon), try self.one_type()];
+        while self.take_if(.Plus) is some(plus) {
+            parts.push(plus);
+            parts.push(try self.one_type());
+        }
+        some(self.node(.Bounds, parts))
+    }
+}

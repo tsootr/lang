@@ -12,9 +12,9 @@
 //! The variables of a function aren't here: what they mean depends on the place
 //! in the body, so `check` keeps them.
 
-import ~/base.{Id, Table};
+import ~/base.{Id, Span, Table};
 import ~/diag.{Diagnostic};
-import ~/syntax.{FunctionItem, Name, StructItem, Tree};
+import ~/syntax.{Declaration, FunctionItem, Name, ParamItem, StructItem, Tree};
 
 /// The declarations of a program.
 pub struct Names {
@@ -63,8 +63,13 @@ pub fn collect_names(tree: Tree) -> (Names, List<Diagnostic>) {
     mut names = Names { functions: Table.new(), structs: Table.new(), meanings: [:] };
     mut problems: List<Diagnostic> = [];
     mut declared: Map<Str, Name> = [:];
-    for item in own tree.items() {
-        val (name, meaning) = match item {
+    for i in tree.imports() { problems.push(Diagnostic.not_yet(i.at, "imports")); }
+    for d in own tree.declarations() {
+        if later(d) is some((at, what)) {
+            problems.push(Diagnostic.not_yet(at, what));
+            continue;
+        }
+        val (name, meaning) = match d.item {
             .Function(f) => {
                 val name = f.name.copy();
                 (name, Meaning.Function(names.functions.add(f)))
@@ -74,7 +79,12 @@ pub fn collect_names(tree: Tree) -> (Names, List<Diagnostic>) {
                 val name = s.name.copy();
                 (name, Meaning.Struct(names.structs.add(s)))
             }
-            .Wrong => continue,
+            .Enum(_) | .Trait(_) | .Impl(_) | .Alias(_) | .Associated(_) | .Constant(
+                _,
+            ) | .Subscript(_) | .Contract(_) | .Derive(_) | .Test(_) | .TestGroup(_, _) | .Bench(
+                _,
+                _,
+            ) | .Fuzz(_, _, _) | .Wrong => continue,
         };
         if declared.get(name.text) is some(other) {
             problems.push(declared_twice(name, other, "R1203", "module `~`"));
@@ -85,6 +95,75 @@ pub fn collect_names(tree: Tree) -> (Names, List<Diagnostic>) {
     }
     for (name, known) in PRELUDE { names.meanings.or_insert(name.copy(), .Known(known)); }
     (names, problems)
+}
+
+/// What the compiler can't do yet in a declaration, and where it is. Each part
+/// of the language that it learns goes away here.
+fn later(d: Declaration) -> Option<(Span, Str)> {
+    if !d.attributes.is_empty() { return some((d.attributes[0].name.at, "attributes")); }
+    if d.visibility != .Module { return some((d.at, "`pub`")); }
+    val what = match d.item {
+        .Function(f) => return later_in_function(f),
+        .Struct(s) => return later_in_struct(s),
+        .Wrong => return none,
+        .Enum(_) => "enums",
+        .Trait(_) => "traits",
+        .Impl(_) => "`impl` blocks",
+        .Alias(_) => "names for types",
+        .Associated(_) => "associated types",
+        .Constant(_) => "constants",
+        .Subscript(_) => "subscripts",
+        .Contract(_) => "contracts",
+        .Derive(_) => "derives",
+        .Test(_) | .TestGroup(_, _) | .Fuzz(_, _, _) => "tests",
+        .Bench(_, _) => "measurements",
+    };
+    some((d.at, what))
+}
+
+/// The same for a function.
+fn later_in_function(f: FunctionItem) -> Option<(Span, Str)> {
+    val at = f.name.at;
+    if f.compile_time { return some((at, "functions that run during compilation")); }
+    if !f.generics.is_empty() { return some((f.generics[0].name.at, "type parameters")); }
+    if !f.requirements.is_empty() { return some((at, "`where`")); }
+    if !f.errors.is_empty() { return some((at, "`fails`")); }
+    if !(f.before.is_empty() && f.after.is_empty()) { return some((at, "contracts")); }
+    if f.body.is_none() { return some((at, "functions without a body")); }
+    f.params.filter_map(later_in_param).first()
+}
+
+/// The same for a parameter.
+fn later_in_param(p: ParamItem) -> Option<(Span, Str)> {
+    val what = if p.form.is_none() {
+        "methods"
+    } else if !p.attributes.is_empty() {
+        "attributes"
+    } else if p.compile_time {
+        "`comptime` parameters"
+    } else if p.convention == .Change {
+        "`mut` parameters"
+    } else if p.default.is_some() {
+        "default values"
+    } else {
+        return none;
+    };
+    some((p.name.at, what))
+}
+
+/// The same for a struct.
+fn later_in_struct(s: StructItem) -> Option<(Span, Str)> {
+    val at = s.name.at;
+    if !s.generics.is_empty() { return some((s.generics[0].name.at, "type parameters")); }
+    if !s.requirements.is_empty() { return some((at, "`where`")); }
+    if s.positional { return some((at, "fields with positions")); }
+    if !s.invariants.is_empty() { return some((at, "invariants")); }
+    for f in s.fields {
+        if !f.attributes.is_empty() { return some((f.name.at, "attributes")); }
+        if f.visibility != .Module { return some((f.name.at, "`pub`")); }
+        if f.default.is_some() { return some((f.name.at, "default values")); }
+    }
+    none
 }
 
 /// The names that stand for a second time in a list.

@@ -1,0 +1,602 @@
+import ~/base.{Id};
+
+/// Where a declaration stands. It decides which ones are allowed.
+@derive(Plain, Eq)
+enum Place { Module, Trait, Impl }
+
+impl Place {
+    /// What can stand there, for messages.
+    fn items(self) -> Str => match self {
+        .Module => "a declaration, such as `fn`, `struct` or `val`",
+        .Trait => "a function, a type, a constant or a contract",
+        .Impl => "a function, a type, a constant, a contract or a subscript",
+    };
+}
+
+/// What a declaration can begin with, except for its attributes and its
+/// visibility. After a mistake, the parser goes on there.
+val BEGINNINGS: List<TokenKind> = [
+    .Import,
+    .Fn,
+    .Comptime,
+    .Struct,
+    .Enum,
+    .Capability,
+    .Trait,
+    .Impl,
+    .Type,
+    .Val,
+    .Subscript,
+    .Contract,
+    .Derive,
+    .Test,
+    .Bench,
+    .Fuzz,
+];
+
+/// The clauses of a function, in the order in which they stand (R0402, R2733).
+val CLAUSES: List<TokenKind> = [.Fails, .With, .Where];
+
+impl Parser {
+    /// The whole file. After a mistake it goes on with the next declaration.
+    fn file(mut self) -> Id<Node> {
+        mut parts: List<Part> = [];
+        mut imports = true;
+        while !self.is_at(.End) {
+            val from = self.mark();
+            val found = if self.is_at(.Import) {
+                if !imports {
+                    self.report(
+                        "R1205",
+                        "an import stands at the top of the file, before every declaration",
+                    );
+                }
+                self.import_form()
+            } else {
+                imports = false;
+                self.declaration(.Module)
+            };
+            if found.is_none() {
+                self.skip_declaration(from);
+                // Nothing is open here that it could close.
+                _ = self.take_if(.CloseBrace);
+            }
+            parts.push(found ?? self.wrong(from));
+        }
+        parts.push(self.take());
+        match self.node(.File, parts) {
+            .Node(n) => n,
+            .Token(_) => panic("a file is a node"),
+        }
+    }
+
+    // ---- Imports -----------------------------------------------------------------
+
+    /// `import std/fs.{File, Path as P};`
+    fn import_form(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        parts.push(
+            match self.take_if(.Tilde) {
+                some(root) => root,
+                none => try self.segment(),
+            },
+        );
+        while self.take_if(.Slash) is some(slash) {
+            parts.push(slash);
+            parts.push(try self.segment());
+        }
+        if self.are_next([.Dot, .OpenBrace]) {
+            parts.push(self.take());
+            parts.push(
+                try self.list(.ImportList, .OpenBrace, .CloseBrace, fn(mut p) => p.imported_name()),
+            );
+        }
+        parts.extend(try self.new_name());
+        parts.push(try self.expect(.Semicolon));
+        some(self.node(.Import, parts))
+    }
+
+    /// `Path as P`
+    fn imported_name(mut self) -> Option<Part> {
+        mut parts = [try self.name()];
+        parts.extend(try self.new_name());
+        some(self.node(.ImportName, parts))
+    }
+
+    /// `as name`, if it is there.
+    fn new_name(mut self) -> Option<List<Part>> {
+        if !self.is_at(.As) { return some([]); }
+        some([self.take(), try self.name()])
+    }
+
+    /// A part of an import path, such as `fs`, `github.com` or `my-lib` (R2740).
+    fn segment(mut self) -> Option<Part> {
+        mut parts = [try self.any_name("the name of a module")];
+        while (self.is_at(.Dot) || self.is_at(.Minus))
+            && self.touches(-1)
+            && self.touches(0)
+            && self.is_any_name(1) {
+            parts.push(self.take());
+            parts.push(self.take());
+        }
+        some(self.node(.Segment, parts))
+    }
+
+    // ---- Declarations ------------------------------------------------------------
+
+    /// A declaration with its attributes and its visibility.
+    fn declaration(mut self, place: Place) -> Option<Part> {
+        mut parts = try self.attributes();
+        if self.is_at(.Pub) { parts.push(try self.visibility()); }
+        parts.push(try self.item(place));
+        some(self.node(.Declaration, parts))
+    }
+
+    /// The item itself, by its first word. What can stand here depends on the place.
+    fn item(mut self, place: Place) -> Option<Part> {
+        match self.token().kind {
+            .Fn => return self.function(),
+            .Comptime if self.ahead(1).kind == .Fn => return self.function(),
+            .Val => return self.constant_item(place),
+            .Contract => return self.contract (),
+            .Type if place != .Module => return self.associated(),
+            .Subscript if place == .Impl => return self.subscript_item(),
+            _ => {}
+        }
+        if place == .Module {
+            match self.token().kind {
+                .Struct => return self.structure(),
+                .Enum => return self.enumeration(),
+                .Trait | .Capability => return self.trait_item(),
+                .Impl => return self.implementation(),
+                .Type => return self.alias(),
+                .Derive => return self.derive_item(),
+                .Test => return self.test_item(),
+                .Bench => return self.bench_item(),
+                .Fuzz => return self.fuzz_item(),
+                _ => {}
+            }
+        }
+        if place == .Module && self.is_at(.Mut) {
+            self.report(
+                "R0140",
+                "outside functions there is only `val`: a variable that changes is in a function",
+            );
+        } else {
+            self.expected(place.items());
+        }
+        none
+    }
+
+    /// `{ … }` with declarations. After a mistake it goes on with the next one.
+    fn members(mut self, place: Place) -> Option<Part> {
+        mut parts = [try self.expect(.OpenBrace)];
+        while !(self.is_at(.CloseBrace) || self.is_at(.End)) {
+            val from = self.mark();
+            val found = self.declaration(place);
+            if found.is_none() { self.skip_declaration(from); }
+            parts.push(found ?? self.wrong(from));
+        }
+        parts.push(try self.expect(.CloseBrace));
+        some(self.node(.Members, parts))
+    }
+
+    // ---- Attributes --------------------------------------------------------------
+
+    /// `@inline @{ route: "/", get }`, as many as there are.
+    fn attributes(mut self) -> Option<List<Part>> {
+        mut parts: List<Part> = [];
+        while self.take_if(.At) is some(at) {
+            if self.is_at(.OpenBrace) {
+                val entries = try self.list(
+                    .AttributeBlock,
+                    .OpenBrace,
+                    .CloseBrace,
+                    fn(mut p) => p.attribute_entry(),
+                );
+                parts.push(at);
+                parts.push(entries);
+                continue;
+            }
+            mut one = [at, try self.any_name("the name of an attribute")];
+            if self.is_at(.OpenParen) { one.push(try self.arguments()); }
+            parts.push(self.node(.Attribute, one));
+        }
+        some(parts)
+    }
+
+    /// `name`, `name: value` or `name: (first, second: 2)` in a block of
+    /// attributes.
+    fn attribute_entry(mut self) -> Option<Part> {
+        mut parts = [try self.any_name("the name of an attribute")];
+        if self.take_if(.Colon) is some(colon) {
+            parts.push(colon);
+            parts.push(
+                if self.is_at(.OpenParen) {
+                    try self.arguments()
+                } else {
+                    try self.expression(.Literal)
+                },
+            );
+        }
+        some(self.node(.Attribute, parts))
+    }
+
+    /// `pub` or `pub(pkg)`
+    fn visibility(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        if self.is_at(.OpenParen) && self.is_word("pkg", n: 1) {
+            parts.push(self.take());
+            parts.push(self.take());
+            parts.push(try self.expect(.CloseParen));
+        }
+        some(self.node(.Visibility, parts))
+    }
+
+    // ---- Functions ---------------------------------------------------------------
+
+    /// `fn name<T>(params) -> R fails E with C where … requires … { … }`
+    fn function(mut self) -> Option<Part> {
+        mut parts = self.optional([.Comptime]);
+        parts.push(self.take());
+        parts.push(try self.any_name("a name"));
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        parts.push(try self.params());
+        parts.push(try self.result());
+        parts.extend(try self.clauses(CLAUSES));
+        while self.is_word("requires") || self.is_word("ensures") {
+            parts.push(try self.series(.Conditions, fn(mut p) => p.clause(), fn(_) => true));
+        }
+        parts.push(try self.body());
+        some(self.node(.Function, parts))
+    }
+
+    /// The clauses that are there, of those that are allowed.
+    fn clauses(mut self, allowed: List<TokenKind>) -> Option<List<Part>> {
+        mut parts: List<Part> = [];
+        for kind in allowed {
+            if !self.is_at(kind) { continue; }
+            parts.push(
+                match kind {
+                    .Fails => try self.type_series(.Fails),
+                    .With => try self.type_series(.With),
+                    _ => try self.where_clause(),
+                },
+            );
+        }
+        val next = self.token().kind;
+        if allowed.contains(next) {
+            val order = allowed.map(fn(k) => k.written()).join(", ");
+            self.report("R2733", "{next.written()} stands once, and in this order: {order}");
+            return none;
+        }
+        some(parts)
+    }
+
+    /// `where T: Ord, U: Show`
+    fn where_clause(mut self) -> Option<Part> {
+        self.series(
+            .Where,
+            fn(mut p) {
+                val parts = [try p.type_form(), try p.bounds()];
+                some(p.node(.Requirement, parts))
+            },
+            fn(_) => true,
+        )
+    }
+
+    /// `n > 0 else "n is too small"`. A `{` behind it opens the body (R2724).
+    fn clause(mut self) -> Option<Part> {
+        mut parts = [try self.expression(.Block)];
+        if self.take_if(.Else) is some(word) {
+            parts.push(word);
+            parts.push(try self.expression(.Block));
+        }
+        some(self.node(.Clause, parts))
+    }
+
+    /// `{ … }`, `=> expression;` or `;` (R0403). `check` decides where a function
+    /// can be without a body.
+    fn body(mut self) -> Option<Part> {
+        val parts = match self.token().kind {
+            .OpenBrace => [try self.block()],
+            .FatArrow => {
+                [self.take(), try self.expression(.Literal), try self.expect(.Semicolon)]
+            }
+            .Semicolon => [self.take()],
+            _ => {
+                self.expected("the body of the function: `\{ … \}` or `=> …;`");
+                return none;
+            }
+        };
+        some(self.node(.Body, parts))
+    }
+
+    /// `(self, a: Int, mut b: List<Int>, own c: File)`
+    fn params(mut self) -> Option<Part> {
+        self.list(.Params, .OpenParen, .CloseParen, fn(mut p) => p.param())
+    }
+
+    /// `self`, or `name: type = value` with an optional word before it.
+    fn param(mut self) -> Option<Part> {
+        mut parts = try self.attributes();
+        val marks: List<TokenKind> = [.Mut, .Own, .Comptime];
+        val first = self.token().kind;
+        parts.extend(self.optional(marks));
+        if self.is_at(.SelfValue) && first != .Comptime {
+            parts.push(self.take());
+            return some(self.node(.Param, parts));
+        }
+        if marks.contains(first) && marks.contains(self.token().kind) {
+            self.report("R0424", "a parameter has one of `mut`, `own` and `comptime`");
+            return none;
+        }
+        parts.push(try self.name());
+        parts.push(try self.expect(.Colon));
+        parts.push(try self.type_form());
+        parts.extend(try self.default_value());
+        some(self.node(.Param, parts))
+    }
+
+    /// `= value`, if it is there.
+    fn default_value(mut self) -> Option<List<Part>> {
+        if !self.is_at(.Assign) { return some([]); }
+        some([self.take(), try self.expression(.Literal)])
+    }
+
+    /// `<T, U: Ord = Int, comptime N: Int>`
+    fn generics(mut self) -> Option<Part> {
+        self.list(.Generics, .Less, .Greater, fn(mut p) {
+            mut parts = p.optional([.Comptime]);
+            parts.push(try p.name());
+            if p.is_at(.Colon) { parts.push(try p.bounds()); }
+            if p.take_if(.Assign) is some(sign) {
+                parts.push(sign);
+                parts.push(try p.type_form());
+            }
+            some(p.node(.Generic, parts))
+        })
+    }
+
+    /// `subscript (self, i: Int) -> Int { … }`
+    fn subscript_item(mut self) -> Option<Part> {
+        val parts = [self.take(), try self.params(), try self.result(), try self.block()];
+        some(self.node(.Subscript, parts))
+    }
+
+    // ---- Types -------------------------------------------------------------------
+
+    /// `struct Point { x: Int }`, `struct Rgb(Int, Int, Int);` or `struct Empty;`
+    fn structure(mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.name()];
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        if self.is_at(.Where) { parts.push(try self.where_clause()); }
+        if self.is_at(.OpenBrace) {
+            parts.push(try self.fields());
+        } else {
+            if self.is_at(.OpenParen) {
+                parts.push(
+                    try self.list(.Positions, .OpenParen, .CloseParen, fn(mut p) => p.type_form()),
+                );
+            }
+            parts.push(try self.expect(.Semicolon));
+        }
+        some(self.node(.Struct, parts))
+    }
+
+    /// `{ a: Int, pub b: Str = "", invariant a > 0 }`
+    fn fields(mut self) -> Option<Part> {
+        self.list(.Fields, .OpenBrace, .CloseBrace, fn(mut p) {
+            if p.is_word("invariant") && p.ahead(1).kind != .Colon {
+                val parts = [p.take(), try p.clause()];
+                return some(p.node(.Invariant, parts));
+            }
+            mut parts = try p.attributes();
+            if p.is_at(.Pub) { parts.push(try p.visibility()); }
+            parts.push(try p.any_name("the name of a field"));
+            parts.push(try p.expect(.Colon));
+            parts.push(try p.type_form());
+            parts.extend(try p.default_value());
+            some(p.node(.Field, parts))
+        })
+    }
+
+    /// `enum Shape { Circle(Float), Empty }`
+    fn enumeration(mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.name()];
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        parts.push(try self.list(.Variants, .OpenBrace, .CloseBrace, fn(mut p) => p.variant()));
+        some(self.node(.Enum, parts))
+    }
+
+    /// `Card(number: Str)` or `Low = 1`
+    fn variant(mut self) -> Option<Part> {
+        mut parts = try self.attributes();
+        // `none` is a reserved word, and a variant of `Option`.
+        parts.push(self.take_if(.None) ?? try self.name("the name of a variant"));
+        if self.is_at(.OpenParen) {
+            parts.push(
+                try self.list(
+                    .VariantFields,
+                    .OpenParen,
+                    .CloseParen,
+                    fn(mut p) => p.variant_field(),
+                ),
+            );
+        }
+        if self.take_if(.Assign) is some(sign) {
+            parts.push(sign);
+            val at = if self.is_at(.Minus) { 1 } else { 0 };
+            val behind = self.ahead(at + 1).kind;
+            if self.ahead(at).kind != .Number || behind != .Comma && behind != .CloseBrace {
+                self.report("R0521", "the number of a variant is written out, as in `Low = 1`");
+                return none;
+            }
+            parts.extend(self.optional([.Minus]));
+            parts.push(self.take());
+        }
+        some(self.node(.Variant, parts))
+    }
+
+    /// `Str` or `number: Str`
+    fn variant_field(mut self) -> Option<Part> {
+        mut parts = try self.attributes();
+        if self.names_next() {
+            parts.push(self.take());
+            parts.push(self.take());
+        }
+        parts.push(try self.type_form());
+        some(self.node(.VariantField, parts))
+    }
+
+    /// `trait Shape: Show { … }`
+    fn trait_item(mut self) -> Option<Part> {
+        mut parts = self.optional([.Capability]);
+        parts.push(try self.expect(.Trait));
+        parts.push(try self.name());
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        if self.is_at(.Colon) { parts.push(try self.bounds()); }
+        parts.push(try self.members(.Trait));
+        some(self.node(.Trait, parts))
+    }
+
+    /// `impl<T> Show for List<T> with C where T: Show { … }`
+    fn implementation(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        parts.push(try self.type_form());
+        if self.take_if(.For) is some(word) {
+            parts.push(word);
+            parts.push(try self.type_form());
+        }
+        parts.extend(try self.clauses([.With, .Where]));
+        parts.push(try self.members(.Impl));
+        some(self.node(.Impl, parts))
+    }
+
+    /// `type Names = List<Str>;`
+    fn alias(mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.name()];
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        parts.push(try self.expect(.Assign));
+        parts.push(try self.type_form());
+        parts.push(try self.expect(.Semicolon));
+        some(self.node(.Alias, parts))
+    }
+
+    /// `type Item: Show;` in a trait, or `type Item = Int;` in an `impl`.
+    fn associated(mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.name()];
+        if self.is_at(.Colon) { parts.push(try self.bounds()); }
+        if self.take_if(.Assign) is some(sign) {
+            parts.push(sign);
+            parts.push(try self.type_form());
+        }
+        parts.push(try self.expect(.Semicolon));
+        some(self.node(.Associated, parts))
+    }
+
+    // ---- Constants, contracts and derives ----------------------------------------
+
+    /// `val LIMIT: Int = 10;`. Only outside of traits and `impl` blocks, the type
+    /// can be missing (R0534), and only in a trait the value.
+    fn constant_item(mut self, place: Place) -> Option<Part> {
+        mut parts = [self.take(), try self.name()];
+        if place != .Module || self.is_at(.Colon) {
+            parts.push(try self.expect(.Colon));
+            parts.push(try self.type_form());
+        }
+        if place != .Trait || !self.is_at(.Semicolon) {
+            parts.push(try self.expect(.Assign));
+            parts.push(try self.expression(.Literal));
+        }
+        parts.push(try self.expect(.Semicolon));
+        some(self.node(.ConstantItem, parts))
+    }
+
+    /// `contract sorted(xs: List<Int>) = …;` or, with several clauses,
+    /// `{ …; …; }` (R1702).
+    fn contract (mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.name()];
+        if self.is_at(.Less) { parts.push(try self.generics()); }
+        parts.push(try self.params());
+        if self.take_if(.Assign) is some(sign) {
+            parts.push(sign);
+            parts.push(try self.clause());
+            parts.push(try self.expect(.Semicolon));
+        } else {
+            mut inside = [try self.expect(.OpenBrace)];
+            while !self.is_at(.CloseBrace) {
+                inside.push(try self.clause());
+                if !self.is_at(.CloseBrace) { inside.push(try self.expect(.Semicolon)); }
+            }
+            inside.push(self.take());
+            parts.push(self.node(.Clauses, inside));
+        }
+        some(self.node(.Contract, parts))
+    }
+
+    /// `derive Name(ty: Type) -> Impl attrs { … } { … }` (R1325)
+    fn derive_item(mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.name(), try self.params()];
+        if self.is_at(.Arrow) { parts.push(try self.result()); }
+        if self.is_word("attrs") {
+            val inside = [self.take(), try self.fields()];
+            parts.push(self.node(.DeriveAttributes, inside));
+        }
+        parts.push(try self.block());
+        some(self.node(.Derive, parts))
+    }
+
+    // ---- Tests -------------------------------------------------------------------
+
+    /// `test "name" { … }`, `test "name" for x in cases { … }` or
+    /// `test group "name" { … }`
+    fn test_item(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        if self.is_word("group") {
+            parts.push(self.take());
+            parts.push(try self.plain_text("the name of the group"));
+            parts.push(try self.nested(fn(mut p) => p.members(.Module)));
+            return some(self.node(.TestGroup, parts));
+        }
+        parts.push(try self.plain_text("the name of the test"));
+        if self.is_at(.For) {
+            mut cases = [
+                self.take(),
+                try self.pattern(),
+                try self.expect(.In),
+                try self.expression(.Block),
+            ];
+            if self.take_if(.Where) is some(word) {
+                cases.push(word);
+                cases.push(try self.expression(.Block));
+            }
+            parts.push(self.node(.Cases, cases));
+        }
+        if self.is_at(.With) { parts.push(try self.type_series(.With)); }
+        parts.push(try self.block());
+        some(self.node(.Test, parts))
+    }
+
+    /// `bench "name" { … }`
+    fn bench_item(mut self) -> Option<Part> {
+        val parts = [
+            self.take(),
+            try self.plain_text("the name of the measurement"),
+            try self.block(),
+        ];
+        some(self.node(.Bench, parts))
+    }
+
+    /// `fuzz "name"(data: Bytes) { … }`
+    fn fuzz_item(mut self) -> Option<Part> {
+        val parts = [
+            self.take(),
+            try self.plain_text("the name of the test"),
+            try self.params(),
+            try self.block(),
+        ];
+        some(self.node(.Fuzz, parts))
+    }
+}

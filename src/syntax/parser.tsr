@@ -2,63 +2,120 @@ import ~/base.{Id, Source, Span, Table};
 import ~/diag.{Diagnostic};
 
 /// Moves through the tokens, and makes nodes. What the forms look like is in
-/// `grammar.tsr`.
+/// the files that `syntax.tsr` names.
 struct Parser {
     source: Source,
     tokens: Table<Token>,
     /// The tokens that aren't spaces or comments. The last one is `End`.
     words: List<Id<Token>>,
+    /// For each `(`, `[`, `{` and `"… {` in `words`, the place of what closes it.
+    /// So the parser can look behind brackets without reading what is in them.
+    ends: List<Option<Int>>,
     /// The next one, in `words`.
     next: Int,
     nodes: Table<Node>,
+    /// How many forms are open around the next token (R2746).
+    depth: Int,
     problems: List<Diagnostic>,
 }
 
+/// How deep code can nest (R2746). A deeper text could use up the stack of the
+/// compiler, which calls itself for each level.
+val DEEPEST: Int = 200;
+
+/// A place that the parser has passed. What it has read since then can become a
+/// `Wrong` node.
+@derive(Plain)
+struct Mark { word: Int, nodes: Int }
+
+/// Finds for each bracket the one that closes it. A `}` also ends what was
+/// opened behind its `{` and never closed, so `f(a; }` spoils only its block.
+fn closing_brackets(kinds: List<TokenKind>) -> List<Option<Int>> {
+    mut ends: List<Option<Int>> = kinds.map(fn(_) => none);
+    mut open: List<Int> = [];
+    mut braces = 0;
+    for i, kind in kinds.enumerate() {
+        if kind == .OpenBrace { braces += 1; }
+        if kind.closing().is_some() { open.push(i); }
+        if kind == .CloseBrace && braces > 0 {
+            while open.last() is some(o) && kinds[o] != .OpenBrace { _ = open.pop(); }
+            braces -= 1;
+        }
+        if open.last() is some(o) && kinds[o].closing() == some(kind) {
+            ends[o] = some(i);
+            _ = open.pop();
+        }
+    }
+    ends
+}
+
 impl Parser {
+    /// Starts before the first token of a file.
     fn new(own source: Source, file: Id<Source>) -> Parser {
         val (all, problems) = tokens(source, file);
         val words = all.ids().filter(fn(t) => !all[t].kind.is_space());
-        Parser { source, tokens: all, words, next: 0, nodes: Table.new(), problems }
+        val ends = closing_brackets(words.map(fn(t) => all[t].kind));
+        Parser { source, tokens: all, words, ends, next: 0, nodes: Table.new(), depth: 0, problems }
     }
 
-    // ---- Tokens ------------------------------------------------------------------
+    // ---- Looking -----------------------------------------------------------------
 
-    /// The next token, which stays the next one.
-    fn token(self) -> Token => self.tokens[self.words[self.next]];
-
-    /// What the token after the next one is.
-    fn second(self) -> TokenKind {
-        self.tokens[self.words[(self.next + 1).min(self.words.len() - 1)]].kind
+    /// The token `n` places after the next one. Behind the end, it is `End`, and
+    /// -1 is for the one that was taken last.
+    fn ahead(self, n: Int) -> Token {
+        self.tokens[self.words[(self.next + n).min(self.words.len() - 1)]]
     }
 
+    /// The next token.
+    fn token(self) -> Token => self.ahead(0);
+
+    /// Whether the next token is of this kind.
     fn is_at(self, kind: TokenKind) -> Bool => self.token().kind == kind;
 
-    /// Whether another `{` follows after the `{ … }` behind the next token. Then
-    /// it is a struct literal, also where a block is expected (R2725).
-    fn block_follows(self) -> Bool {
-        mut depth = 0;
-        for n in self.next + 1..self.words.len() {
-            match self.tokens[self.words[n]].kind {
-                .OpenBrace => { depth += 1; }
-                .CloseBrace => {
-                    depth -= 1;
-                    if depth == 0 { return self.tokens[self.words[n + 1]].kind == .OpenBrace; }
-                }
-                _ => {}
-            }
-        }
-        false
+    /// Whether these are the next tokens.
+    fn are_next(self, kinds: List<TokenKind>) -> Bool {
+        kinds.enumerate().all(fn((i, k)) => self.ahead(i).kind == k)
     }
 
-    /// Whether `{ name: …` follows after the next token. No block begins like
-    /// this, so it was meant as a struct literal.
-    fn literal_follows(self) -> Bool {
-        val kinds = [TokenKind.OpenBrace, .Name, .Colon];
-        kinds.enumerate().all(fn((i, kind)) => {
-            val n = (self.next + 1 + i).min(self.words.len() - 1);
-            self.tokens[self.words[n]].kind == kind
-        })
+    /// Whether the token `n` places after the next one is a name with this text.
+    /// Some words are special in one place only (R2736).
+    fn is_word(self, word: Str, n: Int = 0) -> Bool {
+        val t = self.ahead(n);
+        t.kind == .Name && self.text(t.at) == word
     }
+
+    /// Whether the token `n` places after the next one can name a function or a
+    /// field (R0119): a name, or a reserved word.
+    fn is_any_name(self, n: Int) -> Bool {
+        val t = self.ahead(n);
+        t.kind == .Name || WORDS.contains_key(self.text(t.at))
+    }
+
+    /// Whether a name with a `:` comes next, as before an argument.
+    fn names_next(self) -> Bool => self.ahead(1).kind == .Colon && self.is_any_name(0);
+
+    /// Whether no space stands between the token `n` places after the next one
+    /// and the one behind it.
+    fn touches(self, n: Int) -> Bool => self.ahead(n).at.end == self.ahead(n + 1).at.start;
+
+    /// The operator that comes next, as it is written, and the number of its
+    /// tokens. A `>` is joined with what touches it.
+    fn operator(self) -> (Str, Int) {
+        if self.is_at(.Greater) && self.touches(0) {
+            val second = self.ahead(1).kind;
+            if second == .Assign { return (">=", 2); }
+            if second == .Greater {
+                val assigns = self.touches(1) && self.ahead(2).kind == .Assign;
+                return if assigns { (">>=", 3) } else { (">>", 2) };
+            }
+        }
+        (self.text(self.token().at), 1)
+    }
+
+    /// What is written at a place.
+    fn text(self, at: Span) -> Str => self.source.text.slice(at.start..at.end);
+
+    // ---- Taking ------------------------------------------------------------------
 
     /// Takes the next token. `End` stays, so that the next one always exists.
     fn take(mut self) -> Part {
@@ -72,33 +129,107 @@ impl Parser {
         if self.is_at(kind) { some(self.take()) } else { none }
     }
 
-    /// Takes a token that has to be there. `none` is an error, which is
-    /// reported.
-    fn expect(mut self, kind: TokenKind, name: Str) -> Option<Part> {
+    /// The next token as a part that can be missing, if it is of one of these
+    /// kinds.
+    fn optional(mut self, kinds: List<TokenKind>) -> List<Part> {
+        if kinds.contains(self.token().kind) { [self.take()] } else { [] }
+    }
+
+    /// Takes a word or a symbol that has to be there. `none` is an error, which
+    /// is reported.
+    fn expect(mut self, kind: TokenKind) -> Option<Part> {
         val found = self.take_if(kind);
-        if found.is_none() { self.expected(name); }
+        if found.is_none() { self.expected(kind.written()); }
         found
     }
 
-    /// Takes the name of a function or a field, which can be a keyword as well
-    /// (R0119).
+    /// Takes a name. `what` says which one is expected.
+    fn name(mut self, what: Str = "a name") -> Option<Part> {
+        if self.is_at(.Name) { return some(self.take()); }
+        if self.is_any_name(0) {
+            val word = self.text(self.token().at);
+            self.report("R0118", "`{word}` is a reserved word, so it can't be {what}");
+        } else {
+            self.expected(what);
+        }
+        none
+    }
+
+    /// Takes the name of a function or a field, which can be a reserved word as
+    /// well (R0119).
     fn any_name(mut self, what: Str) -> Option<Part> {
-        if WORDS.get(self.text(self.token().at)).is_some() { return some(self.take()); }
-        self.expect(.Name, what)
+        if self.is_any_name(0) { some(self.take()) } else { self.name(what) }
+    }
+
+    /// Reads a form that can contain itself, and counts how deep it is.
+    fn nested(mut self, read: fn(mut Parser) -> Option<Part>) -> Option<Part> {
+        if self.depth == DEEPEST {
+            self.report("R2746", "code can't nest more than {DEEPEST} levels deep");
+            return none;
+        }
+        self.depth += 1;
+        val found = read(&self);
+        self.depth -= 1;
+        found
+    }
+
+    // ---- Lists -------------------------------------------------------------------
+
+    /// Parts between two brackets, with commas between them (R0109). A comma can
+    /// follow the last one as well. A part with a mistake becomes `Wrong`, and
+    /// the list goes on behind the next comma.
+    fn list(
+        mut self,
+        kind: NodeKind,
+        open: TokenKind,
+        close: TokenKind,
+        read: fn(mut Parser) -> Option<Part>,
+    ) -> Option<Part> {
+        val start = self.next;
+        mut parts = [try self.expect(open)];
+        while !self.is_at(close) {
+            val from = self.mark();
+            val found = read(&self);
+            val ends = self.is_at(.Comma) || self.is_at(close);
+            if found.is_some() && !ends { self.expected("`,` or {close.written()}"); }
+            if found is some(part) && ends {
+                parts.push(part);
+            } else {
+                val closed = open == .Less || self.ends[start].is_some();
+                if !(closed && self.skip_part(close)) { return none; }
+                parts.push(self.wrong(from));
+            }
+            parts.extend(self.optional([.Comma, .Semicolon]));
+        }
+        parts.push(self.take());
+        some(self.node(kind, parts))
+    }
+
+    /// `first, second, …` behind a word, without brackets. `goes_on` says whether
+    /// a comma belongs to the list.
+    fn series(
+        mut self,
+        kind: NodeKind,
+        read: fn(mut Parser) -> Option<Part>,
+        goes_on: fn(Parser) -> Bool,
+    ) -> Option<Part> {
+        mut parts = [self.take(), try read(&self)];
+        while self.is_at(.Comma) && goes_on(self) {
+            parts.push(self.take());
+            parts.push(try read(&self));
+        }
+        some(self.node(kind, parts))
     }
 
     // ---- Mistakes ----------------------------------------------------------------
 
-    /// What is written at a place.
-    fn text(self, at: Span) -> Str => self.source.text.slice(at.start..at.end);
-
     /// Reports that something else should stand here.
-    fn expected(mut self, name: Str) -> () {
+    fn expected(mut self, what: Str) -> () {
         val t = self.token();
         // The lexer has reported it.
         if t.kind == .Unknown { return; }
         val found = if t.kind == .End { "the end of the file" } else { "`{self.text(t.at)}`" };
-        self.report("R2701", "expected {name}, found {found}");
+        self.report("R2701", "expected {what}, found {found}");
     }
 
     /// Reports something about the next token.
@@ -112,33 +243,97 @@ impl Parser {
         // A `;` that is missing at the end of a line belongs there, and not before
         // the first word of the next line.
         if self.next == 0 { return t.at; }
-        val last = self.tokens[self.words[self.next - 1]].at;
-        val between = self.source.text.slice(last.end..t.at.start);
-        if between.contains("\n") || t.kind == .End { last.behind() } else { t.at }
+        if self.starts_line() || t.kind == .End { self.ahead(-1).at.behind() } else { t.at }
     }
 
-    /// Leaves a statement that can't be finished: up to its `;`, or to the end
-    /// of the block around it.
-    fn skip_statement(mut self) -> () {
-        mut depth = 0;
-        while !self.is_at(.End) {
-            match self.token().kind {
-                .Semicolon if depth == 0 => {
-                    _ = self.take();
-                    return;
-                }
-                .CloseBrace if depth == 0 => return,
-                .OpenBrace => { depth += 1; }
-                .CloseBrace => { depth -= 1; }
-                _ => {}
-            }
-            _ = self.take();
+    /// Whether the next token is the first one of its line.
+    fn starts_line(self) -> Bool {
+        val start = if self.next == 0 { 0 } else { self.ahead(-1).at.end };
+        self.source.text.slice(start..self.token().at.start).contains("\n")
+    }
+
+    /// Goes to the end of a part of a list: to the next comma or `close`, but not
+    /// into brackets. `false` if the list itself isn't closed. Between braces, a
+    /// `;` was meant as a comma, and elsewhere the statement ends there.
+    fn skip_part(mut self, close: TokenKind) -> Bool {
+        val start = self.next;
+        // `<` is a bracket only here, where a list of types ends with `>`.
+        mut angles = 0;
+        while !(self.is_at(.End) || self.begins_declaration()) {
+            val kind = self.token().kind;
+            if angles == 0 && (kind == .Comma || kind == close) { return true; }
+            if kind == .Semicolon && close == .CloseBrace { return true; }
+            if kind == .Semicolon || kind.is_closing() { break; }
+            if close == .Greater && kind == .Less { angles += 1; }
+            if close == .Greater && kind == .Greater { angles -= 1; }
+            if !self.skip_brackets() { break; }
+        }
+        self.next = start;
+        false
+    }
+
+    /// Leaves a statement that can't be finished: goes behind its `;`, or to the
+    /// end of the block around it.
+    fn skip_statement(mut self, from: Mark) -> () {
+        self.leave_braces(from);
+        while !(self.is_at(.End) || self.is_at(.CloseBrace)) {
+            val ends = self.is_at(.Semicolon);
+            if !self.skip_brackets() { _ = self.take(); }
+            if ends { return; }
         }
     }
 
-    /// Leaves a declaration that can't be finished: up to the next one.
-    fn skip_item(mut self) -> () {
-        while !(self.is_at(.End) || self.is_at(.Fn) || self.is_at(.Struct)) { _ = self.take(); }
+    /// Leaves a declaration that can't be finished: goes to the next one, or to
+    /// the end of the block around it.
+    fn skip_declaration(mut self, from: Mark) -> () {
+        self.leave_braces(from);
+        // What couldn't begin a declaration doesn't do so now.
+        if self.next == from.word && !self.skip_brackets() { _ = self.take(); }
+        while !(self.is_at(.End) || self.is_at(.CloseBrace)) {
+            if self.begins_declaration() || self.is_at(.At) && self.starts_line() { return; }
+            if !self.skip_brackets() { _ = self.take(); }
+        }
+    }
+
+    /// Takes the next token, and if it opens something, everything up to its
+    /// end. `false` if it is never closed: then nothing is taken.
+    fn skip_brackets(mut self) -> Bool {
+        val opens = self.token().kind.closing().is_some();
+        val end = self.ends[self.next];
+        if opens && end.is_none() { return false; }
+        self.next = (end ?? self.next) + 1;
+        true
+    }
+
+    /// Goes behind the last `}` whose `{` was read since `from`: up to there,
+    /// everything belongs to what is wrong.
+    fn leave_braces(mut self, from: Mark) -> () {
+        for i in from.word..self.next {
+            val is_brace = self.tokens[self.words[i]].kind == .OpenBrace;
+            if is_brace && self.ends[i] is some(end) && end >= self.next {
+                self.next = end + 1;
+                return;
+            }
+        }
+    }
+
+    /// Whether a line begins here with a declaration, which can't be a part of
+    /// anything else. `fn(x) => …` and `type: Int` can.
+    fn begins_declaration(self) -> Bool {
+        if !self.starts_line() { return false; }
+        val at = if !self.is_at(.Pub) {
+            0
+        } else if self.ahead(1).kind == .OpenParen {
+            4
+        } else {
+            1
+        };
+        val follows = self.ahead(at + 1).kind;
+        match self.ahead(at).kind {
+            .Fn => follows != .OpenParen && follows != .OpenBracket && follows != .Colon,
+            .Comptime => follows == .Fn,
+            k => BEGINNINGS.contains(k) && follows != .Colon,
+        }
     }
 
     // ---- Nodes -------------------------------------------------------------------
@@ -149,14 +344,46 @@ impl Parser {
         .Node(self.nodes.add(Node { kind, parts, at }))
     }
 
-    /// A node for the text from `start` up to the next token, which isn't a
-    /// form of the language.
-    fn wrong(mut self, start: Int) -> Part {
-        val next = self.token().at;
-        val at = Span { start, end: next.start.max(start), ..next };
-        .Node(self.nodes.add(Node { kind: .Wrong, parts: [], at }))
+    /// A node with the next token as its only part.
+    fn word(mut self, kind: NodeKind) -> Option<Part> {
+        val only = self.take();
+        some(self.node(kind, [only]))
     }
 
+    /// The place before the next token.
+    fn mark(self) -> Mark => Mark { word: self.next, nodes: self.nodes.len() };
+
+    /// A node for what was read since `from`, which isn't a form of the language.
+    ///
+    /// Why it keeps the nodes in it: an editor needs what is right in a line that
+    /// isn't finished yet, such as the `a` of `a.`.
+    fn wrong(mut self, from: Mark) -> Part {
+        // A node is made after its parts. So backwards, each node comes before
+        // everything inside it.
+        mut whole: List<Id<Node>> = [];
+        for n in self.nodes.ids_after(from.nodes).reversed() {
+            val inside = whole.last().map(fn(w) => self.nodes[w].at.start) ?? Int.MAX;
+            if self.nodes[n].at.end <= inside { whole.push(n); }
+        }
+        mut parts: List<Part> = [];
+        for i in from.word..self.next {
+            val t = self.words[i];
+            while whole.last() is some(n) && self.nodes[n].at.end <= self.tokens[t].at.start {
+                _ = whole.pop();
+            }
+            match whole.last() {
+                some(n) if self.nodes[n].at.start == self.tokens[t].at.start => parts.push(
+                    .Node(n),
+                ),
+                some(n) if self.nodes[n].at.start < self.tokens[t].at.start => {}
+                _ => parts.push(.Token(t)),
+            }
+        }
+        if !parts.is_empty() { return self.node(.Wrong, parts); }
+        .Node(self.nodes.add(Node { kind: .Wrong, parts, at: self.token().at.before() }))
+    }
+
+    /// Where a part is.
     fn span(self, p: Part) -> Span => match p {
         .Token(t) => self.tokens[t].at,
         .Node(n) => self.nodes[n].at,

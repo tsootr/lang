@@ -1,0 +1,342 @@
+import ~/base.{Id};
+
+impl Tree {
+    // ---- The file ----------------------------------------------------------------
+
+    /// The imports of the file.
+    pub fn imports(self) -> List<Import> => self.children(self.root).filter_map(
+        fn(n) => if self.nodes[n].kind == .Import { some(self.import_form(n)) } else { none },
+    );
+
+    /// The declarations of the file.
+    pub fn declarations(self) -> List<Declaration> => self.children(self.root).filter_map(
+        fn(n) => if self.nodes[n].kind == .Import { none } else { some(self.declaration(n)) },
+    );
+
+    /// `import …;`
+    fn import_form(self, n: Id<Node>) -> Import {
+        val path = self.children(n).filter(fn(c) => self.nodes[c].kind == .Segment);
+        Import {
+            own_package: self.has(n, .Tilde),
+            path: path.map(fn(c) => Name { text: self.text(self.at(c)), at: self.at(c) }),
+            names: self.inside(n, .ImportList).map(fn(i) {
+                val all = self.names(i);
+                (all[0].copy(), all.get(1))
+            }),
+            alias: self.names(n).first(),
+            at: self.at(n),
+        }
+    }
+
+    /// The documentation before a node: the text of its lines after `///`
+    /// (R2705).
+    pub fn documentation(self, n: Id<Node>) -> List<Str> {
+        mut first = n;
+        while self.nodes[first].parts.first() is some(.Node(inner)) { first = inner; }
+        val start = match self.nodes[first].parts.first() {
+            some(.Token(t)) => t.index(),
+            _ => return [],
+        };
+        mut lines: List<Str> = [];
+        for t in self.tokens.ids().slice(0..start).reversed() {
+            if !self.tokens[t].kind.is_space() { break; }
+            if self.tokens[t].kind != .DocComment { continue; }
+            val line = self.text(self.tokens[t].at).skip(3).trim_end();
+            lines.push(line.strip_prefix(" ") ?? line);
+        }
+        lines.reversed()
+    }
+
+    // ---- Declarations ------------------------------------------------------------
+
+    /// One declaration, with what stands before it.
+    fn declaration(self, n: Id<Node>) -> Declaration {
+        val at = self.at(n);
+        if self.nodes[n].kind == .Wrong {
+            return Declaration { attributes: [], visibility: .Module, item: .Wrong, at };
+        }
+        val inside = self.children(n);
+        Declaration {
+            attributes: self.attributes(n),
+            visibility: self.visibility(n),
+            item: self.item(inside[inside.len() - 1]),
+            at,
+        }
+    }
+
+    /// What a declaration declares.
+    fn item(self, n: Id<Node>) -> Item => match self.nodes[n].kind {
+        .Function => .Function(self.function(n)),
+        .Struct => .Struct(self.structure(n)),
+        .Enum => .Enum(EnumItem {
+            name: self.name(n),
+            generics: self.generics(n),
+            variants: self.inside(n, .Variants).map(fn(v) => self.variant(v)),
+        }),
+        .Trait => .Trait(TraitItem {
+            name: self.name(n),
+            capability: self.has(n, .Capability),
+            generics: self.generics(n),
+            bounds: self.inside(n, .Bounds),
+            members: self.members(n),
+        }),
+        .Impl => .Impl(self.implementation(n)),
+        .Alias => .Alias(AliasItem {
+            name: self.name(n),
+            generics: self.generics(n),
+            form: self.last(n),
+        }),
+        .Associated => .Associated(AssociatedItem {
+            name: self.name(n),
+            bounds: self.inside(n, .Bounds),
+            form: if self.has(n, .Assign) { some(self.last(n)) } else { none },
+        }),
+        .ConstantItem => .Constant(ConstantItem {
+            name: self.name(n),
+            form: if self.has(n, .Colon) { some(self.child(n, 0)) } else { none },
+            value: if self.has(n, .Assign) { some(self.last(n)) } else { none },
+        }),
+        .Subscript => .Subscript(SubscriptItem {
+            params: self.params(n),
+            result: self.result(n) ?? panic("the parser required a type"),
+            body: self.last(n),
+        }),
+        .Contract => .Contract(ContractItem {
+            name: self.name(n),
+            generics: self.generics(n),
+            params: self.params(n),
+            conditions: match self.find(n, .Clause) {
+                some(only) => [self.condition(only)],
+                none => self.inside(n, .Clauses).map(fn(c) => self.condition(c)),
+            },
+        }),
+        .Derive => .Derive(DeriveItem {
+            name: self.name(n),
+            params: self.params(n),
+            result: self.result(n),
+            attributes: match self.find(n, .DeriveAttributes) {
+                some(a) => self.inside(a, .Fields).map(fn(f) => self.field(f)),
+                none => [],
+            },
+            body: self.last(n),
+        }),
+        .Test => .Test(TestItem {
+            name: self.plain_text(self.child(n, 0)),
+            cases: self.find(n, .Cases).map(
+                fn(c) => Cases {
+                    pattern: self.child(c, 0),
+                    values: self.child(c, 1),
+                    condition: self.children(c).get(2),
+                },
+            ),
+            needs: self.inside(n, .With),
+            body: self.last(n),
+        }),
+        .TestGroup => .TestGroup(name: self.plain_text(self.child(n, 0)), members: self.members(n)),
+        .Bench => .Bench(name: self.plain_text(self.child(n, 0)), body: self.last(n)),
+        .Fuzz => .Fuzz(
+            name: self.plain_text(self.child(n, 0)),
+            params: self.params(n),
+            body: self.last(n),
+        ),
+        .Wrong => .Wrong,
+        _ => panic("no declaration has this kind of node"),
+    };
+
+    /// The declarations between the braces of a trait, an `impl` or a group.
+    fn members(self, n: Id<Node>) -> List<Declaration> {
+        self.inside(n, .Members).map(fn(m) => self.declaration(m))
+    }
+
+    /// `fn …`
+    fn function(self, n: Id<Node>) -> FunctionItem {
+        FunctionItem {
+            name: self.any_name(n),
+            compile_time: self.has(n, .Comptime),
+            generics: self.generics(n),
+            params: self.params(n),
+            result: self.result(n) ?? panic("the parser required a type"),
+            errors: self.inside(n, .Fails),
+            needs: self.inside(n, .With),
+            requirements: self.requirements(n),
+            before: self.conditions(n, "requires"),
+            after: self.conditions(n, "ensures"),
+            body: self.children(self.part(n, .Body)).first(),
+        }
+    }
+
+    /// `struct …`
+    fn structure(self, n: Id<Node>) -> StructItem {
+        val positions = self.inside(n, .Positions);
+        val fields = self.inside(n, .Fields);
+        val named = fields.filter(fn(f) => self.nodes[f].kind == .Field);
+        StructItem {
+            name: self.name(n),
+            generics: self.generics(n),
+            requirements: self.requirements(n),
+            positional: !positions.is_empty(),
+            fields: if positions.is_empty() {
+                named.map(fn(f) => self.field(f))
+            } else {
+                positions.enumerate().map(
+                    fn((i, form)) => FieldItem {
+                        attributes: [],
+                        visibility: .Module,
+                        name: Name { text: "{i}", at: self.at(form) },
+                        form,
+                        default: none,
+                    },
+                )
+            },
+            invariants: fields.filter(fn(f) => self.nodes[f].kind == .Invariant).map(
+                fn(i) => self.condition(self.child(i, 0)),
+            ),
+        }
+    }
+
+    /// One field of a struct, or one attribute of a derive.
+    fn field(self, n: Id<Node>) -> FieldItem {
+        val parts = self.children(n).filter(
+            fn(c) => match self.nodes[c].kind {
+                .Attribute | .AttributeBlock | .Visibility => false,
+                _ => true,
+            },
+        );
+        FieldItem {
+            attributes: self.attributes(n),
+            visibility: self.visibility(n),
+            name: self.any_name(n),
+            form: parts[0],
+            default: parts.get(1),
+        }
+    }
+
+    /// One variant of an enum.
+    fn variant(self, n: Id<Node>) -> VariantItem {
+        val number = if self.has(n, .Assign) {
+            val digits = self.token(n, fn(k) => k == .Number).at;
+            val sign = self.tokens_of(n).find(fn(t) => t.kind == .Minus);
+            val at = sign.map(fn(s) => s.at.to(digits)) ?? digits;
+            some(Name { text: self.text(at), at })
+        } else {
+            none
+        };
+        VariantItem {
+            attributes: self.attributes(n),
+            name: self.name_of(self.token(n, fn(k) => k == .Name || k == .None)),
+            fields: self.inside(n, .VariantFields).map(
+                fn(f) => VariantField {
+                    attributes: self.attributes(f),
+                    name: if self.has(f, .Colon) { some(self.any_name(f)) } else { none },
+                    form: self.last(f),
+                },
+            ),
+            number,
+        }
+    }
+
+    /// `impl …`
+    fn implementation(self, n: Id<Node>) -> ImplItem {
+        val has_trait = self.has(n, .For);
+        val forms = self.children(n).filter(
+            fn(c) => match self.nodes[c].kind {
+                .Generics | .With | .Where | .Members => false,
+                _ => true,
+            },
+        );
+        ImplItem {
+            generics: self.generics(n),
+            of: if has_trait { some(forms[0]) } else { none },
+            form: forms[forms.len() - 1],
+            needs: self.inside(n, .With),
+            requirements: self.requirements(n),
+            members: self.members(n),
+        }
+    }
+
+    // ---- Parts of declarations ---------------------------------------------------
+
+    /// The attributes of a node, those in blocks included.
+    fn attributes(self, n: Id<Node>) -> List<Attribute> => self.children(n).flat_map(
+        fn(c) => match self.nodes[c].kind {
+            .Attribute => [self.attribute(c)],
+            .AttributeBlock => self.children(c).map(fn(a) => self.attribute(a)),
+            _ => [],
+        },
+    );
+
+    /// One of them.
+    fn attribute(self, n: Id<Node>) -> Attribute {
+        val value = self.children(n).first();
+        val list = self.find(n, .Arguments);
+        Attribute {
+            name: self.any_name(n),
+            arguments: list.map(fn(a) => self.arguments(a)) ?? [],
+            value: if list.is_some() { none } else { value },
+        }
+    }
+
+    /// What is written before the item, or `Module`.
+    fn visibility(self, n: Id<Node>) -> Visibility => match self.find(n, .Visibility) {
+        some(v) if self.has(v, .Name) => .Package,
+        some(_) => .Everyone,
+        none => .Module,
+    };
+
+    /// What stands between `<` and `>` after a name that is declared.
+    fn generics(self, n: Id<Node>) -> List<GenericItem> => self.inside(n, .Generics).map(
+        fn(g) => GenericItem {
+            name: self.name(g),
+            compile_time: self.has(g, .Comptime),
+            bounds: self.inside(g, .Bounds),
+            default: if self.has(g, .Assign) { some(self.last(g)) } else { none },
+        },
+    );
+
+    /// What stands after `where`.
+    fn requirements(self, n: Id<Node>) -> List<Requirement> => self.inside(n, .Where).map(
+        fn(r) => Requirement { form: self.child(r, 0), bounds: self.inside(r, .Bounds) },
+    );
+
+    /// The parameters, `self` included.
+    fn params(self, n: Id<Node>) -> List<ParamItem> => self.inside(n, .Params).map(fn(p) {
+        val parts = self.children(p).filter(
+            fn(c) => match self.nodes[c].kind {
+                .Attribute | .AttributeBlock => false,
+                _ => true,
+            },
+        );
+        ParamItem {
+            attributes: self.attributes(p),
+            name: self.any_name(p),
+            convention: self.convention(p),
+            compile_time: self.has(p, .Comptime),
+            form: parts.first(),
+            default: parts.get(1),
+        }
+    });
+
+    /// The type after `->`.
+    fn result(self, n: Id<Node>) -> Option<Id<Node>> {
+        self.find(n, .Result).map(fn(r) => self.child(r, 0))
+    }
+
+    /// The clauses after this word, which can stand there several times.
+    fn conditions(self, n: Id<Node>, word: Str) -> List<Condition> {
+        val all = self.children(n).filter(fn(c) => self.nodes[c].kind == .Conditions);
+        val those = all.filter(fn(c) => self.name(c).text == word);
+        those.flat_map(fn(c) => self.children(c)).map(fn(c) => self.condition(c))
+    }
+
+    /// One clause.
+    fn condition(self, n: Id<Node>) -> Condition => Condition {
+        condition: self.child(n, 0),
+        message: self.children(n).get(1),
+    };
+
+    /// The last node directly in a node.
+    fn last(self, n: Id<Node>) -> Id<Node> {
+        val inside = self.children(n);
+        inside[inside.len() - 1]
+    }
+}

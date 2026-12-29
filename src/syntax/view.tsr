@@ -1,135 +1,5 @@
 import ~/base.{Id, Span};
 
-/// A name, and where it is written.
-@derive(Eq, Debug, Copy)
-pub struct Name { pub text: Str, pub at: Span }
-
-/// A declaration.
-pub enum Item {
-    Function(FunctionItem),
-    Struct(StructItem),
-    /// It couldn't be parsed.
-    Wrong,
-}
-
-/// A function, as it is written.
-pub struct FunctionItem {
-    pub name: Name,
-    pub params: List<ParamItem>,
-    /// Without one, the function gives `()`.
-    pub result: Option<Id<Node>>,
-    /// The capabilities after `with`.
-    pub needs: List<Name>,
-    /// An expression: the block, or what stands after `=>`.
-    pub body: Id<Node>,
-}
-
-/// A parameter, as it is written.
-pub struct ParamItem {
-    pub name: Name,
-    /// Whether the function owns the argument (R0338).
-    pub owned: Bool,
-    pub form: Id<Node>,
-}
-
-/// A struct, as it is written.
-pub struct StructItem { pub name: Name, pub fields: List<FieldItem> }
-
-/// A field, as it is written.
-pub struct FieldItem { pub name: Name, pub form: Id<Node> }
-
-/// How a type is written.
-pub enum TypeForm { Name(Name), Unit, Wrong }
-
-/// The forms of a statement.
-pub enum Statement {
-    /// `val name: form = value;`, or with `mut`.
-    Let(name: Name, changes: Bool, form: Option<Id<Node>>, value: Id<Node>),
-    /// `to = value;`. With an operator, `to += value;`.
-    Assign(to: Id<Node>, operator: Option<BinaryOperator>, value: Id<Node>),
-    Expression(Id<Node>),
-    Wrong,
-}
-
-/// The forms of an expression.
-pub enum Expr {
-    Name(Name),
-    /// The digits as they are written.
-    Number(Str),
-    Bool(Bool),
-    Unit,
-    /// An expression in parentheses.
-    Group(Id<Node>),
-    Unary(UnaryOperator, Id<Node>),
-    /// The operator stands at `at`.
-    Binary(left: Id<Node>, operator: BinaryOperator, at: Span, right: Id<Node>),
-    Call(Id<Node>, List<Argument>),
-    /// `of.name`
-    Member(Id<Node>, Name),
-    /// `Point { x: 1, y }`
-    Literal(Name, List<FieldValue>),
-    If(condition: Id<Node>, then: Id<Node>, other: Option<Id<Node>>),
-    While(condition: Id<Node>, body: Id<Node>),
-    Block(Block),
-    Return(Option<Id<Node>>),
-    Wrong,
-}
-
-/// An argument of a call. It can name its parameter.
-pub struct Argument { pub name: Option<Name>, pub value: Id<Node> }
-
-/// A field in a struct literal. Without a value, a variable with its name is
-/// the value.
-pub struct FieldValue { pub name: Name, pub value: Option<Id<Node>> }
-
-/// What stands between two braces.
-pub struct Block {
-    pub statements: List<Id<Node>>,
-    /// The expression at the end without a `;`, which is the value.
-    pub value: Option<Id<Node>>,
-}
-
-/// The operators before a value.
-@derive(Plain, Eq, Debug)
-pub enum UnaryOperator { Negate, Not }
-
-/// The operators between two values.
-@derive(Plain, Eq, Debug)
-pub enum BinaryOperator {
-    Add,
-    Subtract,
-    Multiply,
-    Divide,
-    Remainder,
-    Equal,
-    NotEqual,
-    Less,
-    LessEqual,
-    Greater,
-    GreaterEqual,
-    And,
-    Or,
-}
-
-impl BinaryOperator {
-    /// As it is written.
-    pub fn symbol(self) -> Str => match self {
-        .Add => "+",
-        .Subtract => "-",
-        .Multiply => "*",
-        .Divide => "/",
-        .Remainder => "%",
-        .Equal => "==",
-        .NotEqual => "!=",
-        .Less => "<",
-        .LessEqual => "<=",
-        .Greater => ">",
-        .GreaterEqual => ">=",
-        .And => "&&",
-        .Or => "||",
-    };
-}
-
 // The parser gives a node its kind only when all its parts are there. So the
 // functions below look for parts by their kind, and a missing one is a mistake
 // of the compiler.
@@ -140,65 +10,108 @@ impl Tree {
     /// Where a node is.
     pub fn at(self, n: Id<Node>) -> Span => self.nodes[n].at;
 
-    /// The declarations of the file.
-    pub fn items(self) -> List<Item> => self.children(self.root).map(fn(n) => self.item(n));
-
-    fn item(self, n: Id<Node>) -> Item {
-        val inside = self.children(n);
-        match self.nodes[n].kind {
-            .Function => {
-                val needs = inside.find(fn(c) => self.nodes[c].kind == .With);
-                val before_body = inside.slice(1..inside.len() - 1);
-                .Function(FunctionItem {
-                    // Behind the word `fn`. It can be a keyword.
-                    name: self.name_of(self.tokens_of(n)[1]),
-                    params: self.children(inside[0]).map(
-                        fn(p) => ParamItem {
-                            name: self.name(p),
-                            owned: self.has(p, .Own),
-                            form: self.child(p, 0),
-                        },
-                    ),
-                    result: before_body.find(fn(c) => self.nodes[c].kind != .With),
-                    needs: if needs is some(w) { self.names(w) } else { [] },
-                    body: inside[inside.len() - 1],
-                })
-            }
-            .Struct => .Struct(StructItem {
-                name: self.name(n),
-                fields: self.children(inside[0]).map(
-                    fn(f) => FieldItem { name: self.field_name(f), form: self.child(f, 0) },
-                ),
-            }),
-            .Wrong => .Wrong,
-            _ => panic("no declaration has this kind of node"),
-        }
-    }
-
+    /// The type at a node.
     pub fn type_form(self, n: Id<Node>) -> TypeForm => match self.nodes[n].kind {
-        .NamedType => .Name(self.name(n)),
-        .UnitType => .Unit,
+        .NamedType => .Named(path: self.path(n), arguments: self.type_arguments(n)),
+        .TupleType => .Tuple(self.children(n)),
+        .ArrayType => .Array(form: self.child(n, 0), length: self.child(n, 1)),
+        .FunctionType => .Function(FunctionForm {
+            foreign: self.has(n, .Name),
+            params: self.inside(n, .TypeParams).map(
+                fn(p) => (self.convention(p), self.child(p, 0)),
+            ),
+            result: self.child(self.part(n, .Result), 0),
+            errors: self.inside(n, .Fails),
+            needs: self.inside(n, .With),
+        }),
+        .SumType => .Sum(self.children(n)),
         .Wrong => .Wrong,
         _ => panic("no type has this kind of node"),
     };
 
+    /// The names of a type, with dots between them.
+    fn path(self, n: Id<Node>) -> List<Name> {
+        val words = self.tokens_of(n).filter(fn(t) => t.kind == .Name || t.kind == .SelfType);
+        words.map(fn(t) => self.name_of(t))
+    }
+
+    /// What stands between `<` and `>` after them.
+    fn type_arguments(self, n: Id<Node>) -> List<TypeArgument> => self.inside(
+        n,
+        .TypeArguments,
+    ).map(
+        fn(a) => match self.nodes[a].kind {
+            .Binding => .Associated(self.name(a), self.child(a, 0)),
+            .Constant => .Length(a),
+            _ => .Form(a),
+        },
+    );
+
+    /// The pattern at a node.
+    pub fn pattern(self, n: Id<Node>) -> Pattern {
+        val inside = self.children(n);
+        match self.nodes[n].kind {
+            .NamePattern => .Name(self.name(n)),
+            .ChangingPattern => .Changing(self.name(n)),
+            .TypedPattern => .Typed(self.name(n), inside[0]),
+            .BoundPattern => .Bound(self.name(n), inside[0]),
+            .AnyPattern => .Any,
+            .RestPattern => .Rest,
+            .LiteralPattern => .Literal(self.literal(n)),
+            .RangePattern => .Range(
+                from: self.literal(inside[0]),
+                to: self.literal(inside[1]),
+                closed: self.has(n, .DotDotEqual),
+            ),
+            .VariantPattern => {
+                val fields = self.find(n, .PatternFields).map(fn(f) => self.pattern_fields(f));
+                if self.find(n, .NamedType) is some(path) { return .Path(path, fields); }
+                .Variant(self.name_of(self.token(n, fn(k) => k == .Name || k == .None)), fields)
+            }
+            .StructPattern => .Struct(inside[0], self.pattern_fields(inside[1])),
+            .TuplePattern => .Tuple(inside),
+            .ListPattern => .List(inside),
+            .EitherPattern => .Either(inside),
+            .Wrong => .Wrong,
+            _ => panic("no pattern has this kind of node"),
+        }
+    }
+
+    /// A literal, with the `-` that can stand before it.
+    fn literal(self, n: Id<Node>) -> LiteralForm {
+        LiteralForm { negative: self.has(n, .Minus), value: self.child(n, 0) }
+    }
+
+    /// The fields of a variant or a struct.
+    fn pattern_fields(self, n: Id<Node>) -> PatternFields {
+        val inside = self.children(n);
+        PatternFields {
+            fields: inside.filter(fn(f) => self.nodes[f].kind == .PatternField).map(fn(f) {
+                val pattern = self.children(f).first();
+                val named = pattern.is_none() || self.has(f, .Colon);
+                PatternField {
+                    name: if named { some(self.any_name(f)) } else { none },
+                    changes: self.has(f, .Mut),
+                    pattern,
+                }
+            }),
+            rest: inside.any(fn(f) => self.nodes[f].kind == .RestPattern),
+        }
+    }
+
+    /// The statement at a node.
     pub fn statement(self, n: Id<Node>) -> Statement {
         val inside = self.children(n);
         match self.nodes[n].kind {
             .Let => .Let(
-                name: self.name(n),
+                pattern: inside[0],
                 changes: self.has(n, .Mut),
-                form: if inside.len() == 2 { some(inside[0]) } else { none },
+                form: if inside.len() == 3 { some(inside[1]) } else { none },
                 value: inside[inside.len() - 1],
             ),
             .Assign => {
-                val operator = self.token(n, fn(k) => ASSIGNING.any(fn(a) => a.0 == k));
-                val found = ASSIGNING.find(fn(a) => a.0 == operator.kind);
-                .Assign(
-                    to: inside[0],
-                    operator: if found is some((_, first)) { first } else { none },
-                    value: inside[1],
-                )
+                val (written, _) = self.operator(n);
+                .Assign(to: inside[0], operator: ASSIGNING.get(written) ?? none, value: inside[1])
             }
             .ExpressionStatement => .Expression(inside[0]),
             .Wrong => .Wrong,
@@ -206,38 +119,28 @@ impl Tree {
         }
     }
 
+    /// The expression at a node.
     pub fn expr(self, n: Id<Node>) -> Expr {
         val inside = self.children(n);
         match self.nodes[n].kind {
             .Name => .Name(self.name(n)),
-            .Number => .Number(self.text(self.at(n))),
-            .Bool => .Bool(self.has(n, .True)),
+            .Constant => self.constant(self.token(n, fn(_) => true)),
+            .Text => .Text(self.plain_text(n)),
             .Unit => .Unit,
             .Group => .Group(inside[0]),
             .Unary => .Unary(if self.has(n, .Not) { .Not } else { .Negate }, inside[0]),
             .Binary => {
-                val written = self.token(n, fn(k) => BINARY.any(fn(b) => b.0 == k));
-                val known = BINARY.find(fn(b) => b.0 == written.kind);
-                val (_, _, operator) = known ?? panic("an operator of the table");
-                .Binary(left: inside[0], operator, at: written.at, right: inside[1])
+                val (written, at) = self.operator(n);
+                val (_, operator) = BINARY.get(written)
+                    ?? panic("the parser joined with {written}");
+                .Binary(left: inside[0], operator, at, right: inside[1])
             }
-            .Call => .Call(
-                inside[0],
-                self.children(inside[1]).map(
-                    fn(a) => Argument {
-                        name: if self.has(a, .Colon) { some(self.name(a)) } else { none },
-                        value: self.child(a, 0),
-                    },
-                ),
-            ),
-            .Member => .Member(inside[0], self.field_name(n)),
+            .Call => .Call(inside[0], self.arguments(inside[1])),
+            .Member => .Member(inside[0], self.any_name(n)),
             .Literal => .Literal(
                 self.name(n),
                 self.children(inside[0]).map(
-                    fn(v) => FieldValue {
-                        name: self.field_name(v),
-                        value: self.children(v).first(),
-                    },
+                    fn(v) => FieldValue { name: self.any_name(v), value: self.children(v).first() },
                 ),
             ),
             .If => .If(condition: inside[0], then: inside[1], other: inside.get(2)),
@@ -247,6 +150,44 @@ impl Tree {
             .Wrong => .Wrong,
             _ => panic("no expression has this kind of node"),
         }
+    }
+
+    /// The value of a token that is one.
+    fn constant(self, t: Token) -> Expr {
+        val written = self.text(t.at);
+        match t.kind {
+            .Number => .Number(written),
+            .Float => .Float(written),
+            .Duration => .Duration(written),
+            // What the lexer has refused has no value. U+FFFD stands for it.
+            .Char => .Char(character(written) ?? '\u{FFFD}'),
+            .Byte => .Byte(bytes_of(written).get(0) ?? 0),
+            .Bytes => .Bytes(bytes_of(written)),
+            _ => .Bool(t.kind == .True),
+        }
+    }
+
+    /// What a text without values stands for.
+    fn plain_text(self, n: Id<Node>) -> Str {
+        val at = self.at(n);
+        joined(parts_of_text(raw: false, written: [(self.text(at), at.start)])[0])
+    }
+
+    /// The arguments of a call or an attribute.
+    fn arguments(self, n: Id<Node>) -> List<Argument> => self.children(n).map(
+        fn(a) => Argument {
+            name: if self.has(a, .Colon) { some(self.any_name(a)) } else { none },
+            value: self.child(a, 0),
+        },
+    );
+
+    /// The operator of a node, which can have several tokens, and its place.
+    fn operator(self, n: Id<Node>) -> (Str, Span) {
+        val all = self.tokens_of(n);
+        // A statement ends with a `;`.
+        val signs = all.filter(fn(t) => t.kind != .Semicolon);
+        val at = signs[0].at.to(signs[signs.len() - 1].at);
+        (self.text(at), at)
     }
 
     /// The last part of a block is its value when it is an expression.
@@ -271,7 +212,28 @@ impl Tree {
         },
     );
 
+    /// The node number `i` directly in a node.
     fn child(self, n: Id<Node>, i: Int) -> Id<Node> => self.children(n)[i];
+
+    /// The first node of this kind directly in a node.
+    fn find(self, n: Id<Node>, kind: NodeKind) -> Option<Id<Node>> {
+        self.children(n).find(fn(c) => self.nodes[c].kind == kind)
+    }
+
+    /// The same for a node that is always there.
+    fn part(self, n: Id<Node>, kind: NodeKind) -> Id<Node> {
+        self.find(n, kind) ?? panic("the parser required a {kind:?}")
+    }
+
+    /// The nodes in the part of this kind. None, if there is no such part.
+    fn inside(self, n: Id<Node>, kind: NodeKind) -> List<Id<Node>> {
+        self.find(n, kind).map(fn(c) => self.children(c)) ?? []
+    }
+
+    /// What is written before a parameter.
+    fn convention(self, n: Id<Node>) -> Convention {
+        if self.has(n, .Mut) { .Change } else if self.has(n, .Own) { .Own } else { .Borrow }
+    }
 
     /// The tokens of the node itself, without those of the nodes in it.
     fn tokens_of(self, n: Id<Node>) -> List<Token> => self.nodes[n].parts.filter_map(
@@ -286,20 +248,28 @@ impl Tree {
         self.tokens_of(n).find(fn(t) => fits(t.kind)) ?? panic("the parser required this token")
     }
 
+    /// Whether a token of this kind is directly in a node.
     fn has(self, n: Id<Node>, kind: TokenKind) -> Bool {
         self.tokens_of(n).any(fn(t) => t.kind == kind)
     }
 
+    /// The names directly in a node.
     fn names(self, n: Id<Node>) -> List<Name> {
         self.tokens_of(n).filter(fn(t) => t.kind == .Name).map(fn(t) => self.name_of(t))
     }
 
+    /// The first of them.
     fn name(self, n: Id<Node>) -> Name => self.names(n)[0].copy();
 
-    /// The name of a field, which can be a keyword.
-    fn field_name(self, n: Id<Node>) -> Name {
-        self.name_of(self.token(n, fn(k) => k == .Name || WORDS.values().any(fn(w) => w == k)))
+    /// The name of a function or a field, which can be a reserved word. It is the
+    /// last one: a word such as `fn` or `mut` stands before it.
+    fn any_name(self, n: Id<Node>) -> Name {
+        val words = self.tokens_of(n).filter(
+            fn(t) => WORDS.contains_key(self.text(t.at)) || t.kind == .Name,
+        );
+        self.name_of(words[words.len() - 1])
     }
 
+    /// A token as a name.
     fn name_of(self, t: Token) -> Name => Name { text: self.text(t.at), at: t.at };
 }

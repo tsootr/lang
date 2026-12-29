@@ -1,0 +1,369 @@
+import ~/base.{Id};
+
+// Each test here parses a form, looks at it only through the view, and writes it
+// again. The text has to be the same, so nothing in the form was lost or mixed up.
+
+/// The first declaration of a text, written again.
+fn declaration_again(text: Str) -> Str {
+    val (tree, problems) = parse_text(text);
+    assert(problems.is_empty());
+    tree.again(tree.declarations()[0])
+}
+
+/// Parts with something before each one that isn't the first, and `before` and
+/// `after` around them, unless there are none.
+fn listed(parts: List<Str>, before: Str, after: Str) -> Str {
+    if parts.is_empty() { "" } else { "{before}{parts.join(", ")}{after}" }
+}
+
+/// A name that can be missing, with something around it.
+fn named(name: Option<Name>, before: Str, after: Str) -> Str => match name {
+    some(n) => "{before}{n.text}{after}",
+    none => "",
+};
+
+impl Tree {
+    fn again(self, d: Declaration) -> Str {
+        "{self.attributes_again(d.attributes)}{visibility_again(d.visibility)}{self.item_again(d.item)}"
+    }
+
+    fn attributes_again(self, all: List<Attribute>) -> Str => all.map(fn(a) {
+        val arguments = a.arguments.map(
+            fn(x) => "{named(x.name, "", ": ")}{self.text(self.at(x.value))}",
+        );
+        val value = a.value.map(fn(v) => ": {self.text(self.at(v))}") ?? "";
+        "@{a.name.text}{listed(arguments, "(", ")")}{value} "
+    }).join("");
+
+    fn item_again(self, item: Item) -> Str => match item {
+        .Function(f) => {
+            val before = f.before.map(fn(c) => self.condition_again(c));
+            val after = f.after.map(fn(c) => self.condition_again(c));
+            val body = f.body.map(fn(b) => self.body_again(b)) ?? ";";
+            val word = if f.compile_time { "comptime fn" } else { "fn" };
+            val result = self.type_again(f.result);
+            "{word} {f.name.text}{self.generics_again(f.generics)}({self.params_again(f.params)}) -> {result}{listed(self.types_again(f.errors), " fails ", "")}{listed(self.types_again(f.needs), " with ", "")}{self.where_again(f.requirements)}{listed(before, " requires ", "")}{listed(after, " ensures ", "")}{body}"
+        }
+        .Struct(s) => {
+            val fields = s.fields.map(
+                fn(f) => if s.positional { self.type_again(f.form) } else { self.field_again(f) },
+            );
+            val all = fields
+                .iter()
+                .chain(s.invariants.map(fn(c) => "invariant {self.condition_again(c)}").iter())
+                .collect();
+            val inside = if s.positional {
+                "({all.join(", ")});"
+            } else {
+                listed(all, " \{ ", " \}")
+            };
+            "struct {s.name.text}{self.generics_again(s.generics)}{self.where_again(s.requirements)}{if inside.is_empty() { ";" } else { inside }}"
+        }
+        .Enum(e) => {
+            val variants = e.variants.map(fn(v) => self.variant_again(v));
+            "enum {e.name.text}{self.generics_again(e.generics)}{listed(variants, " \{ ", " \}")}"
+        }
+        .Trait(t) => {
+            val word = if t.capability { "capability trait" } else { "trait" };
+            "{word} {t.name.text}{self.generics_again(t.generics)}{self.bounds_again(t.bounds)}{self.members_again(t.members)}"
+        }
+        .Impl(i) => {
+            val of = i.of.map(fn(t) => "{self.type_again(t)} for ") ?? "";
+            "impl{self.generics_again(i.generics)} {of}{self.type_again(i.form)}{listed(self.types_again(i.needs), " with ", "")}{self.where_again(i.requirements)}{self.members_again(i.members)}"
+        }
+        .Alias(
+            a,
+        ) => "type {a.name.text}{self.generics_again(a.generics)} = {self.type_again(a.form)};",
+        .Associated(a) => {
+            val form = a.form.map(fn(f) => " = {self.type_again(f)}") ?? "";
+            "type {a.name.text}{self.bounds_again(a.bounds)}{form};"
+        }
+        .Constant(c) => {
+            val form = c.form.map(fn(f) => ": {self.type_again(f)}") ?? "";
+            "val {c.name.text}{form}{self.value_again(c.value)};"
+        }
+        .Subscript(s) => {
+            "subscript ({self.params_again(s.params)}) -> {self.type_again(s.result)}{self.body_again(s.body)}"
+        }
+        .Contract(c) => {
+            val all = c.conditions.map(fn(x) => self.condition_again(x));
+            val inside = if all.len() == 1 { " = {all[0]};" } else { " \{ {all.join("; ")}; \}" };
+            "contract {c.name.text}{self.generics_again(c.generics)}({self.params_again(c.params)}){inside}"
+        }
+        .Derive(d) => {
+            val result = d.result.map(fn(r) => " -> {self.type_again(r)}") ?? "";
+            val attributes = d.attributes.map(fn(f) => self.field_again(f));
+            "derive {d.name.text}({self.params_again(d.params)}){result}{listed(attributes, " attrs \{ ", " \}")}{self.body_again(d.body)}"
+        }
+        .Test(t) => {
+            val cases = match t.cases {
+                some(c) => {
+                    val condition = c.condition.map(fn(x) => " where {self.text(self.at(x))}")
+                        ?? "";
+                    " for {self.pattern_again(c.pattern)} in {self.text(self.at(c.values))}{condition}"
+                }
+                none => "",
+            };
+            "test {t.name:?}{cases}{listed(self.types_again(t.needs), " with ", "")}{self.body_again(t.body)}"
+        }
+        .TestGroup(name, members) => "test group {name:?}{self.members_again(members)}",
+        .Bench(name, body) => "bench {name:?}{self.body_again(body)}",
+        .Fuzz(name, params, body) => {
+            "fuzz {name:?}({self.params_again(params)}){self.body_again(body)}"
+        }
+        .Wrong => "WRONG",
+    };
+
+    fn members_again(self, all: List<Declaration>) -> Str {
+        if all.is_empty() { " \{\}" } else { " \{ {all.map(fn(d) => self.again(d)).join(" ")} \}" }
+    }
+
+    fn body_again(self, n: Id<Node>) -> Str {
+        val written = self.text(self.at(n));
+        if written.starts_with("\{") { " {written}" } else { " => {written};" }
+    }
+
+    fn value_again(self, n: Option<Id<Node>>) -> Str {
+        n.map(fn(v) => " = {self.text(self.at(v))}") ?? ""
+    }
+
+    fn condition_again(self, c: Condition) -> Str {
+        val message = c.message.map(fn(m) => " else {self.text(self.at(m))}") ?? "";
+        "{self.text(self.at(c.condition))}{message}"
+    }
+
+    fn generics_again(self, all: List<GenericItem>) -> Str {
+        val each = all.map(fn(g) {
+            val word = if g.compile_time { "comptime " } else { "" };
+            val default = g.default.map(fn(d) => " = {self.type_again(d)}") ?? "";
+            "{word}{g.name.text}{self.bounds_again(g.bounds)}{default}"
+        });
+        listed(each, "<", ">")
+    }
+
+    fn bounds_again(self, all: List<Id<Node>>) -> Str {
+        if all.is_empty() { "" } else { ": {self.types_again(all).join(" + ")}" }
+    }
+
+    fn where_again(self, all: List<Requirement>) -> Str {
+        val each = all.map(fn(r) => "{self.type_again(r.form)}{self.bounds_again(r.bounds)}");
+        listed(each, " where ", "")
+    }
+
+    fn params_again(self, all: List<ParamItem>) -> Str => all.map(fn(p) {
+        val word = if p.compile_time { "comptime " } else { convention_again(p.convention) };
+        val form = p.form.map(fn(f) => ": {self.type_again(f)}") ?? "";
+        "{self.attributes_again(p.attributes)}{word}{p.name.text}{form}{self.value_again(p.default)}"
+    }).join(", ");
+
+    fn field_again(self, f: FieldItem) -> Str {
+        "{self.attributes_again(f.attributes)}{visibility_again(f.visibility)}{f.name.text}: {self.type_again(f.form)}{self.value_again(f.default)}"
+    }
+
+    fn variant_again(self, v: VariantItem) -> Str {
+        val fields = v.fields.map(fn(f) {
+            val name = named(f.name, "", ": ");
+            "{self.attributes_again(f.attributes)}{name}{self.type_again(f.form)}"
+        });
+        val number = named(v.number, " = ", "");
+        "{self.attributes_again(v.attributes)}{v.name.text}{listed(fields, "(", ")")}{number}"
+    }
+
+    fn types_again(self, all: List<Id<Node>>) -> List<Str> => all.map(fn(n) => self.type_again(n));
+
+    fn type_again(self, n: Id<Node>) -> Str => match self.type_form(n) {
+        .Named(path, arguments) => {
+            val each = arguments.map(
+                fn(a) => match a {
+                    .Form(form) => self.type_again(form),
+                    .Length(number) => self.text(self.at(number)),
+                    .Associated(name, form) => "{name.text} = {self.type_again(form)}",
+                },
+            );
+            "{path.map(fn(p) => p.text).join(".")}{listed(each, "<", ">")}"
+        }
+        .Tuple(parts) => "({self.types_again(parts).join(", ")})",
+        .Array(form, length) => "[{self.type_again(form)}; {self.text(self.at(length))}]",
+        .Function(f) => {
+            val word = if f.foreign { "extern fn" } else { "fn" };
+            val params = f.params.map(
+                fn((c, form)) => "{convention_again(c)}{self.type_again(form)}",
+            );
+            "{word}({params.join(", ")}) -> {self.type_again(f.result)}{listed(self.types_again(f.errors), " fails ", "")}{listed(self.types_again(f.needs), " with ", "")}"
+        }
+        .Sum(parts) => self.types_again(parts).join(" + "),
+        .Wrong => "WRONG",
+    };
+
+    fn patterns_again(self, all: List<Id<Node>>) -> List<Str> {
+        all.map(fn(n) => self.pattern_again(n))
+    }
+
+    fn pattern_again(self, n: Id<Node>) -> Str {
+        match self.pattern(n) {
+            .Name(name) => name.text,
+            .Changing(name) => "mut {name.text}",
+            .Typed(name, form) => "{name.text}: {self.type_again(form)}",
+            .Bound(name, of) => "{name.text} @ {self.pattern_again(of)}",
+            .Any => "_",
+            .Rest => "..",
+            .Literal(l) => self.literal_again(l),
+            .Range(from, to, closed) => {
+                "{self.literal_again(from)}{if closed { "..=" } else { ".." }}{self.literal_again(to)}"
+            }
+            .Path(path, fields) => {
+                val inside = fields.map(fn(f) => "({self.fields_again(f)})") ?? "";
+                "{self.type_again(path)}{inside}"
+            }
+            .Variant(name, fields) => {
+                val dot = if name.text == "none" { "" } else { "." };
+                "{dot}{name.text}{fields.map(fn(f) => "({self.fields_again(f)})") ?? ""}"
+            }
+            .Struct(path, fields) => "{self.type_again(path)} \{ {self.fields_again(fields)} \}",
+            .Tuple(parts) => "({self.patterns_again(parts).join(", ")})",
+            .List(parts) => "[{self.patterns_again(parts).join(", ")}]",
+            .Either(parts) => self.patterns_again(parts).join(" | "),
+            .Wrong => "WRONG",
+        }
+    }
+
+    fn literal_again(self, l: LiteralForm) -> Str {
+        "{if l.negative { "-" } else { "" }}{self.text(self.at(l.value))}"
+    }
+
+    fn fields_again(self, f: PatternFields) -> Str {
+        mut parts = f.fields.map(fn(x) {
+            val name = named(x.name, "", "");
+            val colon = if x.name.is_some() && x.pattern.is_some() { ": " } else { "" };
+            val pattern = x.pattern.map(fn(p) => self.pattern_again(p)) ?? "";
+            "{if x.changes { "mut " } else { "" }}{name}{colon}{pattern}"
+        });
+        if f.rest { parts.push(".."); }
+        parts.join(", ")
+    }
+}
+
+fn visibility_again(v: Visibility) -> Str => match v {
+    .Module => "",
+    .Package => "pub(pkg) ",
+    .Everyone => "pub ",
+};
+
+fn convention_again(c: Convention) -> Str => match c {
+    .Borrow => "",
+    .Change => "mut ",
+    .Own => "own ",
+};
+
+test "declarations" for text in [
+    "fn f() -> () \{ 1; \}",
+    "pub fn match(self, a: Int = 1, mut b: List<Int>, own c: C) -> Int => 1;",
+    "@inline @use(\"x\", n: 1) pub(pkg) comptime fn f(comptime n: Int) -> Int => n;",
+    "fn f<T: A + B, U = Int, comptime N: Int>(@a own self) -> T fails E, F with C, D where T: A, U: B + C requires a > 0 else \"no\", b ensures c => 1;",
+    "struct Empty;",
+    "struct Rgb(Int, List<Str>);",
+    "struct S<T> where T: A \{ @a pub type: T = 1, pub(pkg) b: Int, invariant a > 0 else \"no\" \}",
+    "enum E<T> \{ @a none, some(@b T), Card(number: Str, fn: Int), Low = -1, High = 0x10 \}",
+    "capability trait T<U>: A + B \{ type I: A + B = Int; type J; val a: Int; val b: Int = 1; fn f(self) -> (); contract c(self) = true; \}",
+    "trait T \{\}",
+    "impl<T: A> A<T> for B with C, D where T: E \{ type I = Int; val a: Int = 1; subscript (mut self, i: Int) -> T \{ 1 \} \}",
+    "impl A \{ pub fn f() -> () \{\} \}",
+    "type A<T> = List<T>;",
+    "val a: Int = 1;",
+    "val a = 1;",
+    "contract c<T>(a: T) = a > 1 else \"no\";",
+    "contract c() \{ a; b else \"no\"; \}",
+    "derive D(ty: Type) -> Impl attrs \{ name: Str = \"\", all: Bool \} \{ 1 \}",
+    "test \"a\" \{\}",
+    "test \"a\" for (a, b) in c where a > b with C \{\}",
+    "test group \"a\" \{ fn f() -> () \{\} test \"b\" \{\} \}",
+    "bench \"a\" \{\}",
+    "fuzz \"a\"(data: Bytes) \{\}",
+] {
+    expect(declaration_again(text) == text);
+}
+
+test "types" for form in [
+    "()",
+    "Self.Item",
+    "http.Router<A, 32, Item = List<List<Int>>>",
+    "(Int, Str)",
+    "[[Int; 2]; N]",
+    "fn() -> ()",
+    "extern fn(Int, mut A, own B) -> Int fails E, F with C, D",
+    "(fn() -> () fails A, B)",
+    "A + B",
+] {
+    val text = "type A = {form};";
+    expect(declaration_again(text) == text);
+}
+
+test "patterns" for pattern in [
+    "x",
+    "_",
+    "mut x",
+    "x @ 1..=9",
+    "-1",
+    "'a'..'z'",
+    "\"GET\" | \"PUT\" | none",
+    "some(x)",
+    "ok(_, ..)",
+    "Shape.Card(brand: .Visa, mut n)",
+    ".Empty",
+    "http.Empty",
+    "User \{ name, mut age, type: 18..=25, .. \}",
+    "(x: Int, (y, _))",
+    "[]",
+    "[first, .., 1 | 2]",
+    "Self(x)",
+] {
+    val text = "test \"a\" for {pattern} in b \{\}";
+    expect(declaration_again(text) == text);
+}
+
+test "imports" {
+    val text = "import ~/a/b;\nimport github.com/x/my-lib.\{A, B as C\};\nimport std/fs as f;";
+    val (tree, problems) = parse_text(text);
+    val again = tree.imports().map(fn(i) {
+        val names = i.names.map(fn((name, new)) => "{name.text}{named(new, " as ", "")}");
+        val alias = named(i.alias, " as ", "");
+        "import {if i.own_package { "~/" } else { "" }}{i.path.map(fn(p) => p.text).join("/")}{listed(names, ".\{", "\}")}{alias};"
+    });
+    expect(problems.is_empty());
+    expect(again.join("\n") == text);
+}
+
+test "literals have values" for (written, value) in [
+    ("7", "7"),
+    ("1.5", "1.5"),
+    ("5ms", "5ms"),
+    ("'\\n'", "'\\n'"),
+    ("b'\\xff'", "255"),
+    ("b\"a\\n\"", "b\"a\\n\""),
+    ("true", "true"),
+    ("\"a\\t\"", "\"a\\t\""),
+] {
+    val (tree, _) = parse_text("val a = {written};");
+    val found = match tree.declarations()[0].item {
+        .Constant(item) => item.value.map(
+            fn(v) => match tree.expr(v) {
+                .Number(n) | .Float(n) | .Duration(n) => n,
+                .Char(c) => "{c:?}",
+                .Byte(b) => "{b}",
+                .Bytes(b) => "{b:?}",
+                .Bool(b) => "{b}",
+                .Text(t) => "{t:?}",
+                _ => "another form",
+            },
+        ),
+        _ => none,
+    };
+    expect(found == some(value));
+}
+
+test "R2705: the documentation of a declaration" {
+    val text = "/// Not this.\nfn f() -> () \{\}\n\n/// One\n///   two\n// no\n///\n@a pub fn g() -> () \{\}";
+    val (tree, _) = parse_text(text);
+    val last = tree.children(tree.root)[1];
+    expect(tree.documentation(last) == ["One", "  two", ""]);
+}

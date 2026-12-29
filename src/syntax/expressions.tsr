@@ -1,0 +1,210 @@
+import ~/diag.{Diagnostic};
+
+/// Whether a name can be followed by the `{` of a struct literal. It can't in
+/// the condition of an `if`, where the `{` begins the block (R2724).
+@derive(Plain, Eq)
+enum Braces { Literal, Block }
+
+/// The operators between two expressions, with their precedence (R2136): a higher
+/// one binds tighter. Those on level 3 can't follow each other.
+val BINARY: Map<Str, (Int, BinaryOperator)> = [
+    "||": (1, .Or),
+    "&&": (2, .And),
+    "==": (3, .Equal),
+    "!=": (3, .NotEqual),
+    "<": (3, .Less),
+    "<=": (3, .LessEqual),
+    ">": (3, .Greater),
+    ">=": (3, .GreaterEqual),
+    "+": (4, .Add),
+    "-": (4, .Subtract),
+    "*": (5, .Multiply),
+    "/": (5, .Divide),
+    "%": (5, .Remainder),
+];
+
+/// The precedence of comparisons.
+val COMPARISON: Int = 3;
+
+impl Parser {
+    /// An expression, with everything that belongs to it.
+    fn expression(mut self, braces: Braces) -> Option<Part> {
+        self.nested(fn(mut p) => p.binary(1, braces))
+    }
+
+    /// Expressions joined by operators whose precedence is at least `level`.
+    /// Those of one level are joined from the left.
+    fn binary(mut self, level: Int, braces: Braces) -> Option<Part> {
+        mut left = try self.unary(braces);
+        mut compared = false;
+        loop {
+            val (written, length) = self.operator();
+            val own_level = BINARY.get(written).map(fn(b) => b.0) ?? 0;
+            if own_level < level.max(1) { return some(left); }
+            if own_level == COMPARISON {
+                if compared {
+                    self.report("R2137", "a comparison can't follow another one: add parentheses");
+                }
+                compared = true;
+            }
+            mut parts = [left];
+            for _ in 0..length { parts.push(self.take()); }
+            parts.push(try self.binary(own_level + 1, braces));
+            left = self.node(.Binary, parts);
+        }
+    }
+
+    /// `-a`, `!a`, or an expression without an operator before it.
+    fn unary(mut self, braces: Braces) -> Option<Part> {
+        if !(self.is_at(.Minus) || self.is_at(.Not)) { return self.postfix(braces); }
+        val operator = self.take();
+        val of = try self.nested(fn(mut p) => p.unary(braces));
+        some(self.node(.Unary, [operator, of]))
+    }
+
+    /// An expression with calls and fields behind it.
+    fn postfix(mut self, braces: Braces) -> Option<Part> {
+        mut of = try self.primary(braces);
+        loop {
+            match self.token().kind {
+                .OpenParen => {
+                    val arguments = try self.arguments();
+                    of = self.node(.Call, [of, arguments]);
+                }
+                .Dot => {
+                    val dot = self.take();
+                    val name = try self.any_name("the name of a field");
+                    of = self.node(.Member, [of, dot, name]);
+                }
+                _ => return some(of),
+            }
+        }
+    }
+
+    /// `(1, name: 2)`
+    fn arguments(mut self) -> Option<Part> {
+        self.list(.Arguments, .OpenParen, .CloseParen, fn(mut p) => p.argument())
+    }
+
+    /// `1` or `name: 1`
+    fn argument(mut self) -> Option<Part> {
+        mut parts: List<Part> = [];
+        if self.names_next() {
+            parts.push(self.take());
+            parts.push(self.take());
+        }
+        parts.push(try self.expression(.Literal));
+        some(self.node(.Argument, parts))
+    }
+
+    /// An expression without an operator, a call or a `.name`.
+    fn primary(mut self, braces: Braces) -> Option<Part> {
+        match self.token().kind {
+            .Name if self.ahead(1).kind == .OpenBrace
+                && (braces == .Literal || self.block_follows()) => { self.literal() }
+            .Name if self.literal_follows() => {
+                // It is one, so what comes after it is still understood.
+                val at = self.ahead(1).at;
+                val message = "a struct literal needs parentheses here";
+                self.problems.push(Diagnostic.error("E0002", "R2724", at, message));
+                self.literal()
+            }
+            .Name => self.word(.Name),
+            .Text => self.constant(),
+            .OpenParen => self.group(),
+            .If => self.condition(),
+            .While => self.repeated(),
+            .OpenBrace => self.block(),
+            .Return => self.returned(braces),
+            k if k.is_constant() => self.constant(),
+            _ => {
+                self.expected("an expression");
+                none
+            }
+        }
+    }
+
+    /// A token that is a value.
+    fn constant(mut self) -> Option<Part> {
+        self.word(if self.is_at(.Text) { .Text } else { .Constant })
+    }
+
+    /// A text without values, such as the name of a test.
+    fn plain_text(mut self, what: Str) -> Option<Part> {
+        if self.is_at(.Text) { return self.constant(); }
+        self.expected(what);
+        none
+    }
+
+    /// `Point { x: 1, y }`
+    fn literal(mut self) -> Option<Part> {
+        val name = self.take();
+        val values = try self.list(.Values, .OpenBrace, .CloseBrace, fn(mut p) => p.value());
+        some(self.node(.Literal, [name, values]))
+    }
+
+    /// `x: 1`, or `x` for the variable with this name.
+    fn value(mut self) -> Option<Part> {
+        mut parts = [try self.any_name("the name of a field")];
+        if self.take_if(.Colon) is some(colon) {
+            parts.push(colon);
+            parts.push(try self.expression(.Literal));
+        }
+        some(self.node(.Value, parts))
+    }
+
+    /// `(1 + 2)` or `()`
+    fn group(mut self) -> Option<Part> {
+        val open = self.take();
+        if self.take_if(.CloseParen) is some(close) {
+            return some(self.node(.Unit, [open, close]));
+        }
+        val inner = try self.expression(.Literal);
+        val close = try self.expect(.CloseParen);
+        some(self.node(.Group, [open, inner, close]))
+    }
+
+    /// `if … { … } else …`
+    fn condition(mut self) -> Option<Part> {
+        mut parts = [self.take(), try self.expression(.Block), try self.block()];
+        if self.take_if(.Else) is some(word) {
+            parts.push(word);
+            parts.push(if self.is_at(.If) { try self.condition() } else { try self.block() });
+        }
+        some(self.node(.If, parts))
+    }
+
+    /// `while … { … }`
+    fn repeated(mut self) -> Option<Part> {
+        val parts = [self.take(), try self.expression(.Block), try self.block()];
+        some(self.node(.While, parts))
+    }
+
+    /// `return`, with a value unless something follows that can't begin one.
+    fn returned(mut self, braces: Braces) -> Option<Part> {
+        mut parts = [self.take()];
+        val ends = match self.token().kind {
+            .Semicolon | .CloseBrace | .CloseParen | .Comma | .End => true,
+            _ => false,
+        };
+        if !ends { parts.push(try self.expression(braces)); }
+        some(self.node(.Return, parts))
+    }
+
+    // ---- Looking ahead -----------------------------------------------------------
+
+    /// Whether another `{` follows after the `{ … }` behind the next token. Then
+    /// it is a struct literal, also where a block is expected (R2725).
+    fn block_follows(self) -> Bool {
+        val end = self.ends[self.next + 1];
+        end is some(e) && self.ahead(e + 1 - self.next).kind == .OpenBrace
+    }
+
+    /// Whether `{ name: …` follows after the next token. No block begins like
+    /// this, so it was meant as a struct literal.
+    fn literal_follows(self) -> Bool {
+        self.ahead(1).kind == .OpenBrace
+            && self.ahead(2).kind == .Name
+            && self.ahead(3).kind == .Colon
+    }
+}

@@ -1,0 +1,133 @@
+impl Parser {
+    /// `some(1) | none`
+    fn pattern(mut self) -> Option<Part> {
+        self.nested(fn(mut p) {
+            val first = try p.one_pattern();
+            if !p.is_at(.Pipe) { return some(first); }
+            mut parts = [first];
+            while p.take_if(.Pipe) is some(pipe) {
+                parts.push(pipe);
+                parts.push(try p.one_pattern());
+            }
+            some(p.node(.EitherPattern, parts))
+        })
+    }
+
+    /// A pattern that can have a type, as in `(x: Int, y)`.
+    fn typed_pattern(mut self) -> Option<Part> {
+        if !self.are_next([.Name, .Colon]) { return self.pattern(); }
+        val parts = [self.take(), self.take(), try self.type_form()];
+        some(self.node(.TypedPattern, parts))
+    }
+
+    /// A pattern without `|`, which can have a name for the whole value.
+    fn one_pattern(mut self) -> Option<Part> {
+        if !self.are_next([.Name, .At]) { return self.unnamed_pattern(); }
+        val parts = [self.take(), self.take(), try self.unnamed_pattern()];
+        some(self.node(.BoundPattern, parts))
+    }
+
+    /// The same without `name @`, which can stand there only once.
+    fn unnamed_pattern(mut self) -> Option<Part> {
+        match self.token().kind {
+            .Name | .SelfType => self.named_pattern(),
+            .Dot | .None => self.variant_pattern(),
+            .Underscore => self.word(.AnyPattern),
+            .Mut => {
+                val parts = [self.take(), try self.name()];
+                some(self.node(.ChangingPattern, parts))
+            }
+            .OpenParen => {
+                self.list(.TuplePattern, .OpenParen, .CloseParen, fn(mut p) => p.typed_pattern())
+            }
+            .OpenBracket => {
+                self.list(
+                    .ListPattern,
+                    .OpenBracket,
+                    .CloseBracket,
+                    fn(mut p) => p.pattern_or_rest(),
+                )
+            }
+            .TextStart => {
+                self.report("R0230", "a text in a pattern can't contain values");
+                none
+            }
+            _ => self.literal_pattern(),
+        }
+    }
+
+    /// `x`, `some(x)`, `Shape.Circle(r)` or `Point { x, y: 0 }`
+    fn named_pattern(mut self) -> Option<Part> {
+        val follows = self.ahead(1).kind;
+        val more = follows == .Dot
+            || follows == .Less
+            || follows == .OpenParen
+            || follows == .OpenBrace;
+        if self.is_at(.Name) && !more { return self.word(.NamePattern); }
+        mut parts = [try self.named_type()];
+        if self.is_at(.OpenBrace) {
+            parts.push(try self.pattern_fields(.OpenBrace, .CloseBrace));
+            return some(self.node(.StructPattern, parts));
+        }
+        if self.is_at(.OpenParen) { parts.push(try self.pattern_fields(.OpenParen, .CloseParen)); }
+        some(self.node(.VariantPattern, parts))
+    }
+
+    /// `.Circle(r)` or `none`
+    fn variant_pattern(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        if self.ahead(-1).kind == .Dot {
+            parts.push(try self.name("a variant"));
+            if self.is_at(.OpenParen) {
+                parts.push(try self.pattern_fields(.OpenParen, .CloseParen));
+            }
+        }
+        some(self.node(.VariantPattern, parts))
+    }
+
+    /// The fields of a variant or a struct in a pattern: `(a, size: b, ..)`, or
+    /// with braces. In braces, a name alone is the field and the variable.
+    fn pattern_fields(mut self, open: TokenKind, close: TokenKind) -> Option<Part> {
+        self.list(.PatternFields, open, close, fn(mut p) {
+            if p.is_at(.DotDot) { return p.word(.RestPattern); }
+            mut parts: List<Part> = [];
+            if p.names_next() {
+                parts.push(p.take());
+                parts.push(p.take());
+            } else if open == .OpenBrace {
+                parts.extend(p.optional([.Mut]));
+                parts.push(try p.name("the name of a field"));
+                return some(p.node(.PatternField, parts));
+            }
+            parts.push(try p.pattern());
+            some(p.node(.PatternField, parts))
+        })
+    }
+
+    /// In a list, `..` stands for the items that nothing else matches.
+    fn pattern_or_rest(mut self) -> Option<Part> {
+        if self.is_at(.DotDot) { self.word(.RestPattern) } else { self.pattern() }
+    }
+
+    /// `'a'`, `-1` or `0..=9`. A range has both ends (R0230).
+    fn literal_pattern(mut self) -> Option<Part> {
+        val from = try self.end_of_range("a pattern");
+        if !(self.is_at(.DotDot) || self.is_at(.DotDotEqual)) { return some(from); }
+        val parts = [from, self.take(), try self.end_of_range("the end of the range")];
+        some(self.node(.RangePattern, parts))
+    }
+
+    /// A literal, which can be a negative number.
+    fn end_of_range(mut self, what: Str) -> Option<Part> {
+        mut parts: List<Part> = [];
+        if self.are_next([.Minus, .Number]) || self.are_next([.Minus, .Float]) {
+            parts.push(self.take());
+        }
+        if !self.token().kind.is_constant() && !self.is_at(.Text) {
+            self.expected(what);
+            return none;
+        }
+        parts.push(try self.constant());
+        some(self.node(.LiteralPattern, parts))
+    }
+}
