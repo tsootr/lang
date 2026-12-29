@@ -62,6 +62,9 @@ val OF_DECLARATIONS: List<Str> = [
     "E1901",
 ];
 
+/// How the codes of the errors about moves and borrows begin.
+val OF_MOVES: Str = "E03";
+
 /// The `tsootr.toml` of a package in a `.txt` file that has none.
 val MANIFEST: Str = """
     [package]
@@ -94,10 +97,20 @@ struct Outcome {
     errors: List<Str>,
     /// The same for each warning, if there is no error.
     warnings: List<Str>,
-    /// Whether the compiler can't do something in the program yet.
-    is_partial: Bool,
+    /// What the compiler couldn't check in the program yet.
+    checked: Checked,
     /// What the program does, if it has a `main` and no errors.
     run: Option<Output>,
+}
+
+/// How much of a program a compiler could check.
+@derive(Plain, Eq, Debug)
+enum Checked {
+    All,
+    /// It found all errors, except for those about moves and borrows.
+    Types,
+    /// Something in it isn't known yet.
+    Declarations,
 }
 
 /// A program to compare: its files, or the package where it is.
@@ -115,6 +128,8 @@ enum Verdict {
     Same,
     /// The new one can't do something in it yet. What could be compared is the same.
     Partial,
+    /// The same, except that the new one doesn't check moves in it yet.
+    Unmoved,
     /// With what both have found.
     Different(Str),
 }
@@ -160,7 +175,7 @@ fn main() -> () fails Error {
     };
     mut verdicts = parts.0.flat_map(fn(p) => p.copy());
     verdicts.extend(parts.1.flat_map(fn(p) => p.copy()));
-    mut partial = 0;
+    mut (partial, unmoved) = (0, 0);
     for (name, verdict) in verdicts.sorted_by_key(fn(v) => v.0.copy()) {
         val is_listed = listed.any(fn(l) => l.0 == name);
         match verdict {
@@ -169,8 +184,9 @@ fn main() -> () fails Error {
                 println("{name} differs\n{d}");
                 wrong += 1;
             }
-            .Same | .Partial => {
+            .Same | .Partial | .Unmoved => {
                 if verdict == .Partial { partial += 1; }
+                if verdict == .Unmoved { unmoved += 1; }
                 if is_listed {
                     println("{name} is listed, but doesn't differ");
                     wrong += 1;
@@ -179,7 +195,7 @@ fn main() -> () fails Error {
         }
     }
     println(
-        "{cases.len()} programs, {partial} not yet, {listed.len()} known differences, {wrong} problems",
+        "{cases.len()} programs, {partial} not yet, {unmoved} without moves, {listed.len()} known differences, {wrong} problems",
     );
     if wrong > 0 { os.exit(1); }
 }
@@ -256,10 +272,12 @@ fn compare(args: Args, seal: UInt, name: Str, case: Case) -> Verdict
         val b = spawn { try outcome(args.new, none, case, args.work / "new/{folder}") };
         (try a.join(), try b.join())
     };
-    val is_partial = new.is_partial;
-    val fits = if is_partial { old.agrees(new) } else { old == new };
-    if !fits { return .Different("  old: {old.show()}\n  new: {new.show()}"); }
-    if is_partial { .Partial } else { .Same }
+    val (fits, verdict): (Bool, Verdict) = match new.checked {
+        .All => (old == new, .Same),
+        .Types => (old.errors.filter(fn(e) => !e.starts_with(OF_MOVES)) == new.errors, .Unmoved),
+        .Declarations => (old.agrees(new), .Partial),
+    };
+    if fits { verdict } else { .Different("  old: {old.show()}\n  new: {new.show()}") }
 }
 
 /// Checks an example, or reads what the compiler said about it before if that has the
@@ -330,19 +348,20 @@ fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcom
         return Outcome.stopped(errors, some(checked));
     }
     if !errors.is_empty() { return Outcome.stopped(errors, none); }
+    val checked_all: Checked = if said.contains("moves aren't checked yet") { .Types } else { .All };
     val warnings = reported(said, "warning").filter(
         fn(w) => LINTS.any(fn(l) => w.starts_with("{l} ")),
     );
-    if !(case is .Files(_)) { return Outcome { errors, warnings, is_partial: false, run: none }; }
+    if !(case is .Files(_)) { return Outcome { errors, warnings, checked: checked_all, run: none }; }
     val built = try run(compiler, ["build", target], folder);
     if built.status != 0 {
-        return Outcome { errors, warnings, is_partial: false, run: some(only_code(built)) };
+        return Outcome { errors, warnings, checked: checked_all, run: some(only_code(built)) };
     }
     val programs = (try fs.read_dir(folder / "target/debug")).filter(
         fn(e) => e.path.extension().is_none() && e.kind == .File,
     );
     val first = programs.map(fn(e) => e.path.copy()).sorted().first() ?? panic("nothing was built");
-    Outcome { errors, warnings, is_partial: false, run: some(try run(first, [], folder)) }
+    Outcome { errors, warnings, checked: checked_all, run: some(try run(first, [], folder)) }
 }
 
 /// The words of a compiler may differ, its exit code may not.
@@ -400,7 +419,12 @@ impl Outcome {
     /// A program that isn't built.
     fn stopped(own errors: List<Str>, own run: Option<Output>) -> Outcome {
         val is_partial = errors.any(fn(e) => e.starts_with("not-yet "));
-        Outcome { errors, warnings: [], is_partial, run }
+        Outcome {
+            errors,
+            warnings: [],
+            checked: if is_partial { .Declarations } else { .All },
+            run,
+        }
     }
 
     /// Whether the new compiler, which couldn't check everything, is right so far: all of
