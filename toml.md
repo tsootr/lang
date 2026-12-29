@@ -25,14 +25,17 @@ import std/toml;
 @derive(Data, Debug)
 struct Settings {
     name: Str,
-    port: Int = 8080,
-    started: Option<Time>,
+    @data(default) port: Int = 8080,
+    started: Option<Str>,
     database: Database,
     @data(rename: "worker") workers: List<Worker>,
 }
 
 @derive(Data, Debug)
-struct Database { url: Str, pool: Int = 10 }
+struct Database {
+    url: Str,
+    @data(default) pool: Int = 10,
+}
 
 @derive(Data, Debug)
 struct Worker { queue: Str, concurrency: Int }
@@ -45,7 +48,7 @@ println(settings.workers.map(fn(w) => "{w.queue}×{w.concurrency}"));
 // [emails×4, invoices×2]
 ```
 
-The file it reads, `settings.toml` (missing keys take the field defaults):
+The file it reads, `settings.toml` (a missing key takes the default of a field with `@data(default)`):
 
 ```toml
 name = "billing"
@@ -75,6 +78,7 @@ For application configuration that also reads environment variables and command-
 | `toml.decode_reader<T: Data>(mut r: Reader) -> T fails TomlError, IoError` | the same, from a stream |
 | `toml.encode<T: Data>(value: T) -> Str` | nested structs become `[tables]`, lists of structs become `[[arrays of tables]]` |
 | `toml.parse(text: Str) -> toml.Value fails TomlError` | into a dynamic value |
+| `toml.parse_with_places(text: Str) -> List<toml.Entry> fails toml.NotToml` | the keys and values with their places in the text, for programs that report mistakes in a file ([below](#values-with-their-places)) |
 
 ## How types map to TOML
 
@@ -88,10 +92,8 @@ For application configuration that also reads environment variables and command-
 | `Option<T>` | the key is left out for `none`, and a missing key decodes as `none`: TOML has no `null` |
 | enum without data | its variant name as a string |
 | enum with data | a table with the tag key, as in JSON |
-| `Time` | an offset date-time: `2026-03-01T09:00:00Z` |
-| `Date` | a local date: `2026-03-01` |
 | `Duration` | a string: `"30s"`, `"1h30m"` |
-| local date-times and local times | decode into `Str`, or any type that implements `Parse` |
+| dates and times, with or without a zone | decode into `Str`: `2026-03-01T09:00:00Z`. `Time` and `Date` follow with [`std/time`](time.md) |
 
 All `data: (…)` attributes apply as described in [json](json.md#attributes).
 
@@ -101,7 +103,8 @@ All `data: (…)` attributes apply as described in [json](json.md#attributes).
 // declared in std/toml
 enum Value {
     Str(Str), Int(Int), Float(Float), Bool(Bool),
-    Time(Time), Date(Date), LocalDateTime(Str), LocalTime(Str),
+    // The text that is written: `2026-03-01T09:00:00Z`, `2026-03-01`.
+    Time(Str), Date(Str), LocalDateTime(Str), LocalTime(Str),
     Array(List<Value>), Table(Map<Str, Value>),
 }
 ```
@@ -112,31 +115,57 @@ enum Value {
 | `fn as_str(self) -> Option<Str>`, `as_int`, `as_float`, `as_bool`, `as_table`, `as_array` | the content if the value has that kind, else `none` |
 | `fn decode<T: Data>(self) -> T fails TomlError` | converts the value, or a part of it, to a typed value |
 | `fn to_str(self) -> Str` | writes it back as TOML |
+| `fn of<T: Data>(value: T) -> Value` | a typed value in this form |
+
+`toml.encode` writes the dates of a `Value` as strings, and `to_str` as dates.
+
+## Values with their places
+
+A compiler or an editor has to show where a value is written. `toml.parse_with_places` keeps the place of each key and value, in the order of the text:
+
+```tsootr
+val text = "name = \"billing\"\nport = true";
+for e in try toml.parse_with_places(text) {
+    println("{e.key}: {e.value.content.kind()} at {e.value.at.start}");
+}
+// Output:
+// name: string at 7
+// port: boolean at 24
+```
+
+```tsootr fragment
+// declared in std/toml
+struct Entry { key: Str, key_at: Place, value: Placed }
+struct Placed { content: Content, at: Place }
+struct Place { start: Int, end: Int }       // bytes of the text
+struct NotToml { at: Place, reason: Str }   // the error
+```
+
+`Content` has the variants of `Value`, with `List<Placed>` for an array and `List<Entry>` for a table. The place of a `[table]` is its name, and that of a `[[table]]` its line.
 
 ## Errors
 
 ```tsootr fragment
 // declared in std/toml
-@derive(Error, Debug)
 enum TomlError {                                     // toml.TomlError
-    @{ msg: "invalid TOML at line {line}, column {column}: {reason}" }
+    // invalid TOML at line 3, column 5: the key `pool` is defined twice
     Syntax(line: Int, column: Int, reason: Str),
 
-    @{ msg: "line {line}: expected {expected} for `{path}`, found {found}" }
+    // line 3: expected integer for `pool`, found string
     WrongType(path: Str, line: Int, expected: Str, found: Str),
 
-    @{ msg: "missing key `{path}`" }
+    // missing key `url`
     MissingKey(path: Str),
 
-    @{ msg: "unknown key `{path}`" }
+    // unknown key `pol`
     UnknownKey(path: Str),
 
-    @{ msg: "key `{path}` is defined twice" }
-    Duplicate(path: Str),
+    // line 3: unknown variant "loud" for `level`
+    UnknownVariant(path: Str, line: Int, value: Str),
 }
 ```
 
-`path` uses the TOML key names, such as `worker[1].concurrency`.
+`path` uses the TOML key names, such as `worker[1].concurrency`. `line` is 0 for `Value.decode`, whose value has no text.
 
 ## Testing
 
