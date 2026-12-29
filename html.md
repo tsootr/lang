@@ -71,7 +71,7 @@ error[E1401]: unclosed element <section>
    |     --- the literal ends before </section>
 ```
 
-Whitespace is kept as written, except that the common indentation of a `"""` literal is removed. `tsootr fmt` formats the HTML inside literals.
+Whitespace is kept as written, except that the common indentation of a `"""` literal is removed. `tsootr fmt` doesn't change the HTML inside literals, because spaces are a part of it.
 
 ## Escaping by position
 
