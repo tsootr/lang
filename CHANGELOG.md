@@ -16,6 +16,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 - A type or trait that another module hides is an error also when it is written with its module, as in `p: shapes.Hidden` ([R1222](docs/rules/12-modules.md#r1222-who-can-see-an-item)). It was accepted before.
 - A mistake in `tsootr.toml` is one error, and doesn't lead to others.
+- A loop in the action of a `defer` works also when a panic runs the action, and the loop declares a value that is dropped.
 - `../lib` can be a member of a workspace.
 - `tsootr build` and `run` end with the code 2 if the package has no program to build.
 - `tsootr fmt` keeps the code as it is when comments stand in unusual places. After a `/* … */` with several lines, it could write spaces into the middle of a line, and it could write `pub(pkg,)`.
