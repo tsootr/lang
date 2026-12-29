@@ -103,98 +103,31 @@ impl Tree {
     pub fn statement(self, n: Id<Node>) -> Statement {
         val inside = self.children(n);
         match self.nodes[n].kind {
-            .Let => .Let(
-                pattern: inside[0],
-                changes: self.has(n, .Mut),
-                form: if inside.len() == 3 { some(inside[1]) } else { none },
-                value: inside[inside.len() - 1],
-            ),
-            .Assign => {
-                val (written, _) = self.operator(n);
-                .Assign(to: inside[0], operator: ASSIGNING.get(written) ?? none, value: inside[1])
+            .Let => {
+                val count = inside.len();
+                val has_value = self.has(n, .Assign);
+                .Let(
+                    pattern: inside[0],
+                    changes: self.has(n, .Mut),
+                    form: if self.has(n, .Colon) { some(inside[1]) } else { none },
+                    value: if has_value { some(inside[count - 1]) } else { none },
+                )
             }
-            .ExpressionStatement => .Expression(inside[0]),
+            .ExpressionStatement | .AssignStatement => .Expression(inside[0]),
+            .Defer => .Defer(on_error: self.has(n, .Errdefer), body: inside[0]),
+            .Guard => .Guard(condition: inside[0], other: inside[1]),
+            .Declaration => .Declaration(self.declaration(n)),
             .Wrong => .Wrong,
             _ => panic("no statement has this kind of node"),
         }
-    }
-
-    /// The expression at a node.
-    pub fn expr(self, n: Id<Node>) -> Expr {
-        val inside = self.children(n);
-        match self.nodes[n].kind {
-            .Name => .Name(self.name(n)),
-            .Constant => self.constant(self.token(n, fn(_) => true)),
-            .Text => .Text(self.plain_text(n)),
-            .Unit => .Unit,
-            .Group => .Group(inside[0]),
-            .Unary => .Unary(if self.has(n, .Not) { .Not } else { .Negate }, inside[0]),
-            .Binary => {
-                val (written, at) = self.operator(n);
-                val (_, operator) = BINARY.get(written)
-                    ?? panic("the parser joined with {written}");
-                .Binary(left: inside[0], operator, at, right: inside[1])
-            }
-            .Call => .Call(inside[0], self.arguments(inside[1])),
-            .Member => .Member(inside[0], self.any_name(n)),
-            .Literal => .Literal(
-                self.name(n),
-                self.children(inside[0]).map(
-                    fn(v) => FieldValue { name: self.any_name(v), value: self.children(v).first() },
-                ),
-            ),
-            .If => .If(condition: inside[0], then: inside[1], other: inside.get(2)),
-            .While => .While(condition: inside[0], body: inside[1]),
-            .Block => .Block(self.block(inside)),
-            .Return => .Return(inside.first()),
-            .Wrong => .Wrong,
-            _ => panic("no expression has this kind of node"),
-        }
-    }
-
-    /// The value of a token that is one.
-    fn constant(self, t: Token) -> Expr {
-        val written = self.text(t.at);
-        match t.kind {
-            .Number => .Number(written),
-            .Float => .Float(written),
-            .Duration => .Duration(written),
-            // What the lexer has refused has no value. U+FFFD stands for it.
-            .Char => .Char(character(written) ?? '\u{FFFD}'),
-            .Byte => .Byte(bytes_of(written).get(0) ?? 0),
-            .Bytes => .Bytes(bytes_of(written)),
-            _ => .Bool(t.kind == .True),
-        }
-    }
-
-    /// What a text without values stands for.
-    fn plain_text(self, n: Id<Node>) -> Str {
-        val at = self.at(n);
-        joined(parts_of_text(raw: false, written: [(self.text(at), at.start)])[0])
-    }
-
-    /// The arguments of a call or an attribute.
-    fn arguments(self, n: Id<Node>) -> List<Argument> => self.children(n).map(
-        fn(a) => Argument {
-            name: if self.has(a, .Colon) { some(self.any_name(a)) } else { none },
-            value: self.child(a, 0),
-        },
-    );
-
-    /// The operator of a node, which can have several tokens, and its place.
-    fn operator(self, n: Id<Node>) -> (Str, Span) {
-        val all = self.tokens_of(n);
-        // A statement ends with a `;`.
-        val signs = all.filter(fn(t) => t.kind != .Semicolon);
-        val at = signs[0].at.to(signs[signs.len() - 1].at);
-        (self.text(at), at)
     }
 
     /// The last part of a block is its value when it is an expression.
     fn block(self, parts: List<Id<Node>>) -> Block {
         val value = parts.last().filter(
             fn(n) => match self.nodes[n].kind {
-                .Let | .Assign | .ExpressionStatement | .Wrong => false,
+                .Let | .AssignStatement | .ExpressionStatement | .Defer | .Guard => false,
+                .Declaration | .Wrong => false,
                 _ => true,
             },
         );
@@ -261,11 +194,15 @@ impl Tree {
     /// The first of them.
     fn name(self, n: Id<Node>) -> Name => self.names(n)[0].copy();
 
-    /// The name of a function or a field, which can be a reserved word. It is the
-    /// last one: a word such as `fn` or `mut` stands before it.
+    /// The name of a function or a field, which can be a reserved word or, in a
+    /// tuple, a number. It is the last one: a word such as `fn` or `mut` stands
+    /// before it.
     fn any_name(self, n: Id<Node>) -> Name {
         val words = self.tokens_of(n).filter(
-            fn(t) => WORDS.contains_key(self.text(t.at)) || t.kind == .Name,
+            fn(t) => match t.kind {
+                .Name | .Number | .Underscore => true,
+                _ => WORDS.contains_key(self.text(t.at)),
+            },
         );
         self.name_of(words[words.len() - 1])
     }

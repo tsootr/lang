@@ -23,6 +23,10 @@ struct Parser {
 /// compiler, which calls itself for each level.
 val DEEPEST: Int = 200;
 
+/// How many parts a chain can have, such as `1 + 1 + …` (R2746). Each part contains
+/// the one before, so the later stages call themselves for each of them.
+val LONGEST_CHAIN: Int = 1000;
+
 /// A place that the parser has passed. What it has read since then can become a
 /// `Wrong` node.
 @derive(Plain)
@@ -190,7 +194,9 @@ impl Parser {
         while !self.is_at(close) {
             val from = self.mark();
             val found = read(&self);
-            val ends = self.is_at(.Comma) || self.is_at(close);
+            val ends = self.is_at(.Comma)
+                || self.is_at(close)
+                || found is some(f) && self.is_arm_with_block(f);
             if found.is_some() && !ends { self.expected("`,` or {close.written()}"); }
             if found is some(part) && ends {
                 parts.push(part);
@@ -338,10 +344,37 @@ impl Parser {
 
     // ---- Nodes -------------------------------------------------------------------
 
+    /// One more part of a chain, which contains the parts before it. `none` if the
+    /// chain is too long.
+    fn chained(mut self, kind: NodeKind, own parts: List<Part>) -> Option<Part> {
+        val links = self.links(parts) + 1;
+        if links >= LONGEST_CHAIN {
+            self.report("R2746", "a chain can't have more than {LONGEST_CHAIN} parts");
+            return none;
+        }
+        val at = self.around(parts);
+        some(.Node(self.nodes.add(Node { kind, parts, at, links })))
+    }
+
+    /// How many links of chains are in one of these parts, inside each other.
+    fn links(self, parts: List<Part>) -> Int => parts.fold(
+        0,
+        fn(most, p) => match p {
+            .Node(n) => most.max(self.nodes[n].links),
+            .Token(_) => most,
+        },
+    );
+
     /// A new node with these parts, of which there is at least one.
     fn node(mut self, kind: NodeKind, own parts: List<Part>) -> Part {
-        val at = self.span(parts[0]).to(self.span(parts[parts.len() - 1]));
-        .Node(self.nodes.add(Node { kind, parts, at }))
+        val at = self.around(parts);
+        val links = self.links(parts);
+        .Node(self.nodes.add(Node { kind, parts, at, links }))
+    }
+
+    /// The place from the first part to the last one.
+    fn around(self, parts: List<Part>) -> Span {
+        self.span(parts[0]).to(self.span(parts[parts.len() - 1]))
     }
 
     /// A node with the next token as its only part.
@@ -380,7 +413,7 @@ impl Parser {
             }
         }
         if !parts.is_empty() { return self.node(.Wrong, parts); }
-        .Node(self.nodes.add(Node { kind: .Wrong, parts, at: self.token().at.before() }))
+        .Node(self.nodes.add(Node { kind: .Wrong, parts, at: self.token().at.before(), links: 0 }))
     }
 
     /// Where a part is.

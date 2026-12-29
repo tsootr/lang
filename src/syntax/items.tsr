@@ -2,12 +2,12 @@ import ~/base.{Id};
 
 /// Where a declaration stands. It decides which ones are allowed.
 @derive(Plain, Eq)
-enum Place { Module, Trait, Impl }
+enum Place { Module, Trait, Impl, Block }
 
 impl Place {
     /// What can stand there, for messages.
     fn items(self) -> Str => match self {
-        .Module => "a declaration, such as `fn`, `struct` or `val`",
+        .Module | .Block => "a declaration, such as `fn`, `struct` or `val`",
         .Trait => "a function, a type, a constant or a contract",
         .Impl => "a function, a type, a constant, a contract or a subscript",
     };
@@ -127,23 +127,38 @@ impl Parser {
     /// A declaration with its attributes and its visibility.
     fn declaration(mut self, place: Place) -> Option<Part> {
         mut parts = try self.attributes();
-        if self.is_at(.Pub) { parts.push(try self.visibility()); }
+        if self.is_at(.Pub) {
+            if place == .Trait {
+                self.report(
+                    "R1224",
+                    "a trait says who sees its functions, so `pub` can't stand here",
+                );
+                return none;
+            }
+            parts.push(try self.visibility());
+        }
         parts.push(try self.item(place));
         some(self.node(.Declaration, parts))
     }
 
     /// The item itself, by its first word. What can stand here depends on the place.
     fn item(mut self, place: Place) -> Option<Part> {
+        self.foreign_modifiers();
+        if self.is_foreign_variable() {
+            self.foreign_variable_word(place);
+            return self.constant_rest([], place);
+        }
+        if self.foreign_declaration() { return none; }
         match self.token().kind {
             .Fn => return self.function(),
             .Comptime if self.ahead(1).kind == .Fn => return self.function(),
             .Val => return self.constant_item(place),
             .Contract => return self.contract (),
-            .Type if place != .Module => return self.associated(),
+            .Type if place == .Trait || place == .Impl => return self.associated(),
             .Subscript if place == .Impl => return self.subscript_item(),
             _ => {}
         }
-        if place == .Module {
+        if place == .Module || place == .Block {
             match self.token().kind {
                 .Struct => return self.structure(),
                 .Enum => return self.enumeration(),
@@ -320,6 +335,7 @@ impl Parser {
     /// `self`, or `name: type = value` with an optional word before it.
     fn param(mut self) -> Option<Part> {
         mut parts = try self.attributes();
+        self.foreign_convention();
         val marks: List<TokenKind> = [.Mut, .Own, .Comptime];
         val first = self.token().kind;
         parts.extend(self.optional(marks));
@@ -346,6 +362,11 @@ impl Parser {
 
     /// `<T, U: Ord = Int, comptime N: Int>`
     fn generics(mut self) -> Option<Part> {
+        if self.are_next([.Less, .Greater]) {
+            _ = self.take();
+            self.expected("a type parameter");
+            return none;
+        }
         self.list(.Generics, .Less, .Greater, fn(mut p) {
             mut parts = p.optional([.Comptime]);
             parts.push(try p.name());
@@ -370,6 +391,8 @@ impl Parser {
     fn structure(mut self) -> Option<Part> {
         mut parts = [self.take(), try self.name()];
         if self.is_at(.Less) { parts.push(try self.generics()); }
+        val help = "put the other struct in a field, or the functions they share in a `trait`";
+        parts.extend(try self.foreign_extends(help));
         if self.is_at(.Where) { parts.push(try self.where_clause()); }
         if self.is_at(.OpenBrace) {
             parts.push(try self.fields());
@@ -455,6 +478,7 @@ impl Parser {
         parts.push(try self.expect(.Trait));
         parts.push(try self.name());
         if self.is_at(.Less) { parts.push(try self.generics()); }
+        parts.extend(try self.foreign_extends("write `trait A: B`"));
         if self.is_at(.Colon) { parts.push(try self.bounds()); }
         parts.push(try self.members(.Trait));
         some(self.node(.Trait, parts))
@@ -501,8 +525,15 @@ impl Parser {
     /// `val LIMIT: Int = 10;`. Only outside of traits and `impl` blocks, the type
     /// can be missing (R0534), and only in a trait the value.
     fn constant_item(mut self, place: Place) -> Option<Part> {
-        mut parts = [self.take(), try self.name()];
-        if place != .Module || self.is_at(.Colon) {
+        val word = self.take();
+        self.constant_rest([word], place)
+    }
+
+    /// What stands behind the `val`.
+    fn constant_rest(mut self, own before: List<Part>, place: Place) -> Option<Part> {
+        mut parts = before;
+        parts.push(try self.name());
+        if place == .Trait || place == .Impl || self.is_at(.Colon) {
             parts.push(try self.expect(.Colon));
             parts.push(try self.type_form());
         }

@@ -34,7 +34,7 @@ It is declared in an `impl` block or a trait, takes `self`, and is called as `x.
 
 ### R1706 `else` gives a message
 
-`else "…"` can follow each condition. The text can show the parameters, and stands in the report.
+`else` and an expression of type `Str` can follow each condition, usually a text such as `else "{n} is too big"`. It can use the parameters, and stands in the report.
 
 ### R1707 A contract is also a function
 

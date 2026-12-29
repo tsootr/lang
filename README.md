@@ -54,8 +54,8 @@ The example is the lint `unread-variable`.
 The example is `while`.
 
 1. **The rules**, as above ([R0252](docs/rules/02-expressions.md#r0252-while-tests-before-each-pass) and [R0254](docs/rules/02-expressions.md#r0254-for-and-while-have-the-value-)).
-2. **The syntax:** its words in [token.tsr](src/syntax/token.tsr), its node in [node.tsr](src/syntax/node.tsr), and how it is read in the file beside it with similar forms, here [expressions.tsr](src/syntax/expressions.tsr).
-3. **The two variants:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view.tsr](src/syntax/view.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr).
+2. **The syntax:** its words in [token.tsr](src/syntax/token.tsr), its node in [node.tsr](src/syntax/node.tsr), and how it is read in the file beside it with similar forms, here [control.tsr](src/syntax/control.tsr).
+3. **The two variants:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view_expressions.tsr](src/syntax/view_expressions.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr).
 4. **The errors of the compiler** now name every place that has to decide something: its type in `check`, its parts in `typed.tsr`, and its steps in `lower`. A form that SIR can already say needs nothing after that. `while` is made of blocks, so `lir` and `x64` didn't change, and in `own` only the words of an error.
 5. **The comparison** gets one program that runs, and one for each kind of mistake.
 

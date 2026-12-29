@@ -22,6 +22,8 @@ It is the character U+FEFF, with which some editors begin a file. This holds for
 
 ### R2746 Code nests at most 200 levels deep
 
+A chain, such as `a + b + c`, `f().g().h()` or `if … else if …`, isn't nested, and has at most 1000 parts.
+
 - Error: E0002
 
 ### R2703 `//` begins a comment until the end of the line

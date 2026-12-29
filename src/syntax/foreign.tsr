@@ -1,0 +1,248 @@
+import ~/diag.{Diagnostic};
+
+// Forms of other languages (R2738). Their words are ordinary names in Tsootr
+// (R2737), so what stands behind them has to show that no name is meant.
+//
+// Each function here reports the form, and takes the word that Tsootr doesn't
+// have. The parser then goes on as if the form of Tsootr was written, so one
+// mistake is one error.
+
+/// The words that begin a variable elsewhere.
+val VARIABLES: List<Str> = ["let", "var", "const", "static"];
+
+/// The words that stand before `fn`, `impl` or `trait` elsewhere.
+val MODIFIERS: List<Str> = ["async", "unsafe", "gen", "static"];
+
+/// The words that begin a declaration elsewhere.
+val DECLARATIONS: List<Str> = ["class", "actor", "effect", "macro"];
+
+/// The operator that is meant by a word such as `and`.
+fn own_word(written: Str) -> Str => match written {
+    "and" => "&&",
+    "or" => "||",
+    _ => written,
+};
+
+impl Parser {
+    /// Reports the next token as a part of another language.
+    fn foreign(mut self, what: Str, help: Str) -> () {
+        val message = "Tsootr {what}";
+        val problem = Diagnostic.error("E0001", "R2738", self.token().at, message);
+        self.problems.push(problem.with_help(help));
+    }
+
+    /// Whether the token `n` places after the next one is one of these words.
+    fn is_one_of(self, words: List<Str>, n: Int = 0) -> Bool {
+        val t = self.ahead(n);
+        t.kind == .Name && words.any(fn(w) => w == self.text(t.at))
+    }
+
+    /// Reports a word that is left out in Tsootr, and takes it.
+    fn foreign_word(mut self) -> () {
+        val word = self.text(self.token().at);
+        val help = match word {
+            "async" => "remove it: any function can wait, and `spawn` starts a task",
+            "await" => "remove it: a call waits for its result by itself",
+            "unsafe" => "remove it, or write `@system` in a package that contains system code",
+            "gen" => "implement `Iterator`, whose `next` gives one item at a time",
+            _ => "remove it: a function in an `impl` block without `self` belongs to the type",
+        };
+        self.foreign("has no `{word}`", help);
+        _ = self.take();
+    }
+
+    // ---- Variables ---------------------------------------------------------------
+
+    /// Whether `let x`, `var x`, `const X`, `static X` or `let (a, b) =` follows.
+    fn is_foreign_variable(self) -> Bool {
+        if !self.is_one_of(VARIABLES) { return false; }
+        match self.ahead(1).kind {
+            .Name | .Mut | .Underscore => true,
+            // `let(a, b)` alone is a call.
+            .OpenParen => {
+                val end = self.ends[self.next + 1] ?? return false;
+                self.ahead(end + 1 - self.next).kind == .Assign
+            }
+            _ => false,
+        }
+    }
+
+    /// Reports the word before a variable, and takes it with a `mut` behind it.
+    fn foreign_variable_word(mut self, place: Place) -> () {
+        val word = self.text(self.token().at);
+        val changes = self.ahead(1).kind == .Mut;
+        val at = if changes { 2 } else { 1 };
+        val is_name = self.ahead(at).kind == .Name;
+        val is_pattern = is_name && self.ahead(at + 1).kind == .OpenParen;
+        val name = if is_name && !is_pattern { self.text(self.ahead(at).at) } else { "x" };
+        val help = if word == "static" || place != .Block {
+            "write `val {name} = …`: outside functions, its value is computed when the program is built"
+        } else if is_pattern {
+            "write `guard value is pattern else \{ … \}`, or use `match`"
+        } else if word == "const" {
+            "write `val {name} = …`"
+        } else if changes {
+            "write `mut {name} = …`"
+        } else {
+            "write `val {name} = …`, or `mut {name} = …` for a variable that changes"
+        };
+        self.foreign("has no `{word}`", help);
+        _ = self.take();
+        _ = self.take_if(.Mut);
+    }
+
+    /// `let pattern: type = value;`, and the `else` that can follow in Rust.
+    fn foreign_variable(mut self) -> Option<Part> {
+        self.foreign_variable_word(.Block);
+        mut parts = [try self.pattern()];
+        if self.take_if(.Colon) is some(colon) {
+            parts.push(colon);
+            parts.push(try self.type_form());
+        }
+        parts.extend(try self.default_value());
+        if !self.is_at(.Else) { return self.end_statement(.Wrong, parts); }
+        parts.push(self.take());
+        parts.push(try self.block());
+        parts.extend(self.optional([.Semicolon]));
+        some(self.node(.Wrong, parts))
+    }
+
+    // ---- Declarations ------------------------------------------------------------
+
+    /// Whether `class A`, `async fn` or something similar follows.
+    fn is_foreign_item(self) -> Bool {
+        if self.is_one_of(DECLARATIONS) { return self.ahead(1).kind == .Name; }
+        mut n = 0;
+        while self.is_one_of(MODIFIERS, n) { n += 1; }
+        match self.ahead(n).kind {
+            // Without a name, it is a closure.
+            .Fn => n > 0 && self.is_any_name(n + 1),
+            .Impl | .Trait => n > 0 && self.is_word("unsafe", n: n - 1),
+            _ => false,
+        }
+    }
+
+    /// Takes the words before `fn`, `impl` or `trait` that Tsootr doesn't have.
+    fn foreign_modifiers(mut self) -> () {
+        if !self.is_foreign_item() { return; }
+        while self.is_one_of(MODIFIERS) { self.foreign_word(); }
+    }
+
+    /// Reports `class A …` and other declarations that Tsootr has nothing similar
+    /// for. `false` if there is none.
+    fn foreign_declaration(mut self) -> Bool {
+        if !self.is_one_of(DECLARATIONS) || self.ahead(1).kind != .Name { return false; }
+        val name = self.text(self.ahead(1).at);
+        val (what, help) = match self.text(self.token().at) {
+            "class" => (
+                "classes",
+                "use `struct {name} \{ … \}` with `impl {name} \{ … \}`; for types that share functions, use a `trait`",
+            ),
+            "actor" => ("actors", "use a task that owns the data and receives from a channel"),
+            "effect" => ("effects", "use a capability: `capability trait {name} \{ … \}`"),
+            _ => ("macros", "use a function, a `comptime` function, or a `derive`"),
+        };
+        self.foreign("has no {what}", help);
+        true
+    }
+
+    /// `struct A extends B`, `trait A extends B, C`
+    fn foreign_extends(mut self, help: Str) -> Option<List<Part>> {
+        if !self.is_word("extends") { return some([]); }
+        self.foreign("has no `extends`", help);
+        some([try self.series(.Wrong, fn(mut p) => p.type_form(), fn(_) => true)])
+    }
+
+    // ---- Parameters and types ----------------------------------------------------
+
+    /// `inout x: T`, `sink x: T`, and the same words before the type.
+    fn foreign_convention(mut self) -> () {
+        val follows = self.ahead(1).kind;
+        val fits = follows == .Name || follows == .SelfValue || follows == .OpenBracket;
+        if !self.is_one_of(["inout", "sink"]) || !fits { return; }
+        val word = if self.is_word("inout") { "mut" } else { "own" };
+        val form = if follows == .SelfValue { "{word} self" } else { "{word} x: T" };
+        self.foreign(
+            "has no `{self.text(self.token().at)}`",
+            "write `{word}` before the name of the parameter: `{form}`",
+        );
+        _ = self.take();
+    }
+
+    /// `dyn Shape`
+    fn foreign_dyn(mut self) -> () {
+        if !self.is_word("dyn") || self.ahead(1).kind != .Name { return; }
+        self.foreign("has no `dyn`", "leave it out: the name of a trait is already a type");
+        _ = self.take();
+    }
+
+    // ---- Expressions -------------------------------------------------------------
+
+    /// `await f()` and `async fn(x) => …`
+    fn foreign_prefix(mut self) -> () {
+        val follows = self.ahead(1).kind;
+        val waits = self.is_word("await") && (follows == .Name || follows == .SelfValue);
+        if waits || self.is_word("async") && follows == .Fn { self.foreign_word(); }
+    }
+
+    /// `f().await`, whose `.` is already taken. After a variable, `await` can be a
+    /// field.
+    fn foreign_await(mut self) -> () {
+        val is_call = self.ahead(-2).kind == .CloseParen && self.ahead(1).kind != .OpenParen;
+        if !self.is_word("await") || !is_call { return; }
+        self.foreign("has no `await`", "remove it: a call waits for its result by itself");
+    }
+
+    /// The word in `unsafe { … }` and `async { … }`. `false` if there is none.
+    fn foreign_block(mut self) -> Bool {
+        if self.ahead(1).kind != .OpenBrace { return false; }
+        if self.is_word("async") {
+            self.foreign("has no `async`", "write `spawn \{ … \}` for a task, inside a `scope`");
+            _ = self.take();
+            return true;
+        }
+        if !self.is_word("unsafe") { return false; }
+        self.foreign_word();
+        true
+    }
+
+    /// Whether `let some(x) = value` follows as a condition, and not `let.field`.
+    fn is_foreign_condition(self) -> Bool => self.is_word("let")
+        && match self.ahead(1).kind {
+            .Name | .Underscore => true,
+            .Dot => !self.touches(0),
+            _ => false,
+        };
+
+    /// Takes it, up to the block of the `if`.
+    fn foreign_condition(mut self) -> Option<Part> {
+        val help = "write `value is pattern`, such as `if user is some(u) \{ … \}`";
+        self.foreign("has no `let` in a condition", help);
+        val parts = [
+            self.take(),
+            try self.pattern(),
+            try self.expect(.Assign),
+            try self.expression(.Block),
+        ];
+        some(self.node(.Wrong, parts))
+    }
+
+    /// Whether `not x` follows. `not(x)` can be a call.
+    fn is_foreign_not(self) -> Bool => self.is_word("not")
+        && match self.ahead(1).kind {
+            .Name => !self.is_one_of(["and", "or"], n: 1),
+            .SelfValue | .True | .False | .Not | .Try | .Match => true,
+            _ => false,
+        };
+
+    /// Reports `and`, `or` or `not`, which stays in the tree as the operator.
+    fn foreign_operator(mut self) -> () {
+        val word = self.text(self.token().at);
+        val help = match word {
+            "and" => "write `a && b`",
+            "or" => "write `a || b`",
+            _ => "write `!a`",
+        };
+        self.foreign("has no operator `{word}`", help);
+    }
+}

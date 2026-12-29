@@ -94,6 +94,8 @@ This holds in a literal, in a pattern and after `.`.
 
 A variant has no data, named fields `V(name: T)`, or positional fields `V(T)`.
 
+An enum without variants is a type that has no values.
+
 ### R0517 How a variant is written
 
 It is written `Type.Variant`, or `.Variant` where the expected type is known.

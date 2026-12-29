@@ -6,59 +6,135 @@ val ASSIGNING: Map<Str, Option<BinaryOperator>> = [
     "*=": some(.Multiply),
     "/=": some(.Divide),
     "%=": some(.Remainder),
+    "+%=": some(.WrapAdd),
+    "-%=": some(.WrapSubtract),
+    "*%=": some(.WrapMultiply),
+    "&=": some(.BitAnd),
+    "|=": some(.BitOr),
+    "^=": some(.BitXor),
+    "<<=": some(.ShiftLeft),
+    ">>=": some(.ShiftRight),
 ];
 
 impl Parser {
     /// `{ … }`. After a mistake it goes on with the next statement.
-    fn block(mut self) -> Option<Part> {
-        self.nested(fn(mut p) => p.statements())
-    }
+    fn block(mut self) -> Option<Part> => self.nested(fn(mut p) => p.statements());
 
     /// The block itself, without counting how deep it is.
     fn statements(mut self) -> Option<Part> {
-        mut parts = [try self.expect(.OpenBrace)];
+        if !self.is_at(.OpenBrace) {
+            self.expected("a block `\{ … \}`");
+            return none;
+        }
+        mut parts = [self.take()];
         while !(self.is_at(.CloseBrace) || self.is_at(.End)) {
+            // A `;` alone does nothing.
+            if self.take_if(.Semicolon) is some(empty) {
+                parts.push(empty);
+                continue;
+            }
             val from = self.mark();
-            val statement = self.statement();
-            if statement.is_none() { self.skip_statement(from); }
-            parts.push(statement ?? self.wrong(from));
+            val is_item = self.begins_item();
+            val found = if is_item { self.declaration(.Block) } else { self.statement() };
+            if found.is_none() {
+                if is_item { self.skip_declaration(from); } else { self.skip_statement(from); }
+            }
+            parts.push(found ?? self.wrong(from));
         }
         parts.push(try self.expect(.CloseBrace));
         some(self.node(.Block, parts))
     }
 
+    /// Whether a declaration begins here, and not an expression.
+    fn begins_item(self) -> Bool => match self.token().kind {
+        .At => !self.is_system_block(),
+        .Struct | .Enum | .Trait | .Capability | .Impl | .Contract | .Derive => true,
+        .Test | .Bench | .Fuzz => true,
+        .Fn | .Type => self.ahead(1).kind == .Name,
+        .Name => self.is_foreign_item(),
+        _ => false,
+    };
+
     /// A statement, or the expression at the end of a block, which is its
     /// value.
     fn statement(mut self) -> Option<Part> {
-        if self.is_at(.Val) || self.is_at(.Mut) { return self.variable(); }
-        // One that begins with a block ends with it (R0104). So `if a \{ \} -b` is
-        // two statements.
-        val alone = self.is_at(.If) || self.is_at(.While) || self.is_at(.OpenBrace);
-        val first = if alone { try self.primary(.Literal) } else { try self.expression(.Literal) };
-        val (operator, length) = self.operator();
-        if !alone && ASSIGNING.contains_key(operator) {
-            mut parts = [first];
-            for _ in 0..length { parts.push(self.take()); }
-            parts.push(try self.expression(.Literal));
-            return self.end_statement(.Assign, parts);
+        if self.is_foreign_variable() { return self.foreign_variable(); }
+        _ = self.foreign_block();
+        match self.token().kind {
+            .Val | .Mut => return self.variable(),
+            .Defer | .Errdefer => return self.deferred(),
+            .Guard => return self.guard_form(),
+            _ => {}
+        }
+        val has_block = self.begins_block();
+        if !(has_block || self.begins_expression() || self.is_at(.DotDot)) {
+            self.expected("a statement");
+            return none;
+        }
+        val first = if has_block {
+            try self.ending_with_block()
+        } else {
+            try self.expression(.Literal)
+        };
+        if self.assigns() {
+            val all = try self.assignment(first);
+            return self.end_statement(.AssignStatement, [all]);
         }
         if self.is_at(.CloseBrace) { return some(first); }
-        if alone && !self.is_at(.Semicolon) {
+        if has_block && self.ends_with_block(first) && !self.is_at(.Semicolon) {
             return some(self.node(.ExpressionStatement, [first]));
         }
         self.end_statement(.ExpressionStatement, [first])
     }
 
-    /// `val pattern: type = value;` or `mut …`
+    /// `val pattern: type = value;` or `mut …`. The value can come later (R0121).
     fn variable(mut self) -> Option<Part> {
         mut parts = [self.take(), try self.pattern()];
         if self.take_if(.Colon) is some(colon) {
             parts.push(colon);
             parts.push(try self.type_form());
         }
-        parts.push(try self.expect(.Assign));
-        parts.push(try self.expression(.Literal));
+        parts.extend(try self.default_value());
         self.end_statement(.Let, parts)
+    }
+
+    /// `defer f();` or `errdefer { … }`
+    fn deferred(mut self) -> Option<Part> {
+        val word = self.take();
+        if !self.is_at(.OpenBrace) {
+            val body = try self.expression(.Literal);
+            return self.end_statement(.Defer, [word, body]);
+        }
+        mut parts = [word, try self.block()];
+        parts.extend(self.optional([.Semicolon]));
+        some(self.node(.Defer, parts))
+    }
+
+    /// `guard condition else { … }`
+    fn guard_form(mut self) -> Option<Part> {
+        mut parts = [
+            self.take(),
+            try self.expression(.Block),
+            try self.expect(.Else),
+            try self.block(),
+        ];
+        parts.extend(self.optional([.Semicolon]));
+        some(self.node(.Guard, parts))
+    }
+
+    /// Whether an operator comes next that assigns.
+    fn assigns(self) -> Bool {
+        val (written, _) = self.operator();
+        ASSIGNING.contains_key(written)
+    }
+
+    /// `to = value` or `to += value`, whose left side is already read.
+    fn assignment(mut self, own to: Part) -> Option<Part> {
+        val (_, length) = self.operator();
+        mut parts = [to];
+        for _ in 0..length { parts.push(self.take()); }
+        parts.push(try self.expression(.Literal));
+        some(self.node(.Assign, parts))
     }
 
     /// The `;` after a statement. The last one of a block can be without it.

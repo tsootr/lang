@@ -1,0 +1,262 @@
+import ~/base.{Id, Span};
+
+impl Tree {
+    /// The expression at a node.
+    pub fn expr(self, n: Id<Node>) -> Expr {
+        val inside = self.children(n);
+        match self.nodes[n].kind {
+            // ---- Values
+            .Name => .Name(self.any_name(n)),
+            .Constant => self.constant(self.tokens_of(n)[0]),
+            .Text => .Text(self.text_form(n)),
+            .Parens if inside.len() == 1 && !self.has(n, .Comma) => .Group(inside[0]),
+            .Parens => .Tuple(inside),
+            .List => .List(inside),
+            .Map => .Map(inside.map(fn(e) => (self.child(e, 0), self.child(e, 1)))),
+            .Repeated => .Repeated(value: inside[0], count: inside[1]),
+            .ShortVariant => .ShortVariant(self.name(n), self.arguments_in(n)),
+            .Closure => .Closure(self.closure(n)),
+            // ---- Operators
+            .Unary => .Unary(self.unary_operator(n), inside[0]),
+            .Binary => {
+                val (written, at) = self.operator(n);
+                val (_, operator) = BINARY.get(own_word(written))
+                    ?? panic("the parser joined with {written}");
+                .Binary(left: inside[0], operator, at, right: inside[1])
+            }
+            .Range => self.range(n),
+            .Is => .Is(value: inside[0], pattern: inside[1]),
+            .Catch => .Catch(value: inside[0], handler: self.handler(inside)),
+            .Assign => {
+                val (written, _) = self.operator(n);
+                val operator = ASSIGNING.get(written) ?? none;
+                .Assign(to: inside[0], operator, value: inside[1])
+            }
+            // ---- What stands behind an expression
+            .Call => .Call(inside[0], self.arguments(inside[1])),
+            .Index => .Index(inside[0], self.arguments(inside[1])),
+            .Member => .Member(inside[0], self.any_name(n)),
+            .MaybeMember => .MaybeMember(inside[0], self.any_name(n)),
+            .WithTypes => .WithTypes(inside[0], self.type_arguments(n)),
+            .Literal => self.struct_literal(inside[0], self.children(inside[1])),
+            // ---- What decides what runs
+            .Block => .Block(self.block(inside)),
+            .If => .If(condition: inside[0], then: inside[1], other: inside.get(2)),
+            .Match => .Match(value: inside[0], arms: self.arms(inside[1])),
+            .Loop => .Loop(label: self.label(n), body: self.last(n)),
+            .While => {
+                val count = inside.len();
+                .While(label: self.label(n), condition: inside[count - 2], body: inside[count - 1])
+            }
+            .For => .For(self.for_form(n)),
+            .Scope => .Scope(name: self.names(n).first(), body: inside[0]),
+            .Race => .Race(inside[0]),
+            .Timeout => .Timeout(arguments: self.arguments(inside[0]), body: inside[1]),
+            .Select => .Select(self.children(inside[0]).filter_map(fn(a) => self.select_arm(a))),
+            .Using => {
+                val provided = self.children(inside[0]);
+                .Using(provided.map(fn(b) => (self.child(b, 0), self.child(b, 1))), inside[1])
+            }
+            .System => .System(inside[0]),
+            .Measure => .Measure(inside[0]),
+            .Quote => .Quote(self.quoted(n)),
+            .Comptime => .Comptime(inside[0]),
+            .Try => .Try(value: inside[0], context: inside.get(1)),
+            .Fail => .Fail(inside[0]),
+            .Return => .Return(inside.first()),
+            .Break => .Break(label: self.names(n).first(), value: inside.first()),
+            .Continue => .Continue(self.names(n).first()),
+            .Spawn => {
+                val on = if self.has(n, .Dot) { some(inside[0]) } else { none };
+                .Spawn(on, body: self.last(n))
+            }
+            .Yield => .Yield(inside[0]),
+            .Wrong => .Wrong,
+            _ => panic("no expression has this kind of node"),
+        }
+    }
+
+    // ---- Values ------------------------------------------------------------------
+
+    /// The value of a token that is one.
+    fn constant(self, t: Token) -> Expr {
+        val written = self.text(t.at);
+        match t.kind {
+            .Number => .Number(written),
+            .Float => .Float(written),
+            .Duration => .Duration(written),
+            // What the lexer has refused has no value. U+FFFD stands for it.
+            .Char => .Char(character(written) ?? '\u{FFFD}'),
+            .Byte => .Byte(bytes_of(written).get(0) ?? 0),
+            .Bytes => .Bytes(bytes_of(written)),
+            .None => .None,
+            _ => .Bool(t.kind == .True),
+        }
+    }
+
+    /// A text with its values.
+    fn text_form(self, n: Id<Node>) -> TextForm {
+        val words = self.tokens_of(n);
+        val tag = self.names(n).first();
+        val written = words.filter(fn(t) => t.kind != .Name);
+        val is_raw = tag is some(t) && t.text == "re";
+        val parts = parts_of_text(is_raw, written.map(fn(t) => (self.text(t.at), t.at.start)));
+        TextForm {
+            tag,
+            parts: parts.map(fn(p) => joined(p)),
+            values: self.children(n).map(
+                fn(v) => TextValue {
+                    value: if self.nodes[v].kind == .Insertion { self.child(v, 0) } else { v },
+                    format: self.tokens_of(v).find(fn(t) => t.kind == .Format).map(
+                        fn(t) => self.text(t.at).skip(1).to_str(),
+                    ),
+                },
+            ),
+        }
+    }
+
+    /// What a text without values stands for.
+    fn plain_text(self, n: Id<Node>) -> Str => self.text_form(n).parts[0];
+
+    /// The fields between the braces of a struct literal.
+    fn struct_literal(self, of: Id<Node>, inside: List<Id<Node>>) -> Expr => .Literal(
+        of,
+        values: inside.filter(fn(v) => self.nodes[v].kind == .Value).map(
+            fn(v) => FieldValue { name: self.any_name(v), value: self.children(v).first() },
+        ),
+        rest: inside.find(fn(v) => self.nodes[v].kind == .Spread).map(fn(v) => self.child(v, 0)),
+    );
+
+    /// `fn[…](…) …`
+    fn closure(self, n: Id<Node>) -> ClosureForm => ClosureForm {
+        captures: self.inside(n, .Captures).filter(fn(c) => self.nodes[c].kind == .Capture).map(
+            fn(c) => (self.name(c), self.children(c).first()),
+        ),
+        params: self.inside(n, .ClosureParams).filter(
+            fn(p) => self.nodes[p].kind == .ClosureParam,
+        ).map(
+            fn(p) => ClosureParam {
+                convention: self.convention(p),
+                pattern: self.child(p, 0),
+                form: self.children(p).get(1),
+            },
+        ),
+        result: self.result(n),
+        errors: self.inside(n, .Fails),
+        body: self.last(n),
+    };
+
+    // ---- Operators ---------------------------------------------------------------
+
+    /// The sign before a value.
+    fn unary_operator(self, n: Id<Node>) -> UnaryOperator => match self.tokens_of(n)[0].kind {
+        .Minus => .Negate,
+        .Tilde => .Invert,
+        .Ampersand => .Change,
+        // `!`, or `not`, which was reported.
+        _ => .Not,
+    };
+
+    /// The operator of a node, which can have several tokens, and its place.
+    fn operator(self, n: Id<Node>) -> (Str, Span) {
+        val signs = self.tokens_of(n);
+        val at = signs[0].at.to(signs[signs.len() - 1].at);
+        (self.text(at), at)
+    }
+
+    /// `a..b`, where both sides can be missing.
+    fn range(self, n: Id<Node>) -> Expr {
+        val begins_with_dots = self.nodes[n].parts[0] is .Token(_);
+        val inside = self.children(n);
+        .Range(
+            from: if begins_with_dots { none } else { some(inside[0]) },
+            to: inside.get(if begins_with_dots { 0 } else { 1 }),
+            closed: self.has(n, .DotDotEqual),
+        )
+    }
+
+    /// What stands after `catch`.
+    fn handler(self, inside: List<Id<Node>>) -> Handler {
+        if inside.len() == 3 { return .Block(self.name(inside[1]), inside[2]); }
+        if self.nodes[inside[1]].kind != .Arms { return .Value(inside[1]); }
+        .Arms(self.arms(inside[1]))
+    }
+
+    // ---- Calls -------------------------------------------------------------------
+
+    /// The arguments between two brackets.
+    fn arguments(self, n: Id<Node>) -> List<Argument> => self.children(n).map(
+        fn(a) => match self.nodes[a].kind {
+            .Wrong => Argument { name: none, value: a, is_pattern: false },
+            kind => Argument {
+                name: if self.has(a, .Colon) { some(self.any_name(a)) } else { none },
+                value: self.child(a, 0),
+                is_pattern: kind == .PatternArgument,
+            },
+        },
+    );
+
+    /// The arguments of a form that can be without them.
+    fn arguments_in(self, n: Id<Node>) -> List<Argument> {
+        self.find(n, .Arguments).map(fn(a) => self.arguments(a)) ?? []
+    }
+
+    // ---- What decides what runs --------------------------------------------------
+
+    /// The arms of a `match` or a `catch`.
+    fn arms(self, n: Id<Node>) -> List<Arm> {
+        self.children(n).filter(fn(a) => self.nodes[a].kind == .Arm).map(
+            fn(a) => Arm {
+                pattern: self.child(a, 0),
+                condition: self.find(a, .ArmGuard).map(fn(g) => self.child(g, 0)),
+                body: self.last(a),
+            },
+        )
+    }
+
+    /// The name before the `:` of a loop.
+    fn label(self, n: Id<Node>) -> Option<Name> {
+        self.find(n, .Label).map(fn(l) => self.name(l))
+    }
+
+    /// `for …`
+    fn for_form(self, n: Id<Node>) -> ForForm {
+        val inside = self.children(n);
+        val count = inside.len();
+        ForForm {
+            label: self.label(n),
+            parallel: self.has(n, .Parallel),
+            options: self.arguments_in(n),
+            changes: self.has(n, .Mut),
+            pattern: inside[count - 3],
+            takes: self.has(n, .Own),
+            values: inside[count - 2],
+            body: inside[count - 1],
+        }
+    }
+
+    /// One arm of a `select`. `none` if it is wrong.
+    fn select_arm(self, n: Id<Node>) -> Option<SelectArm> {
+        if self.nodes[n].kind == .Wrong { return none; }
+        val inside = self.children(n);
+        val waits: Waiting = if inside.len() == 3 {
+            .Operation(inside[0], inside[1])
+        } else if self.find(n, .Arguments) is some(a) {
+            .After(self.arguments(a))
+        } else {
+            .Nothing
+        };
+        some(SelectArm { waits, body: self.last(n) })
+    }
+
+    /// What stands between the braces of a `quote`.
+    fn quoted(self, n: Id<Node>) -> List<QuotePart> {
+        val count = self.nodes[n].parts.len();
+        self.nodes[n].parts.slice(2..count - 1).map(
+            fn(p) => match p {
+                .Token(t) => .Token(self.tokens[t].at),
+                .Node(v) => .Value(self.child(v, 0)),
+            },
+        )
+    }
+}

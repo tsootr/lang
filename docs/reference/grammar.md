@@ -58,7 +58,7 @@ self_param   = convention? 'self' ;            (* first parameter of a method *)
 fails_clause = 'fails' sep(type, ',') ;
 effects      = 'with' sep(type, ',') ;
 contract     = ('requires' | 'ensures') sep(clause, ',') ;
-clause       = expr ('else' str_lit)? ;
+clause       = expr ('else' expr)? ;                 (* the message: R1706 *)
 contract_decl = 'contract' ident generics? '(' sep(self_param | param, ',')? ')'
                ( '=' clause ';' | '{' (clause ';')* '}' ) ;   (* params: default convention only *)
 generics     = '<' sep(ident (':' bounds)? ('=' type)? | 'comptime' ident ':' 'Int', ',') '>' ;   (* a default only for a trait or a function: R2312 *)
@@ -70,7 +70,7 @@ field_list   = sep(field | invariant, ',') ;
 field        = attribute* visibility? name ':' type ('=' expr)? ;
 invariant    = 'invariant' clause ;
 
-enum_decl    = 'enum' ident generics? '{' sep(variant, ',') '}' ;
+enum_decl    = 'enum' ident generics? '{' sep(variant, ',')? '}' ;
 variant      = attribute* (ident | 'none') ( '(' sep(vfield, ',') ')' )? ('=' int_lit)? ;   (* `none`: the variant of `Option` *)
 vfield       = attribute* (name ':')? type ;
 

@@ -1,80 +1,339 @@
-import ~/diag.{Diagnostic};
-
 /// Whether a name can be followed by the `{` of a struct literal. It can't in
 /// the condition of an `if`, where the `{` begins the block (R2724).
 @derive(Plain, Eq)
 enum Braces { Literal, Block }
 
 /// The operators between two expressions, with their precedence (R2136): a higher
-/// one binds tighter. Those on level 3 can't follow each other.
+/// one binds tighter. `is` stands on level 4 and `..` on level 5; the right side of
+/// the one is a pattern, and that of the other can be missing.
 val BINARY: Map<Str, (Int, BinaryOperator)> = [
-    "||": (1, .Or),
-    "&&": (2, .And),
-    "==": (3, .Equal),
-    "!=": (3, .NotEqual),
-    "<": (3, .Less),
-    "<=": (3, .LessEqual),
-    ">": (3, .Greater),
-    ">=": (3, .GreaterEqual),
-    "+": (4, .Add),
-    "-": (4, .Subtract),
-    "*": (5, .Multiply),
-    "/": (5, .Divide),
-    "%": (5, .Remainder),
+    "??": (1, .OrElse),
+    "||": (2, .Or),
+    "&&": (3, .And),
+    "==": (4, .Equal),
+    "!=": (4, .NotEqual),
+    "<": (4, .Less),
+    "<=": (4, .LessEqual),
+    ">": (4, .Greater),
+    ">=": (4, .GreaterEqual),
+    "in": (4, .In),
+    "|": (6, .BitOr),
+    "^": (7, .BitXor),
+    "&": (8, .BitAnd),
+    "<<": (9, .ShiftLeft),
+    ">>": (9, .ShiftRight),
+    "+": (10, .Add),
+    "-": (10, .Subtract),
+    "+%": (10, .WrapAdd),
+    "-%": (10, .WrapSubtract),
+    "*": (11, .Multiply),
+    "/": (11, .Divide),
+    "%": (11, .Remainder),
+    "*%": (11, .WrapMultiply),
 ];
 
-/// The precedence of comparisons.
-val COMPARISON: Int = 3;
+/// The level of the operators that compare. They can't follow each other (R2137).
+val COMPARISON: Int = 4;
+
+/// The level of `..` and `..=`, for which the same holds.
+val RANGE: Int = 5;
+
+/// What an expression can begin with, except for `@system { … }`.
+val EXPRESSION_BEGINNINGS: List<TokenKind> = [
+    .Name,
+    .Number,
+    .Float,
+    .Duration,
+    .Char,
+    .Byte,
+    .Bytes,
+    .Text,
+    .TextStart,
+    .True,
+    .False,
+    .None,
+    .SelfValue,
+    .SelfType,
+    .Underscore,
+    .OpenParen,
+    .OpenBracket,
+    .OpenBrace,
+    .Dot,
+    .Minus,
+    .Not,
+    .Tilde,
+    .Ampersand,
+    .Fn,
+    .If,
+    .Match,
+    .Loop,
+    .For,
+    .While,
+    .Parallel,
+    .Scope,
+    .Select,
+    .Using,
+    .Quote,
+    .Comptime,
+    .Try,
+    .Fail,
+    .Return,
+    .Break,
+    .Continue,
+    .Spawn,
+    .Yield,
+];
+
+/// How far the parser looks for the `>` of type arguments (R2722). Without an
+/// end, a long list of comparisons would be searched again at each `<`.
+val LONGEST_ARGUMENTS: Int = 64;
 
 impl Parser {
     /// An expression, with everything that belongs to it.
     fn expression(mut self, braces: Braces) -> Option<Part> {
-        self.nested(fn(mut p) => p.binary(1, braces))
+        self.nested(fn(mut p) {
+            val first = try p.operand(1, braces);
+            p.continued(first, braces)
+        })
+    }
+
+    // ---- Operators ---------------------------------------------------------------
+
+    /// What follows an expression that is already read: operators, and `catch`.
+    fn continued(mut self, own first: Part, braces: Braces) -> Option<Part> {
+        mut left = try self.alternatives(first, braces);
+        while self.take_if(.Catch) is some(word) {
+            val has_arms = self.is_at(.OpenBrace);
+            mut parts = [left, word];
+            parts.extend(try self.handler(braces));
+            left = try self.chained(.Catch, parts);
+            // `x catch { … }.len()`: the call is for the whole expression.
+            if has_arms { left = try self.behind(left, braces); }
+        }
+        some(left)
+    }
+
+    /// What stands after `catch`: `e { … }`, `{ arms }` or another value.
+    fn handler(mut self, braces: Braces) -> Option<List<Part>> {
+        if self.are_next([.Name, .OpenBrace]) {
+            return some([try self.word(.NamePattern), try self.block()]);
+        }
+        if self.is_at(.OpenBrace) { return some([try self.arms()]); }
+        if !self.begins_expression() {
+            self.expected("a value or a block after `catch`");
+            return none;
+        }
+        val value = try self.operand(1, braces);
+        some([try self.alternatives(value, braces)])
+    }
+
+    /// `a ?? b ?? c`, which is `a ?? (b ?? c)`. The left sides wait in a list, so
+    /// that a long chain doesn't call this function for each of its parts.
+    fn alternatives(mut self, own first: Part, braces: Braces) -> Option<Part> {
+        mut waiting: List<List<Part>> = [];
+        mut last = try self.joined(first, level: 2, braces);
+        while self.take_if(.QuestionQuestion) is some(operator) {
+            waiting.push([last, operator]);
+            last = try self.binary(level: 2, braces);
+        }
+        while waiting.pop() is some(left) {
+            mut parts = left;
+            parts.push(last);
+            last = try self.chained(.Binary, parts);
+        }
+        some(last)
     }
 
     /// Expressions joined by operators whose precedence is at least `level`.
-    /// Those of one level are joined from the left.
     fn binary(mut self, level: Int, braces: Braces) -> Option<Part> {
-        mut left = try self.unary(braces);
-        mut compared = false;
+        val first = try self.operand(level, braces);
+        self.joined(first, level, braces)
+    }
+
+    /// What can stand before an operator: also `..b`, a range without a start.
+    fn operand(mut self, level: Int, braces: Braces) -> Option<Part> {
+        val is_range = self.is_at(.DotDot) || self.is_at(.DotDotEqual);
+        if !is_range || level > RANGE { return self.unary(braces); }
+        mut parts = [self.take()];
+        if self.begins_expression() { parts.push(try self.binary(RANGE + 1, braces)); }
+        some(self.node(.Range, parts))
+    }
+
+    /// The operators behind `first`. Those of one level are joined from the left.
+    fn joined(mut self, own first: Part, level: Int, braces: Braces) -> Option<Part> {
+        mut left = first;
+        mut last_level = 0;
         loop {
             val (written, length) = self.operator();
-            val own_level = BINARY.get(written).map(fn(b) => b.0) ?? 0;
-            if own_level < level.max(1) { return some(left); }
-            if own_level == COMPARISON {
-                if compared {
-                    self.report("R2137", "a comparison can't follow another one: add parentheses");
-                }
-                compared = true;
+            val own_level = if self.is_at(.Is) {
+                COMPARISON
+            } else if self.is_at(.DotDot) || self.is_at(.DotDotEqual) {
+                RANGE
+            } else {
+                BINARY.get(own_word(written)).map(fn(b) => b.0) ?? 0
+            };
+            if own_level < level { return some(left); }
+            if own_level == last_level && (own_level == COMPARISON || own_level == RANGE) {
+                val message = "`{written}` can't follow another operator of the same kind: add parentheses";
+                self.report("R2137", message);
             }
+            last_level = own_level;
+            if self.is_at(.Name) { self.foreign_operator(); }
+            val kind: NodeKind = if self.is_at(.Is) {
+                .Is
+            } else if own_level == RANGE {
+                .Range
+            } else {
+                .Binary
+            };
             mut parts = [left];
             for _ in 0..length { parts.push(self.take()); }
-            parts.push(try self.binary(own_level + 1, braces));
-            left = self.node(.Binary, parts);
+            if kind == .Is {
+                parts.push(try self.pattern());
+            } else if kind == .Range {
+                if self.begins_expression() { parts.push(try self.binary(RANGE + 1, braces)); }
+            } else if !self.begins_expression() {
+                self.expected("an expression after the operator");
+                return none;
+            } else {
+                parts.push(try self.binary(own_level + 1, braces));
+            }
+            left = try self.chained(kind, parts);
         }
     }
 
-    /// `-a`, `!a`, or an expression without an operator before it.
+    /// An expression with what stands before it: `-a`, `try a`, `return a`.
     fn unary(mut self, braces: Braces) -> Option<Part> {
-        if !(self.is_at(.Minus) || self.is_at(.Not)) { return self.postfix(braces); }
-        val operator = self.take();
-        val of = try self.nested(fn(mut p) => p.unary(braces));
-        some(self.node(.Unary, [operator, of]))
+        self.foreign_prefix();
+        if self.is_foreign_condition() { return self.foreign_condition(); }
+        if braces == .Literal && self.foreign_block() {
+            val body = try self.block();
+            return self.behind(body, braces);
+        }
+        match self.token().kind {
+            .Minus | .Not | .Tilde | .Ampersand => {
+                val operator = self.take();
+                val of = try self.nested(fn(mut p) => p.unary(braces));
+                some(self.node(.Unary, [operator, of]))
+            }
+            .Name if self.is_foreign_not() => {
+                self.foreign_operator();
+                val operator = self.take();
+                val of = try self.nested(fn(mut p) => p.unary(braces));
+                some(self.node(.Unary, [operator, of]))
+            }
+            .Try => {
+                mut parts = [self.take(), try self.expression(braces)];
+                val follows = self.ahead(1).kind;
+                if self.is_word("context") && (follows == .Text || follows == .TextStart) {
+                    parts.push(self.take());
+                    parts.push(try self.text_form());
+                }
+                some(self.node(.Try, parts))
+            }
+            .Fail => self.with_word(.Fail, braces),
+            .Yield => self.with_word(.Yield, braces),
+            .Comptime => self.with_word(.Comptime, braces),
+            .Spawn => {
+                if self.ahead(1).kind != .OpenBrace { return self.with_word(.Spawn, braces); }
+                // It ends with its block, so `spawn { … }.join()` works.
+                val task = try self.block_with_word(.Spawn);
+                self.behind(task, braces)
+            }
+            .Return => {
+                mut parts = [self.take()];
+                if self.begins_expression() { parts.push(try self.expression(braces)); }
+                some(self.node(.Return, parts))
+            }
+            .Break => {
+                mut parts = [self.take()];
+                if self.label_and_value() { parts.push(self.take()); }
+                if self.begins_expression() { parts.push(try self.expression(braces)); }
+                some(self.node(.Break, parts))
+            }
+            .Continue => {
+                mut parts = [self.take()];
+                parts.extend(self.optional([.Name]));
+                some(self.node(.Continue, parts))
+            }
+            _ => {
+                val first = try self.primary();
+                self.behind(first, braces)
+            }
+        }
     }
 
-    /// An expression with calls and fields behind it.
-    fn postfix(mut self, braces: Braces) -> Option<Part> {
-        mut of = try self.primary(braces);
+    /// A word with the expression that belongs to it, such as `fail e`.
+    fn with_word(mut self, kind: NodeKind, braces: Braces) -> Option<Part> {
+        val parts = [self.take(), try self.expression(braces)];
+        some(self.node(kind, parts))
+    }
+
+    // ---- Behind an expression ----------------------------------------------------
+
+    /// Calls, fields and everything else that follows `first` directly.
+    fn behind(mut self, own first: Part, braces: Braces) -> Option<Part> {
+        mut of = first;
         loop {
             match self.token().kind {
                 .OpenParen => {
-                    val arguments = try self.arguments();
-                    of = self.node(.Call, [of, arguments]);
+                    val takes_pattern = self.is_assertion(of);
+                    val arguments = if takes_pattern {
+                        try self.assertion_arguments()
+                    } else {
+                        try self.arguments()
+                    };
+                    of = try self.chained(.Call, [of, arguments]);
                 }
-                .Dot => {
+                .OpenBracket => {
+                    if self.ahead(1).kind == .CloseBracket {
+                        _ = self.take();
+                        self.expected("an index");
+                        return none;
+                    }
+                    val inside = try self.list(
+                        .Arguments,
+                        .OpenBracket,
+                        .CloseBracket,
+                        fn(mut p) => p.argument(),
+                    );
+                    of = try self.chained(.Index, [of, inside]);
+                }
+                .Dot if self.ahead(1).kind == .Spawn && self.spawns(braces) => {
+                    mut parts = [of, self.take(), self.take()];
+                    if !self.is_at(.OpenBrace) {
+                        parts.push(try self.expression(braces));
+                        return self.chained(.Spawn, parts);
+                    }
+                    parts.push(try self.block());
+                    of = try self.chained(.Spawn, parts);
+                }
+                .Dot if self.is_any_name(1) || self.ahead(1).kind == .Number => {
                     val dot = self.take();
-                    val name = try self.any_name("the name of a field");
-                    of = self.node(.Member, [of, dot, name]);
+                    self.foreign_await();
+                    of = try self.chained(.Member, [of, dot, self.take()]);
+                    if self.has_type_arguments() {
+                        of = try self.chained(.WithTypes, [of, try self.type_arguments()]);
+                    }
+                }
+                .QuestionDot => {
+                    val dot = self.take();
+                    val name = if self.is_at(.Number) {
+                        self.take()
+                    } else {
+                        try self.any_name("the name of a field")
+                    };
+                    of = try self.chained(.MaybeMember, [of, dot, name]);
+                }
+                .OpenBrace if self.names_type(of) && self.literal_follows(braces) => {
+                    val values = try self.values();
+                    of = try self.chained(.Literal, [of, values]);
+                }
+                .OpenBrace if self.names_type(of) && self.lost_literal_follows() => {
+                    // It is one, so what comes after it is still understood.
+                    self.report("R2724", "a struct literal needs parentheses here: `(T \{ … \})`");
+                    val values = try self.values();
+                    of = try self.chained(.Literal, [of, values]);
                 }
                 _ => return some(of),
             }
@@ -93,58 +352,32 @@ impl Parser {
             parts.push(self.take());
             parts.push(self.take());
         }
+        if !self.begins_expression() && !self.is_at(.DotDot) && !self.is_at(.DotDotEqual) {
+            self.expected("an argument");
+            return none;
+        }
         parts.push(try self.expression(.Literal));
         some(self.node(.Argument, parts))
     }
 
-    /// An expression without an operator, a call or a `.name`.
-    fn primary(mut self, braces: Braces) -> Option<Part> {
-        match self.token().kind {
-            .Name if self.ahead(1).kind == .OpenBrace
-                && (braces == .Literal || self.block_follows()) => { self.literal() }
-            .Name if self.literal_follows() => {
-                // It is one, so what comes after it is still understood.
-                val at = self.ahead(1).at;
-                val message = "a struct literal needs parentheses here";
-                self.problems.push(Diagnostic.error("E0002", "R2724", at, message));
-                self.literal()
-            }
-            .Name => self.word(.Name),
-            .Text => self.constant(),
-            .OpenParen => self.group(),
-            .If => self.condition(),
-            .While => self.repeated(),
-            .OpenBrace => self.block(),
-            .Return => self.returned(braces),
-            k if k.is_constant() => self.constant(),
-            _ => {
-                self.expected("an expression");
-                none
-            }
-        }
+    /// `(value, pattern)`, after `expect_err` and `expect_match`.
+    fn assertion_arguments(mut self) -> Option<Part> {
+        val open = self.next;
+        self.list(.Arguments, .OpenParen, .CloseParen, fn(mut p) {
+            if p.next == open + 1 { return p.argument(); }
+            val pattern = try p.pattern();
+            some(p.node(.PatternArgument, [pattern]))
+        })
     }
 
-    /// A token that is a value.
-    fn constant(mut self) -> Option<Part> {
-        self.word(if self.is_at(.Text) { .Text } else { .Constant })
+    /// `{ x: 1, y, ..rest }`, the fields of a struct literal.
+    fn values(mut self) -> Option<Part> {
+        self.list(.Values, .OpenBrace, .CloseBrace, fn(mut p) => p.value())
     }
 
-    /// A text without values, such as the name of a test.
-    fn plain_text(mut self, what: Str) -> Option<Part> {
-        if self.is_at(.Text) { return self.constant(); }
-        self.expected(what);
-        none
-    }
-
-    /// `Point { x: 1, y }`
-    fn literal(mut self) -> Option<Part> {
-        val name = self.take();
-        val values = try self.list(.Values, .OpenBrace, .CloseBrace, fn(mut p) => p.value());
-        some(self.node(.Literal, [name, values]))
-    }
-
-    /// `x: 1`, or `x` for the variable with this name.
+    /// `x: 1`, `x` for the variable with this name, or `..rest`.
     fn value(mut self) -> Option<Part> {
+        if self.is_at(.DotDot) { return self.with_word(.Spread, .Literal); }
         mut parts = [try self.any_name("the name of a field")];
         if self.take_if(.Colon) is some(colon) {
             parts.push(colon);
@@ -153,58 +386,239 @@ impl Parser {
         some(self.node(.Value, parts))
     }
 
-    /// `(1 + 2)` or `()`
-    fn group(mut self) -> Option<Part> {
-        val open = self.take();
-        if self.take_if(.CloseParen) is some(close) {
-            return some(self.node(.Unit, [open, close]));
+    // ---- What an expression begins with ------------------------------------------
+
+    /// An expression without anything before or behind it.
+    fn primary(mut self) -> Option<Part> {
+        match self.token().kind {
+            .Name => {
+                if self.is_tag() { return self.text_form(); }
+                if self.is_label() { return self.loop_form(); }
+                if self.names_block() { return self.named_block(); }
+                val name = try self.word(.Name);
+                if !self.has_type_arguments() { return some(name); }
+                val arguments = try self.type_arguments();
+                some(self.node(.WithTypes, [name, arguments]))
+            }
+            .SelfValue | .SelfType | .Underscore => self.word(.Name),
+            .Text | .TextStart => self.text_form(),
+            .Dot if self.ahead(1).kind == .Name => {
+                mut parts = [self.take(), self.take()];
+                if self.is_at(.OpenParen) { parts.push(try self.arguments()); }
+                some(self.node(.ShortVariant, parts))
+            }
+            .OpenParen => {
+                self.list(.Parens, .OpenParen, .CloseParen, fn(mut p) => p.expression(.Literal))
+            }
+            .OpenBracket => self.collection(),
+            .OpenBrace => self.block(),
+            .Fn if self.ahead(1).kind.closing().is_some() => self.closure(),
+            .If => self.condition(),
+            .Match => self.match_form(),
+            .Loop | .For | .While | .Parallel => self.loop_form(),
+            .Scope | .Select | .Using | .Quote => self.named_block(),
+            .At if self.is_system_block() => self.named_block(),
+            k if k.is_constant() || k == .None => self.constant(),
+            _ => {
+                self.expected("an expression");
+                none
+            }
         }
-        val inner = try self.expression(.Literal);
-        val close = try self.expect(.CloseParen);
-        some(self.node(.Group, [open, inner, close]))
     }
 
-    /// `if … { … } else …`
-    fn condition(mut self) -> Option<Part> {
-        mut parts = [self.take(), try self.expression(.Block), try self.block()];
-        if self.take_if(.Else) is some(word) {
-            parts.push(word);
-            parts.push(if self.is_at(.If) { try self.condition() } else { try self.block() });
+    /// A token that is a value.
+    fn constant(mut self) -> Option<Part> => self.word(.Constant);
+
+    /// `[1, 2]`, `["a": 1]`, `[:]` or `[0; 32]`. What separates the first two
+    /// expressions says which one it is.
+    fn collection(mut self) -> Option<Part> {
+        match self.first_separator() {
+            .Semicolon => {
+                val parts = [
+                    self.take(),
+                    try self.expression(.Literal),
+                    try self.expect(.Semicolon),
+                    try self.expression(.Literal),
+                    try self.expect(.CloseBracket),
+                ];
+                some(self.node(.Repeated, parts))
+            }
+            .Colon if self.ahead(1).kind == .Colon && self.ahead(2).kind == .CloseBracket => {
+                val parts = [self.take(), self.take(), try self.expect(.CloseBracket)];
+                some(self.node(.Map, parts))
+            }
+            .Colon => self.list(.Map, .OpenBracket, .CloseBracket, fn(mut p) {
+                val parts = [
+                    try p.expression(.Literal),
+                    try p.expect(.Colon),
+                    try p.expression(.Literal),
+                ];
+                some(p.node(.Entry, parts))
+            }),
+            _ => {
+                self.list(.List, .OpenBracket, .CloseBracket, fn(mut p) => p.expression(.Literal))
+            }
         }
-        some(self.node(.If, parts))
     }
 
-    /// `while … { … }`
-    fn repeated(mut self) -> Option<Part> {
-        val parts = [self.take(), try self.expression(.Block), try self.block()];
-        some(self.node(.While, parts))
+    /// `"a {b:.1} c"`, with a tag before it if there is one (R2718).
+    fn text_form(mut self) -> Option<Part> {
+        mut parts = self.optional([.Name]);
+        val is_whole = self.is_at(.Text);
+        parts.push(self.take());
+        while !is_whole && self.ahead(-1).kind != .TextEnd {
+            val from = self.mark();
+            val found = self.insertion();
+            val ends = self.is_at(.TextMiddle) || self.is_at(.TextEnd);
+            if found.is_some() && !ends && !self.is_at(.End) {
+                self.expected("`\}` behind the value in the text");
+            }
+            while !(self.is_at(.TextMiddle) || self.is_at(.TextEnd)) {
+                // The text breaks off, which the lexer has reported.
+                if self.is_at(.End) { return none; }
+                if !self.skip_brackets() { _ = self.take(); }
+            }
+            parts.push(if found is some(value) && ends { value } else { self.wrong(from) });
+            parts.push(self.take());
+        }
+        some(self.node(.Text, parts))
     }
 
-    /// `return`, with a value unless something follows that can't begin one.
-    fn returned(mut self, braces: Braces) -> Option<Part> {
-        mut parts = [self.take()];
-        val ends = match self.token().kind {
-            .Semicolon | .CloseBrace | .CloseParen | .Comma | .End => true,
-            _ => false,
-        };
-        if !ends { parts.push(try self.expression(braces)); }
-        some(self.node(.Return, parts))
+    /// A value in a text, with its format.
+    fn insertion(mut self) -> Option<Part> {
+        mut parts = [try self.expression(.Literal)];
+        parts.extend(self.optional([.Format]));
+        some(self.node(.Insertion, parts))
+    }
+
+    /// A text without values, such as the name of a test.
+    fn plain_text(mut self, what: Str) -> Option<Part> {
+        if self.is_at(.Text) { return self.text_form(); }
+        self.expected(what);
+        none
     }
 
     // ---- Looking ahead -----------------------------------------------------------
 
-    /// Whether another `{` follows after the `{ … }` behind the next token. Then
-    /// it is a struct literal, also where a block is expected (R2725).
-    fn block_follows(self) -> Bool {
-        val end = self.ends[self.next + 1];
-        end is some(e) && self.ahead(e + 1 - self.next).kind == .OpenBrace
+    /// Whether an expression begins here.
+    fn begins_expression(self) -> Bool {
+        EXPRESSION_BEGINNINGS.contains(self.token().kind) || self.is_system_block()
     }
 
-    /// Whether `{ name: …` follows after the next token. No block begins like
-    /// this, so it was meant as a struct literal.
-    fn literal_follows(self) -> Bool {
-        self.ahead(1).kind == .OpenBrace
-            && self.ahead(2).kind == .Name
-            && self.ahead(3).kind == .Colon
+    /// Whether `@system { … }` comes next, and not an attribute.
+    fn is_system_block(self) -> Bool {
+        self.is_at(.At) && self.is_word("system", n: 1) && self.ahead(2).kind == .OpenBrace
+    }
+
+    /// Whether the next name is the tag of a text, which it touches (R2718).
+    fn is_tag(self) -> Bool {
+        val follows = self.ahead(1).kind;
+        (follows == .Text || follows == .TextStart) && self.touches(0)
+    }
+
+    /// Whether type arguments come next (R2722): a `>` closes the `<`, only types
+    /// and numbers stand between them, and what follows can't go on with a
+    /// comparison.
+    fn has_type_arguments(self) -> Bool {
+        if !self.is_at(.Less) { return false; }
+        // What closes the brackets that are open.
+        mut open: List<TokenKind> = [.Greater];
+        mut n = 1;
+        while !open.is_empty() {
+            match self.ahead(n).kind {
+                .Less => open.push(.Greater),
+                .OpenParen => open.push(.CloseParen),
+                .OpenBracket => open.push(.CloseBracket),
+                k if k.is_closing() || k == .Greater => {
+                    if open.pop() != some(k) { return false; }
+                }
+                // `[Int; 3]`
+                .Semicolon => { if open.last() != some(.CloseBracket) { return false; } }
+                .Name | .Comma | .Dot | .Number | .Fn | .SelfType | .Arrow | .Plus => {}
+                .Mut | .Own | .Fails | .With => {}
+                _ => return false,
+            }
+            n += 1;
+            if n > LONGEST_ARGUMENTS { return false; }
+        }
+        match self.ahead(n).kind {
+            .OpenParen | .Dot | .OpenBrace | .QuestionDot => true,
+            .CloseParen | .CloseBracket | .Comma | .Semicolon | .CloseBrace => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the word `spawn` after the `.` starts a task (R2732): then what it
+    /// runs follows. In `command.spawn()`, it is the name of a method.
+    fn spawns(self, braces: Braces) -> Bool => match self.ahead(2).kind {
+        .Name | .SelfValue | .SelfType | .Try | .If | .Match | .Loop => true,
+        .For | .While | .Scope | .Select | .Using => true,
+        .OpenBrace => braces == .Literal,
+        _ => false,
+    };
+
+    /// Whether a label comes next, and then the beginning of a value (R0263).
+    fn label_and_value(self) -> Bool {
+        if !self.is_at(.Name) || self.is_tag() { return false; }
+        match self.ahead(1).kind {
+            .Name | .Text | .TextStart | .None | .SelfValue | .Not => true,
+            .Fn | .If | .Match | .Try => true,
+            k => k.is_constant(),
+        }
+    }
+
+    /// Whether the second argument after this name is a pattern.
+    fn is_assertion(self, p: Part) -> Bool {
+        val word = self.text(self.span(p));
+        word == "expect_err" || word == "expect_match"
+    }
+
+    /// Whether an expression can be the name of a struct, such as `Point`,
+    /// `geo.Point` or `Box<Int>`.
+    fn names_type(self, p: Part) -> Bool => match p {
+        .Node(n) => match self.nodes[n].kind {
+            .Name | .Member | .WithTypes => true,
+            _ => false,
+        }
+        .Token(_) => false,
+    };
+
+    /// Whether the next `{` opens the fields of a struct literal. Where a block is
+    /// expected, it does so only if the block follows behind it (R2725).
+    fn literal_follows(self, braces: Braces) -> Bool {
+        val follows = self.ahead(2).kind;
+        val has_fields = match self.ahead(1).kind {
+            .CloseBrace | .DotDot => true,
+            .Name => follows == .Colon || follows == .Comma || follows == .CloseBrace,
+            _ => self.is_any_name(1) && follows == .Colon,
+        };
+        if !has_fields || braces == .Literal { return has_fields; }
+        val end = (self.ends[self.next] ?? return false) - self.next;
+        self.ahead(end + 1).kind == .OpenBrace
+            || self.ahead(end + 1).kind == .Comma
+                && self.ahead(end + 2).kind == .Name
+                && self.ahead(end + 3).kind == .Assign
+    }
+
+    /// Whether `{ name: …` or `{ ..` follows, though a block is expected. No block
+    /// begins like this, unless `name:` is the label of a loop.
+    fn lost_literal_follows(self) -> Bool {
+        if self.ahead(1).kind == .DotDot { return true; }
+        self.ahead(1).kind == .Name
+            && self.ahead(2).kind == .Colon
+            && !self.ahead(3).kind.begins_loop()
+    }
+
+    /// The first `,`, `:` or `;` directly between the next brackets, or the token
+    /// that closes them.
+    fn first_separator(self) -> TokenKind {
+        val end = self.ends[self.next] ?? self.words.len() - 1;
+        mut i = self.next + 1;
+        while i < end {
+            val kind = self.tokens[self.words[i]].kind;
+            if kind == .Comma || kind == .Colon || kind == .Semicolon { return kind; }
+            i = (self.ends[i] ?? i) + 1;
+        }
+        .CloseBracket
     }
 }

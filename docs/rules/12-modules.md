@@ -144,6 +144,10 @@ Methods, functions, constants and subscripts are private by default, also when t
 
 ### R1224 The members of a trait are as visible as the trait
 
+So `pub` can't stand before them.
+
+- Error: E0002
+
 ### R1225 An implementation is visible where its trait and its type are
 
 ### R1226 A private method hides nothing outside its module

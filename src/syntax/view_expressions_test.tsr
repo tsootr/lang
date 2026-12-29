@@ -1,0 +1,354 @@
+import ~/base.{Id};
+
+// These tests write expressions and statements again, as `view_test.tsr` does it for
+// declarations.
+
+impl Tree {
+    /// All expressions, with a comma between them.
+    fn exprs_again(self, all: List<Id<Node>>) -> Str {
+        all.map(fn(n) => self.expr_again(n)).join(", ")
+    }
+
+    /// Something with a word before it, or nothing.
+    fn maybe_again(self, before: Str, n: Option<Id<Node>>) -> Str {
+        n.map(fn(e) => "{before}{self.expr_again(e)}") ?? ""
+    }
+
+    fn arguments_again(self, all: List<Argument>) -> Str => all.map(fn(a) {
+        val value = if a.is_pattern {
+            self.pattern_again(a.value)
+        } else {
+            self.expr_again(a.value)
+        };
+        "{named(a.name, "", ": ")}{value}"
+    }).join(", ");
+
+    fn arms_again(self, all: List<Arm>) -> Str {
+        val each = all.map(
+            fn(
+                a,
+            ) => "{self.pattern_again(a.pattern)}{self.maybe_again(" if ", a.condition)} => {self.expr_again(a.body)}",
+        );
+        "\{ {each.join(", ")} \}"
+    }
+
+    fn block_again(self, b: Block) -> Str {
+        mut all = b.statements.map(fn(s) => self.statement_again(s));
+        if b.value is some(v) { all.push(self.expr_again(v)); }
+        "\{ {all.join(" ")} \}"
+    }
+
+    fn statement_again(self, n: Id<Node>) -> Str => match self.statement(n) {
+        .Let(pattern, changes, form, value) => {
+            val word = if changes { "mut" } else { "val" };
+            val ty = form.map(fn(f) => ": {self.type_again(f)}") ?? "";
+            "{word} {self.pattern_again(pattern)}{ty}{self.maybe_again(" = ", value)};"
+        }
+        .Expression(e) => "{self.expr_again(e)};",
+        .Defer(on_error, body) => {
+            val word = if on_error { "errdefer" } else { "defer" };
+            val end = if self.expr(body) is .Block(_) { "" } else { ";" };
+            "{word} {self.expr_again(body)}{end}"
+        }
+        .Guard(condition, other) => {
+            "guard {self.expr_again(condition)} else {self.expr_again(other)}"
+        }
+        .Declaration(d) => self.again(d),
+        .Wrong => "WRONG",
+    };
+
+    fn text_again(self, t: TextForm) -> Str {
+        mut out = named(t.tag, "", "") + "\"" + t.parts[0];
+        for i in 0..t.values.len() {
+            val format = t.values[i].format.map(fn(f) => ":{f}") ?? "";
+            val value = self.expr_again(t.values[i].value);
+            out = "{out}\{{value}{format}\}{t.parts[i + 1]}";
+        }
+        out + "\""
+    }
+
+    fn closure_again(self, c: ClosureForm) -> Str {
+        val captures = c.captures.map(
+            fn((name, value)) => "{name.text}{self.maybe_again(" = ", value)}",
+        );
+        val params = c.params.map(fn(p) {
+            val form = p.form.map(fn(f) => ": {self.type_again(f)}") ?? "";
+            "{convention_again(p.convention)}{self.pattern_again(p.pattern)}{form}"
+        });
+        val result = c.result.map(fn(r) => " -> {self.type_again(r)}") ?? "";
+        val arrow = if c.result.is_some() { "" } else { " =>" };
+        "fn{listed(captures, "[", "]")}({params.join(", ")}){result}{listed(self.types_again(c.errors), " fails ", "")}{arrow} {self.expr_again(c.body)}"
+    }
+
+    fn for_again(self, f: ForForm) -> Str {
+        val options = if f.options.is_empty() { "" } else { "({self.arguments_again(f.options)})" };
+        val before = if f.parallel { "parallel{options} " } else { "" };
+        val changes = if f.changes { "mut " } else { "" };
+        val takes = if f.takes { "own " } else { "" };
+        "{named(f.label, "", ": ")}{before}for {changes}{self.pattern_again(f.pattern)} in {takes}{self.expr_again(f.values)} {self.expr_again(f.body)}"
+    }
+
+    fn select_again(self, all: List<SelectArm>) -> Str {
+        val each = all.map(fn(a) {
+            val waits = match a.waits {
+                .Operation(pattern, of) => "{self.pattern_again(pattern)} = {self.expr_again(of)}",
+                .After(time) => "after({self.arguments_again(time)})",
+                .Nothing => "default",
+            };
+            "{waits} => {self.expr_again(a.body)}"
+        });
+        "select \{ {each.join(", ")} \}"
+    }
+
+    fn literal_struct_again(self, values: List<FieldValue>, rest: Option<Id<Node>>) -> Str {
+        mut all = values.map(fn(v) => "{v.name.text}{self.maybe_again(": ", v.value)}");
+        if rest is some(r) { all.push("..{self.expr_again(r)}"); }
+        "\{ {all.join(", ")} \}"
+    }
+
+    fn expr_again(self, n: Id<Node>) -> Str => match self.expr(n) {
+        .Name(name) => name.text,
+        .Number(t) | .Float(t) | .Duration(t) => t,
+        .Char(_) | .Byte(_) | .Bytes(_) | .Bool(_) => self.text(self.at(n)),
+        .None => "none",
+        .Text(t) => self.text_again(t),
+        .Tuple(parts) => "({self.exprs_again(parts)})",
+        .Group(e) => "({self.expr_again(e)})",
+        .List(parts) => "[{self.exprs_again(parts)}]",
+        .Map(entries) => {
+            val each = entries.map(fn((k, v)) => "{self.expr_again(k)}: {self.expr_again(v)}");
+            if each.is_empty() { "[:]" } else { "[{each.join(", ")}]" }
+        }
+        .Repeated(value, count) => "[{self.expr_again(value)}; {self.expr_again(count)}]",
+        .ShortVariant(name, arguments) => {
+            val inside = self.arguments_again(arguments);
+            ".{name.text}{if arguments.is_empty() { "" } else { "({inside})" }}"
+        }
+        .Closure(c) => self.closure_again(c),
+        .Unary(o, e) => {
+            val sign = match o {
+                .Negate => "-",
+                .Not => "!",
+                .Invert => "~",
+                .Change => "&",
+            };
+            "{sign}{self.expr_again(e)}"
+        }
+        .Binary(left, operator, _, right) => {
+            "{self.expr_again(left)} {operator.symbol()} {self.expr_again(right)}"
+        }
+        .Range(from, to, closed) => {
+            "{self.maybe_again("", from)}{if closed { "..=" } else { ".." }}{self.maybe_again("", to)}"
+        }
+        .Is(value, pattern) => "{self.expr_again(value)} is {self.pattern_again(pattern)}",
+        .Catch(value, handler) => {
+            val after = match handler {
+                .Block(name, body) => "{name.text} {self.expr_again(body)}",
+                .Arms(arms) => self.arms_again(arms),
+                .Value(e) => self.expr_again(e),
+            };
+            "{self.expr_again(value)} catch {after}"
+        }
+        .Assign(to, operator, value) => {
+            val sign = operator.map(fn(o) => o.symbol()) ?? "";
+            "{self.expr_again(to)} {sign}= {self.expr_again(value)}"
+        }
+        .Call(of, arguments) => "{self.expr_again(of)}({self.arguments_again(arguments)})",
+        .Index(of, arguments) => "{self.expr_again(of)}[{self.arguments_again(arguments)}]",
+        .Member(of, name) => "{self.expr_again(of)}.{name.text}",
+        .MaybeMember(of, name) => "{self.expr_again(of)}?.{name.text}",
+        .WithTypes(of, arguments) => {
+            "{self.expr_again(of)}{listed(self.type_arguments_again(arguments), "<", ">")}"
+        }
+        .Literal(of, values, rest) => {
+            "{self.expr_again(of)} {self.literal_struct_again(values, rest)}"
+        }
+        .Block(b) => self.block_again(b),
+        .If(condition, then, other) => {
+            "if {self.expr_again(condition)} {self.expr_again(then)}{self.maybe_again(" else ", other)}"
+        }
+        .Match(value, arms) => "match {self.expr_again(value)} {self.arms_again(arms)}",
+        .Loop(label, body) => "{named(label, "", ": ")}loop {self.expr_again(body)}",
+        .While(label, condition, body) => {
+            "{named(label, "", ": ")}while {self.expr_again(condition)} {self.expr_again(body)}"
+        }
+        .For(f) => self.for_again(f),
+        .Scope(name, body) => "scope{named(name, " as ", "")} {self.expr_again(body)}",
+        .Race(body) => "race {self.expr_again(body)}",
+        .Timeout(arguments, body) => {
+            "timeout({self.arguments_again(arguments)}) {self.expr_again(body)}"
+        }
+        .Select(arms) => self.select_again(arms),
+        .Using(provided, body) => {
+            val each = provided.map(fn((t, e)) => "{self.type_again(t)} = {self.expr_again(e)}");
+            "using {each.join(", ")} {self.expr_again(body)}"
+        }
+        .System(body) => "@system {self.expr_again(body)}",
+        .Measure(body) => "measure {self.expr_again(body)}",
+        .Quote(parts) => {
+            val each = parts.map(
+                fn(p) => match p {
+                    .Token(at) => self.text(at),
+                    .Value(e) => "\{{self.expr_again(e)}\}",
+                },
+            );
+            "quote \{ {each.join(" ")} \}"
+        }
+        .Comptime(e) => "comptime {self.expr_again(e)}",
+        .Try(value, context) => {
+            "try {self.expr_again(value)}{self.maybe_again(" context ", context)}"
+        }
+        .Fail(e) => "fail {self.expr_again(e)}",
+        .Return(e) => "return{self.maybe_again(" ", e)}",
+        .Break(label, value) => "break{named(label, " ", "")}{self.maybe_again(" ", value)}",
+        .Continue(label) => "continue{named(label, " ", "")}",
+        .Spawn(on, body) => {
+            val before = on.map(fn(s) => "{self.expr_again(s)}.") ?? "";
+            "{before}spawn {self.expr_again(body)}"
+        }
+        .Yield(e) => "yield {self.expr_again(e)}",
+        .Wrong => "WRONG",
+    };
+}
+
+test "expressions" for text in [
+    "a",
+    "self",
+    "Self.new()",
+    "_",
+    "0x1F",
+    "1.5e3",
+    "5ms",
+    "'a'",
+    "b\"a\"",
+    "true",
+    "none",
+    "()",
+    "(a)",
+    "(a, b)",
+    "[]",
+    "[a, b]",
+    "[:]",
+    "[a: 1, b: 2]",
+    "[0; 32]",
+    ".Empty",
+    ".Card(1, n: 2)",
+    "-a",
+    "!a",
+    "~a",
+    "&a.b",
+    "a + b * c",
+    "a >> b",
+    "a +% b",
+    "a ?? b ?? c",
+    "a && b || c",
+    "a in b",
+    "a == b",
+    "a..b",
+    "a..=b",
+    "a..",
+    "..b",
+    "..=b",
+    "..",
+    "a is some(x)",
+    "a catch b",
+    "a catch e \{ b \}",
+    "a catch \{ .A => 1, .B if c => 2 \}",
+    "f(a, n: b)",
+    "f(a)(b)",
+    "expect_err(f(), .Bad(_))",
+    "a[1]",
+    "a[..]",
+    "a.b",
+    "a.0.1",
+    "a.match",
+    "a?.b",
+    "a?.0",
+    "f<Int, 3>(a)",
+    "a.b<List<Int>>.c",
+    "A \{  \}",
+    "A \{ x: 1, y, type: 2 \}",
+    "A \{ x: 1, ..b \}",
+    "http.A<Int> \{ x: 1 \}",
+    "\"a \{b\} c \{d:.2\}\"",
+    "\"\"",
+    "sql\"a \{b\}\"",
+    "re\"a\{3\}\"",
+    "fn() => 1",
+    "fn[a, b = 1](x, mut y: Int, (c, _), own z) => x",
+    "fn(x) -> Int fails E, F \{ x \}",
+    "fn(x) => a = x",
+    "\{  \}",
+    "\{ a \}",
+    "\{ a; b \}",
+    "if a \{ b \}",
+    "if a \{ b \} else \{ c \}",
+    "if a \{ b \} else if c \{ d \} else \{ e \}",
+    "match a \{ some(x) if b => 1, _ => x = 2, 3 => \{ c \} \}",
+    "loop \{ a \}",
+    "while a \{ b \}",
+    "x: while a \{ b \}",
+    "for x in a \{ b \}",
+    "x: for mut x in own a \{ b \}",
+    "parallel for x in a \{ b \}",
+    "parallel(workers: 4) for x in a \{ b \}",
+    "scope \{ a \}",
+    "scope as s \{ a \}",
+    "race \{ a \}",
+    "timeout(1s) \{ a \}",
+    "measure \{ a \}",
+    "select \{ x = a.next() => 1, after(1s) => \{ b \}, default => 2 \}",
+    "using A = b, C = d \{ e \}",
+    "@system \{ a \}",
+    "quote \{ fn f ( ) \{ \{a.b\} \} \}",
+    "comptime f()",
+    "try f()",
+    "try f() context \"a \{b\}\"",
+    "fail e",
+    "return",
+    "return a",
+    "break",
+    "break a",
+    "break a 1",
+    "continue",
+    "continue a",
+    "spawn f()",
+    "spawn \{ a \}",
+    "s.spawn f()",
+    "s.spawn \{ a \}",
+    "yield &a",
+] {
+    val (tree, problems) = parse_text("val a = {text};");
+    expect(problems.is_empty());
+    val again = match tree.declarations()[0].item {
+        .Constant(c) => tree.maybe_again("", c.value),
+        _ => "another form",
+    };
+    expect(again == text);
+}
+
+test "statements" for text in [
+    "val x = 1;",
+    "mut x: Int = 1;",
+    "val x: Int;",
+    "val (a, _) = b;",
+    "f();",
+    "a = 1;",
+    "a.b +%= 1;",
+    "a >>= 1;",
+    "_ = f();",
+    "defer f();",
+    "defer \{ a \}",
+    "errdefer \{ a \}",
+    "guard a is some(x) else \{ return \}",
+    "fn g() -> Int \{ 1 \}",
+    "struct S;",
+] {
+    val (tree, problems) = parse_text("fn f() -> () \{ {text} \}");
+    expect(problems.is_empty());
+    val again = match tree.declarations()[0].item {
+        .Function(f) => tree.maybe_again("", f.body),
+        _ => "another form",
+    };
+    expect(again == "\{ {text} \}");
+}

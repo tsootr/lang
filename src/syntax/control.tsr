@@ -1,0 +1,365 @@
+impl Parser {
+    // ---- Conditions --------------------------------------------------------------
+
+    /// `if a { … } else if b { … } else { … }`. The branches wait in a list, so
+    /// that a long chain doesn't call this function for each of them.
+    fn condition(mut self) -> Option<Part> {
+        mut waiting: List<List<Part>> = [];
+        loop {
+            mut parts = [self.take(), try self.expression(.Block), try self.block()];
+            val word = self.take_if(.Else);
+            parts.extend(
+                match word {
+                    some(w) => [w],
+                    none => [],
+                },
+            );
+            val goes_on = word.is_some() && self.is_at(.If);
+            if word.is_some() && !goes_on { parts.push(try self.block()); }
+            waiting.push(parts);
+            if !goes_on { break; }
+        }
+        val innermost = try waiting.pop();
+        mut last = self.node(.If, innermost);
+        while waiting.pop() is some(before) {
+            mut parts = before;
+            parts.push(last);
+            last = try self.chained(.If, parts);
+        }
+        some(last)
+    }
+
+    /// `match value { pattern if guard => body, … }`
+    fn match_form(mut self) -> Option<Part> {
+        val parts = [self.take(), try self.expression(.Block), try self.arms()];
+        some(self.node(.Match, parts))
+    }
+
+    /// The arms of a `match` or a `catch`.
+    fn arms(mut self) -> Option<Part> {
+        self.list(.Arms, .OpenBrace, .CloseBrace, fn(mut p) => p.arm())
+    }
+
+    /// `pattern if guard => body`
+    fn arm(mut self) -> Option<Part> {
+        mut parts = [try self.typed_pattern()];
+        if self.is_at(.If) { parts.push(try self.with_word(.ArmGuard, .Literal)); }
+        parts.push(try self.expect(.FatArrow));
+        parts.push(try self.short_body("the value of the arm"));
+        some(self.node(.Arm, parts))
+    }
+
+    /// What stands after `=>` in an arm or a closure: an expression or an
+    /// assignment.
+    fn short_body(mut self, what: Str) -> Option<Part> {
+        if self.begins_block() { return self.nested(fn(mut p) => p.ending_with_block()); }
+        if !self.begins_expression() && !self.is_at(.DotDot) {
+            self.expected(what);
+            return none;
+        }
+        val first = try self.expression(.Literal);
+        if self.assigns() { self.assignment(first) } else { some(first) }
+    }
+
+    // ---- Loops -------------------------------------------------------------------
+
+    /// `loop { … }`, `while a { … }` or `for x in xs { … }`, with a label before it
+    /// if there is one (R0258).
+    fn loop_form(mut self) -> Option<Part> {
+        mut parts: List<Part> = [];
+        if self.is_at(.Name) {
+            val label = [self.take(), self.take()];
+            parts.push(self.node(.Label, label));
+        }
+        match self.token().kind {
+            .Loop => {
+                parts.push(self.take());
+                parts.push(try self.block());
+                some(self.node(.Loop, parts))
+            }
+            .While => {
+                parts.push(self.take());
+                parts.push(try self.expression(.Block));
+                parts.push(try self.block());
+                some(self.node(.While, parts))
+            }
+            _ => {
+                parts.extend(try self.for_parts());
+                some(self.node(.For, parts))
+            }
+        }
+    }
+
+    /// `parallel(workers: 4) for mut i, x in own xs { … }`
+    fn for_parts(mut self) -> Option<List<Part>> {
+        mut parts = self.optional([.Parallel]);
+        if !parts.is_empty() && self.is_at(.OpenParen) { parts.push(try self.arguments()); }
+        parts.push(try self.expect(.For));
+        parts.extend(self.optional([.Mut]));
+        val first = try self.pattern();
+        if self.is_at(.Comma) {
+            // `for i, x in …` means `for (i, x) in …`.
+            mut inside = [first];
+            while self.take_if(.Comma) is some(comma) {
+                inside.push(comma);
+                inside.push(try self.pattern());
+            }
+            parts.push(self.node(.TuplePattern, inside));
+        } else {
+            parts.push(first);
+        }
+        parts.push(try self.expect(.In));
+        parts.extend(self.optional([.Own]));
+        parts.push(try self.expression(.Block));
+        parts.push(try self.block());
+        some(parts)
+    }
+
+    // ---- Blocks with a word ------------------------------------------------------
+
+    /// A form that begins with a word and ends with a `}`, such as `scope { … }`.
+    fn named_block(mut self) -> Option<Part> {
+        match self.token().kind {
+            .Scope => {
+                mut parts = [self.take()];
+                parts.extend(try self.new_name());
+                parts.push(try self.block());
+                some(self.node(.Scope, parts))
+            }
+            .Select => {
+                val word = self.take();
+                val arms = try self.list(
+                    .SelectArms,
+                    .OpenBrace,
+                    .CloseBrace,
+                    fn(mut p) => p.select_arm(),
+                );
+                some(self.node(.Select, [word, arms]))
+            }
+            .Using => self.using_form(),
+            .Quote => self.quote_form(),
+            .At => {
+                val parts = [self.take(), self.take(), try self.block()];
+                some(self.node(.System, parts))
+            }
+            _ if self.is_word("race") => self.block_with_word(.Race),
+            _ if self.is_word("measure") => self.block_with_word(.Measure),
+            _ => {
+                val parts = [self.take(), try self.arguments(), try self.block()];
+                some(self.node(.Timeout, parts))
+            }
+        }
+    }
+
+    /// A word and a block, such as `race { … }`.
+    fn block_with_word(mut self, kind: NodeKind) -> Option<Part> {
+        val parts = [self.take(), try self.block()];
+        some(self.node(kind, parts))
+    }
+
+    /// `pattern = operation => body`, `after(time) => body` or `default => body`
+    fn select_arm(mut self) -> Option<Part> {
+        mut parts: List<Part> = [];
+        if self.is_word("after") && self.ahead(1).kind == .OpenParen {
+            parts.push(self.take());
+            parts.push(try self.arguments());
+        } else if self.is_word("default") && self.ahead(1).kind == .FatArrow {
+            parts.push(self.take());
+        } else {
+            parts.push(try self.pattern());
+            parts.push(try self.expect(.Assign));
+            parts.push(try self.expression(.Block));
+        }
+        parts.push(try self.expect(.FatArrow));
+        parts.push(
+            if self.begins_block() {
+                try self.nested(fn(mut p) => p.ending_with_block())
+            } else {
+                try self.expression(.Literal)
+            },
+        );
+        some(self.node(.SelectArm, parts))
+    }
+
+    /// `using Clock = clock, Random = random { … }`
+    fn using_form(mut self) -> Option<Part> {
+        val bindings = try self.series(
+            .Bindings,
+            fn(mut p) {
+                val parts = [try p.type_form(), try p.expect(.Assign), try p.expression(.Block)];
+                some(p.node(.Provided, parts))
+            },
+            fn(_) => true,
+        );
+        val body = try self.block();
+        some(self.node(.Using, [bindings, body]))
+    }
+
+    /// `quote { … }`. Its code is parsed only after the values are inserted, so
+    /// here it is a list of tokens. `{` with something directly behind it inserts
+    /// a value, and `{ x }` is code.
+    fn quote_form(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        val start = self.next;
+        parts.push(try self.expect(.OpenBrace));
+        val end = self.ends[start]
+            ?? {
+                self.next = self.words.len() - 1;
+                self.expected("`\}`");
+                return none;
+            };
+        while self.next < end {
+            if self.is_at(.OpenBrace) && self.touches(0) && self.ahead(1).kind != .CloseBrace {
+                val inside = [
+                    self.take(),
+                    try self.expression(.Literal),
+                    try self.expect(.CloseBrace),
+                ];
+                parts.push(self.node(.Insertion, inside));
+                continue;
+            }
+            val closing = self.token().kind.closing();
+            if closing is some(c) && self.ends[self.next].is_none() {
+                self.next = end;
+                self.expected(c.written());
+                return none;
+            }
+            parts.push(self.take());
+        }
+        parts.push(self.take());
+        some(self.node(.Quote, parts))
+    }
+
+    // ---- Closures ----------------------------------------------------------------
+
+    /// `fn[n = 1](a, b: Int) => a + n`, or with a block and with its types.
+    fn closure(mut self) -> Option<Part> {
+        mut parts = [self.take()];
+        if self.is_at(.OpenBracket) {
+            parts.push(
+                try self.list(.Captures, .OpenBracket, .CloseBracket, fn(mut p) {
+                    mut inside = [try p.name()];
+                    inside.extend(try p.default_value());
+                    some(p.node(.Capture, inside))
+                }),
+            );
+        }
+        parts.push(
+            try self.list(.ClosureParams, .OpenParen, .CloseParen, fn(mut p) => p.closure_param()),
+        );
+        if self.take_if(.FatArrow) is some(arrow) {
+            parts.push(arrow);
+            parts.push(try self.short_body("the body of the closure"));
+            return some(self.node(.Closure, parts));
+        }
+        val has_result = self.is_at(.Arrow);
+        if has_result { parts.push(try self.result()); }
+        if self.is_at(.Fails) { parts.push(try self.type_series(.Fails)); }
+        if self.is_at(.With) {
+            val message = "a closure has no `with`: it uses the capabilities of the code around it";
+            self.report("R0435", message);
+            parts.push(try self.type_series(.With));
+        }
+        if !has_result && !self.is_at(.OpenBrace) {
+            self.expected("`=>`, `->` or a block after the parameters of the closure");
+            return none;
+        }
+        parts.push(try self.block());
+        some(self.node(.Closure, parts))
+    }
+
+    /// `x`, `mut x: Int`, or a pattern that every value matches.
+    fn closure_param(mut self) -> Option<Part> {
+        self.foreign_convention();
+        mut parts = self.optional([.Mut, .Own]);
+        val follows = self.ahead(1).kind;
+        val is_pattern = match self.token().kind {
+            .Underscore | .OpenParen | .OpenBracket | .Dot => true,
+            .Name => {
+                follows == .Dot || follows == .OpenParen || follows == .OpenBrace || follows == .At
+            }
+            _ => false,
+        };
+        if is_pattern {
+            parts.push(try self.pattern());
+        } else {
+            val name = try self.name();
+            parts.push(self.node(.NamePattern, [name]));
+        }
+        if self.take_if(.Colon) is some(colon) {
+            parts.push(colon);
+            parts.push(try self.type_form());
+        }
+        some(self.node(.ClosureParam, parts))
+    }
+
+    // ---- Looking ahead -----------------------------------------------------------
+
+    /// Whether a name stands here as the label of a loop.
+    fn is_label(self) -> Bool {
+        self.are_next([.Name, .Colon]) && self.ahead(2).kind.begins_loop()
+    }
+
+    /// Whether the name here is one of the words that are special before a block
+    /// (R2736).
+    fn names_block(self) -> Bool {
+        val follows = self.ahead(1).kind;
+        if self.is_word("timeout") && follows == .OpenParen {
+            val end = self.ends[self.next + 1] ?? return false;
+            return self.ahead(end + 1 - self.next).kind == .OpenBrace;
+        }
+        (self.is_word("race") || self.is_word("measure")) && follows == .OpenBrace
+    }
+
+    /// Whether an expression that ends with a block begins here.
+    fn begins_block(self) -> Bool => match self.token().kind {
+        .OpenBrace | .If | .Match | .Loop | .For | .While | .Parallel => true,
+        .Scope | .Select | .Using => true,
+        .Spawn => self.ahead(1).kind == .OpenBrace,
+        .At => self.is_system_block(),
+        .Name => self.is_label() || self.names_block() && !self.is_word("timeout"),
+        _ => false,
+    };
+
+    /// An expression that ends with a block, at the start of a statement or an
+    /// arm. It ends there (R2726), unless a `.name` touches it or `catch` follows.
+    fn ending_with_block(mut self) -> Option<Part> {
+        val first = if self.is_at(.Spawn) {
+            try self.block_with_word(.Spawn)
+        } else {
+            try self.primary()
+        };
+        if (self.is_at(.Dot) || self.is_at(.QuestionDot)) && self.touches(-1) {
+            val all = try self.behind(first, .Literal);
+            return self.continued(all, .Literal);
+        }
+        if self.is_at(.Catch) { self.continued(first, .Literal) } else { some(first) }
+    }
+
+    /// Whether it is an arm that needs no comma behind it (R0111).
+    fn is_arm_with_block(self, p: Part) -> Bool => match p {
+        .Node(n) => match self.nodes[n].kind {
+            .Arm | .SelectArm => self.ends_with_block(p),
+            _ => false,
+        }
+        .Token(_) => false,
+    };
+
+    /// Whether a form ends with a block, so that nothing has to separate it from
+    /// the next one (R0104, R0111).
+    fn ends_with_block(self, p: Part) -> Bool {
+        val n = match p {
+            .Node(n) => n,
+            .Token(_) => return false,
+        };
+        match self.nodes[n].kind {
+            .Block | .If | .Match | .Loop | .For | .While | .Scope | .Race | .Timeout => true,
+            .Select | .Using | .System | .Quote | .Measure => true,
+            .Spawn | .Arm | .SelectArm => self.nodes[n].parts.last().map_or(
+                false,
+                fn(last) => self.ends_with_block(last),
+            ),
+            _ => false,
+        }
+    }
+}
