@@ -1,0 +1,249 @@
+import ~/check.{check_bodies};
+import ~/package.{SMALL_MANIFEST, SYSTEM_MANIFEST};
+import ~/traits.{check_traits};
+import ~/types.{program_of_files};
+
+/// Declarations that the tests use.
+val SYSTEM_DECLARATIONS: Str = """
+    import std/sys;
+    import std/interop;
+    struct A \{ p: sys.Ptr<Int> \}
+    @repr(C, overlay) struct W \{ a: Int, b: Float32 \}
+    /// Safety: a.
+    @system fn d() -> Int => 1;
+    type Text = interop.CStr;
+    fn main() -> () \{\}
+
+    """;
+
+/// The mistakes in the system code and the calls of C of these declarations, as `code rule part
+/// of the source`.
+fn found_in_system(text: Str) -> Str {
+    val files = [
+        "tsootr.toml": SYSTEM_MANIFEST.copy(),
+        "src/main.tsr": "{SYSTEM_DECLARATIONS}{text}",
+    ];
+    found_in_package(files)
+}
+
+/// The mistakes in a package of these files.
+fn found_in_package(files: Map<Str, Str>) -> Str {
+    val (program, about_names) = program_of_files(files);
+    val (all, _, about_traits) = check_traits(program, with_library: false);
+    val (bodies, types, about_bodies) = check_bodies(program, all);
+    mut p = program;
+    p.types = types;
+    mut found = about_names;
+    found.extend(about_traits);
+    found.extend(about_bodies);
+    found.extend(check_rules(p, bodies));
+    found
+        .filter(fn(d) => d.level == .Error)
+        .map(fn(d) => "{d.code} {d.rule} {p.text(d.at)}")
+        .join(", ")
+}
+
+test "marks of system code" for (text, error) in [
+    ("/// Safety: a.\n@system fn f() -> () \{\}", ""),
+    ("@system fn f() -> () \{\}", "E1905 R1912 @system"),
+    ("/// Safety:\n@system fn f() -> () \{\}", "E1905 R1912 @system"),
+    ("@system\n/// Safety: a.\nfn f() -> () \{\}", ""),
+    ("fn f() -> () \{ @system \{ \} \}", "E1905 R1912 @system"),
+    ("fn f() -> () \{\n// Safety: a.\n@system \{ \}\n\}", ""),
+    ("fn f() -> () \{ /* Safety: a. */ @system \{ \} \}", ""),
+    (
+        "struct S \{ a: Int, b: Int \} fn f() -> S \{\n// Safety: a.\nS \{ a: @system \{ 1 \}, b: 1 \}\n\}",
+        "",
+    ),
+    (
+        "fn f() -> () \{\n// Safety: a.\nval x = 1; val y = @system \{ x \};\n\}",
+        "E1905 R1912 @system",
+    ),
+    ("// Safety: a.\n@system impl Send for A \{\}", ""),
+    ("@system impl Send for A \{\}", "E1905 R1912 @system"),
+    ("impl Send for A \{\}", "E0609 R0928 impl Send for A \{\}"),
+    ("@system struct B;", "E1901 R1908 @system"),
+    ("@system impl A \{\}", "E1901 R1908 @system"),
+    ("impl A \{ @system val N: Int = 1; \}", "E1901 R1908 @system"),
+    ("@builtin fn f() -> () \{\}", "E1901 R1906 @builtin"),
+    ("@builtin struct B;", "E1901 R1906 @builtin"),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "addresses in signatures" for (text, error) in [
+    ("pub fn f(p: sys.Ptr<Int>) -> () \{\}", "E1902 R1913 f"),
+    ("fn f(p: sys.Ptr<Int>) -> () \{\}", ""),
+    ("/// Safety: a.\n@system pub fn f(p: sys.Ptr<Int>) -> () \{\}", ""),
+    ("pub fn f() -> List<sys.PtrMut<Int>> => [];", "E1902 R1913 f"),
+    ("impl A \{ pub fn g(self) -> sys.Ptr<Int> => self.p; \}", "E1902 R1913 g"),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "dangerous uses" for (text, error) in [
+    ("fn f() -> Int => d();", "E1901 R1908 d"),
+    ("fn f() -> Int \{\n// Safety: a.\n@system \{ d() \}\n\}", ""),
+    ("fn f() -> () \{ val g = d; \}", "E1901 R1908 d"),
+    ("fn f(a: A) -> Int => a.p.read();", "E1901 R1908 read"),
+    ("/// Safety: a.\n@system fn f() -> Int => d();", "E1901 R1909 d"),
+    ("fn f(w: W) -> Int => w.a;", "E1901 R1945 a"),
+    ("fn f(mut w: W) -> () \{ w.a = 1; \}", ""),
+    ("fn f(w: W) -> Int => match w \{ W \{ a, .. \} => a \};", "E1901 R1945 a"),
+    ("fn f(mut w: W) -> () \{ w.a += 1; \}", "E1901 R1945 a"),
+    ("fn f(n: Int) -> () requires d() == 1 \{\}", "E1901 R1908 d"),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "overlays" for (text, error) in [
+    ("fn f() -> W => W \{ a: 1, b: 2.0 \};", "E0210 R1942 W"),
+    ("fn f() -> W => W \{\};", "E0210 R1942 W"),
+    ("fn f() -> W => W \{ b: 1.0 \};", ""),
+    ("@repr(C, overlay) struct O;", ""),
+    ("@repr(C, overlay) enum O \{ X, Y \}", "E1301 R0548 repr"),
+    ("@repr(C, overlay) struct O \{ x: Int, invariant x > 0 \}", "E1301 R1941 repr"),
+    ("@repr(C, overlay) @derive(Eq) struct O \{ x: Int \}", "E1301 R1946 Eq"),
+    ("@repr(C, overlay) struct O \{ x: List<Int> \}", "E1301 R0546 x"),
+    (
+        "@repr(C, overlay) struct O \{ x: D \} @repr(C) struct D \{ n: Int \} impl Drop for D \{ fn drop(mut self) -> () \{\} \}",
+        "E1301 R1940 x",
+    ),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "promises about other tasks" for (text, error) in [
+    (
+        "struct G<T> \{ p: sys.Ptr<T> \} \n// Safety: a.\n@system impl<T: Send> Send for G<T> \{\}",
+        "",
+    ),
+    (
+        "struct G<T> \{ p: sys.Ptr<T> \} \n// Safety: a.\n@system impl<T> Send for G<T> \{\}",
+        "E0609 R1927 @system impl<T> Send for G<T> \{\}",
+    ),
+    (
+        "struct G<T> \{ p: sys.Ptr<T> \} \n// Safety: a.\n@system impl Send for G<Int> \{\}",
+        "E0609 R1928 @system impl Send for G<Int> \{\}",
+    ),
+    (
+        "struct G<T> \{ p: sys.Ptr<T> \} \n// Safety: a.\n@system impl<T: Send + Show> Send for G<T> \{\}",
+        "E0609 R1928 @system impl<T: Send + Show> Send for G<T> \{\}",
+    ),
+    (
+        "struct G \{ p: Rc<Int> \} \n// Safety: a.\n@system impl Send for G \{\}",
+        "E0609 R1927 @system impl Send for G \{\}",
+    ),
+    ("struct G \{ p: Int \} \n// Safety: a.\n@system impl Send for G \{\}", ""),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "functions of C" for (text, error) in [
+    ("@extern(c, \"f\") fn f(n: Int) -> ();", ""),
+    ("@extern(c, \"f\") fn f() -> () \{\}", "E1903 R2505 extern(c, \"f\")"),
+    ("@extern(c, \"1f\") fn f() -> ();", "E1903 R2501 extern(c, \"1f\")"),
+    ("@extern(c) fn f() -> ();", "E1903 R2501 extern(c)"),
+    ("@extern fn f() -> ();", "E1903 R2501 extern"),
+    ("fn f() -> ();", "E1903 R2505 f"),
+    ("impl A \{ fn f() -> (); \}", "E1903 R2505 f"),
+    ("impl A \{ @extern(c, \"f\") fn f() -> (); \}", "E1903 R2503 extern(c, \"f\")"),
+    ("fn g() -> () \{ @extern(c, \"f\") fn f() -> (); f(); \}", "E1903 R2503 extern(c, \"f\")"),
+    ("test group \"a\" \{ fn f() -> (); \}", "E1903 R2505 f"),
+    ("@blocking fn f() -> () \{\}", "E1903 R2522 blocking"),
+    ("@blocking @extern(c, \"f\") fn f() -> ();", ""),
+    ("@extern(c, \"f\") fn f<T>(n: Int) -> ();", "E1903 R2504 f"),
+    ("@extern(c, \"f\") fn f(n: Int = 1) -> ();", ""),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "types for C" for (text, error) in [
+    ("@extern(c, \"f\") fn f(x: Int) -> ();", ""),
+    ("@extern(c, \"f\") fn f(x: Char) -> ();", "E1904 R2508 x: Char"),
+    ("@extern(c, \"f\") fn f(x: Str) -> ();", ""),
+    ("@extern(c, \"f\") fn f(x: sys.Ptr<Int>) -> ();", "E1904 R2508 x: sys.Ptr<Int>"),
+    ("@extern(c, \"f\") fn f(x: interop.CStr) -> ();", ""),
+    ("@extern(c, \"f\") fn f(x: Option<interop.CStr>) -> ();", ""),
+    ("@extern(c, \"f\") fn f(x: interop.Handle<A>) -> ();", ""),
+    ("@extern(c, \"f\") fn f(x: Option<Int>) -> ();", "E1904 R2508 x: Option<Int>"),
+    ("@extern(c, \"f\") fn f(x: (Int, Int)) -> ();", "E1904 R2508 x: (Int, Int)"),
+    ("@extern(c, \"f\") fn f(mut x: BytesBuilder) -> ();", ""),
+    ("@extern(c, \"f\") fn f(mut x: Int) -> ();", ""),
+    (
+        "@extern(c, \"f\") fn f(own x: interop.Handle<A>) -> ();",
+        "E1904 R2513 own x: interop.Handle<A>",
+    ),
+    ("@extern(c, \"f\") fn f(own x: Str) -> ();", "E1904 R2513 own x: Str"),
+    ("@extern(c, \"f\") fn f() -> ();", ""),
+    ("@extern(c, \"f\") fn f() -> Bool;", ""),
+    ("@extern(c, \"f\") fn f() -> Str;", "E1904 R2509 Str"),
+    ("@extern(c, \"f\") fn f() -> Option<interop.CStr>;", ""),
+    ("@extern(c, \"f\") fn f() -> interop.CStr;", "E1904 R2509 interop.CStr"),
+    ("@extern(c, \"f\") fn f() -> List<Int>;", "E1904 R2509 List<Int>"),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "what a program without a system supplies" for (text, error) in [
+    ("@supplies(panic) fn f(r: sys.PanicReport) -> Never => f(r);", ""),
+    ("@supplies(panic) fn f() -> Never => f();", "E1907 R2629 f"),
+    ("@supplies(panic) fn f(r: sys.PanicReport) -> () \{\}", "E1907 R2629 f"),
+    (
+        "impl A \{ @supplies(panic) fn f(r: sys.PanicReport) -> Never => A.f(r); \}",
+        "E1907 R2629 @supplies(panic)",
+    ),
+    (
+        "/// Safety: a.\n@system @supplies(pages) fn f(n: Int) -> Option<sys.PtrMut<Byte>> => none;",
+        "",
+    ),
+    ("@supplies(pages) fn f(n: Int) -> Option<sys.PtrMut<Byte>> => none;", "E1907 R2629 f"),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "interrupts" for (text, error) in [
+    ("@interrupt fn f(at: sys.Interrupted) -> () \{\}", ""),
+    ("@interrupt fn f(at: sys.Interrupted, n: UInt) -> Never => f(at, n);", ""),
+    ("@interrupt fn f() -> () \{\}", "E1908 R2641 f"),
+    ("@interrupt fn f(at: sys.Interrupted, n: Int) -> () \{\}", "E1908 R2641 f"),
+    ("impl A \{ @interrupt fn f(at: sys.Interrupted) -> () \{\} \}", "E1908 R2641 @interrupt"),
+    (
+        "@interrupt fn f(at: sys.Interrupted) -> () \{\} fn g() -> Int => sys.interrupt_entry(f);",
+        "",
+    ),
+    (
+        "fn f(at: sys.Interrupted) -> () \{\} fn g() -> Int => sys.interrupt_entry(f);",
+        "E1908 R2643 f",
+    ),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "sizes and places of fields" for (text, error) in [
+    ("fn f() -> Int => sys.offset_of<W>(\"b\");", ""),
+    ("fn f() -> Int => sys.offset_of<W>(\"c\");", "E0204 R1948 \"c\""),
+    ("fn f(s: Str) -> Int => sys.offset_of<W>(s);", "E0410 R1948 s"),
+    ("fn f() -> Int => sys.offset_of<A>(\"p\");", "E0201 R1948 \"p\""),
+    ("fn f() -> Int => sys.offset_of<Int>(\"p\");", "E0201 R1948 \"p\""),
+    ("struct B \{ x: [Byte; sys.size_of<W>()] \}", ""),
+    ("struct B \{ x: [Byte; sys.size_of<A>()] \}", "E1302 R1947 sys.size_of<A>()"),
+    ("struct B<T> \{ x: [Byte; sys.size_of<T>()] \}", "E1302 R1947 sys.size_of<T>()"),
+    ("struct B \{ x: [Byte; sys.offset_of<W>(\"q\")] \}", "E0204 R1948 sys.offset_of<W>(\"q\")"),
+    ("@repr(C) struct B \{ x: [Byte; sys.size_of<B>()] \}", "E0216 R1947 sys.size_of<B>()"),
+] {
+    expect((text, found_in_system(text)) == (text, error));
+}
+
+test "a package has to ask for system code and for calls of C" for (text, error) in [
+    ("// Safety: a.\n@system impl Send for A \{\} struct A;", "E1901 R1901 @system"),
+    ("import std/sys;", "E1901 R1901 std/sys, E1208 R1216 import std/sys;"),
+    ("@extern(c, \"f\") fn f() -> ();", "E1903 R2502 extern(c, \"f\")"),
+    ("fn f() -> Int => 1;", ""),
+] {
+    val files = [
+        "tsootr.toml": SMALL_MANIFEST.copy(),
+        "src/main.tsr": "{text} fn main() -> () \{\}",
+    ];
+    expect((text, found_in_package(files)) == (text, error));
+}

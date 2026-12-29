@@ -1,0 +1,117 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies};
+import ~/diag.{closest, Diagnostic};
+import ~/names.{Declared, Known};
+import ~/traits.{has_fixed_layout, without_layout};
+import ~/types.{Measured, Program, Type};
+
+/// What `sys.offset_of` can't say, because the type has no such field (R1948), and constants that
+/// need the size of a type whose layout the compiler chooses (R1947).
+fn wrong_offsets(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for (body, types, arguments, _) in calls_of(p, bodies, .OffsetOf) {
+        val t = types.last() ?? continue;
+        val given = arguments.first() ?? continue;
+        val name = match bodies.all[body].exprs[given.1].kind {
+            .Text(parts, values) if values.is_empty() => some(parts[0].copy()),
+            _ => none,
+        };
+        val problem = wrong_offset(p, t, name, bodies.all[body].exprs[given.1].at) ?? continue;
+        out.push(problem);
+    }
+    for m in p.measured {
+        if p.packages.is_library(m.at) { continue; }
+        val problem = match m.field {
+            some((file, n)) => {
+                val name = match p[file].expr(n) {
+                    .Text(t) if t.tag.is_none() && t.values.is_empty() => some(t.parts[0].copy()),
+                    _ => none,
+                };
+                wrong_offset(p, m.ty, name, m.at)
+            }
+            none => unknown_size(p, m.ty, m.at).or(size_of_itself(p, m)),
+        };
+        val new = problem ?? continue;
+        // In a body, the call was looked at as well.
+        if !out.any(fn(o) => m.at.contains(o.at)) { out.push(new); }
+    }
+    for b in bodies.all.ids() {
+        for e in bodies.all[b].exprs.ids() {
+            if !(bodies.all[b].exprs[e].kind is .Function(f, _) && is_this(p, f, .OffsetOf)) {
+                continue;
+            }
+            val message = "`offset_of` isn't a value: it is called with the name of a field";
+            out.push(Diagnostic.error("E0410", "R1948", bodies.all[b].exprs[e].at, message));
+        }
+    }
+    for k in [Known.SizeOf, .AlignOf] {
+        for (body, types, _, at) in calls_of(p, bodies, k) {
+            if !bodies.all[body].is_of_constant() { continue; }
+            if types.last().and_then(fn(t) => unknown_size(p, t, at)) is some(problem) {
+                out.push(problem);
+            }
+        }
+    }
+    out
+}
+
+/// The error for the size of a type whose layout the compiler chooses (R1947).
+fn unknown_size(p: Program, t: Id<Type>, at: Span) -> Option<Diagnostic> {
+    val part = try without_layout(p, t);
+    val message = "the size of `{p.show(part)}` isn't known while the program is checked";
+    some(Diagnostic.error("E1302", "R1947", at, message).with_help(
+        "only numbers, `Bool`, `Char`, addresses, arrays of these and structs with `@repr(C)` or `@repr(packed)` have a fixed layout",
+    ))
+}
+
+/// The error for a length that needs the size of the struct which it is written in.
+fn size_of_itself(p: Program, m: Measured) -> Option<Diagnostic> {
+    val from = match m.place {
+        .Declared(d) => d,
+        _ => return none,
+    };
+    mut seen: Set<Id<Declared>> = Set.new();
+    mut open = [m.ty];
+    while open.pop() is some(t) {
+        open.extend(p.types.parts(t));
+        val d = match p.types[t] {
+            .Declared(d, _) => d,
+            _ => continue,
+        };
+        if d == from {
+            val message = "the size of `{p.show(m.ty)}` is needed to find itself";
+            return some(Diagnostic.error("E0216", "R1947", m.at, message));
+        }
+        if !seen.insert(d) { continue; }
+        open.extend((p.fields(t) ?? []).map(fn(f) => f.ty));
+        for other in p.measured { if other.place == .Declared(d) { open.push(other.ty); } }
+    }
+    none
+}
+
+/// What is wrong with a call of `offset_of` for the type `t`. The name is `none` if it isn't written
+/// as a text without values.
+fn wrong_offset(p: Program, t: Id<Type>, name: Option<Str>, at: Span) -> Option<Diagnostic> {
+    if p.types[t] == .Wrong { return none; }
+    val field = match name {
+        some(text) => text,
+        none => {
+            val message = "the name of the field has to be written here as a text without values";
+            return some(Diagnostic.error("E0410", "R1948", at, message));
+        }
+    };
+    val shown = p.show(t);
+    if !has_fixed_layout(p, t) {
+        val message = "`{shown}` isn't a struct with a fixed layout";
+        return some(Diagnostic.error("E0201", "R1948", at, message).with_help(
+            "`@repr(C)` or `@repr(packed)` above a struct says where its fields are",
+        ));
+    }
+    val names = (p.fields(t) ?? []).map(fn(f) => f.name.text.copy());
+    if names.contains(field) { return none; }
+    val problem = Diagnostic.error("E0204", "R1948", at, "no field `{field}` on `{shown}`");
+    match closest(field, names) {
+        some(other) => some(problem.with_help("did you mean `{other}`?")),
+        none => some(problem),
+    }
+}

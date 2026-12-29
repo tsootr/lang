@@ -1,8 +1,8 @@
 import ~/base.{Along, Id, Span};
 import ~/diag.{closest, Diagnostic};
-import ~/names.{Declared, Names, Place};
+import ~/names.{Declared, Known, Names, Place};
 import ~/package.{File, Packages};
-import ~/syntax.{Convention, Name, Node, TypeArgument, whole_number};
+import ~/syntax.{Argument, Convention, Name, Node, TypeArgument, whole_number};
 
 /// What the names in a type can mean at a place, besides the declarations of the module.
 @derive(Copy)
@@ -83,10 +83,23 @@ pub struct Writer {
     pub place: Place,
     /// The declarations of the library that are types of the compiler.
     simple: Map<Id<Declared>, Id<Type>>,
+    /// The lengths that are the size of a type, or the place of a field.
+    pub measured: List<Measured>,
     /// The aliases that are being resolved, the innermost last.
     open: List<Id<Declared>>,
     /// Those of them that lead back to themselves.
     endless: List<Id<Declared>>,
+}
+
+/// A length that the layout of a type gives: its size or its alignment, or for `offset_of` where a
+/// field starts. The argument with the name of the field stands in this file.
+@derive(Copy)
+pub struct Measured {
+    /// The declaration that it is written in.
+    pub place: Place,
+    pub ty: Id<Type>,
+    pub field: Option<(Id<File>, Id<Node>)>,
+    pub at: Span,
 }
 
 impl Writer {
@@ -120,6 +133,7 @@ impl Writer {
             problems: [],
             written: [],
             deprecated: [],
+            measured: [],
             place: .Declared(names.declared.id(0)),
             simple,
             open: [],
@@ -635,8 +649,43 @@ impl Writer {
                 .Name(module) => self.constant(p, names, around, [module, name]),
                 _ => none,
             }
+            .Call(callee, arguments) => self.measure(p, names, around, callee, arguments, at),
             _ => none,
         }
+    }
+
+    /// `sys.size_of<T>()` and the like as a length (R1947). Its value isn't computed yet.
+    fn measure(
+        mut self,
+        p: Packages,
+        names: Names,
+        around: Scope,
+        callee: Id<Node>,
+        arguments: List<Argument>,
+        at: Span,
+    ) -> Option<Id<Type>> {
+        val (of, types) = match p.files[around.file].tree.expr(callee) {
+            .WithTypes(of, types) => (of, types),
+            _ => return none,
+        };
+        val d = try function_at(p, names, around.file, of);
+        val is_offset = names.known.get(.OffsetOf) == some(d);
+        val is_known = is_offset
+            || [Known.SizeOf, .AlignOf].any(fn(k) => names.known.get(k) == some(d));
+        if !is_known || types.len() != 1 { return none; }
+        val form = match types[0] {
+            .Form(n) => n,
+            .Length(_) | .Associated(_, _) => return none,
+        };
+        val ty = self.type_at(p, names, around, form);
+        val file = around.file;
+        self.measured.push(Measured {
+            place: self.place,
+            ty,
+            field: if is_offset { arguments.first().map(fn(a) => (file, a.value)) } else { none },
+            at,
+        });
+        some(self.types.add(.Later))
     }
 
     /// The length that a name or `module.NAME` stands for, if it is one.
@@ -663,6 +712,25 @@ impl Writer {
             }
             _ => none,
         }
+    }
+}
+
+/// The declaration that a name or `module.name` stands for.
+fn function_at(p: Packages, names: Names, file: Id<File>, n: Id<Node>) -> Option<Id<Declared>> {
+    val meaning = match p.files[file].tree.expr(n) {
+        .Name(name) => names.find(p, file, name.text),
+        .Member(of, name) => match p.files[file].tree.expr(of) {
+            .Name(module) => match try names.find(p, file, module.text) {
+                .Module(m) => names.member(p, file, m, name).0,
+                _ => none,
+            }
+            _ => none,
+        }
+        _ => none,
+    };
+    match try meaning {
+        .Item(d) => some(d),
+        _ => none,
     }
 }
 

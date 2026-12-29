@@ -1,7 +1,7 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
-import ~/types.{Program, Type};
+import ~/types.{Field, Program, Type};
 
 /// How `@repr` fixes the layout of a struct (R0541): the words of the attribute, and where its
 /// name is.
@@ -12,12 +12,16 @@ fn fixed_by(p: Program, d: Id<Declared>) -> Option<(Str, Span)> {
     if ["C", "packed", "C, overlay"].contains(words) { some((words, a.name.at)) } else { none }
 }
 
+/// Whether the fields of a struct share their place (R1939).
+pub fn is_overlay(p: Program, d: Id<Declared>) -> Bool {
+    fixed_by(p, d).map_or(false, fn((words, _)) => words == "C, overlay")
+}
+
 /// What is wrong with a struct whose layout is fixed (R0546, R0547).
-fn wrong_layout(p: Program, d: Id<Declared>) -> List<Diagnostic> {
+fn wrong_layout(p: Program, all: Implementations, d: Id<Declared>) -> List<Diagnostic> {
     val (words, at) = fixed_by(p, d) ?? return [];
-    if words == "C, overlay" { return [Diagnostic.not_yet(at, "fields that share their place")]; }
     val (generics, fields) = match p.items[d] {
-        .Struct(g, all) => (g.copy(), all.copy()),
+        .Struct(g, those) => (g.copy(), those.copy()),
         _ => return [],
     };
     if generics.params.find(fn(q) => !p.types.parameters[q.0].is_length) is some(q) {
@@ -28,19 +32,98 @@ fn wrong_layout(p: Program, d: Id<Declared>) -> List<Diagnostic> {
             ),
         ];
     }
-    fields.filter_map(fn(f) {
-        val part = try without_layout(p, f.ty);
+    mut out: List<Diagnostic> = [];
+    if is_overlay(p, d) {
+        val file = p.names.declared[d].file;
+        if !p.packages.packages[p.packages.package_of(file)].manifest.system_code
+            && !p.names.is_library(p.packages, d) {
+            val message = "only a package with `[system] code = true` can have fields that share their place";
+            return [Diagnostic.error("E1901", "R1939", at, message)];
+        }
+        out.extend(wrong_overlay(p, d, words, at));
+    }
+    out.extend(fields.filter_map(fn(f) {
+        val part = match without_layout(p, f.ty) {
+            some(t) => t,
+            none if is_overlay(p, d) => return dropped_field(p, all, f),
+            none => return none,
+        };
         val shown = p.show(part);
         val message = "the field `{f.name.text}` has the type `{shown}`, which has no fixed layout";
         some(Diagnostic.error("E1301", "R0546", f.name.at, message).with_help(
             "numbers, `Bool`, `Char`, addresses, arrays of these and structs with `@repr(C)` or `@repr(packed)` have one",
         ))
-    })
+    }));
+    out
 }
+
+/// What an overlay can't have: other derives (R1946), an `invariant` (R1941), and fields without
+/// names (R1942).
+fn wrong_overlay(p: Program, d: Id<Declared>, words: Str, at: Span) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for (name, place) in derives_of(p, d) {
+        if ["Plain", "Copy"].contains(name) { continue; }
+        val message = "`{name}` can't be derived for a struct with `@repr({words})`";
+        out.push(Diagnostic.error("E1301", "R1946", place, message).with_help(
+            "it would read every field, and only one of them was written",
+        ));
+    }
+    match p.names.declared[d].item {
+        .Struct(s) => {
+            if !s.invariants.is_empty() {
+                val message = "a struct with `@repr({words})` can't have an `invariant`";
+                out.push(Diagnostic.error("E1301", "R1941", at, message).with_help(
+                    "it would read fields that may not have been written",
+                ));
+            }
+            if s.positional {
+                val message = "the fields of a struct with `@repr({words})` need names";
+                out.push(Diagnostic.error("E1301", "R1942", at, message).with_help(
+                    "a value is written with the name of one field",
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The error for a field of an overlay with something to destroy (R1940).
+fn dropped_field(p: Program, all: Implementations, f: Field) -> Option<Diagnostic> {
+    val part = try with_drop(p, all, f.ty, []);
+    val message = "the field `{f.name.text}` shares its place with others, and `{p.show(part)}` has a `drop`";
+    some(Diagnostic.error("E1301", "R1940", f.name.at, message).with_help(
+        "nothing says which field was written, so nothing could be destroyed",
+    ))
+}
+
+/// The part of a type with a fixed layout that has a `drop`. `around` has the types around it.
+fn with_drop(p: Program, all: Implementations, t: Id<Type>, around: List<Id<Declared>>) -> Option<
+    Id<Type>,
+> => match p.types[t] {
+    .Array(item, _) => with_drop(p, all, item, around),
+    .Declared(d, _) if !around.contains(d) => {
+        val blocks = p.names.known.get(.Drop).map_or([], fn(k) => all.of(k));
+        if blocks.any(fn(b) => p.types[p.blocks[b].for_type] is .Declared(o, _) && o == d) {
+            return some(t);
+        }
+        mut longer = around.copy();
+        longer.push(d);
+        val fields = p.fields(t) ?? [];
+        fields.filter_map(fn(f) => with_drop(p, all, f.ty, longer)).first()
+    }
+    _ => none,
+};
+
+/// Whether a type is a struct whose layout is fixed.
+pub fn has_fixed_layout(p: Program, t: Id<Type>) -> Bool => match p.types[t] {
+    .Declared(d, _) => fixed_by(p, d).is_some(),
+    _ => false,
+};
 
 /// The part of a type whose layout the compiler chooses (R0540, R0542). The type itself is one,
 /// or the items of an array are.
-fn without_layout(p: Program, t: Id<Type>) -> Option<Id<Type>> => match p.types[t] {
+pub fn without_layout(p: Program, t: Id<Type>) -> Option<Id<Type>> => match p.types[t] {
     .Simple(.Duration) => some(t),
     .Simple(_) | .Wrong => none,
     .Array(item, _) => without_layout(p, item),

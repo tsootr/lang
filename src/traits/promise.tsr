@@ -1,0 +1,61 @@
+import ~/base.{Id};
+import ~/diag.{Diagnostic};
+import ~/names.{Block, Known};
+import ~/types.{Program};
+
+/// What is wrong with a `@system impl Send` (R1926): its author answers only for the addresses in
+/// the type.
+fn wrong_promise(p: Program, all: Implementations, mut s: Solver, id: Id<Block>) -> Option<
+    Diagnostic,
+> {
+    val t = p.blocks[id].for_type;
+    val at = p.names.blocks[id].at;
+    val (d, arguments) = match p.types[t] {
+        .Declared(d, arguments) => (d, arguments.copy()),
+        _ => return none,
+    };
+    // Another rule says that the block must stand with the type.
+    if p.names.is_library(p.packages, d) { return none; }
+    val of_type = match p.items[d] {
+        .Struct(g, _) | .Enum(g, _) => g.copy(),
+        _ => return none,
+    };
+    val name = p.names.declared[d].name.text.copy();
+    // The bounds of the type itself, with the parameters of the block (R1928).
+    val is_general = arguments.enumerate().all(
+        fn((i, a)) => match p.types[a] {
+            .Param(_) => !arguments[0..i].contains(a),
+            _ => false,
+        },
+    );
+    val known = of_type.bounds.map(fn((q, b)) {
+        val i = of_type.params.position(fn(x) => p.types[q] == .Param(x.0));
+        (i.and_then(fn(n) => arguments.get(n)), b)
+    });
+    val fits = p.blocks[id].generics.bounds.all(
+        fn((q, b)) => arguments.contains(q) && s.is_among(all, [b], .Send)
+            || known.contains((some(q), b)),
+    );
+    if !is_general || !fits {
+        val message = "`@system impl Send` has to be for every `{name}`";
+        return some(Diagnostic.error("E0609", "R1928", at, message).with_help(
+            "give it the type parameters of the type, with no other bound than `Send`",
+        ));
+    }
+    val why = try s.not_send_inside(p, all, t);
+    val part = p.show(why.ty);
+    val what = match why.field {
+        some(f) => "its field `{f}` contains `{part}`",
+        none => "it contains `{part}`",
+    };
+    val help = match p.types[why.ty] {
+        .Param(_) => "add the bound `{part}: Send`",
+        .Declared(x, _) if [Known.Ptr, .PtrMut].any(fn(k) => p.names.known.get(k) == some(x)) => {
+            "the type that keeps this address needs a `@system impl Send` of its own"
+        }
+        _ => "the promise is only about the addresses of the type: everything else has to be `Send`",
+    };
+    some(Diagnostic.error("E0609", "R1927", at, "`{p.show(t)}` can't be `Send`: {what}").with_help(
+        help,
+    ))
+}

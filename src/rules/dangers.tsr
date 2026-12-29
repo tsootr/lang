@@ -1,0 +1,118 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies, Body, Expr, Pattern};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/traits.{has_attribute, is_overlay};
+import ~/types.{Program, Type};
+
+/// What only a `@system` block can do: use a function that needs something from its caller
+/// (R1908), and read a field of an overlay (R1945).
+fn outside_of_system(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        if p.packages.is_library(bodies.all[b].exprs[bodies.all[b].value].at) { continue; }
+        // The body of a `@system` function is ordinary code.
+        val rule = match bodies.all[b].of {
+            .Function(f) if has_attribute(p.names.functions[f].attributes, "system") => "R1909",
+            _ => "R1908",
+        };
+        mut d = Dangers { rule, problems: [] };
+        d.look(p, bodies.all[b], bodies.all[b].value, inside: false, is_target: false);
+        out.extend(d.problems);
+    }
+    out
+}
+
+/// What was found in one body.
+struct Dangers { rule: Str, problems: List<Diagnostic> }
+
+impl Dangers {
+    /// Looks at an expression and all in it. `inside` says whether a `@system` block is around
+    /// it, and `is_target` whether it only stands before a `=`.
+    fn look(mut self, p: Program, body: Body, e: Id<Expr>, inside: Bool, is_target: Bool) -> () {
+        val allowed = inside || body.system.contains(e);
+        val at = body.exprs[e].at;
+        if !allowed {
+            match body.exprs[e].kind {
+                .Call(f, _, place, receiver, _) => {
+                    val name = p.functions[f].name.text.copy();
+                    val of_name = receiver.map_or(place, fn(r) => member(p, body, r, name, place));
+                    self.uses(p, f, of_name);
+                }
+                .Function(f, _) | .Provided(f, _) => self.uses(p, f, at),
+                .Field(of, i) if !is_target => {
+                    val name = p.field(body.exprs[of].ty, i).map_or("", fn(f) => f.0);
+                    self.reads(p, body.exprs[of].ty, i, member(p, body, of, name, at));
+                }
+                _ => {}
+            }
+            for q in body.patterns_at(e) { self.look_at_pattern(p, body, q); }
+        }
+        match body.exprs[e].kind {
+            // The item of an array is a part of the same place.
+            .Field(of, _) => self.look(p, body, of, inside: allowed, is_target: is_target),
+            .Element(of, i) => {
+                self.look(p, body, of, inside: allowed, is_target: is_target);
+                self.look(p, body, i, inside: allowed, is_target: false);
+            }
+            .Block(statements, value) => {
+                for s in statements {
+                    for part in s.parts() {
+                        val is_place = s is .Assign(to, _) && to == part;
+                        self.look(p, body, part, inside: allowed, is_target: is_place);
+                    }
+                }
+                if value is some(v) { self.look(p, body, v, inside: allowed, is_target: false); }
+            }
+            _ => {
+                for part in body.exprs[e].parts() {
+                    self.look(p, body, part, inside: allowed, is_target: false);
+                }
+            }
+        }
+    }
+
+    /// Reports the use of a function, if it is `@system`.
+    fn uses(mut self, p: Program, f: Id<DeclaredFunction>, at: Span) -> () {
+        if !has_attribute(p.names.functions[f].attributes, "system") { return; }
+        val name = p.functions[f].name.text.copy();
+        val message = "`{name}` is `@system`: only a `@system` block can use it";
+        self.problems.push(Diagnostic.error("E1901", self.rule, at, message).with_help(
+            "write `@system \{ … \}` around the call, below a comment that begins with `Safety:` and says why it is right",
+        ));
+    }
+
+    /// Reports that a field is read, if it shares its place with others.
+    fn reads(mut self, p: Program, t: Id<Type>, i: Int, at: Span) -> () {
+        val d = match p.types[t] {
+            .Declared(d, _) if is_overlay(p, d) => d,
+            _ => return,
+        };
+        val field = p.field(t, i).map_or("", fn(f) => f.0);
+        val name = p.names.declared[d].name.text.copy();
+        val message = "only a `@system` block can read the field `{field}` of `{name}`";
+        self.problems.push(Diagnostic.error("E1901", "R1945", at, message).with_help(
+            "the fields share their place, so its bytes may come from another field: write `@system \{ … \}`, below a comment that begins with `Safety:` and says why they are right",
+        ));
+    }
+
+    /// Looks for fields that a pattern reads.
+    fn look_at_pattern(mut self, p: Program, body: Body, q: Id<Pattern>) -> () {
+        if body.patterns[q].kind is .Fields(fields) {
+            for (i, part) in fields {
+                self.reads(p, body.patterns[q].ty, i, body.patterns[part].at);
+            }
+        }
+        for part in body.patterns[q].parts() { self.look_at_pattern(p, body, part); }
+    }
+}
+
+/// Where the name of a member stands behind the value `of`. `whole` has both.
+fn member(p: Program, body: Body, of: Id<Expr>, name: Str, whole: Span) -> Span {
+    val before = body.exprs[of].at.end;
+    // In `Trait.name(of)`, the value stands behind it.
+    if before > whole.end { return whole; }
+    val rest = p.text(Span { start: before, ..whole });
+    val start = before + (rest.find(name) ?? return whole);
+    Span { start, end: start + name.len(), ..whole }
+}

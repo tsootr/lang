@@ -1,0 +1,139 @@
+import ~/base.{Id};
+import ~/check.{Bodies, Body, Expr};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/traits.{has_attribute};
+import ~/types.{Program};
+
+/// What a program without a system supplies, and how (R2614, R2623, R2629).
+val SUPPLIED: List<(Str, Str)> = [
+    (
+        "pages",
+        "write `@system @supplies(pages) fn more_pages(size: Int) -> Option<sys.PtrMut<Byte>>`",
+    ),
+    ("panic", "write `@supplies(panic) fn show_panic(report: sys.PanicReport) -> Never`"),
+];
+
+/// The functions with `@supplies` that don't have the right form (E1907).
+fn wrong_supplies(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    p.names.functions
+        .ids()
+        .filter(fn(f) => p.is_own(f) && may_have_system_code(p, p.names.functions[f].file))
+        .filter_map(fn(f) {
+            val a = try attribute_of(p, f, "supplies");
+            if p.names.functions[f].owner != .Module {
+                val message = "only a function of a module can supply something";
+                return some(Diagnostic.error("E1907", "R2629", a.at, message).with_help(
+                    "declare it outside of other blocks: the runtime calls it without a value",
+                ));
+            }
+            // Another form of the attribute was reported.
+            if a.arguments.len() != 1 || a.arguments[0].name.is_some() { return none; }
+            val word = p.text(p[p.names.functions[f].file].at(a.arguments[0].value));
+            val (_, form) = try SUPPLIED.find(fn(x) => x.0 == word);
+            val is_system = has_attribute(p.names.functions[f].attributes, "system");
+            val why = if clause_of(p, f) is some(clause) {
+                clause
+            } else if !can_supply(p, f, word) {
+                "has other parameters or another result"
+            } else if word == "pages" && !is_system {
+                "isn't a `@system` function: it promises that nothing else uses the memory"
+            } else {
+                return none;
+            };
+            val name = p.functions[f].name.copy();
+            val message = "`{name.text}` can't supply `{word}`: it {why}";
+            some(Diagnostic.error("E1907", "R2629", name.at, message).with_help(form))
+        })
+}
+
+/// What a function has that nobody can give it who calls it without the program.
+fn clause_of(p: Program, f: Id<DeclaredFunction>) -> Option<Str> {
+    val has_lengths = p.functions[f].params.any(fn(q) => q.length.is_some());
+    val errors = p.functions[f].errors;
+    if p.names.functions[f].item.compile_time {
+        some("is a `comptime fn`")
+    } else if has_lengths || !p.functions[f].generics.params.is_empty() {
+        some("has type parameters")
+    } else if !p.functions[f].needs.is_empty() {
+        some("has a `with` clause")
+    } else if errors != p.types.known.never && p.types[errors] != .Wrong {
+        some("has a `fails` clause")
+    } else {
+        none
+    }
+}
+
+/// Whether all parameters only lend a value, and none has a default value.
+fn has_plain_params(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    p.functions[f].params.all(fn(q) => q.convention == .Borrow && !q.has_default)
+}
+
+/// Whether the parameters and the result are those of a function that supplies this.
+fn can_supply(p: Program, f: Id<DeclaredFunction>, word: Str) -> Bool {
+    if p.functions[f].params.len() != 1 || !has_plain_params(p, f) { return false; }
+    val (given, result) = (p.functions[f].params[0].ty, p.functions[f].result);
+    // Another error says what is wrong with them.
+    if p.types[given] == .Wrong || p.types[result] == .Wrong { return true; }
+    if word == "panic" { return is_known(p, given, .PanicReport) && result == p.types.known.never; }
+    val address = inside_option_of(p, result) ?? return false;
+    p.types[given] == .Simple(.Int)
+        && is_known(p, address, .PtrMut)
+        && p.types.parts(address).any(fn(t) => p.types[t] == .Simple(.UInt8))
+}
+
+/// The functions with `@interrupt` that no interrupt can enter (R2641), and the uses of
+/// `interrupt_entry` for something else (R2643).
+fn wrong_interrupts(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for f in p.names.functions.ids() {
+        if !p.is_own(f) || !may_have_system_code(p, p.names.functions[f].file) { continue; }
+        val a = attribute_of(p, f, "interrupt") ?? continue;
+        if p.names.functions[f].owner != .Module {
+            val message = "an interrupt can only enter a function of a module";
+            out.push(Diagnostic.error("E1908", "R2641", a.at, message).with_help(
+                "declare it outside of other blocks",
+            ));
+            continue;
+        }
+        val why = match clause_of(p, f) {
+            some(clause) => clause,
+            none if fits_interrupt(p, f) => continue,
+            none => "has other parameters or another result",
+        };
+        val name = p.functions[f].name.copy();
+        val message = "no interrupt can enter `{name.text}`: it {why}";
+        out.push(Diagnostic.error("E1908", "R2641", name.at, message).with_help(
+            "write `@interrupt fn on_event(at: sys.Interrupted) -> ()`, with `code: UInt` as a second parameter when the processor gives an error code",
+        ));
+    }
+    for (body, _, arguments, _) in calls_of(p, bodies, .InterruptEntry) {
+        val given = arguments.first() ?? continue;
+        if is_entered(p, bodies.all[body], given.1) { continue; }
+        val message = "`interrupt_entry` takes the name of a function with `@interrupt`";
+        val place = bodies.all[body].exprs[given.1].at;
+        out.push(Diagnostic.error("E1908", "R2643", place, message));
+    }
+    out
+}
+
+/// Whether the parameters and the result are those of a function for an interrupt.
+fn fits_interrupt(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    val params = p.functions[f].params.map(fn(q) => q.ty);
+    val result = p.functions[f].result;
+    has_plain_params(p, f)
+        && [1, 2].contains(params.len())
+        && (is_known(p, params[0], .Interrupted) || p.types[params[0]] == .Wrong)
+        && params.slice(1..params.len()).all(
+            fn(t) => p.types[t] == .Simple(.UInt) || p.types[t] == .Wrong,
+        )
+        && ([p.types.known.unit, p.types.known.never].contains(result) || p.types[result] == .Wrong)
+}
+
+/// Whether an expression is the name of a function with `@interrupt`, or was reported.
+fn is_entered(p: Program, body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .AsFunction(of) => is_entered(p, body, of),
+    .Function(f, _) => has_attribute(p.names.functions[f].attributes, "interrupt"),
+    .Wrong(_) => true,
+    _ => false,
+};

@@ -1,0 +1,198 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction, Known};
+import ~/syntax.{Attribute, Convention};
+import ~/types.{Program, Simple, Type};
+
+/// What is wrong with the functions of C libraries: where and how they are declared (E1903), and
+/// with which types (E1904). A function without a body is one of them.
+fn wrong_functions_of_c(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    p.names.functions
+        .ids()
+        .filter(fn(f) => p.is_own(f) && !p.names.functions[f].item.is_contract())
+        .flat_map(fn(f) {
+            val place = match p.names.functions[f].owner {
+                .Module => return wrong_declaration(p, f),
+                .Trait(_) => "a trait",
+                .Block(_) => "an `impl` block",
+                .Group(_) => "a test group",
+                .Inside => "another function",
+            };
+            for name in ["extern", "blocking"] {
+                val a = attribute_of(p, f, name) ?? continue;
+                val message = "`@{name}` doesn't apply to a function in {place}";
+                return [Diagnostic.error("E1903", "R2503", without_sign(a), message)];
+            }
+            if p.names.functions[f].owner is .Trait(_) { return []; }
+            without_body(p, f)
+        })
+}
+
+/// The attribute with this name on a function.
+fn attribute_of(p: Program, f: Id<DeclaredFunction>, name: Str) -> Option<Attribute> {
+    p.names.functions[f].attributes.find(fn(a) => a.name.text == name)
+}
+
+/// Where an attribute is, without its `@`.
+fn without_sign(a: Attribute) -> Span => a.name.at.to(a.at);
+
+/// R2505: a function that isn't one of C has a body.
+fn without_body(p: Program, f: Id<DeclaredFunction>) -> List<Diagnostic> {
+    if p.functions[f].has_body { return []; }
+    val name = p.functions[f].name.copy();
+    val message = "`{name.text}` has no body";
+    [Diagnostic.error("E1903", "R2505", name.at, message)]
+}
+
+/// What is wrong with a function of a module.
+fn wrong_declaration(p: Program, f: Id<DeclaredFunction>) -> List<Diagnostic> {
+    val a = attribute_of(p, f, "extern")
+        ?? {
+            val other = attribute_of(p, f, "blocking") ?? return without_body(p, f);
+            val message = "`@blocking` needs `@extern` next to it";
+            return [Diagnostic.error("E1903", "R2522", without_sign(other), message)];
+        };
+    val package = p.packages.package_of(p.names.functions[f].file);
+    if !p.packages.packages[package].manifest.calls_c {
+        val message = "only a package with `[interop] c = true` can call C";
+        return [
+            Diagnostic.error("E1903", "R2502", without_sign(a), message).with_help(
+                "add it to `tsootr.toml`, or use a package that wraps the library",
+            ),
+        ];
+    }
+    if p.functions[f].has_body {
+        val message = "a function with `@extern` has no body";
+        return [Diagnostic.error("E1903", "R2505", without_sign(a), message)];
+    }
+    mut out: List<Diagnostic> = [];
+    if !has_symbol(p, f, a) {
+        val message = "`@extern` is written `@extern(c, \"name\")`, with a name of C";
+        out.push(Diagnostic.error("E1903", "R2501", without_sign(a), message));
+    }
+    val at = p.functions[f].name.at;
+    val has_lengths = p.functions[f].params.any(fn(q) => q.length.is_some());
+    if has_lengths || !p.functions[f].generics.params.is_empty() {
+        val message = "a C function has no type parameters and no `comptime` parameters";
+        out.push(Diagnostic.error("E1903", "R2504", at, message));
+    } else if p.names.functions[f].item.compile_time {
+        val message = "a C function can't run during compilation";
+        out.push(Diagnostic.error("E1903", "R2504", at, message));
+    }
+    if p.functions[f].errors != p.types.known.never {
+        val message = "a C function can't fail: it has no `fails` clause";
+        out.push(Diagnostic.error("E1903", "R2504", at, message));
+    }
+    out.extend(wrong_types_for_c(p, f));
+    out
+}
+
+/// Whether `@extern` has the form `(c, "name")`, with a name that C can have (R2501).
+fn has_symbol(p: Program, f: Id<DeclaredFunction>, a: Attribute) -> Bool {
+    val file = p.names.functions[f].file;
+    if a.arguments.len() != 2 || a.arguments.any(fn(x) => x.name.is_some()) { return false; }
+    val language = p.text(p[file].at(a.arguments[0].value));
+    val name = match p[file].expr(a.arguments[1].value) {
+        .Text(t) if t.tag.is_none() && t.values.is_empty() => t.parts[0].copy(),
+        _ => return false,
+    };
+    val is_letter = fn(c: Char) => c == '_' || c.is_ascii() && c.is_alphabetic();
+    language == "c"
+        && name.chars().next().map_or(false, is_letter)
+        && name.chars().all(fn(c) => is_letter(c) || c >= '0' && c <= '9')
+}
+
+/// The types of the parameters (R2508, R2513) and of the result (R2509).
+fn wrong_types_for_c(p: Program, f: Id<DeclaredFunction>) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    val written = p.names.functions[f].item.params.filter(fn(q) => q.form.is_some());
+    for i, q in p.functions[f].params.enumerate() {
+        if p.types[q.ty] == .Wrong || is_param_of_c(p, q.convention, q.ty) { continue; }
+        val word = match q.convention {
+            .Borrow => "",
+            .Change => "mut ",
+            .Own => "own ",
+        };
+        val message = "a C function can't take a `{word}{p.show(q.ty)}`";
+        val rule = if q.convention == .Own { "R2513" } else { "R2508" };
+        val problem = Diagnostic.error("E1904", rule, written[i].at, message);
+        out.push(
+            match instead_for_c(p, q.convention, q.ty) {
+                some(help) => problem.with_help(help),
+                none => problem,
+            },
+        );
+    }
+    val result = p.functions[f].result;
+    if p.types[result] == .Wrong || is_result_of_c(p, result) { return out; }
+    val at = match p.names.functions[f].item.result {
+        some(n) => p[p.names.functions[f].file].at(n),
+        none => p.functions[f].name.at,
+    };
+    val message = "a C function can't return a `{p.show(result)}`";
+    val problem = Diagnostic.error("E1904", "R2509", at, message);
+    val can_be_null = is_known(p, result, .CStr) || is_known(p, result, .Handle);
+    out.push(
+        if can_be_null {
+            problem.with_help("C can return the null address: write `Option<…>`")
+        } else {
+            problem
+        },
+    );
+    out
+}
+
+/// Whether C has a type for these numbers (R2510).
+fn is_number_of_c(p: Program, t: Id<Type>) -> Bool => match p.types[t] {
+    .Simple(s) => [
+        Simple.Int8,
+        .Int16,
+        .Int32,
+        .Int,
+        .UInt8,
+        .UInt16,
+        .UInt32,
+        .UInt,
+        .Float32,
+        .Float,
+        .Bool,
+    ].contains(s),
+    _ => false,
+};
+
+/// Whether C can get a parameter of this type (R2508).
+fn is_param_of_c(p: Program, convention: Convention, t: Id<Type>) -> Bool {
+    val inner = inside_option_of(p, t);
+    val those: List<Known> = match convention {
+        .Own => [],
+        _ if is_number_of_c(p, t) => return true,
+        .Change => if inner.is_some() { [.Handle] } else { [.BytesBuilder] }
+        .Borrow if inner.is_some() => [.CStr, .Handle],
+        .Borrow => [.CStr, .Handle, .Str, .Bytes],
+    };
+    those.any(fn(k) => is_known(p, inner ?? t, k))
+}
+
+/// Whether C can return this type (R2509).
+fn is_result_of_c(p: Program, t: Id<Type>) -> Bool {
+    if t == p.types.known.unit || is_number_of_c(p, t) { return true; }
+    val inner = inside_option_of(p, t) ?? return false;
+    is_known(p, inner, .CStr) || is_known(p, inner, .Handle)
+}
+
+/// What to write in place of a parameter that C can't get.
+fn instead_for_c(p: Program, convention: Convention, t: Id<Type>) -> Option<Str> {
+    if convention == .Own && is_param_of_c(p, .Borrow, t) {
+        return some("C never becomes the owner of a value: leave out `own`");
+    }
+    if convention == .Change {
+        if is_known(p, t, .Bytes) || is_known(p, t, .Str) {
+            return some("C can fill a `mut BytesBuilder`");
+        }
+        if !is_known(p, t, .Handle) { return none; }
+        return some("C can set a handle to the null address: write `mut Option<Handle<…>>`");
+    }
+    if !is_known(p, t, .BytesBuilder) { return none; }
+    some("C can read `Bytes`, or fill a `mut BytesBuilder`")
+}
