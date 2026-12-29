@@ -1,0 +1,402 @@
+//! Which values patterns match.
+//!
+//! A pattern becomes a `Shape`: a tree of forms, without names. The question is always the
+//! same: is there a value that one row of shapes matches, and none of the rows before it? The
+//! first column is taken apart into groups of values that no shape there tells apart, and each
+//! group is looked at on its own, with its parts as new columns (Maranget, "Warnings for
+//! pattern matching", 2007).
+
+import ~/base.{Id};
+import ~/check.{Body, Expr, Pattern};
+import ~/types.{Program, Type};
+
+/// What a pattern matches.
+@derive(Copy)
+enum Shape {
+    /// Every value.
+    All,
+    /// The values of this form, which have a type and parts of these shapes.
+    Of(Form, Id<Type>, List<Shape>),
+    /// The values that one of them matches.
+    OneOf(List<Shape>),
+}
+
+/// How a value is built, or a group of values.
+@derive(Copy, Eq)
+enum Form {
+    /// A variant, by its position.
+    Variant(Int),
+    Truth(Bool),
+    /// A struct or a tuple. Each has only one form.
+    Fields,
+    /// A `Box`, an `Rc` or an `Arc`.
+    Inside,
+    /// A list or an array with this many items.
+    Exactly(Int),
+    /// One with this many items at the start and at the end, or more.
+    AtLeast(Int, Int),
+    /// The values between two others, which belong to it, by their places in the order of
+    /// their type.
+    Between(UInt128, UInt128),
+    Text(Str),
+    Bytes(Bytes),
+    /// The values that no shape names.
+    Others,
+}
+
+/// The shape of a pattern. `none` if it has a mistake, or an empty range.
+fn shape_of(p: Program, body: Body, q: Id<Pattern>) -> Option<Shape> {
+    val ty = body.patterns[q].ty;
+    match body.patterns[q].kind {
+        .Any | .Name(_) => some(.All),
+        .Bound(_, of) => shape_of(p, body, of),
+        .Inside(of) => some(.Of(.Inside, ty, [try shape_of(p, body, of)])),
+        .Literal(e) => some(.Of(try form_of_literal(p, body, e), ty, [])),
+        .Range(_, _, _) => {
+            val (first, last) = try ends_of(p, body, q);
+            if first > last { none } else { some(.Of(.Between(first, last), ty, [])) }
+        }
+        .Variant(i, fields) => {
+            val count = variants_of(p, ty)[i].1;
+            some(.Of(.Variant(i), ty, try shapes_of(p, body, fields, count)))
+        }
+        .Fields(fields) => {
+            val count = fields_of(p, ty).len();
+            some(.Of(.Fields, ty, try shapes_of(p, body, fields, count)))
+        }
+        .Items(first, last) => {
+            mut parts: List<Shape> = [];
+            for part in body.patterns[q].parts() { parts.push(try shape_of(p, body, part)); }
+            val form: Form = match last {
+                some(others) => .AtLeast(first.len(), others.len()),
+                none => .Exactly(first.len()),
+            };
+            some(.Of(form, ty, parts))
+        }
+        .Either(all) => {
+            mut shapes: List<Shape> = [];
+            for part in all { shapes.push(try shape_of(p, body, part)); }
+            some(.OneOf(shapes))
+        }
+        .Wrong => none,
+    }
+}
+
+/// A shape for each field. The pattern leaves some out, which can have any value.
+fn shapes_of(p: Program, body: Body, fields: List<(Int, Id<Pattern>)>, count: Int) -> Option<
+    List<Shape>,
+> {
+    mut shapes = List.filled(Shape.All, count);
+    for (i, part) in fields { shapes[i] = try shape_of(p, body, part); }
+    some(shapes)
+}
+
+/// The first and the last value of a range, by their places. For an empty range, the last one
+/// is before the first one. `none` for a pattern that isn't a range, or has a mistake.
+fn ends_of(p: Program, body: Body, q: Id<Pattern>) -> Option<(UInt128, UInt128)> {
+    val (from, to, closed) = match body.patterns[q].kind {
+        .Range(from, to, closed) => (from, to, closed),
+        _ => return none,
+    };
+    val first = try place_of(p, body, from);
+    val last = try place_of(p, body, to);
+    // Nothing is before the first value of a type.
+    some(if closed { (first, last) } else if last == 0 { (1, 0) } else { (first, last - 1) })
+}
+
+/// The form of a literal.
+fn form_of_literal(p: Program, body: Body, e: Id<Expr>) -> Option<Form> => match body.exprs[
+    e,
+].kind {
+    .Bool(b) => some(.Truth(b)),
+    .Text(parts, _) => some(.Text(parts[0].copy())),
+    .Bytes(all) => some(.Bytes(all.copy())),
+    _ => {
+        val place = try place_of(p, body, e);
+        some(.Between(place, place))
+    }
+};
+
+// ---- The order of the values -------------------------------------------------------
+
+/// The place of the first value that isn't below 0, for types that have such ones.
+val HALF: UInt128 = 1 << 127;
+
+/// The place of a number, a character or a duration in the order of its type. `none` if the
+/// type doesn't have it.
+fn place_of(p: Program, body: Body, e: Id<Expr>) -> Option<UInt128> {
+    val simple = try simple_type(p, body.exprs[e].ty);
+    match body.exprs[e].kind {
+        .Number(n) if !n.fits(simple) => none,
+        .Number(n) if n.negative => some(HALF - n.size),
+        .Number(n) => some(if simple.is_signed() { HALF + n.size } else { n.size }),
+        .Char(c) => some(place_of_char(c)),
+        .Duration(n) => some(if n < 0 { HALF - UInt128(-n) } else { HALF + UInt128(n) }),
+        // The bits of the numbers above 0 have the same order as the numbers.
+        .Fraction(x) => {
+            // `-0.0` equals `0.0`, but has other bits.
+            if x == 0.0 { return some(HALF); }
+            val bits = UInt128(x.abs().to_bits());
+            some(if x < 0.0 { HALF - bits } else { HALF + bits })
+        }
+        _ => none,
+    }
+}
+
+/// The place of a character. The numbers from D800 to DFFF aren't characters.
+fn place_of_char(c: Char) -> UInt128 {
+    val n = UInt128(c.to_int());
+    if n > 0xDFFF { n - 0x800 } else { n }
+}
+
+/// The places of the first and the last value of a type with an order.
+fn all_places(p: Program, t: Id<Type>) -> (UInt128, UInt128) => match simple_type(p, t) {
+    some(.Char) => (0, place_of_char('\u{10FFFF}')),
+    some(s) if s.limits() is some((below, largest)) => {
+        if s.is_signed() { (HALF - below, HALF + largest) } else { (0, largest) }
+    }
+    // No literal has the first or the last value of the other types.
+    _ => (0, HALF - 1 + HALF),
+};
+
+// ---- The groups of values -----------------------------------------------------------
+
+/// The variants of an enum, each with its name and the number of its fields.
+fn variants_of(p: Program, t: Id<Type>) -> List<(Str, Int)> => match p.types[t] {
+    .Declared(d, _) => match p.items[d] {
+        .Enum(_, all) => all.map(fn(v) => (v.name.text.copy(), v.fields.len())),
+        _ => [],
+    }
+    _ => [],
+};
+
+/// The names of the fields of a struct. Those of a tuple are empty.
+fn fields_of(p: Program, t: Id<Type>) -> List<Str> => match p.types[t] {
+    .Tuple(parts) => parts.map(fn(_) => ""),
+    _ => p.fields(t).map_or([], fn(all) => all.map(fn(f) => f.name.text)),
+};
+
+/// What is asked about rows of shapes.
+@derive(Plain, Eq)
+enum Question {
+    /// Whether a value is missing.
+    Missing,
+    /// Whether a pattern is there for nothing. Ranges that have all numbers of a type together
+    /// don't count here, so that `_` can still stand behind them (R0225).
+    Useless,
+}
+
+/// Groups that have all values of a type together, each with the number of its parts. A form
+/// in `forms` matches all values of a group or none.
+fn groups(p: Program, t: Id<Type>, forms: List<Form>, question: Question) -> List<(Form, Int)> {
+    match forms[0] {
+        .Variant(_) => {
+            val all = variants_of(p, t);
+            all.enumerate().map(fn((i, v)) => (Form.Variant(i), v.1))
+        }
+        .Truth(_) => [(.Truth(false), 0), (.Truth(true), 0)],
+        .Fields => [(.Fields, fields_of(p, t).len())],
+        .Inside => [(.Inside, 1)],
+        .Exactly(_) | .AtLeast(_, _) => groups_of_items(p, t, forms),
+        .Between(_, _) => {
+            mut all = groups_in_order(p, t, forms);
+            if question == .Useless { all.push((.Others, 0)); }
+            all
+        }
+        .Text(_) | .Bytes(_) | .Others => {
+            mut all = forms.map(fn(f) => (f.copy(), 0));
+            all.push((.Others, 0));
+            all
+        }
+    }
+}
+
+/// The groups of a list by its length, or the one of an array.
+fn groups_of_items(p: Program, t: Id<Type>, forms: List<Form>) -> List<(Form, Int)> {
+    mut exact = 0;
+    mut start = 0;
+    mut end = 0;
+    for f in forms {
+        match f {
+            .Exactly(n) => exact = exact.max(n),
+            .AtLeast(a, b) => {
+                start = start.max(a);
+                end = end.max(b);
+            }
+            _ => {}
+        }
+    }
+    if p.types[t] is .Array(_, n) && p.types[n] is .Length(length) {
+        // No form tells the items between the first and the last ones apart.
+        if exact == length || start + end >= length { return [(.Exactly(length), length)]; }
+        return [(.AtLeast(start, end), start + end)];
+    }
+    // From this length on, the items at the start and at the end don't overlap.
+    val most = (exact + 1).max(start + end);
+    mut all: List<(Form, Int)> = [];
+    for n in 0..most { all.push((.Exactly(n), n)); }
+    all.push((.AtLeast(most - end, end), most));
+    all
+}
+
+/// The groups of a type with an order: cut where a form starts or ends.
+fn groups_in_order(p: Program, t: Id<Type>, forms: List<Form>) -> List<(Form, Int)> {
+    val (first, last) = all_places(p, t);
+    mut starts = [first];
+    for f in forms {
+        if f is .Between(a, b) {
+            starts.push(a);
+            if b < last { starts.push(b + 1); }
+        }
+    }
+    starts.sort();
+    starts.dedup();
+    mut all: List<(Form, Int)> = [];
+    for i, a in starts.enumerate() {
+        val end = starts.get(i + 1).map_or(last, fn(next) => next - 1);
+        all.push((.Between(a, end), 0));
+    }
+    all
+}
+
+impl Form {
+    /// Whether it matches every value of a group.
+    fn covers(self, group: Form) -> Bool => match self {
+        .AtLeast(a, b) => match group {
+            .Exactly(n) => n >= a + b,
+            .AtLeast(c, d) => c + d >= a + b,
+            _ => false,
+        }
+        .Between(a, b) => group is .Between(c, d) && a <= c && d <= b,
+        _ => self == group,
+    };
+}
+
+impl Shape {
+    /// The shapes for the parts of the values in a group. `none` if it doesn't match them.
+    fn inside(self, group: Form, count: Int) -> Option<List<Shape>> => match self {
+        .All => some(List.filled(.All, count)),
+        .Of(form, _, parts) if form.covers(group) => {
+            val last = if form is .AtLeast(_, b) { b } else { 0 };
+            val first = parts.len() - last;
+            mut all = parts.slice(0..first);
+            for _ in parts.len()..count { all.push(.All); }
+            all.extend(parts.slice(first..parts.len()));
+            some(all)
+        }
+        .Of(_, _, _) => none,
+        .OneOf(_) => panic("`one_by_one` has taken it apart"),
+    };
+}
+
+// ---- The question -------------------------------------------------------------------
+
+/// The rows with each of the alternatives in the first column in a row of its own.
+fn one_by_one(rows: List<List<Shape>>) -> List<List<Shape>> => rows.flat_map(fn(row) {
+    match row[0] {
+        .OneOf(all) => one_by_one(all.map(fn(shape) => with_first([shape.copy()], row))),
+        _ => [row.copy()],
+    }
+});
+
+/// The row with other shapes in the place of its first one.
+fn with_first(own shapes: List<Shape>, row: List<Shape>) -> List<Shape> {
+    mut all = shapes;
+    all.extend(row.slice(1..row.len()));
+    all
+}
+
+/// Values that `row` matches and none of `rows`, one for each column, written as patterns.
+/// `none` if there are none.
+fn only_in(p: Program, rows: List<List<Shape>>, row: List<Shape>, question: Question) -> Option<
+    List<Str>,
+> {
+    if row.is_empty() { return if rows.is_empty() { some([]) } else { none }; }
+    if row[0] is .OneOf(_) {
+        for r in one_by_one([row.copy()]) {
+            if only_in(p, rows, r, question) is some(found) { return some(found); }
+        }
+        return none;
+    }
+    val others = one_by_one(rows);
+    mut forms: List<Form> = [];
+    mut of: Option<Id<Type>> = none;
+    mut firsts = others.map(fn(r) => r[0].copy());
+    firsts.push(row[0].copy());
+    for shape in firsts {
+        if shape is .Of(form, t, _) {
+            of = some(t);
+            forms.push(form.copy());
+        }
+    }
+    val all = match of {
+        some(t) => groups(p, t, forms, question),
+        none => [(Form.Others, 0)],
+    };
+    // Where no form matches, only the rows that match everything count. So if this row matches
+    // there, nothing more can be found in the other groups.
+    val open = if row[0] is .All {
+        all.find(fn(g) => !forms.any(fn(f) => f.covers(g.0)))
+    } else {
+        none
+    };
+    for (group, count) in open.map_or(all, fn(g) => [g]) {
+        val inside = row[0].inside(group, count) ?? continue;
+        val rest = others.filter_map(fn(r) {
+            r[0].inside(group, count).map(fn(shapes) => with_first(shapes, r))
+        });
+        if only_in(p, rest, with_first(inside, row), question) is some(found) {
+            mut out = [show_group(p, of, group, found.slice(0..count))];
+            out.extend(found.slice(count..found.len()));
+            return some(out);
+        }
+    }
+    none
+}
+
+/// A group of values, written as a pattern.
+fn show_group(p: Program, of: Option<Id<Type>>, group: Form, parts: List<Str>) -> Str {
+    val t = of ?? return "_";
+    match group {
+        .Variant(i) => {
+            val name = variants_of(p, t)[i].0;
+            val shown = if ["some", "none", "ok", "err"].contains(name) { name } else { ".{name}" };
+            if parts.is_empty() { shown } else { "{shown}({parts.join(", ")})" }
+        }
+        .Truth(b) => "{b}",
+        .Fields => show_fields(p, t, parts),
+        .Inside => parts[0].copy(),
+        .Exactly(_) => "[{parts.join(", ")}]",
+        .AtLeast(a, _) => {
+            mut all = parts.copy();
+            all.insert("..", at: a);
+            "[{all.join(", ")}]"
+        }
+        .Between(a, b) if a == b && simple_type(p, t) is some(s) && s.is_whole() => {
+            if !s.is_signed() { "{a}" } else if a < HALF { "-{HALF - a}" } else { "{a - HALF}" }
+        }
+        .Between(_, _) | .Text(_) | .Bytes(_) | .Others => "_",
+    }
+}
+
+/// A struct or a tuple.
+fn show_fields(p: Program, t: Id<Type>, parts: List<Str>) -> Str {
+    val d = match p.types[t] {
+        .Declared(d, _) => d,
+        _ => return if parts.len() == 1 { "({parts[0]},)" } else { "({parts.join(", ")})" },
+    };
+    val name = p.names.declared[d].name.text.copy();
+    if p.names.declared[d].item is .Struct(s) && s.positional {
+        return if parts.all(fn(x) => x == "_") {
+            "{name}(..)"
+        } else {
+            "{name}({parts.join(", ")})"
+        };
+    }
+    mut said: List<Str> = [];
+    for i, field in fields_of(p, t).enumerate() {
+        if parts[i] != "_" { said.push("{field}: {parts[i]}"); }
+    }
+    said.push("..");
+    "{name} \{ {said.join(", ")} \}"
+}

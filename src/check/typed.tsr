@@ -63,7 +63,14 @@ pub struct Loop {
 }
 
 /// A variable or a parameter.
-pub struct Local { pub name: Str, pub at: Span, pub ty: Id<Type>, pub kind: LocalKind }
+pub struct Local {
+    pub name: Str,
+    pub at: Span,
+    pub ty: Id<Type>,
+    pub kind: LocalKind,
+    /// The value that it is a part of, for a name in a pattern that tests one.
+    pub part_of: Option<Id<Expr>>,
+}
 
 /// How a variable was declared, which decides what can be done with it.
 @derive(Plain, Eq, Debug)
@@ -76,6 +83,10 @@ pub enum LocalKind {
     Each,
     /// The key of an entry in `for mut (key, value) in map`.
     Key,
+    /// A name in a pattern of a test, for a part of the value that is only read.
+    Part,
+    /// `mut x` in such a pattern after `&`: it changes the part (R0217).
+    Changed,
     /// A parameter, which the function only borrows.
     Borrowed,
     /// `mut x`: the function changes the variable of its caller.
@@ -87,15 +98,18 @@ pub enum LocalKind {
 impl LocalKind {
     /// Whether `val` or `mut` declares it, and not the list of parameters.
     pub fn is_variable(self) -> Bool => match self {
-        .Val | .Mut | .Each | .Key => true,
+        .Val | .Mut | .Each | .Key | .Part | .Changed => true,
         .Borrowed | .Lent | .Owned => false,
     };
 
     /// Whether it can be assigned (R0123, R0124).
     pub fn can_change(self) -> Bool => match self {
-        .Mut | .Lent | .Owned => true,
-        .Val | .Each | .Key | .Borrowed => false,
+        .Mut | .Changed | .Lent | .Owned => true,
+        .Val | .Each | .Key | .Part | .Borrowed => false,
     };
+
+    /// Whether it stands for a part of a value that a pattern tests.
+    pub fn is_part(self) -> Bool => self == .Part || self == .Changed;
 }
 
 /// A pattern, with the type of the values that it is for.
@@ -142,6 +156,19 @@ impl Pattern {
         }
         .Either(all) => all.copy(),
     };
+}
+
+/// The variables of a pattern, in the order of the text. One that stands in several
+/// alternatives comes once.
+pub fn variables_in(all: Table<Pattern>, q: Id<Pattern>) -> List<Id<Local>> {
+    mut found = match all[q].kind {
+        .Name(l) | .Bound(l, _) => [l],
+        _ => [],
+    };
+    for part in all[q].parts() {
+        for l in variables_in(all, part) { if !found.contains(l) { found.push(l); } }
+    }
+    found
 }
 
 /// An expression with its type.
@@ -253,6 +280,11 @@ pub enum ExprKind {
     /// Something that the compiler provides, such as `println`.
     CallKnown(known: Known, at: Span, argument: Id<Expr>),
     If(condition: Id<Expr>, then: Id<Expr>, other: Option<Id<Expr>>),
+    /// The first arm whose pattern and condition match. With `changes`, the names can change
+    /// the value in its place.
+    Match(value: Id<Expr>, arms: List<Arm>, changes: Bool),
+    /// Whether the value matches the pattern, whose names exist where it does.
+    Is(value: Id<Expr>, pattern: Id<Pattern>, changes: Bool),
     Loop(Id<Loop>, body: Id<Expr>),
     While(Id<Loop>, condition: Id<Expr>, body: Id<Expr>),
     For(ForLoop),
@@ -266,6 +298,10 @@ pub enum ExprKind {
     /// Something that was reported.
     Wrong,
 }
+
+/// `pattern if condition => body`
+@derive(Copy)
+pub struct Arm { pub pattern: Id<Pattern>, pub condition: Option<Id<Expr>>, pub body: Id<Expr> }
 
 /// `fn[captures](params) => value`
 @derive(Copy)
@@ -313,6 +349,8 @@ pub struct TextValue { pub value: Id<Expr>, pub format: Format, pub format_at: S
 pub enum Statement {
     /// The names of the pattern get their values.
     Let(Id<Pattern>, Id<Expr>),
+    /// `other` runs if the condition is false, and leaves the block.
+    Guard(condition: Id<Expr>, other: Id<Expr>),
     /// `to` is a variable or a part of one.
     Assign(to: Id<Expr>, value: Id<Expr>),
     /// `map[key] = value`
@@ -462,6 +500,12 @@ impl Expr {
         }
         .CallKnown(_, _, argument) => [argument],
         .If(condition, then, other) => and([condition, then], other),
+        .Match(value, arms, _) => {
+            mut all = [value];
+            for a in arms { all = and(and(all, a.condition), some(a.body)); }
+            all
+        }
+        .Is(value, _, _) => [value],
         .Loop(_, body) => [body],
         .While(_, condition, body) => [condition, body],
         .Block(statements, value) => and(statements.flat_map(fn(s) => s.parts()), value),
@@ -471,8 +515,9 @@ impl Expr {
 
 impl Statement {
     /// The expressions directly inside, in the order in which they are computed.
-    fn parts(self) -> List<Id<Expr>> => match self {
+    pub fn parts(self) -> List<Id<Expr>> => match self {
         .Let(_, value) => [value],
+        .Guard(condition, other) => [condition, other],
         .Put(map, key, value) => [map, key, value],
         .Assign(to, value) => [to, value],
         .Change(to, _, value) | .ChangeBy(to, _, _, value) => [to, value],
@@ -506,12 +551,21 @@ impl Body {
                     for (convention, a) in arguments { if convention == .Change { found.push(a); } }
                 }
                 .For(l) if l.changes && !l.takes => found.push(l.values),
+                .Match(value, _, changes) | .Is(value, _, changes) if changes => {
+                    // The entry of a map is one of its parts.
+                    found.push(
+                        match self.exprs[value].kind {
+                            .Entry(map, _) => map,
+                            _ => value,
+                        },
+                    );
+                }
                 .Block(statements, _) => {
                     for s in statements {
                         match s {
                             .Assign(to, _) | .Change(to, _, _) => found.push(to),
                             .ChangeBy(to, _, _, _) | .Put(to, _, _) => found.push(to),
-                            .Let(_, _) | .Expression(_) => {}
+                            .Let(_, _) | .Guard(_, _) | .Expression(_) => {}
                         }
                     }
                 }

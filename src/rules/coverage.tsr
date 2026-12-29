@@ -1,0 +1,120 @@
+import ~/base.{Id, Span};
+import ~/check.{Arm, Bodies, Body, Expr, Pattern};
+import ~/diag.{Diagnostic};
+import ~/types.{Program};
+
+/// R0223, R0225 and R0238: a `match` has an arm for every value, no pattern is there for
+/// nothing, and a declaration has a pattern that every value matches.
+///
+/// Why: what a literal is depends on its type, so this waits until all types are known.
+fn wrong_coverage(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        for q in bodies.all[b].patterns.ids() {
+            out.extend(unused_alternatives(p, bodies.all[b], q));
+        }
+        for e in bodies.all[b].exprs.ids() {
+            match bodies.all[b].exprs[e].kind {
+                .Match(value, arms, _) => {
+                    out.extend(wrong_arms(
+                        p,
+                        bodies.all[b],
+                        value,
+                        arms,
+                        bodies.all[b].exprs[e].at,
+                    ));
+                }
+                .For(l) => out.extend(can_fail(p, bodies.all[b], l.pattern)),
+                .Closure(c) => { for q in c.params { out.extend(can_fail(p, bodies.all[b], q)); } }
+                .Block(statements, _) => {
+                    for s in statements {
+                        if s is .Let(q, _) { out.extend(can_fail(p, bodies.all[b], q)); }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// What is wrong with the arms of a `match` as a whole: one that never runs, or a value
+/// without one. The `match` starts at `at`.
+fn wrong_arms(p: Program, body: Body, value: Id<Expr>, arms: List<Arm>, at: Span) -> List<
+    Diagnostic,
+> {
+    val word = Span { end: at.start + "match".len(), ..at };
+    if arms.is_empty() {
+        if has_no_values(p, body, value) { return []; }
+        return [not_covered(word, "_")];
+    }
+    mut out: List<Diagnostic> = [];
+    // What the arms without a condition match.
+    mut rows: List<List<Shape>> = [];
+    for a in arms {
+        // Nothing more is known about the arms after a mistake.
+        val shape = shape_of(p, body, a.pattern) ?? return out;
+        if out.is_empty() && only_in(p, rows, [shape.copy()], .Useless).is_none() {
+            val message = "this arm can never run";
+            val problem = Diagnostic.error("E0220", "R0225", body.patterns[a.pattern].at, message);
+            out.push(problem.with_help(
+                "the arms before it match all of its values: remove it or move it up",
+            ));
+        }
+        if a.condition.is_none() { rows.push([shape]); }
+    }
+    if only_in(p, rows, [.All], .Missing) is some(missing) {
+        out.push(not_covered(word, missing[0]));
+    }
+    out
+}
+
+/// Whether the type of a `match` without arms has no values, or was reported.
+fn has_no_values(p: Program, body: Body, value: Id<Expr>) -> Bool => match p.types[
+    body.exprs[value].ty,
+] {
+    .Never | .Wrong => true,
+    .Declared(d, _) => p.items[d] is .Enum(_, all) && all.is_empty(),
+    _ => false,
+};
+
+/// The error for a value without an arm.
+fn not_covered(at: Span, missing: Str) -> Diagnostic {
+    val message = "this `match` doesn't cover `{missing}`";
+    Diagnostic.error("E0202", "R0223", at, message).with_help(
+        "add an arm for it, or `_ => …` for every remaining case",
+    )
+}
+
+/// R0238: what a pattern that should always match doesn't match.
+fn can_fail(p: Program, body: Body, q: Id<Pattern>) -> List<Diagnostic> {
+    val shape = shape_of(p, body, q) ?? return [];
+    val missing = only_in(p, [[shape]], [.All], .Missing) ?? return [];
+    val message = "this place needs a pattern that matches every value, and this one doesn't match `{missing[0]}`";
+    val problem = Diagnostic.error("E0208", "R0238", body.patterns[q].at, message);
+    [problem.with_help("use `guard … is … else \{ … \}` or `match`")]
+}
+
+/// R0225: an empty range, and an alternative whose values the ones before it match.
+fn unused_alternatives(p: Program, body: Body, q: Id<Pattern>) -> List<Diagnostic> {
+    if ends_of(p, body, q) is some((first, last)) && first > last {
+        val message = "this range is empty, so no value matches it";
+        val problem = Diagnostic.error("E0220", "R0225", body.patterns[q].at, message);
+        return [problem.with_help("the smaller value comes first: `1..5`")];
+    }
+    val all = match body.patterns[q].kind {
+        .Either(all) => all.copy(),
+        _ => return [],
+    };
+    mut rows: List<List<Shape>> = [];
+    for part in all {
+        val shape = shape_of(p, body, part) ?? return [];
+        if only_in(p, rows, [shape.copy()], .Useless).is_none() {
+            val message = "this alternative can never match";
+            val problem = Diagnostic.error("E0220", "R0225", body.patterns[part].at, message);
+            return [problem.with_help("the ones before it match all of its values: remove it")];
+        }
+        rows.push([shape]);
+    }
+    []
+}

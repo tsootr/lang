@@ -1,0 +1,268 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{Arm as ArmForm, Node};
+import ~/types.{Program, Type};
+
+/// One step from a value to a part of it: which form it has there, and which part comes next.
+@derive(Copy, Eq)
+enum Step {
+    /// A field of a variant, both by their positions.
+    OfVariant(Int, Int),
+    Field(Int),
+    /// An item of a list. All of them count as one part.
+    Item,
+    Inside,
+}
+
+// Tests: `match`, `is` and `guard`, and where the names of their patterns exist.
+impl Checker {
+    /// Checks a condition. The names of its tests exist where it is true (R0215): they can be
+    /// used from here on, and the caller ends them with `leave`.
+    fn test(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
+        val at = p[self.here.file].at(n);
+        match p[self.here.file].expr(n) {
+            .Group(inner) => self.test(p, inner, context),
+            .Is(value, pattern) => self.is_test(p, value, pattern, at, context),
+            .Binary(left, .And, sign, right) => {
+                self.binary(p, left, .And, sign, right, at, context)
+            }
+            _ => self.expr(p, n, context),
+        }
+    }
+
+    /// The same where the names end with the condition itself (R0216).
+    fn lone_test(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
+        val outside = self.here.visible.len();
+        val e = self.test(p, n, context);
+        self.here.visible.truncate(outside);
+        e
+    }
+
+    /// `value is pattern` (R0214)
+    fn is_test(
+        mut self,
+        p: Program,
+        value: Id<Node>,
+        pattern: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val (e, changes) = self.matched_value(p, value, context);
+        val q = self.tested(p, pattern, e, changes);
+        self.one_part(p, q, changes);
+        if changes { self.can_be_matched(p, e, [q]); }
+        val bool = self.solver.types.known.bool;
+        self.made(p, .Is(value: e, pattern: q, changes), bool, at, context)
+    }
+
+    /// `match value { … }`. The arms have one type if the value is used (R0229).
+    fn match_value(
+        mut self,
+        p: Program,
+        value: Id<Node>,
+        arms: List<ArmForm>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val known = self.solver.types.known;
+        val (e, changes) = self.matched_value(p, value, context);
+        val unused = context.wanted is .Nothing || context.wanted is .Type(t) && t == known.unit;
+        mut inner = if unused { context.wants(.Nothing) } else { context };
+        mut found: List<Arm> = [];
+        mut all_end = true;
+        for a in arms {
+            val outside = self.here.visible.len();
+            val pattern = self.tested(p, a.pattern, e, changes);
+            val condition = a.condition.map(
+                fn(c) => self.test(p, c, context.wants(.Type(known.bool))),
+            );
+            val body = self.expr(p, a.body, inner);
+            self.leave(outside);
+            val ty = self.type_of(body);
+            all_end = all_end && ty == known.never;
+            // The other arms have the type of the first one that has a value.
+            if inner.wanted is .Any && !self.fits_everywhere(ty) {
+                inner = context.wants(.Type(ty));
+            }
+            found.push(Arm { pattern, condition, body });
+        }
+        if changes { self.can_be_matched(p, e, found.map(fn(a) => a.pattern)); }
+        val ty = if all_end {
+            known.never
+        } else {
+            match inner.wanted {
+                .Type(t) => t,
+                .Nothing => known.unit,
+                .Any => known.wrong,
+            }
+        };
+        self.here.exprs.add(Expr { kind: .Match(value: e, arms: found, changes), ty, at })
+    }
+
+    /// `guard condition else { … }`: the block leaves (R0221), so that the names of the
+    /// condition exist in the code after it.
+    fn guard_statement(
+        mut self,
+        p: Program,
+        condition: Id<Node>,
+        other: Id<Node>,
+        context: Context,
+    ) -> Statement {
+        val outside = self.here.visible.len();
+        val c = self.test(p, condition, context.wants(.Type(self.solver.types.known.bool)));
+        val names = self.here.visible.slice(outside..self.here.visible.len());
+        self.here.visible.truncate(outside);
+        val o = self.expr(p, other, context.wants(.Nothing));
+        self.here.visible.extend(names);
+        if !self.fits_everywhere(self.type_of(o)) {
+            val at = p[self.here.file].at(other);
+            val message = "the `else` block of `guard` must leave the enclosing block";
+            self.problems.push(Diagnostic.error("E0206", "R0221", at, message).with_help(
+                "end it with `return`, `fail`, `break` or `continue`",
+            ));
+        }
+        .Guard(condition: c, other: o)
+    }
+
+    // ---- The value ---------------------------------------------------------------
+
+    /// The value that patterns are tried on, and whether `&` says that they can change it
+    /// (R0217). The entry of a map is only looked at (R0352).
+    fn matched_value(mut self, p: Program, n: Id<Node>, context: Context) -> (Id<Expr>, Bool) {
+        match p[self.here.file].expr(n) {
+            .Unary(.Change, of) => (self.place_of(p, of, context), true),
+            _ => (self.place_of(p, n, context), false),
+        }
+    }
+
+    /// A pattern that tests a value. Its names stand for parts of the value.
+    fn tested(mut self, p: Program, n: Id<Node>, e: Id<Expr>, changes: Bool) -> Id<Pattern> {
+        val naming = Naming {
+            kind: .Part,
+            with_mut: if changes { .Changed } else { .Mut },
+            tests: true,
+            before: [],
+        };
+        val q = self.pattern(p, n, self.type_of(e), naming);
+        val whole = self.names_whole(q);
+        if self.here.exprs[e].kind is .Entry(_, _) && whole is some(l) {
+            self.whole_option(p, e, l, changes, p[self.here.file].at(n));
+        }
+        for l in variables_in(self.here.patterns, q) {
+            val is_copy = self.here.exprs[e].kind is .Entry(_, _) && whole == some(l);
+            if !is_copy && self.here.locals[l].kind.is_part() {
+                self.here.locals[l].part_of = some(e);
+            }
+        }
+        q
+    }
+
+    /// The name that a pattern gives to the whole value.
+    fn names_whole(self, q: Id<Pattern>) -> Option<Id<Local>> => match self.here.patterns[q].kind {
+        .Name(l) | .Bound(l, _) => some(l),
+        .Either(all) => all.filter_map(fn(x) => self.names_whole(x)).first(),
+        _ => none,
+    };
+
+    /// R0356: a name for the whole entry of a map gets a copy, and can't change it.
+    fn whole_option(
+        mut self,
+        p: Program,
+        e: Id<Expr>,
+        l: Id<Local>,
+        changes: Bool,
+        at: Span,
+    ) -> () {
+        if changes {
+            val message = "`{self.here.locals[l].name}` names an entry that may be missing, so it can't be changed";
+            self.problems.push(Diagnostic.error("E0120", "R0356", at, message).with_help(
+                "match it with `some(mut v)`; `map[key] = v` adds an entry, and `map.remove(key)` removes one",
+            ));
+            return;
+        }
+        if self.arguments_of_known(p, self.type_of(e), .Option) is some(inside) {
+            self.needs(p, inside[0], .Copy, self.here.exprs[e].at, "R0356");
+        }
+    }
+
+    /// Reports a value after `&` that isn't a place that can change (R0218).
+    fn can_be_matched(mut self, p: Program, e: Id<Expr>, patterns: List<Id<Pattern>>) -> () {
+        val at = self.here.exprs[e].at;
+        if self.type_of(e) == self.solver.types.known.wrong { return; }
+        if patterns.filter_map(fn(q) => self.shared_in(p, q)).first() is some(t) {
+            self.problems.push(self.is_shared_value(p, t, p.text(at), at));
+            return;
+        }
+        val place = match self.here.exprs[e].kind {
+            .Entry(map, _) => map,
+            _ => e,
+        };
+        if self.is_place(place) || self.is_new_by_index(place) {
+            _ = self.must_change(p, place, "R0218", at);
+            return;
+        }
+        val message = "`&` is written before a variable or a part of one";
+        self.problems.push(Diagnostic.error("E0211", "R0218", at, message).with_help(
+            "match the value without `&`: a name `mut x` in a pattern then owns it",
+        ));
+    }
+
+    /// The type of the first shared value that a pattern looks into.
+    fn shared_in(self, p: Program, q: Id<Pattern>) -> Option<Id<Type>> {
+        val ty = self.here.patterns[q].ty;
+        if self.here.patterns[q].kind is .Inside(_) && self.is_shared(p, ty) { return some(ty); }
+        self.here.patterns[q].parts().filter_map(fn(x) => self.shared_in(p, x)).first()
+    }
+
+    // ---- Names for different parts -----------------------------------------------
+
+    /// The code after a pattern exists once, so a name that stands for another part in each
+    /// alternative is a copy there (R0241). An arm of a `match` has no such limit (R0240).
+    fn one_part(mut self, p: Program, q: Id<Pattern>, changes: Bool) -> () {
+        val ways = self.ways(q, []);
+        for l in variables_in(self.here.patterns, q) {
+            val own_ways = ways.filter(fn(w) => w.0 == l).map(fn(w) => w.1.copy());
+            if own_ways.all(fn(w) => w == own_ways[0]) { continue; }
+            val at = self.here.locals[l].at;
+            if self.here.locals[l].kind == .Changed {
+                val message = "`{self.here.locals[l].name}` stands for a different part in each alternative of the pattern, so it can't be changed in place";
+                self.problems.push(Diagnostic.error("E0209", "R0241", at, message).with_help(
+                    "use `match &… \{ … \}`, where this is possible",
+                ));
+            } else if self.here.locals[l].kind != .Mut || changes {
+                self.needs(p, self.here.locals[l].ty, .Plain, at, "R0241");
+            }
+        }
+    }
+
+    /// The names of a pattern, each with the way to its part of the value.
+    fn ways(self, q: Id<Pattern>, before: List<Step>) -> List<(Id<Local>, List<Step>)> {
+        match self.here.patterns[q].kind {
+            .Any | .Literal(_) | .Range(_, _, _) | .Wrong => [],
+            .Name(l) => [(l, before.copy())],
+            .Bound(l, of) => {
+                mut all = [(l, before.copy())];
+                all.extend(self.ways(of, before));
+                all
+            }
+            .Inside(of) => self.ways_after(before, .Inside, of),
+            .Variant(i, fields) => fields.flat_map(
+                fn(f) => self.ways_after(before, .OfVariant(i, f.0), f.1),
+            ),
+            .Fields(fields) => fields.flat_map(fn(f) => self.ways_after(before, .Field(f.0), f.1)),
+            .Items(_, _) => self.here.patterns[q].parts().flat_map(
+                fn(x) => self.ways_after(before, .Item, x),
+            ),
+            .Either(all) => all.flat_map(fn(x) => self.ways(x, before)),
+        }
+    }
+
+    /// The same for a part that is one step further.
+    fn ways_after(self, before: List<Step>, s: Step, part: Id<Pattern>) -> List<
+        (Id<Local>, List<Step>),
+    > {
+        mut way = before.copy();
+        way.push(s.copy());
+        self.ways(part, way)
+    }
+}

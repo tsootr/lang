@@ -8,6 +8,8 @@ import ~/types.{already_declared, Field as FieldType, Program, Type};
 @derive(Copy)
 struct Naming {
     kind: LocalKind,
+    /// The same for those that are written with `mut`.
+    with_mut: LocalKind,
     /// Whether it tests a value, so that no name in it is the one of a constant (R0237).
     tests: Bool,
     /// The names of the alternatives before, which stand for the same variables (R0239).
@@ -16,7 +18,12 @@ struct Naming {
 
 impl Naming {
     /// For a pattern that every value matches.
-    fn always(kind: LocalKind) -> Naming => Naming { kind, tests: false, before: [] };
+    fn always(kind: LocalKind) -> Naming => Naming {
+        kind,
+        with_mut: .Mut,
+        tests: false,
+        before: [],
+    };
 }
 
 /// A field that a pattern can name. One of a variant can have no name.
@@ -26,6 +33,13 @@ struct FieldSlot { name: Option<Name>, ty: Id<Type> }
 // Patterns: whether one fits the type of its value, and what its names stand for (R0230). A
 // pass of `rules` finds out which values are covered.
 impl Checker {
+    /// The pattern of a declaration, whose names exist in the code after it.
+    fn declared_by(mut self, p: Program, n: Id<Node>, t: Id<Type>, kind: LocalKind) -> Id<Pattern> {
+        val q = self.pattern(p, n, t, Naming.always(kind));
+        self.one_part(p, q, changes: false);
+        q
+    }
+
     /// Checks a pattern for a value of this type, and declares its names.
     fn pattern(mut self, p: Program, n: Id<Node>, t: Id<Type>, naming: Naming) -> Id<Pattern> {
         val file = self.here.file;
@@ -49,7 +63,13 @@ impl Checker {
                 self.matches(.Variant(i, []), ty, at)
             }
             .Changing(name) => {
-                self.name_pattern(p, name, ty, Naming { kind: .Mut, ..naming.copy() }, at)
+                self.name_pattern(
+                    p,
+                    name,
+                    ty,
+                    Naming { kind: naming.with_mut, ..naming.copy() },
+                    at,
+                )
             }
             .Typed(name, written) => {
                 val wanted = self.written(p, written);
@@ -64,7 +84,7 @@ impl Checker {
                 val part = self.pattern(p, of, ty, naming);
                 match variable {
                     some(l) => self.matches(.Bound(l, part), ty, at),
-                    none => part,
+                    none => self.matches(.Wrong, ty, at),
                 }
             }
             .Literal(literal) => match self.pattern_literal(p, literal, ty, at) {
@@ -92,12 +112,10 @@ impl Checker {
         }
     }
 
-    /// The type of the value, with all that is known by now. What was reported, and what has
-    /// no value, matches everything.
+    /// The type of the value, with all that is known by now.
     fn type_to_match(mut self, p: Program, t: Id<Type>) -> Id<Type> {
         if self.is_unknown(t) { self.ask_again(p); }
-        val ty = self.solver.open.outer(self.solver.types, t);
-        if self.fits_everywhere(ty) { self.solver.types.known.wrong } else { ty }
+        self.solver.open.outer(self.solver.types, t)
     }
 
     /// Whether a pattern takes the value in a wrapper apart, and doesn't only name the wrapper.
@@ -143,7 +161,7 @@ impl Checker {
     > {
         match self.pattern_name(p, name, ty, naming) {
             some(l) => self.matches(.Name(l), ty, at),
-            none => self.matches(.Any, ty, at),
+            none => self.matches(.Wrong, ty, at),
         }
     }
 
@@ -190,13 +208,13 @@ impl Checker {
         at: Span,
     ) -> Id<Pattern> {
         val first = self.pattern(p, all[0], ty, naming);
-        val names = self.names_in(first);
+        val names = variables_in(self.here.patterns, first);
         mut before = naming.before.copy();
         before.extend(names.copy());
         mut found = [first];
         for n in all.slice(1..all.len()) {
             val next = self.pattern(p, n, ty, Naming { before: before.copy(), ..naming });
-            val others = self.names_in(next);
+            val others = variables_in(self.here.patterns, next);
             for l in names {
                 if !others.contains(l) { self.only_once(l, p[self.here.file].at(n)); }
             }
@@ -221,23 +239,6 @@ impl Checker {
         self.problems.push(Diagnostic.error("E0209", "R0239", at, message));
     }
 
-    /// The variables of a pattern, in the order of the text. One that stands in several
-    /// alternatives comes once.
-    fn names_in(self, q: Id<Pattern>) -> List<Id<Local>> {
-        mut found = match self.here.patterns[q].kind {
-            .Name(l) | .Bound(l, _) => [l],
-            _ => [],
-        };
-        if self.here.patterns[q].kind is .Either(all) {
-            for part in all {
-                for l in self.names_in(part) { if !found.contains(l) { found.push(l); } }
-            }
-            return found;
-        }
-        for part in self.here.patterns[q].parts() { found.extend(self.names_in(part)); }
-        found
-    }
-
     // ---- Literals ----------------------------------------------------------------
 
     /// A literal of a pattern as an expression. It never converts (R2114). `none` if it has
@@ -246,9 +247,8 @@ impl Checker {
         Id<Expr>,
     > {
         val context = Context { wanted: .Any, result: none, reads: false };
-        val place = p[self.here.file].at(form.value);
         val e = if form.negative {
-            self.negative_literal(p, form.value, place, context) ?? panic("only a number has `-`")
+            self.negative_literal(p, form.value, form.at, context) ?? panic("only a number has `-`")
         } else {
             self.expr(p, form.value, context)
         };
@@ -451,7 +451,19 @@ impl Checker {
                 return self.variant_by_name(p, name, fields, ty, naming, at);
             }
         }
-        match self.meant_by_path(p, path, written, p[self.here.file].at(n)) {
+        val whole = p[self.here.file].at(n);
+        val meant = if path.len() == 1 {
+            self.meant_by_path(p, path, written, whole)
+        } else {
+            val before = self.meant_by_path(p, path.slice(0..path.len() - 1), [], whole);
+            // The variants of another type don't match, whether it has this one or not.
+            if before is .Type(t, _) && !self.is_unknown(ty) && !self.fits(t, ty) {
+                self.wrong_fields(p, fields, naming);
+                return self.no_match(p, self.shown(p, t), ty, at);
+            }
+            self.meant_behind(p, before, [name], written, whole)
+        };
+        match meant {
             .Variant(t, i) => {
                 if self.fits(t, ty) { return self.variant_pattern(p, i, fields, t, naming, at); }
                 self.wrong_fields(p, fields, naming);
@@ -637,7 +649,7 @@ impl Checker {
     > {
         if f.pattern is some(n) { return self.pattern(p, n, ty, naming); }
         val name = f.name.copy() ?? panic("a field without a pattern has a name");
-        val kind: LocalKind = if f.changes { .Mut } else { naming.kind };
+        val kind: LocalKind = if f.changes { naming.with_mut } else { naming.kind };
         self.name_pattern(p, name, ty, Naming { kind, ..naming.copy() }, name.at)
     }
 

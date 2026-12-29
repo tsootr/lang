@@ -27,7 +27,7 @@ impl Checker {
         val unused = context.wanted is .Type(wanted) && wanted == self.solver.types.known.unit;
         val inner = if unused { context.wants(.Nothing) } else { context };
         val value = b.value.map(fn(v) => self.expr(p, v, inner));
-        self.here.visible.truncate(outside);
+        self.leave(outside);
         val ty = match value {
             some(v) if unused
                 && self.type_of(v) != self.solver.types.known.never => self.solver.types.known.unit,
@@ -56,15 +56,11 @@ impl Checker {
                 some(self.declaration(p, pattern, changes, form, v, context))
             }
             .Expression(e) => match p[self.here.file].expr(e) {
-                .Assign(to, none, value) if p[self.here.file].expr(to) is .Name(name)
-                    && name.text == "_" => some(
-                    .Expression(self.expr(p, value, context.wants(.Any))),
-                ),
                 .Assign(to, operator, value) => { self.assignment(p, to, operator, value, context) }
                 _ => some(.Expression(self.expr(p, e, context.wants(.Nothing)))),
             }
             .Defer(_, _) => self.later_statement(p, n, "`defer`"),
-            .Guard(_, _) => self.later_statement(p, n, "`guard`"),
+            .Guard(condition, other) => some(self.guard_statement(p, condition, other, context)),
             .Declaration(_) => self.later_statement(p, n, "declarations in a function"),
             .Wrong => none,
         }
@@ -94,11 +90,24 @@ impl Checker {
         val e = self.expr(p, value, context.wants(wanted));
         for _ in written_names(p[self.here.file], pattern) { _ = self.here.coming.pop(); }
         val ty = written ?? self.type_of(e);
-        val naming = Naming.always(if changes { .Mut } else { .Val });
-        .Let(self.pattern(p, pattern, ty, naming), e)
+        .Let(self.declared_by(p, pattern, ty, if changes { .Mut } else { .Val }), e)
     }
 
-    /// `a = b`, or `a += b` with an operator.
+    /// An assignment where an expression stands, such as `n => a = n`. It has no value.
+    fn assigned(
+        mut self,
+        p: Program,
+        to: Id<Node>,
+        operator: Option<BinaryOperator>,
+        value: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val s = self.assignment(p, to, operator, value, context) ?? return self.silent(p, at);
+        self.made(p, .Block([s], none), self.solver.types.known.unit, at, context)
+    }
+
+    /// `a = b`, or `a += b` with an operator. `_ = b` only computes the value.
     fn assignment(
         mut self,
         p: Program,
@@ -107,6 +116,9 @@ impl Checker {
         value: Id<Node>,
         context: Context,
     ) -> Option<Statement> {
+        if operator.is_none() && p[self.here.file].expr(to) is .Name(name) && name.text == "_" {
+            return some(.Expression(self.expr(p, value, context.wants(.Any))));
+        }
         val place = self.place(p, to, context);
         val ty = self.type_of(place);
         if self.here.exprs[place].kind is .Entry(map, key) && operator.is_none() {
@@ -236,11 +248,13 @@ impl Checker {
             .Val => "`{shown}` is a `val`",
             .Each => "`{shown}` is the variable of a `for` without `mut`",
             .Key => "`{shown}` is the key of an entry, which can't change",
+            .Part => "`{shown}` is only read: its pattern has no `mut`",
             _ => "parameter `{shown}` can't be changed",
         };
         val reason = match kind {
             .Each => "R0247",
             .Key => "R0249",
+            .Part => "R0217",
             _ => rule,
         };
         val problem = Diagnostic.error("E0120", reason, at, message);

@@ -1,5 +1,5 @@
 import ~/base.{Id, Span};
-import ~/check.{Bodies, Body, BodyOf, Expr, Loop};
+import ~/check.{Bodies, Body, BodyOf, Expr, Local, Loop, variables_in};
 import ~/diag.{Diagnostic};
 import ~/names.{Known};
 import ~/types.{Program, Type};
@@ -78,6 +78,29 @@ impl Paths {
                     none => now,
                 };
                 first.or(second)
+            }
+            .Match(value, arms, _) => {
+                mut now = self.after(body, value, before);
+                mut end = NOWHERE;
+                for a in arms {
+                    // If the condition is false, the next arm is tried.
+                    val inside = a.condition.map_or(now, fn(c) => self.after(body, c, now));
+                    end = end.or(self.after(body, a.body, inside));
+                    now = now.or(inside);
+                }
+                end
+            }
+            .Block(statements, value) => {
+                mut now = before;
+                for s in statements {
+                    if s is .Guard(condition, other) {
+                        now = self.after(body, condition, now);
+                        now = now.or(self.after(body, other, now));
+                        continue;
+                    }
+                    for part in s.parts() { now = self.after(body, part, now); }
+                }
+                value.map_or(now, fn(v) => self.after(body, v, now))
             }
             .Both(left, right) | .Either(left, right) => {
                 val now = self.after(body, left, before);
@@ -215,6 +238,16 @@ fn only_read_place(
     outer: List<BodyOf>,
 ) -> Option<OnlyRead> {
     match body.exprs[place].kind {
+        // The value in an `Rc` can be reached through a pattern too.
+        .Local(l) if body.locals[l].part_of is some(value) => {
+            match in_shared(p, body, l) {
+                some(t) => some(.Shared(t)),
+                none => match body.exprs[value].kind {
+                    .Entry(map, _) => only_read_place(p, bodies, body, map, outer),
+                    _ => only_read_place(p, bodies, body, value, outer),
+                }
+            }
+        }
         .Local(l) => {
             val name = body.locals[l].name.copy();
             val is_read = body.locals[l].kind == .Borrowed && name != "self";
@@ -230,6 +263,16 @@ fn only_read_place(
         }
         kind => only_read_place(p, bodies, body, try kind.part_of(), outer),
     }
+}
+
+/// The type of the shared value that a pattern looks into to find what a name stands for.
+fn in_shared(p: Program, body: Body, l: Id<Local>) -> Option<Id<Type>> {
+    val q = try body.patterns.ids().find(
+        fn(q) => body.patterns[q].kind is .Inside(_)
+            && is_shared(p, body.patterns[q].ty)
+            && variables_in(body.patterns, q).contains(l),
+    );
+    some(body.patterns[q].ty)
 }
 
 /// Whether a type is an `Rc` or an `Arc`.
