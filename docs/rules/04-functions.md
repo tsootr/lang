@@ -176,9 +176,9 @@ When `comptime assert(cond, msg)` in the body fails, the error is reported at th
 
 The full form is `fn(params) -> R fails E { … }`. The short forms are `fn(params) => expr` and `fn(params) { … }`.
 
-### R0429 The full form writes every type
+### R0429 The full form writes what the closure gives
 
-Only the clause `fails` is optional. What the closure gives and how it fails must agree with the written types.
+What it gives and how it fails must agree with the written types. The clause `fails` is optional. The type of a parameter may be left out where a function type is expected, as in `apply(fn(n) -> Int { n + 1 })`. Elsewhere it is written.
 
 - Error: E0201, E0218, E0702
 

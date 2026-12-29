@@ -201,6 +201,12 @@ What is known about a type at a part comes from the expected type and from the p
 - Error: E0218, E0201
 - Why: with one simple order, the reader finds the types as the compiler does.
 
+### R0153 A result that nothing uses can be `()`
+
+When a call is a statement, its result is a type parameter, and nothing decides this parameter, then it is `()`. So `make();` is right for `fn make<T: Default>() -> T`. For a result such as `List<T>` it is an error.
+
+- Error: E0218
+
 ### R0134 Signatures and fields write their types
 
 The types of parameters, results and struct fields are always written.

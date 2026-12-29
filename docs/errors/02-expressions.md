@@ -189,7 +189,7 @@ error[E0218]: nothing says which enum `.Red` belongs to
 
 Each `_` is a part that isn't known. Later uses count too: after `mut xs = [];`, the call `xs.push(1)` says that `xs` is a `List<Int>`.
 
-- Rules: R0121, R0132, R0133, R0152, R0429, R0430, R0517, R2316
+- Rules: R0121, R0132, R0133, R0152, R0153, R0429, R0430, R0517, R2316
 
 ### E0219
 
