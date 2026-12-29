@@ -1,5 +1,5 @@
 import ~/base.{Id, Span};
-import ~/check.{Bodies};
+import ~/check.{Bodies, Body, Expr};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, DeclaredFunction, Known};
 import ~/types.{Program};
@@ -9,46 +9,96 @@ import ~/types.{Program};
 fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
     mut out: List<Diagnostic> = [];
     for b in bodies.all.ids() {
-        val (caller, held): (Str, List<Id<Declared>>) = match bodies.all[b].of {
-            // Without a `with`, `main` has every capability (R1038).
-            .Function(f) if p.names.is_main(f) && p.functions[f].needs.is_empty() => continue,
-            .Function(f) => (p.functions[f].name.text.copy(), held_by(p, f)),
-            .Constant(d) => (p.names.declared[d].name.text.copy(), []),
-            .BlockConstant(id, i) => (p.blocks[id].members.constants[i].name.text.copy(), []),
+        val name = match bodies.all[b].of {
+            .Function(f) | .Default(f) => p.functions[f].name.text.copy(),
+            .Constant(d) => p.names.declared[d].name.text.copy(),
+            .BlockConstant(id, i) => p.blocks[id].members.constants[i].name.text.copy(),
             .TraitConstant(d, i) => match p.items[d] {
-                .Trait(t) => (t.members.constants[i].name.text.copy(), []),
+                .Trait(t) => t.members.constants[i].name.text.copy(),
                 _ => continue,
             }
-            .Subscript(_, _) => ("subscript", []),
-            .Default(f) => (p.functions[f].name.text.copy(), held_by(p, f)),
-            .Field | .Message(_, _) => ("this value", []),
+            .Subscript(_, _) => "subscript",
+            .Field | .Message(_, _) => "this value",
         };
-        for e in bodies.all[b].exprs.ids() {
-            val (callee, at, needs) = match bodies.all[b].exprs[e].kind {
-                .Call(g, _, at, _, _) => (
-                    p.functions[g].name.text.copy(),
-                    at,
-                    p.functions[g].needs.copy(),
-                ),
-                // R1035: a function as a value works like a closure.
-                .Function(g, _) => (
-                    p.functions[g].name.text.copy(),
-                    bodies.all[b].exprs[e].at,
-                    p.functions[g].needs.copy(),
-                ),
-                .CallKnown(k, at, _) => ("println", at, needs_of(p, k)),
-                _ => continue,
-            };
-            for n in needs { if !held.contains(n) { out.push(missing(p, n, caller, callee, at)); } }
-        }
+        val held = match bodies.all[b].of {
+            .Function(f) | .Default(f) => held_by(p, f),
+            _ => [],
+        };
+        look(p, bodies.all[b], bodies.all[b].value, name, held, &out);
     }
     out
+}
+
+/// Looks for what an expression of `caller` requires and doesn't hold, and all in it.
+fn look(
+    p: Program,
+    body: Body,
+    e: Id<Expr>,
+    caller: Str,
+    held: List<Id<Declared>>,
+    mut out: List<Diagnostic>,
+) -> () {
+    val at = body.exprs[e].at;
+    match body.exprs[e].kind {
+        .Call(f, _, place, receiver, _) => {
+            if receiver is some(r) && body.exprs[r].kind is .Implementation(d) {
+                requires(p, caller, held, [d], p.functions[f].name.text, place, &out);
+            }
+            requires(p, caller, held, required_by(p, f), p.functions[f].name.text, place, &out);
+        }
+        // R1035: a function as a value works like a closure.
+        .Function(f, _) => {
+            requires(p, caller, held, required_by(p, f), p.functions[f].name.text, at, &out);
+        }
+        .Provided(f, _) => {
+            if p.names.functions[f].owner is .Trait(d) {
+                requires(p, caller, held, [d], p.functions[f].name.text, at, &out);
+            }
+            requires(p, caller, held, required_by(p, f), p.functions[f].name.text, at, &out);
+        }
+        .CallKnown(k, place, _) => {
+            requires(p, caller, held, needs_of(p, k), "println", place, &out);
+        }
+        .Using(all, value) => {
+            // R1013: a value uses the implementations from outside.
+            for (_, v) in all { look(p, body, v, caller, held, &out); }
+            mut inside = held.copy();
+            inside.extend(all.map(fn(x) => x.0));
+            look(p, body, value, caller, inside, &out);
+            return;
+        }
+        _ => {}
+    }
+    for part in body.exprs[e].parts() { look(p, body, part, caller, held, &out); }
+}
+
+/// Reports the capabilities of `needs` that aren't held.
+fn requires(
+    p: Program,
+    caller: Str,
+    held: List<Id<Declared>>,
+    needs: List<Id<Declared>>,
+    callee: Str,
+    at: Span,
+    mut out: List<Diagnostic>,
+) -> () {
+    for n in needs { if !held.contains(n) { out.push(missing(p, n, caller, callee, at)); } }
+}
+
+/// The capabilities that the callers of a function need. Without a `with`, `main` has all of the
+/// standard library (R1038, R1039).
+fn required_by(p: Program, f: Id<DeclaredFunction>) -> List<Id<Declared>> {
+    if p.names.is_main(f) && p.functions[f].needs.is_empty() {
+        p.names.capabilities(p.packages)
+    } else {
+        p.functions[f].needs.copy()
+    }
 }
 
 /// The capabilities that the body of a function can use. Those after the `with` of its block
 /// come from the value (R1022).
 fn held_by(p: Program, f: Id<DeclaredFunction>) -> List<Id<Declared>> {
-    mut held = p.functions[f].needs.copy();
+    mut held = required_by(p, f);
     if p.names.functions[f].owner is .Block(b) { held.extend(p.blocks[b].needs.copy()); }
     held
 }

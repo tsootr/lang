@@ -1,0 +1,115 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, DeclaredFunction};
+import ~/syntax.{Name, Node};
+import ~/types.{no_capability, Part, Program, Type};
+
+// Capabilities: what `using` provides, and calls of what is provided. A pass of `rules` finds
+// out whether each place holds what it requires.
+impl Checker {
+    /// `using C = value { … }` (R1009). The value of the block is that of the whole form.
+    fn using(
+        mut self,
+        p: Program,
+        provided: List<(Id<Node>, Id<Node>)>,
+        body: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        mut all: List<(Id<Declared>, Id<Expr>)> = [];
+        for (name, value) in provided {
+            // It can use the implementation from outside (R1013).
+            val e = self.expr(p, value, context.wants(.Any));
+            val place = p[self.here.file].at(name);
+            val (d, trait_type) = self.provided_capability(p, name, place) ?? continue;
+            if all.any(fn(x) => x.0 == d) {
+                val message = "`{p.text(place)}` is provided twice";
+                self.problems.push(Diagnostic.error("E0203", "R1009", place, message).with_help(
+                    "the second one would hide the first one: remove one of them",
+                ));
+                continue;
+            }
+            val ty = self.type_of(e);
+            if !self.fits_everywhere(ty) {
+                val need = Need {
+                    what: .Implements(ty, trait_type),
+                    at: self.here.exprs[e].at,
+                    of: "",
+                    rule: "R1010",
+                };
+                self.ask(p, need);
+            }
+            all.push((d, e));
+        }
+        val value = self.expr(p, body, context);
+        val ty = self.type_of(value);
+        self.here.exprs.add(Expr { kind: .Using(all, value), ty, at })
+    }
+
+    /// The capability before the `=` of a `using`, also as a type. Everything else is reported
+    /// (R1003, R1011).
+    fn provided_capability(mut self, p: Program, name: Id<Node>, at: Span) -> Option<
+        (Id<Declared>, Id<Type>),
+    > {
+        val (path, written) = match p[self.here.file].type_form(name) {
+            .Named(path, written) => (path, written),
+            _ => {
+                val message = "a capability has a name";
+                self.problems.push(Diagnostic.error("E0124", "R1003", at, message));
+                return none;
+            }
+        };
+        val shown = p.text(at);
+        val (d, trait_type) = match self.meant_by_path(p, path, written, at) {
+            .Trait(t) => match self.solver.types[t] {
+                .Trait(d, _) => (d, t),
+                _ => return none,
+            }
+            .Wrong => return none,
+            _ => {
+                val message = "`{shown}` isn't a capability";
+                self.problems.push(Diagnostic.error("E0124", "R1003", at, message));
+                return none;
+            }
+        };
+        if p.names.known.get(.Std) == some(d) {
+            val message = "`Std` stands for every standard capability, and no value implements it";
+            self.problems.push(Diagnostic.error("E0124", "R1011", at, message).with_help(
+                "name each one: `using Stdio = …, Fs = … \{ … \}`",
+            ));
+            return none;
+        }
+        if !p.names.is_capability(d) {
+            self.problems.push(no_capability(shown, at));
+            return none;
+        }
+        some((d, trait_type))
+    }
+
+    /// `C.name` (R1002): a function of the implementation that is provided here. Which type it
+    /// has isn't known, as for a trait type.
+    fn member_of_capability(mut self, p: Program, d: Id<Declared>, name: Name) -> Meant {
+        // It has an error already (R1001).
+        if !p.names.associated(d).is_empty() { return .Wrong; }
+        val trait_type = self.solver.types.add(.Trait(d, []));
+        val of = self.solver.types.add(.Any([Part { trait_type, given: [] }]));
+        match self.declared_in(p, d, name.text) {
+            some(.Function(f)) => {
+                if self.refuses_any(p, of, d, f, name) { return .Wrong; }
+                .Provided(f, self.function_of_trait(p, of, trait_type, f, name))
+            }
+            _ => self.no_member_of_trait(p, d, name),
+        }
+    }
+
+    /// The implementation that is provided here, as the value before the dot of a call.
+    fn implementation(mut self, p: Program, f: Id<DeclaredFunction>, at: Span) -> Id<Expr> {
+        val d = match p.names.functions[f].owner {
+            .Trait(d) => d,
+            _ => panic("only a capability is provided"),
+        };
+        val trait_type = self.solver.types.add(.Trait(d, []));
+        val ty = self.solver.types.add(.Any([Part { trait_type, given: [] }]));
+        self.here.exprs.add(Expr { kind: .Implementation(d), ty, at })
+    }
+}
