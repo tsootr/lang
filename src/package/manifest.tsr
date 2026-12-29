@@ -1,0 +1,614 @@
+import ~/base.{Id, Source, Sources, Span};
+import ~/diag.{closest, Diagnostic};
+
+/// What a `tsootr.toml` says (R2901), as far as the compiler uses it. The other fields
+/// are only checked. The standard library and a single file have an empty one.
+pub struct Manifest {
+    /// The name and the version of the package. A file with only `[workspace]` has none.
+    pub package: Option<(Str, Str)>,
+    pub dependencies: List<Dependency>,
+    pub programs: List<ProgramEntry>,
+    /// Whether it asks for system code (R1901).
+    pub system_code: Bool,
+    /// The packages whose system code it allows (R1902).
+    pub allowed: List<(Str, Span)>,
+    /// The lints whose level it sets (R2943).
+    pub lints: List<(Str, LintLevel)>,
+    /// The directories of the packages in a workspace.
+    pub members: Option<List<(Str, Span)>>,
+}
+
+/// A line of `[dependencies]` or `[dev-dependencies]`.
+@derive(Copy)
+pub struct Dependency {
+    pub name: Str,
+    pub version: Option<Str>,
+    /// Its directory, seen from this file (R1238).
+    pub path: Option<Str>,
+    /// Whether only tests use it (R1244).
+    pub for_tests: Bool,
+    /// Where its name is written.
+    pub at: Span,
+}
+
+/// A `[[bin]]` (R2904).
+@derive(Copy)
+pub struct ProgramEntry { pub name: Str, pub main: Str, pub main_at: Span }
+
+/// What becomes of the things that a lint finds.
+@derive(Plain, Eq, Debug)
+pub enum LintLevel { Allow, Warn, Deny }
+
+/// What a field can contain.
+@derive(Copy)
+enum Content {
+    Text,
+    Texts,
+    Switch,
+    Number,
+    PackageName,
+    /// `1.2.0`
+    Version,
+    Edition,
+    /// The names of files of libraries (R2514).
+    Libraries,
+    /// The start of a program in memory, and where it is loaded (R2603).
+    Start,
+    Address,
+    StackSize,
+    /// Another section with this name in the table of fields.
+    Section(Str),
+}
+
+/// The editions that this compiler knows.
+val EDITIONS: List<Str> = ["2026"];
+
+/// Every field that has a fixed name, with its section and its content (R2901). A new
+/// field is a row here.
+val FIELDS: List<(Str, Str, Content)> = [
+    ("package", "name", .PackageName),
+    ("package", "version", .Version),
+    ("package", "edition", .Edition),
+    ("package", "license", .Text),
+    ("package", "description", .Text),
+    ("[bin]", "name", .Text),
+    ("[bin]", "main", .Text),
+    ("build", "targets", .Texts),
+    ("build", "std_features", .Texts),
+    ("build", "release", .Section("build.release")),
+    ("build", "comptime_steps", .Number),
+    ("build.release", "lto", .Switch),
+    ("image", "address", .Start),
+    ("image", "load_address", .Address),
+    ("image", "stack", .StackSize),
+    ("gpu", "targets", .Texts),
+    ("system", "code", .Switch),
+    ("system", "allow", .Texts),
+    ("interop", "c", .Switch),
+    ("interop", "libs", .Libraries),
+    ("workspace", "members", .Texts),
+];
+
+/// The fields that their section can't be without.
+val REQUIRED: List<(Str, Str)> = [
+    ("package", "name"),
+    ("package", "version"),
+    ("package", "edition"),
+    ("[bin]", "name"),
+    ("[bin]", "main"),
+];
+
+/// The sections of the file. Those that aren't in `FIELDS` have names that the package
+/// chooses.
+val SECTIONS: List<Str> = [
+    "package",
+    "dependencies",
+    "dev-dependencies",
+    "bin",
+    "build",
+    "image",
+    "gpu",
+    "system",
+    "interop",
+    "lints",
+    "workspace",
+];
+
+/// The fields of a dependency that is written as a table.
+val DEPENDENCY_FIELDS: List<Str> = ["version", "path", "features"];
+
+/// The lints of the language (R2944), and whether they are built.
+val LINTS: List<(Str, Bool)> = [
+    ("unread-variable", true),
+    ("prefer-val", true),
+    ("unused-label", true),
+    ("deprecated", true),
+    ("needless-catch", true),
+    ("unnamed-literal-arg", true),
+    ("pub-error-type", true),
+    ("large-plain", true),
+    ("committed-only", true),
+    ("unchecked-block", true),
+    ("dead-store", false),
+    ("panic-on-absence", false),
+    ("lock-across-io", false),
+    ("float-money", false),
+    ("gpu-unproven-write", false),
+    ("secret-branch", false),
+    ("raw-archive", false),
+    ("raw-html", false),
+    ("raw-xml", false),
+    ("shadowed-trait-method", false),
+    ("missing-docs", false),
+    ("ambiguous-angle", false),
+];
+
+/// How a lint can be set.
+val LEVELS: Map<Str, LintLevel> = ["allow": .Allow, "warn": .Warn, "deny": .Deny];
+
+/// Every address and size of an image is a multiple of a page.
+val PAGE: UInt64 = 4096;
+/// The part of a stack that the runtime keeps for itself.
+val LEAST_STACK: Int = 16384;
+/// A program is below 2 GiB, or in the highest 2 GiB.
+val LOW_END: UInt64 = 0x8000_0000;
+val HIGH_START: UInt64 = 0xffff_ffff_8000_0000;
+
+/// Why the content of a field is wrong: a message, and what to do.
+type Wrong = (Str, Option<Str>);
+
+/// Reads a `tsootr.toml`, and finds every mistake in it.
+fn read_manifest(sources: Sources, file: Id<Source>) -> (Manifest, List<Diagnostic>) {
+    mut problems: List<Diagnostic> = [];
+    val document = Document.read(sources, file) catch e {
+        problems.push(wrong("R2901", e.at, "`tsootr.toml` isn't valid TOML: {e.message}"));
+        return (Manifest.empty(), problems);
+    };
+    mut c = Checker { document, problems };
+    val manifest = c.manifest(file);
+    (manifest, c.problems)
+}
+
+/// The error for a mistake in the file.
+fn wrong(rule: Str, at: Span, message: Str) -> Diagnostic {
+    Diagnostic.error("E1204", rule, at, message)
+}
+
+impl Manifest {
+    /// One that says nothing.
+    fn empty() -> Manifest => Manifest {
+        package: none,
+        dependencies: [],
+        programs: [],
+        system_code: false,
+        allowed: [],
+        lints: [],
+        members: none,
+    };
+}
+
+/// Goes through the sections of one file.
+struct Checker { document: Document, problems: List<Diagnostic> }
+
+impl Checker {
+    /// Checks every section, and collects what the compiler uses.
+    fn manifest(mut self, file: Id<Source>) -> Manifest {
+        mut m = Manifest.empty();
+        val all = self.document.entries(self.document.root);
+        for e in all {
+            if e.key == "bin" {
+                m.programs = self.programs(e);
+                continue;
+            }
+            if !SECTIONS.contains(e.key) {
+                self.unknown(e, "unknown section `[{e.key}]`", SECTIONS);
+                continue;
+            }
+            val section = match e.value {
+                .Section(s) => s,
+                _ => {
+                    self.wrong_kind(e.key, "a table", e.value, e.value_at);
+                    continue;
+                }
+            };
+            match e.key {
+                "dependencies" | "dev-dependencies" => {
+                    for d in self.document.entries(section) {
+                        val found = self.dependency(d, for_tests: e.key == "dev-dependencies");
+                        if found is some(right) { m.dependencies.push(right); }
+                    }
+                }
+                "lints" => m.lints = self.lints(section),
+                name => {
+                    self.fields(name, "`[{name}]`", section, e.at);
+                    match name {
+                        "package" => {
+                            m.package = some(
+                                (self.text(section, "name"), self.text(section, "version")),
+                            );
+                        }
+                        "system" => {
+                            m.system_code = self.is_on(section, "code");
+                            m.allowed = self.texts(section, "allow");
+                        }
+                        "interop" => self.libraries_need_c(section),
+                        "workspace" => m.members = some(self.texts(section, "members")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !all.any(fn(e) => e.key == "package" || e.key == "workspace") {
+            val start = Span { file, start: 0, end: 0 };
+            val d = wrong("R2902", start, "`tsootr.toml` has no `[package]` section");
+            self.problems.push(d.with_help("add `[package]` with `name`, `version` and `edition`"));
+        }
+        m
+    }
+
+    // ---- What is in a field ------------------------------------------------------
+
+    /// The text in a field, or an empty one, if there is none.
+    fn text(self, section: Id<Section>, key: Str) -> Str => match self.value(section, key) {
+        some(.Text(s)) => s,
+        _ => "",
+    };
+
+    /// The texts in a field, each with its place.
+    fn texts(self, section: Id<Section>, key: Str) -> List<(Str, Span)> {
+        match self.value(section, key) {
+            some(.List(all)) => all.filter_map(
+                fn((v, at)) => match v {
+                    .Text(s) => some((s.copy(), at)),
+                    _ => none,
+                },
+            ),
+            _ => [],
+        }
+    }
+
+    /// Whether a field is `true`.
+    fn is_on(self, section: Id<Section>, key: Str) -> Bool {
+        self.value(section, key) is some(.Truth(true))
+    }
+
+    /// The value of a field.
+    fn value(self, section: Id<Section>, key: Str) -> Option<Value> {
+        self.document.entries(section).find(fn(e) => e.key == key).map(fn(e) => e.value.copy())
+    }
+
+    // ---- Mistakes ----------------------------------------------------------------
+
+    /// Reports a name that isn't one of `known`.
+    fn unknown(mut self, e: Entry, message: Str, known: List<Str>) -> () {
+        val d = wrong("R2901", e.at, message);
+        self.problems.push(
+            match closest(e.key, known) {
+                some(near) => d.with_help("did you mean `{near}`?"),
+                none => d,
+            },
+        );
+    }
+
+    /// Reports a value of another kind than the wanted one.
+    fn wrong_kind(mut self, field: Str, wanted: Str, found: Value, at: Span) -> () {
+        val message = "`{field}` must be {wanted}, not {found.describe()}";
+        self.problems.push(wrong("R2901", at, message));
+    }
+
+    // ---- Sections with fixed fields ----------------------------------------------
+
+    /// Checks each entry of a section with the table of fields. `place` is how
+    /// messages name the section, and `at` where it begins.
+    fn fields(mut self, name: Str, place: Str, section: Id<Section>, at: Span) -> () {
+        val known = FIELDS.filter(fn(f) => f.0 == name);
+        val entries = self.document.entries(section);
+        for e in entries {
+            match known.find(fn(f) => f.1 == e.key) {
+                some((_, _, .Section(inner))) => match e.value {
+                    .Section(s) => self.fields(inner, "`[{inner}]`", s, e.at),
+                    _ => self.wrong_kind(e.key, "a table", e.value, e.value_at),
+                }
+                some((_, _, content)) => self.content(e, content),
+                none => {
+                    val message = "unknown field `{e.key}` in {place}";
+                    self.unknown(e, message, known.map(fn(f) => f.1.copy()));
+                }
+            }
+        }
+        for (_, field) in REQUIRED.filter(fn(r) => r.0 == name) {
+            if entries.any(fn(e) => e.key == field) { continue; }
+            self.problems.push(wrong("R2901", at, "{place} has no `{field}`"));
+        }
+    }
+
+    /// Checks what a field contains.
+    fn content(mut self, e: Entry, content: Content) -> () {
+        val fits = match e.value {
+            .Text(_) => match content {
+                .Text | .PackageName | .Version | .Edition | .Start | .Address => true,
+                _ => false,
+            }
+            .List(items) => {
+                val is_list = content is .Texts | .Libraries;
+                for (item, at) in items {
+                    if is_list && !(item is .Text(_)) {
+                        self.wrong_kind("every item of `{e.key}`", "a string", item, at);
+                        return;
+                    }
+                }
+                is_list
+            }
+            .Truth(_) => content is .Switch,
+            .Whole(_) => content is .Number | .StackSize,
+            .Fraction | .Repeated(_) | .Section(_) => false,
+        };
+        if !fits { return self.wrong_kind(e.key, content.describe(), e.value, e.value_at); }
+        val (message, help) = content.mistake(e.key, e.value) ?? return;
+        val d = wrong(content.rule(), e.value_at, message);
+        self.problems.push(
+            match help {
+                some(h) => d.with_help(h),
+                none => d,
+            },
+        );
+    }
+
+    /// R2514: libraries need the permission to call C.
+    fn libraries_need_c(mut self, section: Id<Section>) -> () {
+        val all = self.document.entries(section);
+        if all.find(fn(e) => e.key == "libs") is some(e) && !self.is_on(section, "c") {
+            self.problems.push(wrong("R2514", e.at, "`libs` needs `c = true` next to it"));
+        }
+    }
+
+    // ---- The other sections ------------------------------------------------------
+
+    /// `[[bin]]`
+    fn programs(mut self, e: Entry) -> List<ProgramEntry> {
+        val all = match e.value {
+            .Repeated(all) => all.copy(),
+            _ => {
+                val d = wrong("R2901", e.at, "`bin` must be written `[[bin]]`");
+                self.problems.push(d.with_help("each binary has its own `[[bin]]` section"));
+                return [];
+            }
+        };
+        mut programs: List<ProgramEntry> = [];
+        for (section, at) in all {
+            self.fields("[bin]", "`[[bin]]`", section, at);
+            val main = self.document.entries(section).find(fn(f) => f.key == "main");
+            val (name, path) = (self.text(section, "name"), self.text(section, "main"));
+            if !(self.value(section, "name") is some(.Text(_))) { continue; }
+            val message = if programs.any(fn(p) => p.name == name) {
+                "two binaries have the name `{name}`"
+            } else if !is_program_name(name) {
+                "`{name}` can't be the name of a binary"
+            } else {
+                if main is some(m) && m.value is .Text(_) {
+                    programs.push(ProgramEntry { name, main: path, main_at: m.value_at });
+                }
+                continue;
+            };
+            self.problems.push(wrong("R2904", at, message));
+        }
+        programs
+    }
+
+    /// `"github.com/acme/stripe" = "1.4"`, or a table instead of the version.
+    fn dependency(mut self, e: Entry, for_tests: Bool) -> Option<Dependency> {
+        if !is_package_name(e.key) {
+            self.problems.push(wrong("R2901", e.at, "`{e.key}` isn't a valid package name"));
+        }
+        mut found = Dependency {
+            name: e.key.copy(),
+            version: none,
+            path: none,
+            for_tests,
+            at: e.at,
+        };
+        mut version_at = e.value_at;
+        match e.value {
+            .Text(version) => found.version = some(version.copy()),
+            .Section(section) => {
+                val before = self.problems.len();
+                for f in self.document.entries(section) {
+                    match (f.key.copy(), f.value.copy()) {
+                        ("version", .Text(version)) => {
+                            found.version = some(version);
+                            version_at = f.value_at;
+                        }
+                        ("path", .Text(path)) => found.path = some(path),
+                        ("version", other) => {
+                            self.wrong_kind("version", "a string", other, f.value_at);
+                        }
+                        ("path", other) => self.wrong_kind("path", "a string", other, f.value_at),
+                        ("features", _) => self.content(f, .Texts),
+                        _ => {
+                            val message = "unknown field `{f.key}` in dependency `{e.key}`";
+                            self.unknown(f, message, DEPENDENCY_FIELDS);
+                        }
+                    }
+                }
+                if found.version.is_none() && found.path.is_none() {
+                    if self.problems.len() == before {
+                        val message = "dependency `{e.key}` has no `version` and no `path`";
+                        self.problems.push(wrong("R2901", e.value_at, message));
+                    }
+                    return none;
+                }
+            }
+            other => {
+                self.wrong_kind(e.key, "a version string or a table", other, e.value_at);
+                return none;
+            }
+        }
+        if found.version is some(v) && !is_version(v, 1) {
+            val message = "`{v}` isn't a version requirement such as `1.4`";
+            self.problems.push(wrong("R2903", version_at, message));
+        }
+        some(found)
+    }
+
+    /// `[lints]` (R2945)
+    fn lints(mut self, section: Id<Section>) -> List<(Str, LintLevel)> {
+        mut found: List<(Str, LintLevel)> = [];
+        for e in self.document.entries(section) {
+            val level = match e.value {
+                .Text(s) => LEVELS.get(s),
+                _ => none,
+            };
+            if level.is_none() {
+                val message = "the level of lint `{e.key}` must be \"allow\", \"warn\" or \"deny\"";
+                self.problems.push(wrong("R2943", e.value_at, message));
+            }
+            match LINTS.find(fn(l) => l.0 == e.key) {
+                some((_, true)) => if level is some(l) { found.push((e.key.copy(), l)); }
+                some((_, false)) => {
+                    val message = "the lint `{e.key}` isn't built yet";
+                    self.problems.push(Diagnostic.error("E0003", "R2945", e.at, message));
+                }
+                none => {
+                    val names = LINTS.map(fn(l) => l.0.copy());
+                    self.unknown(e, "there is no lint `{e.key}`", names);
+                }
+            }
+        }
+        found
+    }
+}
+
+impl Content {
+    /// What has to be written, for messages.
+    fn describe(self) -> Str => match self {
+        .Text | .PackageName | .Version | .Edition | .Start | .Address => "a string",
+        .Texts | .Libraries => "a list of strings",
+        .Switch => "`true` or `false`",
+        .Number | .StackSize => "a positive integer",
+        .Section(_) => "a table",
+    };
+
+    /// The rule about it.
+    fn rule(self) -> Str => match self {
+        .Edition => "R1246",
+        .Libraries => "R2514",
+        .Start | .Address | .StackSize => "R2603",
+        _ => "R2901",
+    };
+
+    /// What is wrong with a value of the right kind.
+    fn mistake(self, field: Str, value: Value) -> Option<Wrong> {
+        match (self.copy(), value.copy()) {
+            (.PackageName, .Text(s)) if !is_package_name(s) => some(
+                (
+                    "`{s}` isn't a valid package name",
+                    some(
+                        "use lowercase letters, digits, `_`, `-` and `.`, with `/` between segments, such as `github.com/acme/billing`",
+                    ),
+                ),
+            ),
+            (.Version, .Text(s)) if !is_version(s, 3) => {
+                some(("version `{s}` must be written `MAJOR.MINOR.PATCH`, such as `0.1.0`", none))
+            }
+            (.Edition, .Text(s)) if !EDITIONS.contains(s) => {
+                some(("unknown edition `{s}`", some("the editions are: {EDITIONS.join(", ")}")))
+            }
+            (.Number, .Whole(n)) if n <= 0 => {
+                some(("`{field}` must be a positive integer, not {n}", none))
+            }
+            (.StackSize, .Whole(n)) if n < LEAST_STACK || n % 4096 != 0 => some(
+                ("`{field}` must be a multiple of 4096, and at least {LEAST_STACK}, not {n}", none),
+            ),
+            (.Libraries, .List(all)) => {
+                val names = all.filter_map(
+                    fn((v, _)) => if v is .Text(s) { some(s.copy()) } else { none },
+                );
+                val other = try names.find(fn(n) => !is_library_name(n));
+                some(
+                    (
+                        "`{other}` isn't the name of a library file",
+                        some("a name looks like `libz.so.1`"),
+                    ),
+                )
+            }
+            (.Address, .Text(s)) => address_mistake(field, s),
+            (.Start, .Text(s)) => address_mistake(field, s).or(start_mistake(s)),
+            _ => none,
+        }
+    }
+}
+
+/// What is wrong with an address such as `0x100000` (R2603). It is a text, because
+/// TOML has no whole numbers above 2^63.
+fn address_mistake(field: Str, written: Str) -> Option<Wrong> {
+    match address(written) {
+        none => some(("`{written}` isn't an address such as `0x100000`", none)),
+        some(n) if n % PAGE != 0 => {
+            some(("`{field}` must be a multiple of 4096 (`0x1000`)", none))
+        }
+        some(_) => none,
+    }
+}
+
+/// What is wrong with the place where a program starts.
+fn start_mistake(written: Str) -> Option<Wrong> {
+    val n = try address(written);
+    if n < LOW_END || n >= HIGH_START { return none; }
+    some(
+        (
+            "the program has to be below 2 GiB or in the highest 2 GiB",
+            some("the highest 2 GiB begin at `0xffffffff80000000`"),
+        ),
+    )
+}
+
+/// The address that is written.
+fn address(written: Str) -> Option<UInt64> {
+    val digits = try written.strip_prefix("0x");
+    if digits.is_empty() { return none; }
+    mut n: UInt64 = 0;
+    for b in digits.bytes() {
+        if digit(b) >= 16 { return none; }
+        n = try (try n.checked_mul(16)).checked_add(UInt64(digit(b)));
+    }
+    some(n)
+}
+
+// ---- Names and versions ----------------------------------------------------------
+
+/// Whether this is `github.com/acme/billing` (R2901).
+fn is_package_name(s: Str) -> Bool => s.split("/").all(fn(part) {
+    val is_plain = fn(b: Byte) => is_digit(b) || b >= b'a' && b <= b'z';
+    val bytes = part.to_bytes().to_list();
+    bytes.first().map_or(false, is_plain)
+        && bytes.all(fn(b) => is_plain(b) || [b'_', b'-', b'.'].contains(b))
+});
+
+/// Whether a file can have this name everywhere (R2901).
+fn is_program_name(s: Str) -> Bool => !s.starts_with(".")
+    && !s.is_empty()
+    && s.bytes().all(fn(b) => is_bare(b) || b == b'.');
+
+/// Whether the system can look for a library with this name (R2514).
+fn is_library_name(s: Str) -> Bool => !s.is_empty()
+    && s.bytes().all(fn(b) => is_bare(b) || b == b'.' || b == b'+');
+
+/// Whether these are at least `least` and at most three numbers with dots between.
+fn is_version(s: Str, least: Int) -> Bool {
+    val parts = s.split(".");
+    val are_numbers = parts.all(fn(p) => !p.is_empty() && p.bytes().all(is_digit));
+    are_numbers && parts.len() >= least && parts.len() <= 3
+}
+
+/// Whether the version `found` is enough for `wanted` (R2903): `1.4` accepts `1.4.0`
+/// and every later `1.x.y`.
+fn accepts(wanted: Str, found: Str) -> Bool {
+    val (least, there) = (numbers_of(wanted), numbers_of(found));
+    least[0] == there[0] && there >= least
+}
+
+/// The three numbers of a version. One that is missing is 0.
+fn numbers_of(version: Str) -> List<Int> {
+    val parts = version.split(".");
+    List.from_fn(3, fn(i) => parts.get(i).and_then(fn(p) => whole(p, 10)) ?? 0)
+}

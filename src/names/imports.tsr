@@ -1,0 +1,247 @@
+import ~/base.{Id, Span};
+import ~/diag.{closest, Diagnostic, Edit};
+import ~/package.{Dependency, File, Manifest, Module, Package, Packages};
+import ~/syntax.{Import, Name};
+
+/// The modules of the standard library with system code, and the one that belongs to it
+/// alone (R1901, R1906).
+val SYSTEM: Str = "std/sys";
+val RUNTIME: Str = "std/runtime";
+
+/// What the imports of a file bind, and every mistake in them.
+fn bind_imports(p: Packages, names: Names, file: Id<File>) -> (Map<Str, Bound>, List<Diagnostic>) {
+    mut b = Binder { scope: [:], problems: [] };
+    for i in p.files[file].tree.imports() { b.import_form(p, names, file, i); }
+    (b.scope, b.problems)
+}
+
+/// Binds the imports of one file.
+struct Binder { scope: Map<Str, Bound>, problems: List<Diagnostic> }
+
+impl Binder {
+    /// One import.
+    fn import_form(mut self, p: Packages, names: Names, file: Id<File>, i: Import) -> () {
+        if not_allowed(p, file, i) is some(d) { self.problems.push(d); }
+        val target = match target(p, file, i) {
+            ok(m) => some(m),
+            err(problem) => {
+                if problem is some(d) { self.problems.push(d); }
+                none
+            }
+        };
+        val module: Meaning = target.map_or(.Wrong, fn(m) => .Module(m));
+        for (name, alias) in i.names {
+            val meaning = match target {
+                some(m) => self.item(p, names, file, m, name),
+                none => .Wrong,
+            };
+            self.bind(p, names, file, alias.copy() ?? name.copy(), meaning);
+        }
+        if i.alias is some(alias) {
+            self.bind(p, names, file, alias, module);
+        } else if i.names.is_empty() {
+            val name = i.path.last().map(fn(n) => n.text) ?? "~";
+            if is_identifier(name) {
+                self.bind(p, names, file, Name { text: name, at: i.path_at }, module);
+            } else {
+                self.problems.push(no_identifier(i, name));
+            }
+        }
+    }
+
+    /// An item that is imported from a module (R1212, R1222).
+    fn item(
+        mut self,
+        p: Packages,
+        names: Names,
+        file: Id<File>,
+        m: Id<Module>,
+        name: Name,
+    ) -> Meaning {
+        if names.visible_in(p, m, name.text, file) is some(id) {
+            val d = names.declared[id].kind.describe();
+            match hidden(p, names.declared[id], d, name, file) {
+                some(problem) => self.problems.push(problem),
+                none => return names.declared[id].meaning.copy(),
+            }
+            return .Wrong;
+        }
+        val shown = p.show_module(m, p.package_of(file));
+        val message = "no item `{name.text}` in module `{shown}`";
+        val d = Diagnostic.error("E1207", "R1212", name.at, message);
+        val others = names.modules[m]
+            .values()
+            .map(fn(o) => o)
+            .collect()
+            .filter(
+                fn(o) => is_visible(p, names.declared[o].visibility, m, file)
+                    && !p.files[names.declared[o].file].for_tests,
+            );
+        self.problems.push(
+            match closest(name.text, others.map(fn(o) => names.declared[o].name.text.copy())) {
+                some(near) => d.with_help("did you mean `{near}`?"),
+                none => d,
+            },
+        );
+        .Wrong
+    }
+
+    /// Binds a name, if nothing else has it (R1221).
+    fn bind(
+        mut self,
+        p: Packages,
+        names: Names,
+        file: Id<File>,
+        name: Name,
+        meaning: Meaning,
+    ) -> () {
+        val m = p.files[file].module;
+        if names.visible_in(p, m, name.text, file) is some(d) {
+            val shown = p.show_module(m, p.package_of(file));
+            val message = "`{name.text}` is already declared in module `{shown}`";
+            self.problems.push(Diagnostic.error("E1210", "R1221", name.at, message).note(
+                names.declared[d].name.at,
+                "declared here",
+            ).with_help("import it under another name with `as`"));
+            return;
+        }
+        if self.scope[name.text] is some(first) {
+            self.problems.push(Diagnostic.error(
+                "E1210",
+                "R1221",
+                name.at,
+                "`{name.text}` is imported twice",
+            ).note(first.at, "first imported here"));
+            return;
+        }
+        self.scope[name.text.copy()] = Bound { meaning: meaning.copy(), at: name.at };
+    }
+}
+
+/// The module that the path of an import names (R1206). The error is `none` if another
+/// place has it already.
+fn target(p: Packages, file: Id<File>, i: Import) -> Result<Id<Module>, Option<Diagnostic>> {
+    val package = p.package_of(file);
+    val path = i.path.map(fn(n) => n.text.copy());
+    if i.own_package { return module_at(p, package, path, "~", i.path_at); }
+    if path[0] == "std" {
+        return module_at(p, p.library, path.slice(1..path.len()), "std", i.path_at);
+    }
+    val rest = after(path, p.packages[package].name);
+    if rest is some(own_path) {
+        val right = ["~"].iter().chain(own_path.iter()).collect().join("/");
+        val message = "a package imports its own modules with `~`";
+        return err(some(Diagnostic.error("E1201", "R1213", i.path_at, message).with_help(
+            "write `{right}`",
+        ).with_fix("write `{right}`", [Edit { at: i.path_at, text: right }])));
+    }
+    val (d, inner) = dependency(p.packages[package].manifest, path)
+        ?? {
+            val message = "no package `{path.join("/")}` in the dependencies of this package";
+            return err(some(Diagnostic.error("E1205", "R1206", i.path_at, message).with_help(
+                "add it to `[dependencies]` in `tsootr.toml`",
+            )));
+        };
+    if d.path.is_none() {
+        val message = "the code of `{d.name}` isn't here";
+        return err(some(Diagnostic.error("E1205", "R1239", i.path_at, message).with_help(
+            "packages can't be downloaded yet: write `\{ path = \"…\" \}` with the directory of the package in `tsootr.toml`",
+        )));
+    }
+    match p.packages[package].links.find(fn(l) => l.name == d.name) {
+        some(link) => module_at(p, link.to, inner, d.name, i.path_at),
+        // It isn't in its directory, which is a mistake in `tsootr.toml`.
+        none => err(none),
+    }
+}
+
+/// The module of a package with this path. `start` is how the import names the package.
+fn module_at(p: Packages, package: Id<Package>, path: List<Str>, start: Str, at: Span) -> Result<
+    Id<Module>,
+    Option<Diagnostic>,
+> {
+    val inner = path.join("/");
+    if p.module(package, inner) is some(m) { return ok(m); }
+    val show = fn(m: Str) => if m.is_empty() { start.copy() } else { "{start}/{m}" };
+    val place = match start {
+        "std" => "in the standard library",
+        "~" => "in this package",
+        _ => "in that package",
+    };
+    val d = Diagnostic.error("E1206", "R1207", at, "no module `{show(inner)}` {place}");
+    val modules = p.packages[package].modules.filter(fn(m) => p.modules[m].place == .Source);
+    err(some(
+        match closest(inner, modules.map(fn(m) => p.modules[m].path.copy())) {
+            some(near) => d.with_help("did you mean `{show(near)}`?"),
+            none => d,
+        },
+    ))
+}
+
+/// The dependency that a path begins with, and the rest of the path. The longest name
+/// counts, and one for all code goes before one for tests.
+fn dependency(m: Manifest, path: List<Str>) -> Option<(Dependency, List<Str>)> {
+    val all = m.dependencies.filter_map(
+        fn(d) => after(path, d.name).map(fn(rest) => (d.copy(), rest)),
+    );
+    all.min_by_key(fn((d, rest)) => (rest.len(), d.for_tests)).map(fn((d, rest)) => (d, rest))
+}
+
+/// What follows in a path after the name of a package, if the path begins with it.
+fn after(path: List<Str>, name: Str) -> Option<List<Str>> {
+    val parts = name.split("/");
+    if name.is_empty() || parts.len() > path.len() || path.slice(0..parts.len()) != parts {
+        return none;
+    }
+    some(path.slice(parts.len()..path.len()))
+}
+
+/// The modules that a file can't import, although they are there.
+fn not_allowed(p: Packages, file: Id<File>, i: Import) -> Option<Diagnostic> {
+    if i.own_package { return none; }
+    val package = p.package_of(file);
+    val path = i.path.map(fn(n) => n.text.copy());
+    val written = path.join("/");
+    if written == RUNTIME {
+        val message = "only the standard library can import `{written}`";
+        return some(Diagnostic.error("E1901", "R1906", i.path_at, message));
+    }
+    if written == SYSTEM && !p.packages[package].manifest.system_code {
+        val message = "only a package with `[system] code = true` can contain system code";
+        val (rule, help) = if p.packages[package].manifest.package.is_none() {
+            ("R1905", "a single file has no `tsootr.toml`: put it in a package")
+        } else {
+            ("R1901", "add it to `tsootr.toml`, or use a package that hides the system code")
+        };
+        return some(Diagnostic.error("E1901", rule, i.path_at, message).with_help(help));
+    }
+    if path[0] == "std" || p.files[file].for_tests { return none; }
+    val (d, _) = try dependency(p.packages[package].manifest, path);
+    if !d.for_tests || after(path, p.packages[package].name).is_some() { return none; }
+    some(Diagnostic.error(
+        "E1205",
+        "R1244",
+        i.path_at,
+        "only tests can import `{d.name}`",
+    ).with_help("it is in `[dev-dependencies]`: move it to `[dependencies]` in `tsootr.toml`"))
+}
+
+/// R1210: a module whose name isn't an identifier needs another one.
+fn no_identifier(i: Import, name: Str) -> Diagnostic {
+    val path = i.path.map(fn(n) => n.text.copy()).join("/");
+    val short = name.replace("-", "_").replace(".", "_");
+    val new = if is_identifier(short) { short } else { "name" };
+    val help = if name == "~" {
+        "import items of the root module with `import ~.\{Name\};`"
+    } else {
+        "write `import {if i.own_package { "~/" } else { "" }}{path} as {new};`"
+    };
+    val message = "`{name}` isn't a name a module can be bound to";
+    Diagnostic.error("E1211", "R1210", i.path_at, message).with_help(help)
+}
+
+/// Whether a name can be written in a program.
+fn is_identifier(name: Str) -> Bool {
+    val is_word = fn(c: Char) => c.is_ascii() && c.is_alphanumeric() || c == '_';
+    name.chars().all(is_word) && !name.chars().take(1).all(fn(c) => c.is_numeric())
+}

@@ -1,0 +1,128 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/package.{Module, Packages};
+
+/// The modules of its package that each module imports, with the place of the first
+/// import of each.
+type Edges = Map<Id<Module>, List<(Id<Module>, Span)>>;
+
+/// The circles of modules that import each other (R1217). Of modules that are in several
+/// circles together, the shortest one is reported.
+fn import_circles(p: Packages) -> List<Diagnostic> {
+    mut problems: List<Diagnostic> = [];
+    mut edges = without_ends(all_edges(p));
+    while edges.first() is some(_) {
+        val start = edges.keys().min_by_key(fn(m) => m.index()) ?? break;
+        if circle_from(edges, start) is some(way) { problems.push(circle(p, way)); }
+        // What imports the start, and is imported by it, is in the same group.
+        val group = reachable(edges, start).filter(fn(m) => reachable(edges, m).contains(start));
+        for m in group { _ = edges.remove(m); }
+        _ = edges.remove(start);
+        edges = without_ends(edges);
+    }
+    problems
+}
+
+/// What each module imports. Files for tests don't count (R1218).
+fn all_edges(p: Packages) -> Edges {
+    mut edges: Edges = [:];
+    for m in p.modules.ids() {
+        val package = p.modules[m].package;
+        if p.packages[package].origin == .Library { continue; }
+        mut found: List<(Id<Module>, Span)> = [];
+        for f in p.modules[m].files {
+            if p.files[f].for_tests { continue; }
+            for i in p.files[f].tree.imports() {
+                val to = target(p, f, i).ok() ?? continue;
+                if p.modules[to].package == package && !found.any(fn(e) => e.0 == to) {
+                    found.push((to, i.path_at));
+                }
+            }
+        }
+        edges[m] = found;
+    }
+    edges
+}
+
+/// Takes away every module that imports nothing which is left, until each one does. A
+/// program without circles has no module left.
+fn without_ends(own all: Edges) -> Edges {
+    mut importers: Map<Id<Module>, List<Id<Module>>> = [:];
+    mut count: Map<Id<Module>, Int> = [:];
+    for (m, imports) in all {
+        val inside = imports.filter(fn(e) => all.contains_key(e.0));
+        count[m] = inside.len();
+        for (to, _) in inside { importers.upsert(to, [], fn(mut l) => l.push(m)); }
+    }
+    mut ends = all.keys().filter(fn(m) => count[m] == 0).collect();
+    mut gone: Set<Id<Module>> = Set.new();
+    while ends.pop() is some(end) {
+        _ = gone.insert(end);
+        for m in importers.get(end) ?? [] {
+            count.update(m, fn(mut n) => { n -= 1; });
+            if count[m] == 0 { ends.push(m); }
+        }
+    }
+    mut left: Edges = [:];
+    for (m, imports) in all {
+        if !gone.contains(m) { left[m] = imports.filter(fn(e) => !gone.contains(e.0)); }
+    }
+    left
+}
+
+/// The modules that can be reached from one.
+fn reachable(edges: Edges, start: Id<Module>) -> List<Id<Module>> {
+    mut found: List<Id<Module>> = [];
+    mut seen: Set<Id<Module>> = Set.new();
+    mut next = [start];
+    while next.pop() is some(m) {
+        for (to, _) in edges.get(m) ?? [] {
+            if seen.insert(to) {
+                found.push(to);
+                next.push(to);
+            }
+        }
+    }
+    found
+}
+
+/// The shortest way from a module back to itself. Each step has the place of its import.
+fn circle_from(edges: Edges, start: Id<Module>) -> Option<List<(Id<Module>, Span)>> {
+    // How each module was reached first, breadth first.
+    mut from: Map<Id<Module>, (Id<Module>, Span)> = [:];
+    mut queue = [start];
+    mut next = 0;
+    while next < queue.len() {
+        val m = queue[next];
+        next += 1;
+        for (to, at) in edges.get(m) ?? [] {
+            if from.contains_key(to) { continue; }
+            from[to] = (m, at);
+            if to == start { break; }
+            queue.push(to);
+        }
+        if from.contains_key(start) { break; }
+    }
+    mut way = [try from.get(start)];
+    while way[way.len() - 1].0 != start { way.push(try from.get(way[way.len() - 1].0)); }
+    some(way.reversed())
+}
+
+/// The error at the import that closes a circle.
+fn circle(p: Packages, way: List<(Id<Module>, Span)>) -> Diagnostic {
+    val package = p.modules[way[0].0].package;
+    val names = way.map(fn(step) => p.show_module(step.0, package));
+    val at = way[way.len() - 1].1;
+    if way.len() == 1 {
+        return Diagnostic.error(
+            "E1209",
+            "R1217",
+            at,
+            "module `{names[0]}` imports itself",
+        ).with_help("remove the import: a module's items can be used in all its files without one");
+    }
+    val message = "import cycle: {names.join(" -> ")} -> {names[0]}";
+    Diagnostic.error("E1209", "R1217", at, message).with_help(
+        "move what both modules need into a third module that both import",
+    )
+}

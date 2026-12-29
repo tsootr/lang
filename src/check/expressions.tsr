@@ -1,14 +1,16 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/syntax.{FieldValue, Name, Node, whole_number};
-import ~/types.{Program, Type};
+import ~/names.{is_visible, Meaning, show_visibility};
+import ~/package.{Module};
+import ~/syntax.{FieldValue, Name, Node, StructItem, whole_number};
+import ~/types.{misplaced, Program, Type};
 
 impl Checker {
     /// Checks one expression, and all in it.
     fn expr(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
-        val at = p.tree.at(n);
+        val at = p[self.file].at(n);
         val known = p.known;
-        match p.tree.expr(n) {
+        match p[self.file].expr(n) {
             .Tuple(parts) if parts.is_empty() => { self.made(p, .Unit, known.unit, at, context) }
             .Bool(b) => self.made(p, .Bool(b), known.bool, at, context),
             .Number(digits) => self.number(p, digits, negative: false, at, context),
@@ -23,9 +25,15 @@ impl Checker {
                 self.binary(p, left, operator, sign, right, at, context)
             }
             .Call(callee, arguments) => self.call(p, callee, arguments, at, context),
-            .Member(of, name) => self.member(p, of, name, at, context),
-            .Literal(of, values, none) if p.tree.expr(of) is .Name(name) => {
-                self.literal(p, name, values, at, context)
+            .Member(of, name) => match self.module(p, of) {
+                some(_) => {
+                    val meaning = self.meaning_of(p, n).and_then(fn(m) => m);
+                    self.named(p, meaning, Name { text: p.text(at), at }, context)
+                }
+                none => self.member(p, of, name, at, context),
+            }
+            .Literal(of, values, none) if p[self.file].expr(of) is .Name(_) | .Member(_, _) => {
+                self.literal(p, of, values, at, context)
             }
             .If(condition, then, other) => self.condition(p, condition, then, other, at, context),
             .While(none, condition, body) => self.repeated(p, condition, body, at, context),
@@ -83,7 +91,9 @@ impl Checker {
                 | .Break(_, _)
                 | .Continue(_)
                 | .Spawn(_, _)
-                | .Yield(_) => { self.wrong(p, at, Diagnostic.not_yet(at, later(p.tree.expr(n)))) }
+                | .Yield(_) => {
+                self.wrong(p, at, Diagnostic.not_yet(at, later(p[self.file].expr(n))))
+            }
         }
     }
 
@@ -102,7 +112,7 @@ impl Checker {
 
     /// `-of`
     fn negation(mut self, p: Program, of: Id<Node>, at: Span, context: Context) -> Id<Expr> {
-        if p.tree.expr(of) is .Number(digits) {
+        if p[self.file].expr(of) is .Number(digits) {
             return self.number(p, digits, negative: true, at, context);
         }
         val e = self.expr(p, of, context.wants(.Any));
@@ -120,34 +130,69 @@ impl Checker {
         if self.variable(name.text) is some(l) {
             return self.made(p, .Local(l), self.locals[l].ty, name.at, context);
         }
-        val problem = match p.names.find(name.text) {
+        self.named(p, p.names.find(p.packages, self.file, name.text), name, context)
+    }
+
+    /// What a name or `module.name` gives where a value is wanted, if it isn't a
+    /// variable.
+    fn named(mut self, p: Program, meaning: Option<Meaning>, name: Name, context: Context) -> Id<
+        Expr,
+    > {
+        val problem = match meaning {
             some(.Function(_)) | some(.Known(.Println)) => {
-                Diagnostic.not_yet(name.at, "functions as values")
-            }
-            some(.Struct(_)) | some(.Known(.Int)) | some(.Known(.Bool)) => {
-                Diagnostic.error("E0124", "R0144", name.at, "`{name.text}` is a type, not a value")
-            }
-            some(.Known(.Stdio)) => {
-                Diagnostic.error("E0124", "R0144", name.at, "`{name.text}` is a trait, not a value")
+                some(Diagnostic.not_yet(name.at, "functions as values"))
             }
             none => {
                 val coming = self.coming.find(fn(c) => c.text == name.text).map(fn(c) => c.at);
                 match self.ended(name.text).or(coming) {
                     some(at) => {
                         val message = "`{name.text}` is not in scope here";
-                        Diagnostic.error("E0121", "R0135", name.at, message).note(
+                        some(Diagnostic.error("E0121", "R0135", name.at, message).note(
                             at,
                             "declared here",
-                        )
+                        ))
                     }
-                    none => {
-                        val message = "no value `{name.text}` in scope";
-                        Diagnostic.error("E0124", "R0143", name.at, message)
-                    }
+                    none => misplaced(none, name, "value"),
                 }
             }
+            some(_) => misplaced(meaning, name, "value"),
         };
-        self.wrong(p, name.at, problem)
+        match problem {
+            some(d) => self.wrong(p, name.at, d),
+            none => self.silent(p, name.at),
+        }
+    }
+
+    /// What a name or `module.name` stands for, if it isn't a variable. The outer `none`
+    /// is for every other expression, and the inner one for a name that nothing has.
+    fn meaning_of(mut self, p: Program, n: Id<Node>) -> Option<Option<Meaning>> {
+        match p[self.file].expr(n) {
+            .Name(name) if self.variable(name.text).is_none() => {
+                some(p.names.find(p.packages, self.file, name.text))
+            }
+            .Member(of, name) => match self.module(p, of) {
+                some(m) => {
+                    val (meaning, problem) = p.names.member(p.packages, self.file, m, name);
+                    if problem is some(d) { self.problems.push(d); }
+                    some(some(meaning))
+                }
+                none => none,
+            }
+            _ => none,
+        }
+    }
+
+    /// The module that an expression names.
+    fn module(self, p: Program, n: Id<Node>) -> Option<Id<Module>> {
+        match p[self.file].expr(n) {
+            .Name(name) if self.variable(name.text).is_none() => {
+                match p.names.find(p.packages, self.file, name.text) {
+                    some(.Module(m)) => some(m),
+                    _ => none,
+                }
+            }
+            _ => none,
+        }
     }
 
     /// `of.name`
@@ -159,6 +204,7 @@ impl Checker {
         if ty == p.known.wrong { return self.silent(p, at); }
         if p.types[ty] is .Struct(s) {
             if p.structs[s].field(name.text) is some(i) {
+                self.look_at_field(p, s, i, name);
                 return self.made(p, .Field(e, i), p.structs[s].fields[i].ty, at, context);
             }
         }
@@ -166,20 +212,37 @@ impl Checker {
         self.wrong(p, at, Diagnostic.error("E0204", "R0515", name.at, message))
     }
 
-    /// `name { x: 1, y }`
+    /// R0504: a field that this file doesn't see is an error.
+    fn look_at_field(mut self, p: Program, s: Id<StructItem>, field: Int, name: Name) -> () {
+        val m = p.packages.files[p.structs[s].file].module;
+        val visibility = p.structs[s].fields[field].visibility;
+        if is_visible(p.packages, visibility, m, self.file) { return; }
+        val shown = show_visibility(p.packages, visibility, m, self.file);
+        val message = "field `{name.text}` of `{p.structs[s].name.text}` is {shown}";
+        self.problems.push(Diagnostic.error("E1202", "R0504", name.at, message).note(
+            p.structs[s].fields[field].name.at,
+            "declared here",
+        ).with_help("add `pub` to the field `{name.text}`"));
+    }
+
+    /// `of { x: 1, y }`
     fn literal(
         mut self,
         p: Program,
-        name: Name,
+        of: Id<Node>,
         values: List<FieldValue>,
         at: Span,
         context: Context,
     ) -> Id<Expr> {
-        val id = match p.names.find(name.text) {
-            some(.Struct(s)) => s,
-            _ => {
-                val message = "no value `{name.text}` in scope";
-                return self.wrong(p, at, Diagnostic.error("E0124", "R0143", name.at, message));
+        val place = p[self.file].at(of);
+        val name = Name { text: p.text(place), at: place };
+        val id = match self.meaning_of(p, of) {
+            some(some(.Struct(s))) => s,
+            other => {
+                return match misplaced(other.and_then(fn(m) => m), name, "struct") {
+                    some(problem) => self.wrong(p, at, problem),
+                    none => self.silent(p, at),
+                };
             }
         };
         mut out: List<(Int, Id<Expr>)> = [];
@@ -191,6 +254,7 @@ impl Checker {
                     self.problems.push(Diagnostic.error("E0204", "R0515", v.name.at, message));
                     continue;
                 };
+            self.look_at_field(p, id, i, v.name);
             if out.any(fn(o) => o.0 == i) {
                 val message = "field `{text}` is given twice";
                 self.problems.push(Diagnostic.error("E0210", "R0505", v.name.at, message));

@@ -1,0 +1,60 @@
+import ~/base.{Id};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, show_visibility};
+import ~/syntax.{StructItem, Visibility};
+import ~/types.{Program, Type};
+
+/// R1227: the signature of an item uses only types that all its users can see.
+fn hidden_types(p: Program, _bodies: Bodies) -> List<Diagnostic> {
+    // What declares each struct.
+    mut structs: Map<Id<StructItem>, Id<Declared>> = [:];
+    for d in p.names.declared.ids() {
+        if p.names.declared[d].meaning is .Struct(s) { structs[s] = d; }
+    }
+    p.names.declared.ids().filter_map(fn(d) {
+        val hidden = signature_of(p, d).filter_map(fn((seen, ty)) {
+            val used = match p.types[ty] {
+                .Struct(s) => try structs.get(s),
+                .Unit | .Int | .Bool | .Never | .Wrong => return none,
+            };
+            val package = p.packages.modules[p.names.module_of(p.packages, d)].package;
+            val other = p.packages.modules[p.names.module_of(p.packages, used)].package;
+            // One of another package was imported, so it is `pub`.
+            val hides = other == package && p.names.declared[used].visibility < seen;
+            if hides { some(used) } else { none }
+        });
+        hidden.first().map(fn(used) => exposed(p, d, used))
+    })
+}
+
+/// The types in the signature of an item, each with who sees it there.
+fn signature_of(p: Program, d: Id<Declared>) -> List<(Visibility, Id<Type>)> {
+    val seen = p.names.declared[d].visibility;
+    match p.names.declared[d].meaning {
+        .Function(f) => {
+            mut types = p.functions[f].params.map(fn(param) => (seen, param.ty));
+            types.push((seen, p.functions[f].result));
+            types
+        }
+        .Struct(s) => p.structs[s].fields.map(fn(f) => (min(seen, f.visibility), f.ty)),
+        .Module(_) | .Known(_) | .NotYet(_) | .NoModule(_) | .Wrong => [],
+    }
+}
+
+/// The error for an item that uses a type which fewer places can see.
+fn exposed(p: Program, d: Id<Declared>, used: Id<Declared>) -> Diagnostic {
+    val item = p.names.declared[d].name.copy();
+    val other = p.names.declared[used].name.copy();
+    val m = p.names.module_of(p.packages, used);
+    val from = p.names.declared[d].file;
+    val seen = if p.names.declared[d].visibility == .Everyone { "`pub`" } else { "`pub(pkg)`" };
+    val who = match p.names.declared[used].visibility {
+        .Package | .Everyone => "`pub(pkg)`",
+        .Module => show_visibility(p.packages, .Module, m, from),
+    };
+    val message = "`{item.text}` is {seen}, but it uses `{other.text}`, which is {who}";
+    Diagnostic.error("E1202", "R1227", item.at, message).note(other.at, "declared here").with_help(
+        "add {seen} to `{other.text}`, or let fewer places see `{item.text}`",
+    )
+}

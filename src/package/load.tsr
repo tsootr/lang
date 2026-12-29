@@ -1,0 +1,411 @@
+import std/fs;
+import std/fs.{DirEntry, Fs, Path};
+import std/testing.{MemFs};
+
+import ~/base.{Id, Source, Sources, Table};
+import ~/diag.{Diagnostic, has_errors};
+import ~/syntax.{Import, parse};
+
+/// Why a command can't run (R2922).
+@derive(Error, Eq, Debug)
+@{ msg: "{message}" }
+pub struct CannotLoad { message: Str }
+
+/// The modules of the standard library that declare what the prelude has.
+pub val PRELUDE_MODULES: List<Str> = ["prelude", "os", "fs", "hash", "net", "io"];
+
+/// Loads the package or the workspace that a path is in, or a single file outside of
+/// every package (R2918).
+///
+/// `here` is the current directory, and `library` the one of the standard library.
+/// After an error of the grammar, only such errors are returned (R2920).
+pub fn load(path: Path, here: Path, library: Path) -> (Packages, List<Diagnostic>)
+    fails CannotLoad
+    with  Fs
+{
+    val full = absolute(path, here);
+    val is_file = !(try is_directory(full));
+    if is_file && full.extension() != some("tsr") {
+        fail CannotLoad { message: "`{path}` isn't a `.tsr` file" };
+    }
+    mut l = Loader {
+        here: here.normalize(),
+        root: full.copy(),
+        sources: Sources.new(),
+        packages: Table.new(),
+        modules: Table.new(),
+        files: Table.new(),
+        syntax: [],
+        problems: [],
+    };
+    match root_of(full) {
+        some(root) => {
+            l.root = root;
+            try l.workspace();
+            val folder = full.parent();
+            if is_file
+                && !l.modules.ids().any(fn(m) => some(l.modules[m].directory.copy()) == folder) {
+                val message = "`{path}` is in the directory of the package `{l.root}` but in none of its modules, so it isn't checked";
+                fail CannotLoad { message };
+            }
+        }
+        none if is_file => try l.single_file(full),
+        none => {
+            val message = "no `tsootr.toml` in `{full}` or a directory above it";
+            fail CannotLoad { message }
+        }
+    }
+    val std = try l.library(absolute(library, here));
+    val by_source = Map.of(l.files.ids().map(fn(f) => (l.files[f].source, f)));
+    val packages = Packages {
+        readable: !has_errors(l.syntax),
+        by_source,
+        sources: l.sources,
+        packages: l.packages,
+        modules: l.modules,
+        files: l.files,
+        library: std,
+    };
+    if !packages.readable { return (packages, l.syntax); }
+    mut problems = l.problems;
+    problems.extend(try wrong_programs(packages));
+    problems.extend(wrong_dependencies(packages));
+    problems.extend(system_permissions(packages));
+    (packages, problems)
+}
+
+/// Adds packages, modules and files.
+struct Loader {
+    here: Path,
+    /// The directory that the command is about.
+    root: Path,
+    sources: Sources,
+    packages: Table<Package>,
+    modules: Table<Module>,
+    files: Table<File>,
+    /// The errors of the grammar.
+    syntax: List<Diagnostic>,
+    /// The mistakes in the files `tsootr.toml`.
+    problems: List<Diagnostic>,
+}
+
+/// The name of the file that makes a directory a package.
+val MANIFEST: Str = "tsootr.toml";
+
+impl Loader {
+    // ---- Packages ----------------------------------------------------------------
+
+    /// The package at the root, or the members of its workspace, and all packages that
+    /// they use.
+    fn workspace(mut self) -> () fails CannotLoad with Fs {
+        val (manifest, problems) = try self.manifest(self.root.copy());
+        // A file with only `[workspace]` describes no package (R2902).
+        val members = manifest.members.copy() ?? [];
+        if manifest.package.is_some() || manifest.members.is_none() {
+            self.add_package(self.root.copy(), .Built, manifest, problems);
+        } else {
+            self.problems.extend(problems);
+        }
+        for (member, at) in members {
+            val found = try expand(self.root, member);
+            if found.is_empty() {
+                val message = "there is no package in the directory `{member}`";
+                self.problems.push(wrong("R2901", at, message));
+            }
+            for directory in found {
+                if self.package_in(directory).is_some() { continue; }
+                val (inner, found_there) = try self.manifest(directory.copy());
+                self.add_package(directory.copy(), .Built, inner, found_there);
+            }
+        }
+        if self.packages.len() == 0 && self.problems.is_empty() {
+            fail CannotLoad { message: "the workspace has no packages" };
+        }
+        try self.dependencies();
+        for p in self.packages.ids() { try self.modules_of(p); }
+    }
+
+    /// Reads and checks the `tsootr.toml` of a directory.
+    fn manifest(mut self, directory: Path) -> (Manifest, List<Diagnostic>)
+        fails CannotLoad
+        with  Fs
+    {
+        val file = try self.read(directory / MANIFEST);
+        read_manifest(self.sources, file)
+    }
+
+    /// Adds a package without its modules.
+    fn add_package(
+        mut self,
+        own directory: Path,
+        origin: Origin,
+        own manifest: Manifest,
+        own problems: List<Diagnostic>,
+    ) -> () {
+        self.problems.extend(problems);
+        _ = self.packages.add(Package {
+            name: manifest.package.copy().map(fn(p) => p.0) ?? "",
+            directory,
+            origin,
+            manifest,
+            modules: [],
+            links: [],
+        });
+    }
+
+    /// The package in this directory, if it is loaded.
+    fn package_in(self, directory: Path) -> Option<Id<Package>> {
+        self.packages.ids().find(fn(p) => self.packages[p].directory == directory)
+    }
+
+    /// Adds the packages with a `path` that the others need, and those that these need.
+    /// What isn't there is reported by `wrong_dependencies`.
+    fn dependencies(mut self) -> () fails CannotLoad with Fs {
+        mut next = 0;
+        while next < self.packages.len() {
+            val from = self.packages.id(next);
+            next += 1;
+            val all = self.packages[from].manifest.dependencies.copy();
+            for d in all {
+                val path = Path.new(d.path ?? continue);
+                if d.for_tests && self.packages[from].origin == .Used { continue; }
+                val directory = absolute(path, self.packages[from].directory);
+                if !fs.exists(directory / MANIFEST) { continue; }
+                if self.package_in(directory).is_none() {
+                    val (manifest, problems) = try self.manifest(directory.copy());
+                    self.add_package(directory.copy(), .Used, manifest, problems);
+                }
+                val to = self.package_in(directory) ?? panic("it was added just now");
+                self.packages[from].links.push(Link { name: d.name, to, for_tests: d.for_tests });
+            }
+        }
+    }
+
+    /// A file outside of every package is a module of its own.
+    fn single_file(mut self, file: Path) -> () fails CannotLoad with Fs {
+        val package = self.packages.add(Package {
+            name: file.stem(),
+            directory: file.parent() ?? file.copy(),
+            origin: .Built,
+            manifest: Manifest.empty(),
+            modules: [],
+            links: [],
+        });
+        val m = self.add_module(package, .Source, "", file.parent() ?? file.copy());
+        try self.add_file(m, file);
+    }
+
+    // ---- Modules -----------------------------------------------------------------
+
+    /// Finds the modules of a package, and reads their files.
+    fn modules_of(mut self, p: Id<Package>) -> () fails CannotLoad with Fs {
+        val directory = self.packages[p].directory.copy();
+        val is_built = self.packages[p].origin == .Built;
+        for (path, folder, files) in try modules_in(directory / "src", "", nested: false) {
+            val wanted = files.filter(fn(f) => is_built || !is_test(f));
+            if !wanted.is_empty() { try self.module(p, .Source, path, folder.copy(), wanted); }
+        }
+        if !is_built { return; }
+        val programs = self.packages[p].manifest.programs.copy();
+        for program in programs {
+            val folder = (directory / program.main).normalize().parent() ?? directory.copy();
+            val known = self.packages[p].modules.any(fn(m) => self.modules[m].directory == folder);
+            val path = folder.relative_to(directory).map(fn(r) => r.to_str()) ?? "";
+            if known || path == "src" || path.starts_with("src/") { continue; }
+            val files = (try entries(folder)).filter(is_source).map(fn(e) => e.path.copy());
+            if !files.is_empty() { try self.module(p, .Program, path, folder, files); }
+        }
+        for (path, folder, files) in try modules_in(directory / "tests", "", nested: true) {
+            val known = self.packages[p].modules.any(fn(m) => self.modules[m].directory == folder);
+            if !known { try self.module(p, .Tests, path, folder.copy(), files); }
+        }
+    }
+
+    /// Adds a module with its files.
+    fn module(
+        mut self,
+        p: Id<Package>,
+        place: Place,
+        path: Str,
+        own directory: Path,
+        files: List<Path>,
+    ) -> ()
+        fails CannotLoad
+        with  Fs
+    {
+        val m = self.add_module(p, place, path, directory);
+        for f in files.filter(fn(f) => !is_test(f)) { try self.add_file(m, f); }
+        for f in files.filter(fn(f) => is_test(f)) { try self.add_file(m, f); }
+    }
+
+    /// Adds a module without files.
+    fn add_module(
+        mut self,
+        package: Id<Package>,
+        place: Place,
+        path: Str,
+        own directory: Path,
+    ) -> Id<Module> {
+        val new = Module { package, place, path: path.copy(), directory, files: [] };
+        val id = self.modules.add(new);
+        self.packages[package].modules.push(id);
+        id
+    }
+
+    /// The standard library. Only what the program needs of it is read.
+    fn library(mut self, directory: Path) -> Id<Package> fails CannotLoad with Fs {
+        val found = try modules_in(directory, "", nested: false);
+        if !found.any(fn(m) => m.0 == "prelude") {
+            fail CannotLoad { message: "the standard library isn't in `{directory}`" };
+        }
+        val package = self.packages.add(Package {
+            name: "std",
+            directory: directory.copy(),
+            origin: .Library,
+            manifest: Manifest.empty(),
+            modules: [],
+            links: [],
+        });
+        mut needed = PRELUDE_MODULES.to_set();
+        for f in self.files.ids() {
+            for i in self.files[f].tree.imports() {
+                if module_of_library(i) is some(path) { _ = needed.insert(path); }
+            }
+        }
+        for (path, folder, files) in found {
+            val m = self.add_module(package, .Source, path, folder.copy());
+            if !needed.contains(path) { continue; }
+            for f in files.filter(fn(f) => !is_test(f)) { try self.add_file(m, f); }
+        }
+        package
+    }
+
+    // ---- Files -------------------------------------------------------------------
+
+    /// Reads a file of a module, and parses it.
+    fn add_file(mut self, m: Id<Module>, path: Path) -> () fails CannotLoad with Fs {
+        val source = try self.read(path);
+        val (tree, problems) = parse(self.sources, source);
+        self.syntax.extend(problems);
+        val for_tests = is_test(path) || self.modules[m].place == .Tests;
+        val file = self.files.add(File { source, module: m, for_tests, tree });
+        self.modules[m].files.push(file);
+    }
+
+    /// Reads any file.
+    fn read(mut self, path: Path) -> Id<Source> fails CannotLoad with Fs {
+        val text = fs.read_to_str(path) catch e {
+            fail CannotLoad { message: "cannot read `{path}`: {e}" }
+        };
+        self.sources.add(Source.new(self.shown(path), text))
+    }
+
+    /// How messages name a file: seen from the current directory, if that is in the
+    /// package or above it.
+    fn shown(self, path: Path) -> Str {
+        if path.relative_to(self.here) is some(below) { return below.to_str(); }
+        if !self.here.starts_with(self.root) && !self.root.starts_with(self.here) {
+            return path.to_str();
+        }
+        val (from, to) = (self.here.components(), path.components());
+        val same = from.zip(to).position(fn((a, b)) => a != b) ?? from.len().min(to.len());
+        val up = from.slice(same..from.len()).map(fn(_) => "..");
+        [up, to.slice(same..to.len())].flat_map(fn(part) => part.copy()).join("/")
+    }
+}
+
+// ---- Looking around --------------------------------------------------------------
+
+/// A path without `.` and `..`, seen from a directory.
+fn absolute(path: Path, from: Path) -> Path {
+    if path.is_absolute() { path.normalize() } else { (from / path.to_str()).normalize() }
+}
+
+/// Whether a path names a directory.
+fn is_directory(path: Path) -> Bool fails CannotLoad with Fs {
+    val found = fs.metadata(path) catch e {
+        fail CannotLoad { message: "cannot read `{path}`: {e}" }
+    };
+    found.kind == .Dir
+}
+
+/// The nearest directory with a `tsootr.toml`, from the path upwards.
+fn root_of(path: Path) -> Option<Path> with Fs {
+    mut at = path.copy();
+    loop {
+        if fs.exists(at / MANIFEST) { return some(at); }
+        at = try at.parent();
+    }
+}
+
+/// What is in a directory. One that doesn't exist is empty.
+fn entries(directory: Path) -> List<DirEntry> fails CannotLoad with Fs {
+    if !fs.exists(directory) { return []; }
+    fs.read_dir(directory) catch e { fail CannotLoad { message: "cannot read `{directory}`: {e}" } }
+}
+
+/// The directories that a member of a workspace names: `services/*` is every one of
+/// `services` that has a package.
+fn expand(root: Path, member: Str) -> List<Path> fails CannotLoad with Fs {
+    val all = match member.strip_suffix("/*") {
+        some(above) => (try entries(absolute(Path.new(above), root))).map(fn(e) => e.path.copy()),
+        none => [absolute(Path.new(member), root)],
+    };
+    all.filter(fn(d) => fs.exists(d / MANIFEST))
+}
+
+/// The directories with `.tsr` files in a directory and below it: the path of each
+/// from there, the directory, and its files. Hidden ones are left out (R2905), and
+/// with `nested` also other packages (R1231).
+fn modules_in(directory: Path, path: Str, nested: Bool) -> List<(Str, Path, List<Path>)>
+    fails CannotLoad
+    with  Fs
+{
+    val all = try entries(directory);
+    if nested && all.any(fn(e) => e.path.file_name() == some(MANIFEST)) { return []; }
+    val files = all.filter(is_source).map(fn(e) => e.path.copy());
+    mut found: List<(Str, Path, List<Path>)> = [];
+    if !files.is_empty() { found.push((path.copy(), directory.copy(), files)); }
+    for e in all {
+        val name = e.path.file_name() ?? "";
+        if e.kind != .Dir || name.starts_with(".") { continue; }
+        val below = if path.is_empty() { name } else { "{path}/{name}" };
+        found.extend(try modules_in(e.path, below, nested));
+    }
+    found
+}
+
+/// Whether this is a source file.
+fn is_source(e: DirEntry) -> Bool => e.kind != .Dir && e.path.extension() == some("tsr");
+
+/// Whether a file is only for tests (R2906).
+fn is_test(path: Path) -> Bool => path.stem().ends_with("_test");
+
+/// The path of the module that an import takes from the standard library.
+fn module_of_library(i: Import) -> Option<Str> {
+    val names = i.path.map(fn(n) => n.text.copy());
+    if i.own_package || names.first() != some("std") { return none; }
+    some(names.slice(1..names.len()).join("/"))
+}
+
+/// A small standard library for tests.
+val SMALL_LIBRARY: Map<Str, Str> = [
+    "prelude": "pub struct Int; pub struct Bool; pub struct Str; pub fn println() -> () \{\}",
+    "os": "pub struct Env;",
+    "fs": "pub struct Path;",
+    "hash": "pub struct Hasher;",
+    "net": "pub struct Net;",
+    "io": "pub capability trait Stdio \{\}",
+];
+
+/// Loads the program that is in these files, for the tests of the stages. Its standard
+/// library has almost nothing.
+pub fn load_texts(files: Map<Str, Str>) -> (Packages, List<Diagnostic>) {
+    mut all: Map<Str, Str> = [:];
+    for (name, text) in SMALL_LIBRARY { all["/std/{name}/{name}.tsr"] = text.copy(); }
+    for (path, text) in files { all["/app/{path}"] = text.copy(); }
+    val only = if files.len() == 1 { files.keys().next() } else { none };
+    using Fs = MemFs.with_files(all) {
+        load(Path.new(only ?? "."), Path.new("/app"), Path.new("/std")) catch e { panic("{e}") }
+    }
+}

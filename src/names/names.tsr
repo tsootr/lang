@@ -1,178 +1,317 @@
 //! What the names outside functions mean.
 //!
-//! The declarations of a file can stand in any order (R1202). So this stage
-//! collects all of them before the next one looks at a type or a body.
+//! The declarations of a module can stand in any order and in any of its files (R1201,
+//! R1202). So this stage collects all of them before the next one looks at a type or a
+//! body.
 //!
 //! ```text
-//! struct Point { … }     Point    →   Struct(#0)
-//! fn main() { … }        main     →   Function(#0)
-//!                        println  →   Known(.Println), from the prelude
+//! // users/user.tsr                     in every file of `~/users`
+//! pub struct User { … }                 User     →   Struct(#0)
+//!
+//! // main.tsr                           only in this file
+//! import ~/users;                       users    →   Module(#1)
+//! import ~/users.{User as U};           U        →   Struct(#0)
+//!                                       println  →   Known(.Println), from the prelude
 //! ```
 //!
-//! The variables of a function aren't here: what they mean depends on the place
-//! in the body, so `check` keeps them.
+//! Later stages ask two questions: `find` for a name in a file, and `member` for
+//! `users.User`. The variables of a function aren't here: what they mean depends on the
+//! place in the body, so `check` keeps them.
+//!
+//! 1. This file collects the declarations of all modules.
+//! 2. `imports.tsr` binds what each file imports, and `visibility.tsr` says whether it may.
+//! 3. `circles.tsr` finds modules that import each other, and `unused.tsr` imports that
+//!    nothing needs.
+//!
+//! # What the compiler knows by name
+//!
+//! `prelude.tsr` has the only tables with names of the standard library: what every file
+//! can use without an import, and what the compiler handles itself.
+//!
+//! # What isn't here yet
+//!
+//! A name in a body isn't looked up here. So an import counts as used when its word is
+//! anywhere in the file, also as the name of a variable.
 
-import ~/base.{Id, Span, Table};
+import ~/base.{Along, Id, Span, Table};
 import ~/diag.{Diagnostic};
-import ~/syntax.{Declaration, FunctionItem, Name, ParamItem, StructItem, Tree};
+import ~/package.{File, Module, Packages};
+import ~/syntax.{Declaration, FunctionItem, Item, Name, StructItem, Visibility};
 
-/// The declarations of a program.
+/// The declarations of a program, and what each file can see of them.
 pub struct Names {
     pub functions: Table<FunctionItem>,
     pub structs: Table<StructItem>,
-    meanings: Map<Str, Meaning>,
+    pub declared: Table<Declared>,
+    /// The declarations of each module.
+    modules: Along<Module, Map<Str, Id<Declared>>>,
+    /// What the imports of each file bind.
+    scopes: Along<File, Map<Str, Bound>>,
+    prelude: Map<Str, Meaning>,
 }
 
 /// What a name stands for.
-@derive(Plain, Eq, Debug)
+@derive(Eq, Debug, Copy)
 pub enum Meaning {
     Function(Id<FunctionItem>),
     Struct(Id<StructItem>),
-    /// Something of the prelude that the compiler knows.
+    Module(Id<Module>),
+    /// Something of the standard library that the compiler handles itself.
     Known(Known),
+    /// Something of the standard library that the compiler can't use yet: `` `List` ``.
+    NotYet(Str),
+    /// A module of the prelude that doesn't exist, such as `std/log`.
+    NoModule(Str),
+    /// What was reported already.
+    Wrong,
 }
 
-/// What the compiler knows by its name.
-///
-/// This is the only place with such names. Everything else asks for a variant.
-@derive(Plain, Eq, Debug)
-pub enum Known { Int, Bool, Println, Stdio }
+/// Something that a module declares.
+pub struct Declared {
+    pub name: Name,
+    pub kind: Kind,
+    pub visibility: Visibility,
+    pub file: Id<File>,
+    pub meaning: Meaning,
+}
 
-/// The names of the prelude. They hold unless the program declares the same
-/// name (R0138).
-val PRELUDE: List<(Str, Known)> = [
-    ("Int", .Int),
-    ("Bool", .Bool),
-    ("println", .Println),
-    ("Stdio", .Stdio),
-];
+/// What kind of thing it is.
+@derive(Plain, Eq, Debug)
+pub enum Kind { Function, Struct, Enum, Trait, Alias, Constant, Contract, Derive }
+
+/// A name that an import binds.
+struct Bound { meaning: Meaning, at: Span }
 
 impl Names {
-    /// What a name means outside a function.
-    pub fn find(self, name: Str) -> Option<Meaning> => self.meanings.get(name);
+    /// What a name means in a file, outside of functions. A declaration of the module
+    /// and an import go before the prelude (R0138, R1220).
+    pub fn find(self, p: Packages, file: Id<File>, name: Str) -> Option<Meaning> {
+        val m = p.files[file].module;
+        if self.visible_in(p, m, name, file) is some(d) {
+            return some(self.declared[d].meaning.copy());
+        }
+        match self.scopes[file][name] {
+            some(bound) => some(bound.meaning.copy()),
+            none => self.prelude.get(name),
+        }
+    }
 
-    /// The function `main`, where the program starts.
-    pub fn main(self) -> Option<Id<FunctionItem>> => match self.find("main") {
-        some(.Function(f)) => some(f),
-        _ => none,
+    /// What `name` means behind a module, as in `users.User`, and what is wrong with it.
+    pub fn member(self, p: Packages, file: Id<File>, m: Id<Module>, name: Name) -> (
+        Meaning,
+        Option<Diagnostic>,
+    ) {
+        match self.visible_in(p, m, name.text, file) {
+            some(d) => (
+                self.declared[d].meaning.copy(),
+                hidden(p, self.declared[d], self.declared[d].kind.describe(), name, file),
+            ),
+            none => {
+                val shown = p.show_module(m, p.package_of(file));
+                val message = "no item `{name.text}` in module `{shown}`";
+                (.Wrong, some(Diagnostic.error("E0124", "R0143", name.at, message)))
+            }
+        }
+    }
+
+    /// The function `main` of a module, with which a program starts (R0145).
+    pub fn main(self, m: Id<Module>) -> Option<Id<FunctionItem>> {
+        val d = try self.modules[m].get("main");
+        match self.declared[d].meaning {
+            .Function(f) => some(f),
+            _ => none,
+        }
+    }
+
+    /// Whether a function is the `main` of its module.
+    pub fn is_main(self, f: Id<FunctionItem>) -> Bool => self.functions[f].name.text == "main";
+
+    /// The module that has a declaration.
+    pub fn module_of(self, p: Packages, d: Id<Declared>) -> Id<Module> {
+        p.files[self.declared[d].file].module
+    }
+
+    /// The declaration of a module with this name. Only its own files for tests, and
+    /// those of `tests/`, see what stands in a file for tests (R2906).
+    fn visible_in(self, p: Packages, m: Id<Module>, name: Str, from: Id<File>) -> Option<
+        Id<Declared>,
+    > {
+        val d = try self.modules[m].get(name);
+        val is_inside = p.files[from].for_tests && p.files[from].module == m;
+        if p.files[self.declared[d].file].for_tests && !is_inside { none } else { some(d) }
+    }
+}
+
+impl Kind {
+    /// The word for messages.
+    fn describe(self) -> Str => match self {
+        .Function => "function",
+        .Struct => "struct",
+        .Enum => "enum",
+        .Trait => "trait",
+        .Alias => "type alias",
+        .Constant => "constant",
+        .Contract => "contract",
+        .Derive => "derive",
     };
 }
 
-/// Collects the declarations of a file.
-pub fn collect_names(tree: Tree) -> (Names, List<Diagnostic>) {
-    mut names = Names { functions: Table.new(), structs: Table.new(), meanings: [:] };
-    mut problems: List<Diagnostic> = [];
-    mut declared: Map<Str, Name> = [:];
-    for i in tree.imports() { problems.push(Diagnostic.not_yet(i.at, "imports")); }
-    for d in own tree.declarations() {
-        if later(d) is some((at, what)) {
-            problems.push(Diagnostic.not_yet(at, what));
-            continue;
-        }
-        val (name, meaning) = match d.item {
-            .Function(f) => {
-                val name = f.name.copy();
-                (name, Meaning.Function(names.functions.add(f)))
-            }
-            .Struct(s) => {
-                problems.extend(twice(s.fields.map(fn(f) => f.name.copy()), "R0503", s.name.text));
-                val name = s.name.copy();
-                (name, Meaning.Struct(names.structs.add(s)))
-            }
-            .Enum(_)
-                | .Trait(_)
-                | .Impl(_)
-                | .Alias(_)
-                | .Associated(_)
-                | .Constant(_)
-                | .Subscript(_)
-                | .Contract(_)
-                | .Derive(_)
-                | .Test(_)
-                | .TestGroup(_, _)
-                | .Bench(_, _)
-                | .Fuzz(_, _, _)
-                | .Wrong => continue,
-        };
-        if declared.get(name.text) is some(other) {
-            problems.push(declared_twice(name, other, "R1203", "module `~`"));
-            continue;
-        }
-        names.meanings[name.text.copy()] = meaning;
-        declared[name.text.copy()] = name;
-    }
-    for (name, known) in PRELUDE { names.meanings.or_insert(name.copy(), .Known(known)); }
+/// Collects the declarations of all modules, and binds the imports of all files.
+pub fn collect_names(p: Packages) -> (Names, List<Diagnostic>) {
+    mut c = Collector {
+        functions: Table.new(),
+        structs: Table.new(),
+        declared: Table.new(),
+        problems: [],
+    };
+    val modules = Along.new(p.modules, fn(m, _) => c.module(p, m));
+    mut problems = c.problems;
+    mut names = Names {
+        functions: c.functions,
+        structs: c.structs,
+        declared: c.declared,
+        modules,
+        scopes: Along.new(p.files, fn(_, _) => [:]),
+        prelude: [:],
+    };
+    names.prelude = prelude(p, names);
+    names.scopes = Along.new(p.files, fn(file, _) {
+        if p.packages[p.package_of(file)].origin == .Library { return [:]; }
+        val (bound, found) = bind_imports(p, names, file);
+        problems.extend(found);
+        bound
+    });
+    problems.extend(import_circles(p));
+    problems.extend(unused_imports(p, names));
     (names, problems)
 }
 
-/// What the compiler can't do yet in a declaration, and where it is. Each part
-/// of the language that it learns goes away here.
-fn later(d: Declaration) -> Option<(Span, Str)> {
-    if !d.attributes.is_empty() { return some((d.attributes[0].name.at, "attributes")); }
-    if d.visibility != .Module { return some((d.at, "`pub`")); }
-    val what = match d.item {
-        .Function(f) => return later_in_function(f),
-        .Struct(s) => return later_in_struct(s),
-        .Wrong => return none,
-        .Enum(_) => "enums",
-        .Trait(_) => "traits",
-        .Impl(_) => "`impl` blocks",
-        .Alias(_) => "names for types",
-        .Associated(_) => "associated types",
-        .Constant(_) => "constants",
-        .Subscript(_) => "subscripts",
-        .Contract(_) => "contracts",
-        .Derive(_) => "derives",
-        .Test(_) | .TestGroup(_, _) | .Fuzz(_, _, _) => "tests",
-        .Bench(_, _) => "measurements",
-    };
-    some((d.at, what))
+/// Collects declarations.
+struct Collector {
+    functions: Table<FunctionItem>,
+    structs: Table<StructItem>,
+    declared: Table<Declared>,
+    problems: List<Diagnostic>,
 }
 
-/// The same for a function.
-fn later_in_function(f: FunctionItem) -> Option<(Span, Str)> {
-    val at = f.name.at;
-    if f.compile_time { return some((at, "functions that run during compilation")); }
-    if !f.generics.is_empty() { return some((f.generics[0].name.at, "type parameters")); }
-    if !f.requirements.is_empty() { return some((at, "`where`")); }
-    if !f.errors.is_empty() { return some((at, "`fails`")); }
-    if !(f.before.is_empty() && f.after.is_empty()) { return some((at, "contracts")); }
-    if f.body.is_none() { return some((at, "functions without a body")); }
-    f.params.filter_map(later_in_param).first()
-}
-
-/// The same for a parameter.
-fn later_in_param(p: ParamItem) -> Option<(Span, Str)> {
-    val what = if p.form.is_none() {
-        "methods"
-    } else if !p.attributes.is_empty() {
-        "attributes"
-    } else if p.compile_time {
-        "`comptime` parameters"
-    } else if p.convention == .Change {
-        "`mut` parameters"
-    } else if p.default.is_some() {
-        "default values"
-    } else {
-        return none;
-    };
-    some((p.name.at, what))
-}
-
-/// The same for a struct.
-fn later_in_struct(s: StructItem) -> Option<(Span, Str)> {
-    val at = s.name.at;
-    if !s.generics.is_empty() { return some((s.generics[0].name.at, "type parameters")); }
-    if !s.requirements.is_empty() { return some((at, "`where`")); }
-    if s.positional { return some((at, "fields with positions")); }
-    if !s.invariants.is_empty() { return some((at, "invariants")); }
-    for f in s.fields {
-        if !f.attributes.is_empty() { return some((f.name.at, "attributes")); }
-        if f.visibility != .Module { return some((f.name.at, "`pub`")); }
-        if f.default.is_some() { return some((f.name.at, "default values")); }
+impl Collector {
+    /// The declarations of a module, by their names.
+    fn module(mut self, p: Packages, m: Id<Module>) -> Map<Str, Id<Declared>> {
+        mut found: Map<Str, Id<Declared>> = [:];
+        // R1204: derives have names of their own.
+        mut derives: Map<Str, Id<Declared>> = [:];
+        for file in p.modules[m].files {
+            for d in own p.files[file].tree.declarations() {
+                val new = self.declaration(p, file, d) ?? continue;
+                val name = self.declared[new].name.text.copy();
+                val is_derive = self.declared[new].kind == .Derive;
+                val other = if is_derive { derives.get(name) } else { found.get(name) };
+                match other {
+                    some(o) => self.declared_twice(p, m, new, o),
+                    none if is_derive => derives[name] = new,
+                    none => found[name] = new,
+                }
+            }
+        }
+        for (name, d) in derives { found.or_insert(name.copy(), d); }
+        found
     }
-    none
+
+    /// R1203: a name is declared once in a module.
+    fn declared_twice(
+        mut self,
+        p: Packages,
+        m: Id<Module>,
+        new: Id<Declared>,
+        old: Id<Declared>,
+    ) -> () {
+        val module = p.modules[m].package;
+        if p.packages[module].origin == .Library { return; }
+        val name = self.declared[new].name.copy();
+        val inside = "module `{p.show_module(m, module)}`";
+        val d = declared_twice(name, self.declared[old].name, "R1203", inside);
+        val are_programs = name.text == "main"
+            && self.declared[new].file != self.declared[old].file;
+        self.problems.push(
+            if are_programs {
+                d.with_help(
+                    "all files of a folder are one module: a second program needs a folder of its own",
+                )
+            } else {
+                d
+            },
+        );
+    }
+
+    /// Adds one declaration, if it has a name.
+    fn declaration(mut self, p: Packages, file: Id<File>, own d: Declaration) -> Option<
+        Id<Declared>,
+    > {
+        val is_library = p.packages[p.package_of(file)].origin == .Library;
+        val (name, kind) = match name_of(d.item) {
+            some(found) => found,
+            none => {
+                if !is_library && later(d) is some((at, what)) {
+                    self.problems.push(Diagnostic.not_yet(at, what));
+                }
+                return none;
+            }
+        };
+        val visibility = d.visibility;
+        val meaning = if is_library {
+            meaning_in_library(p, file, name.text)
+        } else if later(d) is some((at, what)) {
+            self.problems.push(Diagnostic.not_yet(at, what));
+            Meaning.Wrong
+        } else {
+            self.meaning(d.item)
+        };
+        some(self.declared.add(Declared { name, kind, visibility, file, meaning }))
+    }
+
+    /// Keeps an item that the later stages handle.
+    fn meaning(mut self, own item: Item) -> Meaning => match item {
+        .Function(f) => .Function(self.functions.add(f)),
+        .Struct(s) => {
+            self.problems.extend(twice(s.fields.map(fn(f) => f.name.copy()), "R0503", s.name.text));
+            .Struct(self.structs.add(s))
+        }
+        .Enum(_)
+            | .Trait(_)
+            | .Impl(_)
+            | .Alias(_)
+            | .Associated(_)
+            | .Constant(_)
+            | .Subscript(_)
+            | .Contract(_)
+            | .Derive(_)
+            | .Test(_)
+            | .TestGroup(_, _)
+            | .Bench(_, _)
+            | .Fuzz(_, _, _)
+            | .Wrong => .Wrong,
+    };
 }
+
+/// The name that an item declares in its module.
+fn name_of(item: Item) -> Option<(Name, Kind)> => match item {
+    .Function(f) => some((f.name.copy(), .Function)),
+    .Struct(s) => some((s.name.copy(), .Struct)),
+    .Enum(e) => some((e.name.copy(), .Enum)),
+    .Trait(t) => some((t.name.copy(), .Trait)),
+    .Alias(a) => some((a.name.copy(), .Alias)),
+    .Constant(c) => some((c.name.copy(), .Constant)),
+    .Contract(c) => some((c.name.copy(), .Contract)),
+    .Derive(d) => some((d.name.copy(), .Derive)),
+    .Impl(_)
+        | .Associated(_)
+        | .Subscript(_)
+        | .Test(_)
+        | .TestGroup(_, _)
+        | .Bench(_, _)
+        | .Fuzz(_, _, _)
+        | .Wrong => none,
+};
 
 /// The names that stand for a second time in a list.
 fn twice(all: List<Name>, rule: Str, inside: Str) -> List<Diagnostic> {

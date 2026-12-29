@@ -1,6 +1,14 @@
 //! Compares this compiler with `bootstrap`: every program in a folder has to
 //! mean the same for both.
 //!
+//! A program is a file `name.tsr`, or a package. Small packages stand together in a
+//! `.txt` file: `== name` starts one, and `-- path` a file of it. Of several packages
+//! that use each other, the one in `app/` is compared. A folder that is a package itself
+//! is compared as it is.
+//!
+//! Some packages have more in them than this compiler can do yet. Of those, only the
+//! errors of `tsootr.toml` and of the imports are compared.
+//!
 //! What a user can see is compared: whether the program is accepted, the code
 //! and the place of each error and warning, and what the program writes and its
 //! exit code.
@@ -21,6 +29,31 @@ import std/os/env;
 /// The lints that this compiler has. `bootstrap` has more, which don't count.
 val LINTS: List<Str> = ["unread-variable"];
 
+/// The errors that don't need the types of a program.
+val OF_NAMES: List<Str> = [
+    "E0003",
+    "E1201",
+    "E1202",
+    "E1204",
+    "E1205",
+    "E1206",
+    "E1207",
+    "E1208",
+    "E1209",
+    "E1210",
+    "E1211",
+    "E1901",
+];
+
+/// The `tsootr.toml` of a package in a `.txt` file that has none.
+val MANIFEST: Str = """
+    [package]
+    name = "myapp"
+    version = "0.1.0"
+    edition = "2026"
+
+    """;
+
 /// Compares two compilers.
 @derive(Cli, Eq, Debug)
 pub struct Args {
@@ -28,7 +61,7 @@ pub struct Args {
     @cli(positional) old: Path,
     /// The compiler that is tested.
     @cli(positional) new: Path,
-    /// The folder with the programs.
+    /// The folder with the programs, or a package.
     @cli(positional) programs: Path,
     /// A folder where both compilers write what they build. It isn't part of a
     /// package, because a compiler refuses a single file there.
@@ -44,34 +77,88 @@ struct Outcome {
     errors: List<Str>,
     /// The same for each warning, if there is no error.
     warnings: List<Str>,
+    /// Whether the compiler can't do something in the program yet.
+    is_partial: Bool,
     /// What the program does, if it has a `main` and no errors.
     run: Option<Output>,
 }
 
+/// A program to compare: its files, or the package where it is.
+@derive(Copy)
+enum Case { Files(List<(Str, Str)>), Package(Path) }
+
 fn main() -> () fails Error {
     val args = cli.parse_or_exit<Args>();
-    val files = (try fs.read_dir(args.programs)).map(fn(e) => e.path.copy()).filter(
-        fn(p) => p.extension() == some("tsr"),
-    );
-    val names = files.map(fn(p) => p.stem()).sorted();
-    val listed = try read_list(args.programs / "../not-yet.txt");
+    val is_package = fs.exists(args.programs / "tsootr.toml");
+    val cases = if is_package {
+        [(args.programs.stem(), Case.Package(args.programs.copy()))]
+    } else {
+        try read_cases(args.programs)
+    };
+    val listed = if is_package { [] } else { try read_list(args.programs / "../not-yet.txt") };
     mut wrong = 0;
-    for name in listed.map(fn(l) => l.0.copy()).filter(fn(l) => !names.contains(l)) {
+    for (name, _) in listed {
+        if cases.any(fn(c) => c.0 == name) { continue; }
         println("{name} is listed, and there is no such program");
         wrong += 1;
     }
-    for name in names {
-        val difference = try compare(args, name);
-        val known = listed.any(fn(l) => l.0 == name);
-        if difference.is_some() == known { continue; }
+    // Four at a time: most of the time goes into starting programs.
+    val parts = try scope {
+        val a = spawn { try compare_some(args, cases, first: 0) };
+        val b = spawn { try compare_some(args, cases, first: 1) };
+        val c = spawn { try compare_some(args, cases, first: 2) };
+        val d = spawn { try compare_some(args, cases, first: 3) };
+        [try a.join(), try b.join(), try c.join(), try d.join()]
+    };
+    for (name, difference) in parts.flat_map(fn(p) => p.copy()).sorted() {
+        if difference.is_some() == listed.any(fn(l) => l.0 == name) { continue; }
         wrong += 1;
         match difference {
             some(d) => println("{name} differs\n{d}"),
             none => println("{name} is listed in not-yet.txt, but doesn't differ"),
         }
     }
-    println("{names.len()} programs, {listed.len()} known differences, {wrong} problems");
+    println("{cases.len()} programs, {listed.len()} known differences, {wrong} problems");
     if wrong > 0 { os.exit(1); }
+}
+
+/// Compares every fourth program, from the one with the number `first` on.
+fn compare_some(args: Args, cases: List<(Str, Case)>, first: Int) -> List<(Str, Option<Str>)>
+    fails Error
+    with  Env, Fs, Programs
+{
+    mut found: List<(Str, Option<Str>)> = [];
+    for i, (name, case) in cases.enumerate() {
+        if i % 4 == first { found.push((name.copy(), try compare(args, name, case))); }
+    }
+    found
+}
+
+/// All programs of a folder, by their names.
+fn read_cases(folder: Path) -> List<(Str, Case)> fails Error with Fs {
+    mut cases: List<(Str, Case)> = [];
+    for entry in try fs.read_dir(folder) {
+        val text = match entry.path.extension() {
+            some("tsr") | some("txt") => try fs.read_to_str(entry.path),
+            _ => continue,
+        };
+        if entry.path.extension() == some("tsr") {
+            cases.push((entry.path.stem(), .Files([("program.tsr", text)])));
+            continue;
+        }
+        for package in text.split("== ").slice(1..text.split("== ").len()) {
+            val (name, rest) = package.split_once("\n") ?? panic("a package has no files");
+            val parts = rest.split("-- ");
+            mut files = parts.slice(1..parts.len()).map(
+                fn(f) => f.split_once("\n") ?? panic("a file has no name"),
+            );
+            if !files.any(fn(f) => f.0.ends_with("tsootr.toml")) {
+                files.push(("tsootr.toml", MANIFEST));
+            }
+            cases.push(("{entry.path.stem()}: {name}", .Files(files)));
+        }
+    }
+    cases
 }
 
 /// The lines `name: reason`.
@@ -82,37 +169,70 @@ fn read_list(p: Path) -> List<(Str, Str)> fails Error with Fs {
 }
 
 /// Asks both compilers at the same time, and gives what differs.
-fn compare(args: Args, name: Str) -> Option<Str> fails Error with Env, Fs, Programs {
-    val file = args.programs / "{name}.tsr";
+fn compare(args: Args, name: Str, case: Case) -> Option<Str> fails Error with Env, Fs, Programs {
+    val folder = name.replace(" ", "-").replace(":", "");
     val (old, new) = try scope {
-        val a = spawn { try outcome(args.old, file, args.work / "old/{name}") };
-        val b = spawn { try outcome(args.new, file, args.work / "new/{name}") };
+        val a = spawn { try outcome(args.old, case, args.work / "old/{folder}") };
+        val b = spawn { try outcome(args.new, case, args.work / "new/{folder}") };
         (try a.join(), try b.join())
     };
-    if old == new { return none; }
-    some("  old: {old.show()}\n  new: {new.show()}")
+    val (before, now) = if new.is_partial {
+        (old.names_only(), new.names_only())
+    } else {
+        (old, new)
+    };
+    if before == now { return none; }
+    some("  old: {before.show()}\n  new: {now.show()}")
 }
 
-/// Builds the program in a folder of its own, and runs it.
-fn outcome(compiler: Path, file: Path, folder: Path) -> Outcome fails Error with Env, Fs, Programs {
-    try fs.create_dir_all(folder);
-    val text = try fs.read(file);
-    try fs.write(folder / "program.tsr", text);
-    val checked = try run(compiler, ["check", "program.tsr"], folder);
+/// Checks a program and runs it, in a folder of its own.
+fn outcome(compiler: Path, case: Case, work: Path) -> Outcome fails Error with Env, Fs, Programs {
+    val (folder, target) = match case {
+        .Package(p) => (p.copy(), "."),
+        .Files(files) => {
+            if fs.exists(work) { try fs.remove_all(work); }
+            for (path, text) in files {
+                val file = work / path;
+                try fs.create_dir_all(file.parent() ?? work.copy());
+                try fs.write(file, text.to_bytes());
+            }
+            val is_file = files.len() == 1;
+            val several = files.any(fn(f) => f.0 == "app/tsootr.toml");
+            (
+                if several { work / "app" } else { work.copy() },
+                if is_file { files[0].0.copy() } else { "." },
+            )
+        }
+    };
+    val checked = try run(compiler, ["check", target], folder);
     val said = "{checked.stdout_str()}{checked.stderr_str()}";
     val errors = first_of_syntax(reported(said, "error"));
-    // A compiler that breaks down isn't one that finds an error.
-    if checked.status != 0 && (checked.status != 1 || errors.is_empty()) {
-        return Outcome { errors, warnings: [], run: some(checked) };
+    // A compiler that breaks down isn't one that finds an error. One that can't start
+    // with the program says so with the code 2.
+    if checked.status == 2 && errors.is_empty() {
+        return Outcome.stopped(errors, some(only_code(checked)));
     }
-    if !errors.is_empty() { return Outcome { errors, warnings: [], run: none }; }
+    if checked.status != 0 && (checked.status != 1 || errors.is_empty()) {
+        return Outcome.stopped(errors, some(checked));
+    }
+    if !errors.is_empty() { return Outcome.stopped(errors, none); }
     val warnings = reported(said, "warning").filter(
         fn(w) => LINTS.any(fn(l) => w.starts_with("{l} ")),
     );
-    val built = try run(compiler, ["build", "program.tsr"], folder);
-    if built.status != 0 { return Outcome { errors, warnings, run: some(built) }; }
-    Outcome { errors, warnings, run: some(try run(folder / "target/debug/program", [], folder)) }
+    if case is .Package(_) { return Outcome { errors, warnings, is_partial: false, run: none }; }
+    val built = try run(compiler, ["build", target], folder);
+    if built.status != 0 {
+        return Outcome { errors, warnings, is_partial: false, run: some(only_code(built)) };
+    }
+    val programs = (try fs.read_dir(folder / "target/debug")).filter(
+        fn(e) => e.path.extension().is_none() && e.kind == .File,
+    );
+    val first = programs.map(fn(e) => e.path.copy()).sorted().first() ?? panic("nothing was built");
+    Outcome { errors, warnings, is_partial: false, run: some(try run(first, [], folder)) }
 }
+
+/// The words of a compiler may differ, its exit code may not.
+fn only_code(o: Output) -> Output => Output { status: o.status, stdout: b"", stderr: b"" };
 
 /// Runs a program to its end, whatever its exit code is. Its path is made
 /// absolute, because it starts in another directory than this one.
@@ -135,27 +255,46 @@ fn run(program: Path, args: List<Str>, folder: Path) -> Output fails Error with 
 /// `level` is the word before the code.
 fn reported(text: Str, level: Str) -> List<Str> {
     val lines = text.lines();
-    mut found: List<(Int, Int, Str)> = [];
+    mut found: List<(Str, Int, Int, Str)> = [];
     for i, line in lines.enumerate() {
         val rest = line.strip_prefix("{level}[") ?? continue;
         val (code, _) = rest.split_once("]") ?? continue;
         if i + 1 == lines.len() { continue; }
         val (_, place) = lines[i + 1].split_once("--> ") ?? continue;
         val parts = place.split(":");
-        found.push((number(parts[1]), number(parts[2]), code));
+        found.push((parts[0], number(parts[1]), number(parts[2]), code));
     }
     found.sort();
-    found.map(fn((line, column, code)) => "{code} at {line}:{column}")
+    found.map(fn((file, line, column, code)) => "{code} at {file}:{line}:{column}")
 }
 
-/// Only the first error, if one of them is an error of syntax.
+/// Only the first error of each file, if one of them is an error of syntax.
 fn first_of_syntax(errors: List<Str>) -> List<Str> {
-    if errors.any(fn(e) => e.starts_with("E0002 ")) { errors.slice(0..1) } else { errors.copy() }
+    if !errors.any(fn(e) => e.starts_with("E0002 ")) { return errors.copy(); }
+    val file = fn(e: Str) => e.split(":")[0].split(" ").last();
+    errors
+        .enumerate()
+        .filter(fn((i, e)) => i == 0 || file(errors[i - 1]) != file(e))
+        .map(fn((_, e)) => e.copy())
 }
 
 fn number(s: Str) -> Int => Int.parse(s) catch { _ => panic("a place has no number: {s}") };
 
 impl Outcome {
+    /// A program that isn't built.
+    fn stopped(own errors: List<Str>, own run: Option<Output>) -> Outcome {
+        val is_partial = errors.any(fn(e) => e.starts_with("not-yet "));
+        Outcome { errors, warnings: [], is_partial, run }
+    }
+
+    /// Only what doesn't need the types.
+    fn names_only(self) -> Outcome => Outcome {
+        errors: self.errors.filter(fn(e) => OF_NAMES.contains(e.split(" ")[0])),
+        warnings: [],
+        is_partial: true,
+        run: none,
+    };
+
     fn show(self) -> Str => match self.run {
         none => self.errors.join(", "),
         some(o) => {

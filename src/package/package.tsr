@@ -1,0 +1,161 @@
+//! Finds the files of a program, and reads them.
+//!
+//! ```text
+//! app/tsootr.toml           app, version 0.1.0, needs acme/shapes in ../shapes
+//! app/src/main.tsr      →   the module `~`          main.tsr
+//! app/src/users/a.tsr       the module `~/users`    a.tsr, b.tsr
+//! app/src/users/b.tsr
+//! shapes/tsootr.toml        acme/shapes, which app uses
+//! …
+//! ```
+//!
+//! This is the only stage that reads files. It returns everything as one value,
+//! `Packages`, so a later stage is a function of data, and a test can load a package
+//! from a file system in memory.
+//!
+//! 1. `load.tsr` finds the package or the workspace of a path, the packages that it
+//!    uses, their modules, and the standard library.
+//! 2. `toml.tsr` reads a `tsootr.toml`, and `manifest.tsr` checks it.
+//! 3. `dependencies.tsr` checks what the files of several packages say together.
+//!
+//! What the imports mean is a question for `names`.
+//!
+//! # The standard library
+//!
+//! It is a package without `tsootr.toml`, whose modules are directly in its directory.
+//! All its directories are known, but only the modules that a program imports, or
+//! that the prelude needs, are read. Their imports aren't followed, because nothing
+//! asks yet what is inside them.
+//!
+//! # Adding a field of `tsootr.toml`
+//!
+//! Its row in `FIELDS` of `manifest.tsr`, and in R2901. If the compiler uses it, also a
+//! field of `Manifest`.
+
+import std/fs.{Path};
+
+import ~/base.{Id, Source, Sources, Span, Table};
+import ~/syntax.{Tree};
+
+/// The packages of a program, with their modules and files.
+pub struct Packages {
+    /// The text of every file, `tsootr.toml` included.
+    pub sources: Sources,
+    /// Those that are built, then those that they use, and the standard library last.
+    pub packages: Table<Package>,
+    pub modules: Table<Module>,
+    pub files: Table<File>,
+    /// The standard library.
+    pub library: Id<Package>,
+    /// Whether every file has the right grammar. Otherwise the later stages can't run
+    /// (R2920).
+    pub readable: Bool,
+    /// Which file each source text is.
+    by_source: Map<Id<Source>, Id<File>>,
+}
+
+/// A directory with a `tsootr.toml` (R1232).
+pub struct Package {
+    /// Its path, such as `github.com/acme/billing`. Empty if `tsootr.toml` has none.
+    pub name: Str,
+    pub directory: Path,
+    pub origin: Origin,
+    pub manifest: Manifest,
+    /// Sorted by their paths.
+    pub modules: List<Id<Module>>,
+    pub links: List<Link>,
+}
+
+/// Why a package is there.
+@derive(Plain, Eq, Debug)
+pub enum Origin {
+    /// The command is about it.
+    Built,
+    /// Another package needs it. Its tests don't count (R1242).
+    Used,
+    Library,
+}
+
+/// A dependency that was found.
+@derive(Copy)
+pub struct Link { pub name: Str, pub to: Id<Package>, pub for_tests: Bool }
+
+/// A directory with `.tsr` files (R1201).
+pub struct Module {
+    pub package: Id<Package>,
+    pub place: Place,
+    /// The way to it from `src/`, from `tests/` or from the package: `users/admin`.
+    pub path: Str,
+    pub directory: Path,
+    /// Sorted by their names, those for tests last. In the standard library, they are
+    /// empty until the module is needed.
+    pub files: List<Id<File>>,
+}
+
+/// Which part of a package a module is in.
+@derive(Plain, Eq, Debug)
+pub enum Place {
+    /// `src/`: others can import it.
+    Source,
+    /// `tests/`: it sees only what is `pub` (R1229), and nobody imports it (R1230).
+    Tests,
+    /// Beside the `main` of a program that isn't in `src/` (R2905).
+    Program,
+}
+
+/// A source file.
+pub struct File {
+    pub source: Id<Source>,
+    pub module: Id<Module>,
+    /// Whether it belongs to the module only in tests (R2906).
+    pub for_tests: Bool,
+    pub tree: Tree,
+}
+
+impl Packages {
+    /// The source file that a place is in.
+    pub fn file_at(self, at: Span) -> Id<File> {
+        self.by_source.get(at.file) ?? panic("a `tsootr.toml` has no declarations")
+    }
+
+    /// The package of a file.
+    pub fn package_of(self, file: Id<File>) -> Id<Package> {
+        self.modules[self.files[file].module].package
+    }
+
+    /// The module of a package with this path from `src/`.
+    pub fn module(self, package: Id<Package>, path: Str) -> Option<Id<Module>> {
+        self.packages[package].modules.find(
+            fn(m) => self.modules[m].place == .Source && self.modules[m].path == path,
+        )
+    }
+
+    /// The module of a package that is in this directory.
+    pub fn module_in(self, package: Id<Package>, directory: Path) -> Option<Id<Module>> {
+        self.packages[package].modules.find(fn(m) => self.modules[m].directory == directory)
+    }
+
+    /// How messages name a module for those who work in the package `from` (R1214).
+    pub fn show_module(self, m: Id<Module>, from: Id<Package>) -> Str {
+        val package = self.modules[m].package;
+        val start = match self.packages[package].origin {
+            .Library => "std",
+            .Built | .Used if package == from => "~",
+            .Built | .Used => self.packages[package].name.copy(),
+        };
+        val path = self.modules[m].path.copy();
+        val all = match self.modules[m].place {
+            .Source => [start, path],
+            .Tests => ["tests", path],
+            .Program => [path],
+        };
+        all.filter(fn(part) => !part.is_empty()).join("/")
+    }
+
+    /// The program that a package gets from its `main`, if `tsootr.toml` lists none
+    /// (R2904): the last part of its name.
+    pub fn program_name(self, package: Id<Package>) -> Str {
+        val name = self.packages[package].name.copy();
+        name.split("/").last() ?? name
+    }
+}

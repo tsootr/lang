@@ -9,8 +9,9 @@
 //!
 //! | Module | What it makes | What it can find |
 //! |---|---|---|
-//! | `syntax` | the tree of the text | errors of syntax |
-//! | `names` | what the names outside functions mean | a name that is there twice |
+//! | `package` | the packages, their modules, and the text of each file | mistakes in `tsootr.toml` |
+//! | `syntax` | the tree of a text, for `package` | errors of syntax |
+//! | `names` | what the names outside functions mean | wrong imports, a name that is there twice |
 //! | `types` | the types and signatures, a `Program` | an unknown type |
 //! | `check` | the typed tree of each body | wrong types and names in a body |
 //! | `rules` | nothing | every rule that only needs types, and lints |
@@ -105,100 +106,205 @@ import ~/lir.{translate};
 import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names};
 import ~/own.{check_ownership};
+import ~/package.{load, Packages};
 import ~/rules.{check_lints, check_rules};
 import ~/syntax.{FunctionItem, parse, parse_example, show_tokens};
 import ~/types.{declare_types, Program};
 import ~/x64.{compile, runtime};
 
-/// The words before the file.
-val COMMANDS: List<Str> = [
-    "check",
-    "build",
-    "dump tokens",
-    "dump tree",
-    "dump example",
-    "dump sir",
-    "dump lir",
-];
-
 /// What the compiler writes for a command that it doesn't know.
 val USAGE: Str = """
-    usage: tsootr <command> <file>
+    usage: tsootr <command> [path]
            tsootr fmt [--check] [paths]
 
-    `check --format json` writes the errors as JSON (R2921).
+    The path is a package, a workspace, or a file outside of packages. Without one, it
+    is the package that the current directory is in.
 
     commands:
       check       report the errors of a program
-      build       write its executable to target/debug
+      build       write its executables to target/debug
+      dump sir    print the steps of its functions
+      dump lir    print them as words and memory
       dump tokens print the tokens of a file, for working on the compiler
       dump tree   print the forms that the parser found in it
       dump example
                   the same for an example of the documentation
-      dump sir    print the steps of its functions
-      dump lir    print them as words and memory
+
+    options:
+      --format json   write the errors as JSON (R2921)
+      --bin <name>    build only this program (R2907)
+
+    TSOOTR_STD is the directory with the sources of the standard library (R2929).
     """;
 
+/// What is written behind `tsootr`.
+struct Request {
+    /// One or two words.
+    command: Str,
+    path: Str,
+    as_json: Bool,
+    /// The program after `--bin`.
+    program: Option<Str>,
+}
+
 /// Runs the command. With an error, the exit code is 1, and 2 if the command itself
-/// is wrong.
+/// can't run (R2922).
 fn main(args: List<Str>) -> () fails Error {
     if args.first() == some("fmt") { return try format_command(args.slice(1..args.len())); }
-    val written = args.slice(0..(args.len() - 1).max(0)).join(" ");
-    val as_json = written == "check --format json";
-    val command = if as_json { "check" } else { written };
-    if !COMMANDS.contains(command) {
-        eprintln(USAGE);
-        os.exit(2);
+    val request = read_request(args) ?? stop(USAGE);
+    match request.command {
+        "dump tokens" | "dump tree" | "dump example" => return try dump_file(request),
+        _ => {}
     }
-    val name = args[args.len() - 1];
-    val text = fs.read_to_str(Path.new(name)) catch e {
-        eprintln("error: cannot read `{name}`: {e}");
-        os.exit(2)
+    // How the compiler carries the library with it is decided later.
+    val library = env.var("TSOOTR_STD")
+        ?? stop("error: set `TSOOTR_STD` to the directory of the standard library");
+    val (packages, mistakes) = load(Path.new(request.path), env.cwd(), Path.new(library)) catch e {
+        stop("error: {e}")
     };
-    mut sources = Sources.new();
-    val file = sources.add(Source.new(name, text));
-    if command == "dump tokens" {
-        print(show_tokens(sources, file));
-        return;
+    if !packages.readable {
+        report(packages.sources, mistakes, request.as_json);
+        os.exit(1);
     }
-    if command == "dump tree" || command == "dump example" {
-        val (tree, problems) = if command == "dump tree" {
-            parse(sources, file)
-        } else {
-            parse_example(sources, file)
-        };
-        println(tree.show_all());
-        for d in problems { eprintln(d.render(sources)); }
-        return;
-    }
-    val (checked, problems) = check(sources, file);
-    for d in problems {
-        if as_json { println(d.to_json(sources)); } else { eprintln(d.render(sources)); }
-    }
-    val (program, functions) = checked ?? os.exit(1);
-    match command {
-        "check" => { if !as_json { println("no errors"); } }
+    val (program, checked, found) = check(packages);
+    mut problems = mistakes;
+    problems.extend(found);
+    report(
+        program.packages.sources,
+        problems.sorted_by_key(fn(d) => (d.at.file.index(), d.at.start)),
+        request.as_json,
+    );
+    if has_errors(problems) { os.exit(1); }
+    val functions = checked ?? os.exit(1);
+    match request.command {
+        "check" => { if !request.as_json { println("no errors"); } }
         "dump sir" => {
             for id in program.names.functions.ids() { println(functions[id].show(program)); }
         }
-        _ => {
-            val main = program.names.main()
-                ?? {
-                    eprintln("error: the program has no `main` function");
-                    os.exit(1)
-                };
-            if command == "dump lir" {
+        "dump lir" => {
+            for (_, main) in programs(program, request.program) {
                 val used = collect_functions(functions, main);
                 for (_, f) in translate(program, functions, used) { println(f.show(program)); }
-                return;
             }
-            val out = Path.new("target/debug/{Path.new(name).stem()}");
-            try fs.create_dir_all(Path.new("target/debug"));
-            try fs.write(out, build(program, functions, main, sources));
-            try fs.set_executable(out, true);
-            println("built {out}");
+        }
+        _ => {
+            val first = program.packages.packages.ids()[0];
+            val is_file = request.path.ends_with(".tsr")
+                && program.packages.packages[first].manifest.package.is_none();
+            val root = if is_file {
+                env.cwd()
+            } else {
+                program.packages.packages[first].directory.copy()
+            };
+            val folder = root / "target/debug";
+            try fs.create_dir_all(folder);
+            for (name, main) in programs(program, request.program) {
+                try fs.write(folder / name, build(program, functions, main));
+                try fs.set_executable(folder / name, true);
+                println("built {folder / name}");
+            }
         }
     }
+}
+
+/// Ends the compiler, because the command can't run.
+fn stop(message: Str) -> Never with Process, Stdio {
+    eprintln(message);
+    os.exit(2)
+}
+
+/// Reads the command line. `none` if it isn't one that the compiler knows.
+fn read_request(args: List<Str>) -> Option<Request> {
+    mut words: List<Str> = [];
+    mut request = Request { command: "", path: ".", as_json: false, program: none };
+    mut next = 0;
+    while next < args.len() {
+        match args[next] {
+            "--format" => {
+                request.as_json = match try args.get(next + 1) {
+                    "json" => true,
+                    "text" => false,
+                    _ => return none,
+                };
+                next += 1;
+            }
+            "--bin" => {
+                request.program = some(try args.get(next + 1));
+                next += 1;
+            }
+            flag if flag.starts_with("-") => return none,
+            word => words.push(word.copy()),
+        }
+        next += 1;
+    }
+    val count = if words.first() == some("dump") { 2 } else { 1 };
+    if words.len() < count || words.len() > count + 1 { return none; }
+    request.command = words.slice(0..count).join(" ");
+    if words.get(count) is some(path) { request.path = path; }
+    val known = [
+        "check",
+        "build",
+        "dump sir",
+        "dump lir",
+        "dump tokens",
+        "dump tree",
+        "dump example",
+    ];
+    if known.contains(request.command) { some(request) } else { none }
+}
+
+/// Writes errors and warnings: as text for people, or as JSON (R2921).
+fn report(sources: Sources, problems: List<Diagnostic>, as_json: Bool) -> () with Stdio {
+    for d in problems {
+        if as_json { println(d.to_json(sources)); } else { eprintln(d.render(sources)); }
+    }
+}
+
+/// `dump tokens`, `dump tree` and `dump example`, which look at one text only.
+fn dump_file(request: Request) -> () fails Error with Fs, Process, Stdio {
+    val text = fs.read_to_str(Path.new(request.path)) catch e {
+        stop("error: cannot read `{request.path}`: {e}")
+    };
+    mut sources = Sources.new();
+    val file = sources.add(Source.new(request.path, text));
+    if request.command == "dump tokens" {
+        print(show_tokens(sources, file));
+        return;
+    }
+    val (tree, problems) = if request.command == "dump tree" {
+        parse(sources, file)
+    } else {
+        parse_example(sources, file)
+    };
+    println(tree.show_all());
+    report(sources, problems, as_json: false);
+}
+
+/// The programs of the first package with their names, or only the wanted one (R2904,
+/// R2907).
+fn programs(p: Program, wanted: Option<Str>) -> List<(Str, Id<FunctionItem>)> with Process, Stdio {
+    val all = programs_of(p);
+    if all.is_empty() { stop("error: the package has no `main` function"); }
+    val name = wanted.copy() ?? return all;
+    val those = all.filter(fn(a) => a.0 == name);
+    if those.is_empty() {
+        val names = all.map(fn(a) => "`{a.0}`").join(", ");
+        stop("error: no binary `{name}`; there is {names}");
+    }
+    those
+}
+
+/// The same without a choice.
+fn programs_of(p: Program) -> List<(Str, Id<FunctionItem>)> {
+    val first = p.packages.packages.ids()[0];
+    val listed = p.packages.packages[first].manifest.programs.filter_map(fn(program) {
+        val path = (p.packages.packages[first].directory / program.main).normalize();
+        val m = try p.packages.module_in(first, try path.parent());
+        some((program.name.copy(), try p.names.main(m)))
+    });
+    if !listed.is_empty() { return listed; }
+    val main = p.packages.packages[first].modules.filter_map(fn(m) => p.names.main(m)).first();
+    main.map_or([], fn(f) => [(p.packages.program_name(first), f)])
 }
 
 /// `tsootr fmt [--check] [paths]` (R2928). Without a path, it is the current directory.
@@ -226,39 +332,41 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
     if !done.problems.is_empty() || check && !done.changed.is_empty() { os.exit(1); }
 }
 
-/// Everything that can find an error. The functions are `none` if there is one.
+/// Everything that can find an error after the files are read. The functions are `none`
+/// if there is one.
 ///
 /// A stage needs a program without errors from the stage before. Only the names
 /// and types of a program are collected to the end, so that one wrong name
 /// doesn't hide the errors in all bodies.
-fn check(sources: Sources, file: Id<Source>) -> (Option<(Program, Functions)>, List<Diagnostic>) {
-    val (tree, syntax) = parse(sources, file);
-    if has_errors(syntax) { return (none, syntax); }
-    val (names, twice) = collect_names(tree);
-    val (program, declared) = declare_types(tree, names);
+fn check(own packages: Packages) -> (Program, Option<Functions>, List<Diagnostic>) {
+    val (names, wrong_names) = collect_names(packages);
+    val (program, declared) = declare_types(packages, names);
     val (bodies, typed) = check_bodies(program);
-    mut problems = twice;
+    mut problems = wrong_names;
     problems.extend(declared);
-    problems.extend(typed);
+    // What isn't known yet makes other names and types unknown. Their errors would blame
+    // correct code.
+    val is_known = !problems.any(fn(d) => d.is_not_yet()) && !typed.any(fn(d) => d.is_not_yet());
+    problems.extend(typed.filter(fn(d) => is_known || d.is_not_yet()));
     problems.extend(check_rules(program, bodies));
-    if has_errors(problems) { return (none, problems); }
+    if has_errors(problems) { return (program, none, problems); }
     val (functions, moves) = check_ownership(program, lower_bodies(program, bodies));
     problems.extend(moves);
-    if has_errors(problems) { return (none, problems); }
+    if has_errors(problems) { return (program, none, problems); }
     problems.extend(check_lints(program, bodies));
-    (some((program, functions)), problems)
+    (program, some(functions), problems)
 }
 
 /// The executable of a program without errors. It has only what `main` uses.
-fn build(p: Program, functions: Functions, main: Id<FunctionItem>, sources: Sources) -> Bytes {
+fn build(p: Program, functions: Functions, main: Id<FunctionItem>) -> Bytes {
     val used = collect_functions(functions, main);
     mut pieces = runtime(main);
     for (id, f) in translate(p, functions, used) { pieces.push((.Function(id), compile(f))); }
     link(
         pieces,
-        sources,
+        p.packages.sources,
         fn(symbol) => match symbol {
-            .Function(f) => p.functions[f].name.text.copy(),
+            .Function(f) => p.function_name(f),
             _ => "the runtime",
         },
     )

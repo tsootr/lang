@@ -1,0 +1,188 @@
+import std/fs;
+import std/fs.{Fs};
+
+import ~/base.{Id, Source, Sources, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{parse};
+
+/// The programs whose `main` isn't there (R2904).
+fn wrong_programs(p: Packages) -> List<Diagnostic> fails CannotLoad with Fs {
+    mut problems: List<Diagnostic> = [];
+    for id in p.packages.ids() {
+        val programs = p.packages[id].manifest.programs.copy();
+        for program in programs {
+            val path = (p.packages[id].directory / program.main).normalize();
+            if !fs.exists(path) {
+                val message = "`main` of binary `{program.name}`: file `{program.main}` doesn't exist";
+                problems.push(wrong("R2904", program.main_at, message).with_help(
+                    "`main` is relative to the directory of `tsootr.toml`",
+                ));
+                continue;
+            }
+            val text = fs.read_to_str(path) catch e {
+                fail CannotLoad { message: "cannot read `{path}`: {e}" }
+            };
+            if path.extension() != some("tsr") || !declares_main(text) {
+                val message = "`{program.main}` declares no function `main`";
+                problems.push(wrong("R2904", program.main_at, message).with_help(
+                    "the binary `{program.name}` starts with it",
+                ));
+            }
+        }
+    }
+    problems
+}
+
+/// Whether a file has a `main`. What can't be read may be one.
+fn declares_main(text: Str) -> Bool {
+    mut sources = Sources.new();
+    val file = sources.add(Source.new("", text));
+    val (tree, problems) = parse(sources, file);
+    !problems.is_empty()
+        || tree.declarations().any(
+            fn(d) => match d.item {
+                .Function(f) => f.name.text == "main",
+                _ => false,
+            },
+        )
+}
+
+/// What is wrong with the dependencies that have a `path`.
+fn wrong_dependencies(p: Packages) -> List<Diagnostic> {
+    p.packages.ids().flat_map(fn(id) {
+        val all = p.packages[id].manifest.dependencies.copy();
+        // What a used package needs for its tests isn't loaded.
+        val counts = all.filter(fn(d) => !(d.for_tests && p.packages[id].origin == .Used));
+        counts.filter_map(fn(d) => wrong_dependency(p, id, d))
+    })
+}
+
+/// The first thing that is wrong with one of them.
+fn wrong_dependency(p: Packages, id: Id<Package>, d: Dependency) -> Option<Diagnostic> {
+    val path = try d.path.copy();
+    val to = match p.packages[id].links.find(fn(l) => l.name == d.name) {
+        some(link) => link.to,
+        none => {
+            val message = "there is no package in the directory `{path}`";
+            return some(wrong("R1238", d.at, message).with_help(
+                "`path` is the directory of a `tsootr.toml`, relative to this one",
+            ));
+        }
+    };
+    // Without a name, its own `tsootr.toml` has a mistake, which is reported there.
+    val (name, version) = try p.version_of(to);
+    if name != d.name {
+        val message = "the package in `{path}` has the name `{name}`";
+        return some(wrong("R1238", d.at, message).with_help(
+            "write `\"{name}\"` instead of `\"{d.name}\"`",
+        ));
+    }
+    if d.version is some(wanted) && !accepts(wanted, version) {
+        val message = "`{name}` in `{path}` has the version {version}, and `{wanted}` doesn't accept it";
+        return some(wrong("R1238", d.at, message));
+    }
+    if !d.for_tests && p.way(to, id) is some(way) {
+        val names = way.map(fn(w) => "`{p.packages[w].name}`").join(" needs ");
+        val message = "packages can't depend on each other: `{p.packages[id].name}` needs {names}";
+        return some(wrong("R1240", d.at, message));
+    }
+    val other = try p.packages.ids().find(
+        fn(o) => o != to && p.packages[o].origin != .Library && p.packages[o].name == name,
+    );
+    val (a, b) = (p.packages[to].directory.copy(), p.packages[other].directory.copy());
+    val message = "this build has two packages with the name `{name}`, in `{a}` and `{b}`";
+    some(wrong("R1241", d.at, message))
+}
+
+impl Packages {
+    /// The name and the version that a package gives itself.
+    fn version_of(self, id: Id<Package>) -> Option<(Str, Str)> {
+        self.packages[id].manifest.package.copy()
+    }
+
+    /// The packages on a way from `from` to `to`, with both, along what they need
+    /// outside of their tests.
+    fn way(self, from: Id<Package>, to: Id<Package>) -> Option<List<Id<Package>>> {
+        mut ways = [[from]];
+        mut seen = [from];
+        while ways.pop() is some(way) {
+            val last = way[way.len() - 1];
+            if last == to { return some(way); }
+            for l in self.packages[last].links {
+                if l.for_tests || seen.contains(l.to) { continue; }
+                seen.push(l.to);
+                mut longer = way.copy();
+                longer.push(l.to);
+                ways.push(longer);
+            }
+        }
+        none
+    }
+}
+
+/// Each built package allows the system code of those that it uses (R1902), and names
+/// no other package (R1903).
+fn system_permissions(p: Packages) -> List<Diagnostic> {
+    val built = p.packages.ids().filter(fn(id) => p.packages[id].origin == .Built);
+    built.flat_map(fn(id) => permissions_of(p, id))
+}
+
+/// The same for one package.
+fn permissions_of(p: Packages, id: Id<Package>) -> List<Diagnostic> {
+    val allowed = p.packages[id].manifest.allowed.copy();
+    val me = p.packages[id].name.copy();
+    // Each package that is needed, with the names on the way to it, and the place of
+    // the first one.
+    mut found: List<(Id<Package>, List<Str>, Option<Span>)> = [(id, [me.copy()], none)];
+    mut missing: List<(List<Str>, Span)> = [];
+    // Whether every package that is needed is there.
+    mut complete = true;
+    mut next = 0;
+    while next < found.len() {
+        val (at, way, first) = found[next].copy();
+        next += 1;
+        val is_dangerous = p.packages[at].manifest.system_code;
+        val name = way[way.len() - 1].copy();
+        if first is some(place) && is_dangerous && !allowed.any(fn(a) => a.0 == name) {
+            missing.push((way.copy(), place));
+        }
+        for d in p.packages[at].manifest.dependencies {
+            if at != id && d.for_tests { continue; }
+            val link = p.packages[at].links.find(fn(l) => l.name == d.name)
+                ?? {
+                    complete = false;
+                    continue;
+                };
+            if found.any(fn(f) => f.0 == link.to) { continue; }
+            mut longer = way.copy();
+            longer.push(d.name.copy());
+            found.push((link.to, longer, some(first ?? d.at)));
+        }
+    }
+    val names = allowed
+        .map(fn(a) => a.0.copy())
+        .iter()
+        .chain(missing.iter().map(fn(m) => m.0[m.0.len() - 1].copy()));
+    val list = names.map(fn(n) => "\"{n}\"").collect().join(", ");
+    mut problems = missing.map(fn((way, place)) {
+        val name = way[way.len() - 1].copy();
+        val through = if way.len() > 2 {
+            ", which it uses through {way.slice(1..way.len() - 1).map(fn(w) => "`{w}`").join(" and ")}"
+        } else {
+            ""
+        };
+        val message = "`{me}` doesn't allow the system code of `{name}`{through}";
+        Diagnostic.error("E1901", "R1902", place, message).with_help(
+            "after a review, write `allow = [{list}]` in the section `[system]`",
+        )
+    });
+    if complete {
+        for (name, at) in allowed {
+            if found.slice(1..found.len()).any(fn(f) => f.1.last() == some(name)) { continue; }
+            problems.push(wrong("R1903", at, "`{me}` doesn't depend on `{name}`").with_help(
+                "`allow` names packages that this one uses, also through others",
+            ));
+        }
+    }
+    problems
+}
