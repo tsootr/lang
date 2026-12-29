@@ -1,0 +1,191 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/syntax.{Argument, float_number, Name, nanoseconds, Node, TextForm, whole_number};
+import ~/types.{Program, Simple, Type, WholeNumber};
+
+impl Checker {
+    /// A literal other than `true`, a list or a map. `none` for every other expression.
+    fn plain_literal(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Option<
+        Id<Expr>,
+    > {
+        some(
+            match p[self.file].expr(n) {
+                .Number(digits) => self.number(p, digits, negative: false, at, context),
+                .Float(digits) => self.fraction(p, digits, negative: false, at, context),
+                .Duration(written) => self.duration(p, written, negative: false, at, context),
+                .Char(c) => {
+                    val ty = self.solver.types.add(.Simple(.Char));
+                    self.made(p, .Char(c), ty, at, context)
+                }
+                .Byte(b) => {
+                    val number = WholeNumber { negative: false, size: UInt128(b) };
+                    val ty = self.solver.types.add(.Simple(.UInt8));
+                    self.made(p, .Number(number), ty, at, context)
+                }
+                .Bytes(all) => {
+                    val ty = self.type_known(p, .Bytes);
+                    self.made(p, .Bytes(all), ty, at, context)
+                }
+                .Text(form) => self.text(p, form, at, context),
+                _ => return none,
+            },
+        )
+    }
+
+    /// `-1`: the sign belongs to the literal (R2106). `none` if none stands there.
+    fn negative_literal(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Option<
+        Id<Expr>,
+    > {
+        some(
+            match p[self.file].expr(n) {
+                .Number(digits) => self.number(p, digits, negative: true, at, context),
+                .Float(digits) => self.fraction(p, digits, negative: true, at, context),
+                .Duration(written) => self.duration(p, written, negative: true, at, context),
+                _ => return none,
+            },
+        )
+    }
+
+    /// R2101: a whole number has any whole type. Whether it fits is seen when the type is
+    /// known, by a pass of `rules`.
+    fn number(mut self, p: Program, digits: Str, negative: Bool, at: Span, context: Context) -> Id<
+        Expr,
+    > {
+        val size = whole_number(digits)
+            ?? {
+                val message = "the number doesn't fit any type";
+                return self.wrong(p, at, Diagnostic.error("E0219", "R2105", at, message));
+            };
+        val ty = self.solver.open.fresh(&self.solver.types, .Whole);
+        self.made(p, .Number(WholeNumber { negative, size }), ty, at, context)
+    }
+
+    /// R2102
+    fn fraction(
+        mut self,
+        p: Program,
+        digits: Str,
+        negative: Bool,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val x = float_number(digits) ?? return self.silent(p, at);
+        val ty = self.solver.open.fresh(&self.solver.types, .Fraction);
+        self.made(p, .Fraction(if negative { -x } else { x }), ty, at, context)
+    }
+
+    fn duration(
+        mut self,
+        p: Program,
+        written: Str,
+        negative: Bool,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val n = nanoseconds(written)
+            ?? {
+                val message = "the number doesn't fit `Duration`";
+                return self.wrong(
+                    p,
+                    at,
+                    Diagnostic.error("E0219", "R2105", at, message).with_help(
+                        "a `Duration` has at most 106751 days",
+                    ),
+                );
+            };
+        val ty = self.solver.types.add(.Simple(.Duration));
+        self.made(p, .Duration(if negative { -n } else { n }), ty, at, context)
+    }
+
+    /// A text with its values (R2712, R2713).
+    fn text(mut self, p: Program, form: TextForm, at: Span, context: Context) -> Id<Expr> {
+        if form.tag is some(tag) {
+            return self.wrong(p, at, Diagnostic.not_yet(tag.at, "texts with a tag"));
+        }
+        mut values: List<TextValue> = [];
+        for v in form.values {
+            val value = self.expr(p, v.value, context.wants(.Any));
+            val place = p[self.file].at(v.value);
+            val (format, format_at) = match v.format {
+                some(f) => (self.format(f), f.at),
+                none => (Format.plain(), place),
+            };
+            self.shows(p, value, format.is_debug(), place);
+            values.push(TextValue { value, format, format_at });
+        }
+        val ty = self.type_known(p, .Str);
+        self.made(p, .Text(form.parts.copy(), values), ty, at, context)
+    }
+
+    /// The format behind a `:`. A wrong one is reported, and changes nothing.
+    fn format(mut self, written: Name) -> Format {
+        if Format.read(written.text) is some(f) { return f; }
+        val message = if written.text.is_empty() {
+            "a format is missing after `:`"
+        } else {
+            "`{written.text}` isn't a format"
+        };
+        self.problems.push(Diagnostic.error("E0217", "R2713", written.at, message).with_help(
+            "a format is a width (`>8`, `<8`, `^8`, `08`), decimals (`.2`), one of `x`, `X`, `b`, `o` and `e`, these together (`>8.2`), `?` or `#?`",
+        ));
+        Format.plain()
+    }
+
+    /// R2218: a value that is shown has `Show`, or `Debug` with `:?`.
+    fn shows(mut self, p: Program, e: Id<Expr>, debug: Bool, at: Span) -> () {
+        val needed: Known = if debug { .Debug } else { .Show };
+        val ty = self.type_of(e);
+        if self.has(p, ty, needed, []) != .No { return; }
+        val message = "{self.shown(p, ty)} doesn't implement `{needed:?}`";
+        self.problems.push(Diagnostic.error("E0604", "R2218", at, message));
+    }
+
+    /// The type of the library that the compiler knows by this name.
+    fn type_known(mut self, p: Program, k: Known) -> Id<Type> {
+        match p.names.known.get(k) {
+            some(d) => self.solver.types.add(.Declared(d, [])),
+            none => self.solver.types.known.wrong,
+        }
+    }
+
+    /// The type, if it is a simple one.
+    fn simple(self, t: Id<Type>) -> Option<Simple> => match self.solver.types[t] {
+        .Simple(s) => some(s),
+        _ => none,
+    };
+
+    /// `T(x)` converts a number (R2116). Its argument has no context (R2107).
+    fn conversion(
+        mut self,
+        p: Program,
+        to: Id<Type>,
+        place: Span,
+        arguments: List<Argument>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        mut converted: Option<Id<Expr>> = none;
+        for a in arguments {
+            val e = self.expr(p, a.value, context.wants(.Any));
+            val from = self.type_of(e);
+            self.solver.open.decide(&self.solver.types, from);
+            val is_number = self.fits_everywhere(from)
+                || self.simple(self.type_of(e)).map_or(false, fn(s) => s.is_number());
+            if !is_number {
+                val message = "{self.shown(p, from)} isn't a number, so it can't be converted";
+                val there = p[self.file].at(a.value);
+                self.problems.push(Diagnostic.error("E0604", "R2122", there, message));
+            }
+            converted = some(e);
+        }
+        if arguments.len() != 1 {
+            val message = "`{p.text(place)}(…)` converts one number, found {arguments.len()}";
+            return self.wrong(p, at, Diagnostic.error("E0203", "R2116", place, message));
+        }
+        match converted {
+            some(e) => self.made(p, .Convert(e), to, at, context),
+            none => self.silent(p, at),
+        }
+    }
+}

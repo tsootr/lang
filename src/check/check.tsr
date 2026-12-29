@@ -32,7 +32,7 @@ import ~/diag.{Diagnostic};
 import ~/names.{DeclaredFunction};
 import ~/package.{File};
 import ~/syntax.{FunctionItem, Name};
-import ~/traits.{Implementations, Solver};
+import ~/traits.{Implementations, OpenTypes, Solver};
 import ~/types.{already_declared, Program, Type, Types};
 
 /// The bodies that were checked: those of the program, without the ones that have
@@ -120,6 +120,7 @@ impl Checker {
         self.exprs = Table.new();
         self.visible = [];
         self.coming = [];
+        self.solver.open = OpenTypes.new();
         for param in p.functions[id].params {
             self.visible.push(self.locals.add(Local {
                 name: param.name.text.copy(),
@@ -131,11 +132,39 @@ impl Checker {
         val result = p.functions[id].result;
         val body = f.body ?? panic("`later` lets only functions with a body through");
         val value = self.expr(p, body, Context { wanted: .Type(result), result });
+        self.close(p);
         Body { locals: self.locals.take(), exprs: self.exprs.take(), value }
+    }
+
+    /// Fills in the types that were open, so the finished tree has none.
+    fn close(mut self, p: Program) -> () {
+        for e in self.exprs.ids() {
+            val ty = self.closed(p, self.exprs[e].ty);
+            self.exprs[e].ty = ty;
+        }
+        for l in self.locals.ids() {
+            val ty = self.closed(p, self.locals[l].ty);
+            self.locals[l].ty = ty;
+        }
+    }
+
+    /// The type with everything that was found out about it.
+    fn closed(mut self, p: Program, t: Id<Type>) -> Id<Type> {
+        self.solver.open.decide(&self.solver.types, t);
+        self.solver.open.whole(&self.solver.types, p.names, t)
     }
 
     /// The type as it is written.
     fn show(self, p: Program, t: Id<Type>) -> Str => self.solver.types.show(p.names, t);
+
+    /// The type for a message, in quotes. An open one is described.
+    fn shown(self, p: Program, t: Id<Type>) -> Str {
+        match self.solver.open.group(self.solver.types, t) {
+            some(.Whole) => "a whole number",
+            some(.Fraction) => "a number with a fraction",
+            _ => "`{self.show(p, t)}`",
+        }
+    }
 
     /// Adds an expression to the tree. If another type is wanted, that is an
     /// error, and the result is `Wrong`.
@@ -148,16 +177,36 @@ impl Checker {
         context: Context,
     ) -> Id<Expr> {
         if context.wanted is .Type(wanted) && !self.fits(ty, wanted) {
+            if self.converts(p, kind, ty, wanted) {
+                val what = "a value that becomes {self.shown(p, wanted)}";
+                return self.wrong(p, at, Diagnostic.not_yet(at, what));
+            }
             return self.mismatch(p, wanted, ty, "R0643", at);
         }
         self.exprs.add(Expr { kind, ty, at })
+    }
+
+    /// Whether the value can become the type that is wanted: as the value in an `Option`
+    /// (R0702), as one of a trait type (R0640), or because it is a literal (R2108).
+    fn converts(mut self, p: Program, kind: ExprKind, found: Id<Type>, wanted: Id<Type>) -> Bool {
+        match self.solver.types[wanted].copy() {
+            .Any(_) => true,
+            .Declared(d, inside) if p.names.known.get(.Option) == some(d) => {
+                val mark = self.solver.open.mark();
+                val fits = self.fits(found, inside[0]);
+                self.solver.open.undo(mark);
+                fits || self.converts(p, kind, found, inside[0])
+            }
+            .Declared(_, _) if kind.is_literal() => self.has(p, wanted, .From, [found]) != .No,
+            _ => false,
+        }
     }
 
     /// Reports that a value has another type than the wanted one.
     fn mismatch(mut self, p: Program, wanted: Id<Type>, found: Id<Type>, rule: Str, at: Span) -> Id<
         Expr,
     > {
-        val message = "expected `{self.show(p, wanted)}`, found `{self.show(p, found)}`";
+        val message = "expected {self.shown(p, wanted)}, found {self.shown(p, found)}";
         self.wrong(p, at, Diagnostic.error("E0201", rule, at, message))
     }
 
@@ -172,7 +221,16 @@ impl Checker {
         self.exprs.add(Expr { kind: .Wrong, ty: self.solver.types.known.wrong, at })
     }
 
-    fn type_of(self, e: Id<Expr>) -> Id<Type> => self.exprs[e].ty;
+    /// The expression where `wanted` is needed: itself, or an error at `at`.
+    fn fitted(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>, at: Span) -> Id<Expr> {
+        val found = self.type_of(e);
+        if self.fits(found, wanted) { e } else { self.mismatch(p, wanted, found, "R0643", at) }
+    }
+
+    /// The type of an expression. If it isn't known yet, it is `Open`.
+    fn type_of(self, e: Id<Expr>) -> Id<Type> {
+        self.solver.open.outer(self.solver.types, self.exprs[e].ty)
+    }
 
     /// The variable with this name at this place.
     fn variable(self, name: Str) -> Option<Id<Local>> {
@@ -197,13 +255,17 @@ impl Checker {
     }
 
     /// Whether a value of the type `found` can stand where `wanted` is needed.
-    /// Nothing is converted (R0643).
-    fn fits(self, found: Id<Type>, wanted: Id<Type>) -> Bool {
-        found == wanted || self.is_open(found) || wanted == self.solver.types.known.wrong
+    /// Nothing is converted (R0643). A yes can say what open types are.
+    fn fits(mut self, found: Id<Type>, wanted: Id<Type>) -> Bool {
+        if self.fits_everywhere(found) || wanted == self.solver.types.known.wrong { return true; }
+        val mark = self.solver.open.mark();
+        if self.solver.open.unify(self.solver.types, found, wanted) { return true; }
+        self.solver.open.undo(mark);
+        false
     }
 
     /// Whether the type fits everywhere: there is no value, or it was reported.
-    fn is_open(self, t: Id<Type>) -> Bool {
+    fn fits_everywhere(self, t: Id<Type>) -> Bool {
         t == self.solver.types.known.never || t == self.solver.types.known.wrong
     }
 }

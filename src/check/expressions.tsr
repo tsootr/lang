@@ -2,7 +2,7 @@ import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, is_visible, Meaning, show_visibility};
 import ~/package.{Module};
-import ~/syntax.{FieldValue, Name, Node, whole_number};
+import ~/syntax.{FieldValue, Name, Node};
 import ~/types.{Field as FieldType, misplaced, Program, Type};
 
 impl Checker {
@@ -13,7 +13,13 @@ impl Checker {
         match p[self.file].expr(n) {
             .Tuple(parts) if parts.is_empty() => { self.made(p, .Unit, known.unit, at, context) }
             .Bool(b) => self.made(p, .Bool(b), known.bool, at, context),
-            .Number(digits) => self.number(p, digits, negative: false, at, context),
+            .Number(_)
+                | .Float(_)
+                | .Duration(_)
+                | .Char(_)
+                | .Byte(_)
+                | .Bytes(_)
+                | .Text(_) => self.plain_literal(p, n, at, context) ?? panic("it is a literal"),
             .Name(name) => self.name(p, name, context),
             .Group(inner) => self.expr(p, inner, context),
             .Unary(.Not, of) => {
@@ -21,6 +27,7 @@ impl Checker {
                 self.made(p, .Not(e), known.bool, at, context)
             }
             .Unary(.Negate, of) => self.negation(p, of, at, context),
+            .Unary(.Invert, of) => self.inversion(p, of, at, context),
             .Binary(left, operator, sign, right) => {
                 self.binary(p, left, operator, sign, right, at, context)
             }
@@ -51,13 +58,7 @@ impl Checker {
                 self.made(p, .Return(e), known.never, at, context)
             }
             .Wrong => self.silent(p, at),
-            .Float(_)
-                | .Duration(_)
-                | .Char(_)
-                | .Byte(_)
-                | .Bytes(_)
-                | .Text(_)
-                | .None
+            .None
                 | .Tuple(_)
                 | .List(_)
                 | .Map(_)
@@ -95,34 +96,6 @@ impl Checker {
                 self.wrong(p, at, Diagnostic.not_yet(at, later_form(p[self.file].expr(n))))
             }
         }
-    }
-
-    /// A whole number. The digits after a `-` can be larger by 1.
-    fn number(mut self, p: Program, digits: Str, negative: Bool, at: Span, context: Context) -> Id<
-        Expr,
-    > {
-        val n = value_of(digits, negative)
-            ?? {
-                val sign = if negative { "-" } else { "" };
-                val message = "{sign}{digits} doesn't fit `Int`";
-                return self.wrong(p, at, Diagnostic.error("E0219", "R2105", at, message));
-            };
-        self.made(p, .Number(n), self.solver.types.known.int, at, context)
-    }
-
-    /// `-of`
-    fn negation(mut self, p: Program, of: Id<Node>, at: Span, context: Context) -> Id<Expr> {
-        if p[self.file].expr(of) is .Number(digits) {
-            return self.number(p, digits, negative: true, at, context);
-        }
-        val e = self.expr(p, of, context.wants(.Any));
-        val ty = self.type_of(e);
-        if !self.fits(ty, self.solver.types.known.int) {
-            val message = "`{self.show(p, ty)}` doesn't implement `Neg`";
-            return self.wrong(p, at, Diagnostic.error("E0604", "R2157", at, message));
-        }
-        val sign = Span { end: at.start + 1, ..at };
-        self.made(p, .Negate(e, sign), self.solver.types.known.int, at, context)
     }
 
     /// A name that stands for a value.
@@ -320,11 +293,11 @@ impl Checker {
         val first = self.type_of(t);
         // The second branch has the type of the first one (R0213), unless that
         // has no value.
-        val same = context.wanted is .Any && !self.is_open(first);
+        val same = context.wanted is .Any && !self.fits_everywhere(first);
         val o = self.expr(p, otherwise, if same { context.wants(.Type(first)) } else { context });
         val ty = if context.wanted is .Nothing {
             self.solver.types.known.unit
-        } else if self.is_open(first) {
+        } else if self.fits_everywhere(first) {
             self.type_of(o)
         } else {
             first
@@ -355,10 +328,4 @@ impl Checker {
         }
         self.made(p, .While(condition: c, body: b), self.solver.types.known.unit, at, context)
     }
-}
-
-/// The number that the digits stand for, if it fits `Int`.
-fn value_of(digits: Str, negative: Bool) -> Option<Int> {
-    val n = try Int128.try_from(try whole_number(digits));
-    Int.try_from(if negative { -n } else { n })
 }
