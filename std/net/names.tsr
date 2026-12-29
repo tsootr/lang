@@ -1,0 +1,217 @@
+//! Finding the addresses of a host with the files of the system and with DNS
+//! (`https://github.com/tsootr/std-docs/blob/main/net.md`, how names are resolved).
+
+import std/io.{IoError, Read, Write};
+
+/// What `/etc/resolv.conf` says.
+pub(pkg) struct Settings {
+    pub(pkg) servers: List<SocketAddr>,
+    /// What is added to names with few dots.
+    pub(pkg) search: List<Str>,
+    /// A name with this many dots is first tried as it is.
+    pub(pkg) ndots: Int,
+    /// How long to wait for a server, and how often each one is asked.
+    pub(pkg) timeout: Duration,
+    pub(pkg) attempts: Int,
+}
+
+/// Reads the text of `/etc/resolv.conf`. Lines that it doesn't know say
+/// nothing.
+pub(pkg) fn read_settings(text: Str) -> Settings {
+    mut out = Settings { servers: [], search: [], ndots: 1, timeout: 5s, attempts: 2 };
+    for line in text.lines() {
+        val words = line.split_whitespace();
+        val rest = if words.is_empty() { [] } else { words.slice(1..words.len()) };
+        match words.first() ?? "" {
+            "nameserver" => {
+                val ip = IpAddr.parse(rest.first() ?? "") catch { _ => continue };
+                if out.servers.len() < 3 { out.servers.push(SocketAddr.new(ip, 53)); }
+            }
+            "search" | "domain" => { out.search = rest; }
+            "options" => {
+                for option in rest {
+                    val (name, value) = option.split_once(":") ?? continue;
+                    val n = value.parse<Int>() catch { _ => continue };
+                    match name {
+                        "ndots" => { out.ndots = n.clamp(0, 15); }
+                        "timeout" => { out.timeout = 1s * n.clamp(1, 30); }
+                        "attempts" => { out.attempts = n.clamp(1, 5); }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if out.servers.is_empty() { out.servers.push(SocketAddr.new(IpAddr.v4(127, 0, 0, 1), 53)); }
+    out
+}
+
+/// The addresses of `name` in the text of `/etc/hosts`.
+pub(pkg) fn find_in_hosts(text: Str, name: Str) -> List<IpAddr> {
+    mut out: List<IpAddr> = [];
+    for line in text.lines() {
+        val words = (line.split("#").first() ?? "").split_whitespace();
+        if words.len() < 2 { continue; }
+        val names = words.slice(1..words.len());
+        if !names.iter().any(fn(n) => n.to_lower() == name) { continue; }
+        val ip = IpAddr.parse(words[0]) catch { _ => continue };
+        if !out.contains(ip) { out.push(ip); }
+    }
+    out
+}
+
+/// A name without the dot that can end it.
+pub(pkg) fn without_dot(name: Str) -> Str {
+    if name.ends_with(".") { name.slice(0..name.len() - 1) } else { name }
+}
+
+/// The names to ask for, in this order.
+pub(pkg) fn candidates(name: Str, s: Settings) -> List<Str> {
+    if name.ends_with(".") { return [without_dot(name)]; }
+    mut longer: List<Str> = [];
+    for end in s.search {
+        val clean = without_dot(end);
+        if !clean.is_empty() { longer.push("{name}.{clean}"); }
+    }
+    mut out: List<Str> = [];
+    val dots = name.split(".").len() - 1;
+    if dots >= s.ndots { out.push(name.copy()); }
+    out.extend(longer);
+    if dots < s.ndots { out.push(name.copy()); }
+    out
+}
+
+/// Asks the servers for the addresses of `name`; none if nobody knows any.
+/// IPv4 addresses come first. `random` are bytes that nobody can guess.
+pub(pkg) fn ask_servers(name: Str, s: Settings, random: Bytes) -> List<IpAddr> with Net, Clock {
+    mut turn = 0;
+    for one in candidates(name, s) {
+        val question = encoded(one) ?? continue;
+        val id = random.u16_be(turn * 2 % (random.len() - 2));
+        turn += 1;
+        val found = scope {
+            val v4 = spawn ask_for(question, kind: 1, id: id, s: s);
+            val v6 = spawn ask_for(question, kind: 28, id: id.wrapping_add(1), s: s);
+            mut all = v4.join();
+            all.extend(v6.join());
+            all
+        };
+        if !found.is_empty() { return found; }
+    }
+    []
+}
+
+/// A name as DNS has it: each part after its length, and a 0 at the end.
+/// `none` if it can't be the name of a host.
+fn encoded(name: Str) -> Option<Bytes> {
+    if name.len() > 253 { return none; }
+    mut out = BytesBuilder.new();
+    for part in name.split(".") {
+        if part.is_empty() || part.len() > 63 { return none; }
+        out.write_byte(Byte(part.len()));
+        for b in part.to_bytes() {
+            match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => out.write_byte(b),
+                _ => return none,
+            }
+        }
+    }
+    out.write_byte(0);
+    some(out.finish())
+}
+
+/// The addresses of one kind. A server that doesn't answer, or can't, isn't
+/// the last one that is asked.
+fn ask_for(name: Bytes, kind: Int, id: UInt16, s: Settings) -> List<IpAddr> with Net, Clock {
+    mut q = BytesBuilder.new();
+    // One question, and please ask other servers for the answer.
+    for n in [id, 256, 1, 0, 0, 0] { q.put_u16_be(n); }
+    q.write(name);
+    q.put_u16_be(UInt16(kind));
+    q.put_u16_be(1);
+    val question = q.finish();
+    for _ in 0..s.attempts {
+        for server in s.servers {
+            val answer = timeout(s.timeout) { try ask(server, question) } catch { _ => continue };
+            // Everything is fine, or there is no such name.
+            val code = answer[3] % 16;
+            if code == 0 || code == 3 {
+                return addresses_in(answer, question.len(), kind) ?? continue;
+            }
+        }
+    }
+    []
+}
+
+/// Sends a question, and waits for its answer.
+fn ask(server: SocketAddr, question: Bytes) -> Bytes fails NetError, IoError with Net {
+    val socket = try UdpSocket.bind(if server.ip().is_v4() { "0.0.0.0:0" } else { "[::]:0" });
+    try socket.send_to(question, server);
+    loop {
+        val (data, from) = try socket.recv_from();
+        // Anybody can send something here.
+        if from != server || !is_answer(data, question) { continue; }
+        // It was too long for a datagram.
+        if data[2] / 2 % 2 == 1 { return try ask_again(server, question); }
+        return data;
+    }
+}
+
+/// The same over a connection.
+fn ask_again(server: SocketAddr, question: Bytes) -> Bytes fails NetError, IoError with Net {
+    mut conn = try TcpStream.connect(server.show());
+    mut q = BytesBuilder.new();
+    q.put_u16_be(UInt16(question.len()));
+    q.write(question);
+    try conn.write(q.finish());
+    val size = try conn.read_exact(2);
+    val data = try conn.read_exact(Int(size.u16_be(0)));
+    if !is_answer(data, question) { fail NetError.Other(detail: "a wrong answer"); }
+    data
+}
+
+/// Whether `data` has the number and the question of `question`.
+fn is_answer(data: Bytes, question: Bytes) -> Bool {
+    if data.len() < question.len() || data[2] < 128 { return false; }
+    data.slice(0..2) == question.slice(0..2)
+        && data.slice(4..6) == question.slice(4..6)
+        && data.slice(12..question.len()) == question.slice(12..question.len())
+}
+
+/// The addresses in an answer, whose entries start at `start`. `none` if it
+/// ends too early.
+fn addresses_in(data: Bytes, start: Int, kind: Int) -> Option<List<IpAddr>> {
+    mut out: List<IpAddr> = [];
+    mut at = start;
+    for _ in 0..Int(data.u16_be(6)) {
+        at = after_name(data, at) ?? return none;
+        // The kind, the class, how long it is true, and the size of the rest.
+        val found = Int(data.try_u16_be(at) ?? return none);
+        val size = Int(data.try_u16_be(at + 8) ?? return none);
+        at += 10;
+        if at + size > data.len() { return none; }
+        if found == kind && size == (if kind == 1 { 4 } else { 16 }) {
+            out.push(address_of(data.slice(at..at + size)));
+        }
+        at += size;
+    }
+    some(out)
+}
+
+/// Where the name at `start` ends.
+fn after_name(data: Bytes, start: Int) -> Option<Int> {
+    mut at = start;
+    loop {
+        val size = Int(data.get(at) ?? return none);
+        if size == 0 { return some(at + 1); }
+        // The rest stands somewhere else.
+        if size >= 192 { return some(at + 2); }
+        at += size + 1;
+    }
+}
+
+fn address_of(b: Bytes) -> IpAddr {
+    if b.len() == 4 { return IpAddr.v4(b[0], b[1], b[2], b[3]); }
+    IpAddr.v6(UInt(b.u64_be(0)), UInt(b.u64_be(8)))
+}

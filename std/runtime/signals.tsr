@@ -1,0 +1,121 @@
+//! Signals (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, signals). The handler can come at
+//! any time, so it does nothing but write the number of the signal to a pair of
+//! sockets. A task waits at the other end, as for the network.
+
+import std/sys.{on_signal, PtrMut, static_of, syscall};
+
+/// Where a task reads the numbers: the numbers of a socket. Then the end to
+/// which the handler writes, the signals that have the handler, and those that
+/// came and that nobody took. Each signal has one bit.
+val HEARD: Int = 0;
+val WRITTEN_TO: Int = 1;
+val HANDLED: Int = 2;
+val ARRIVED: Int = 3;
+
+struct Signals { slots: [UInt; 4] }
+
+fn of_signals(n: Int) -> PtrMut<UInt> {
+    // Safety: the numbers may start with 0.
+    @system { slot_of(static_of<Signals>(), n) }
+}
+
+fn bit(n: Int) -> UInt => UInt(1) << n;
+
+/// Waits for the next of these signals.
+pub fn await_signal(kinds: List<Int>) -> Int {
+    // Safety: the pair is there and stays for ever. The memory has room for 256
+    // bytes, and is given back once.
+    @system {
+        if of_signals(HEARD).read() == 0 { open_pair(); }
+        lock_tasks();
+        for n in kinds { handle(n); }
+        unlock_tasks();
+        val s = of_signals(HEARD).read();
+        loop {
+            may_stop();
+            val seen = reports_of(s, TO_READ);
+            if taken_of(kinds) is some(n) { return n; }
+            val room = zeros(256);
+            val size = syscall(45, [get(s, FILE), room, 256, 64, 0, 0]);
+            if size > 0 {
+                lock_tasks();
+                for i in 0..size / 8 {
+                    of_signals(ARRIVED).write(of_signals(ARRIVED).read() | bit(Int(get(room, i))));
+                }
+                // It can be the signal of another task.
+                report(s, TO_READ);
+                unlock_tasks();
+            }
+            free(room, 256);
+            if size == -11 { await_socket(s, TO_READ, seen); }
+        }
+    }
+}
+
+/// One of the signals that came, if it is in the list.
+///
+/// Safety: this worker doesn't have the lock.
+@system
+fn taken_of(kinds: List<Int>) -> Option<Int> {
+    // Safety: the signals that came are changed with the lock.
+    @system {
+        lock_tasks();
+        val came = of_signals(ARRIVED).read();
+        val found = kinds.find(fn(n) => came & bit(n) != 0);
+        if found is some(n) { of_signals(ARRIVED).write(came - bit(n)); }
+        unlock_tasks();
+        found
+    }
+}
+
+/// Makes the pair of sockets, unless another task was faster.
+///
+/// Safety: this worker doesn't have the lock.
+@system
+fn open_pair() -> () {
+    // Safety: the memory has room for both numbers. The pair that isn't used is
+    // closed, and nobody knows it.
+    @system {
+        val at = zeros(16);
+        // Neither waits, and both are closed in programs that this one starts.
+        if syscall(53, [1, 526337, 0, at]) < 0 { stop("error: the system allows no more files\n"); }
+        val both = get(at, 0);
+        free(at, 16);
+        val (here, there) = (both & 4294967295, both / 4294967296);
+        val s = new_socket(Int(here));
+        lock_tasks();
+        val first = of_signals(HEARD).read() == 0;
+        if first {
+            of_signals(WRITTEN_TO).write(there);
+            of_signals(HEARD).write(s);
+        }
+        unlock_tasks();
+        if !first {
+            close_socket(s);
+            _ = syscall(3, [there]);
+        }
+    }
+}
+
+/// From now on the signal is written to the pair.
+///
+/// Safety: this worker has the lock.
+@system
+fn handle(n: Int) -> () {
+    // Safety: the pair is there, and the handler uses only its number.
+    @system {
+        val handled = of_signals(HANDLED).read();
+        if handled & bit(n) != 0 { return; }
+        // The function, how it is called, what it gets in place of an address, and
+        // the signals that wait meanwhile: all of them. A system call that the
+        // signal interrupts starts again.
+        val at = zeros(32);
+        set(at, 0, on_signal());
+        set(at, 1, 67108864 + 134217728 + 268435456);
+        set(at, 2, of_signals(WRITTEN_TO).read());
+        set(at, 3, 18446744073709551615);
+        _ = syscall(13, [UInt(n), at, 0, 8]);
+        free(at, 32);
+        of_signals(HANDLED).write(handled | bit(n));
+    }
+}

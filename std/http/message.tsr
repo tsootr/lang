@@ -1,0 +1,425 @@
+//! Reading requests and responses of HTTP/1.1 (RFC 9112). It accepts only what
+//! is certain: when two servers read a message in two ways, the difference can
+//! hide a second message.
+
+import std/io.{IoError, Read};
+import std/net.{TcpStream};
+import std/sync.{Mutex};
+
+/// The most bytes of the first line and the headers together.
+val MOST_HEAD: Int = 32768;
+
+/// The most headers.
+val MOST_HEADERS: Int = 100;
+
+/// The most bytes of the line before a chunk.
+val MOST_CHUNK_LINE: Int = 256;
+
+/// How much is read at once.
+val PIECE: Int = 16384;
+
+/// A message that breaks the rules, and the answer to it.
+@derive(Error, Debug)
+@{ msg: "{why}" }
+struct Broken { status: Status, why: Str }
+
+fn broken(why: Str) -> Broken => Broken { status: .BadRequest, why: why.copy() };
+
+/// The first line and the headers of a message.
+struct Head { first: Str, headers: Headers }
+
+/// Reads a head, without the empty line after it.
+fn read_head(data: Bytes) -> Head fails Broken {
+    val text = Str.from_utf8(data) catch { _ => Str.from_utf8_lossy(data) };
+    val lines = text.split("\r\n");
+    mut headers: List<(Str, Str)> = [];
+    for line in lines.slice(1..lines.len()) {
+        val (name, value) = line.split_once(":") ?? fail broken("a header has no `:`");
+        if !is_token(name.to_bytes()) { fail broken("a header has a wrong name"); }
+        val rest = without_blanks(value);
+        if !is_value(rest.to_bytes()) { fail broken("a header has a control character"); }
+        if headers.len() == MOST_HEADERS {
+            fail Broken { status: .RequestHeaderFieldsTooLarge, why: "too many headers" };
+        }
+        headers.push((name.copy(), rest.copy()));
+    }
+    Head { first: lines[0].copy(), headers: Headers { all: headers } }
+}
+
+/// `text` without the spaces and tabs around it.
+fn without_blanks(text: Str) -> Str {
+    val data = text.to_bytes();
+    mut (from, to) = (0, data.len());
+    while from < to && (data[from] == b' ' || data[from] == b'\t') { from += 1; }
+    while from < to && (data[to - 1] == b' ' || data[to - 1] == b'\t') { to -= 1; }
+    text.slice(from..to)
+}
+
+/// What is left of the body of a message.
+@derive(Plain, Eq, Debug)
+enum Left {
+    /// Nothing.
+    Done,
+    /// So many bytes.
+    Bytes(Int),
+    /// So many bytes of a chunk, and more chunks after it.
+    Chunk(Int),
+    /// Everything until the end of the connection.
+    Rest,
+}
+
+/// How long the body is, as the headers say.
+fn body_of(h: Headers, old: Bool) -> Left fails Broken {
+    val lengths = h.get_all("Content-Length");
+    val codings = h.get_all("Transfer-Encoding");
+    if !codings.is_empty() {
+        if !lengths.is_empty() { fail broken("both `Content-Length` and `Transfer-Encoding`"); }
+        if old { fail broken("HTTP/1.0 has no `Transfer-Encoding`"); }
+        if codings.len() > 1 || codings[0].to_lower() != "chunked" {
+            fail Broken {
+                status: .NotImplemented,
+                why: "only the transfer encoding `chunked` is supported",
+            };
+        }
+        return .Chunk(0);
+    }
+    mut length: Option<Int> = none;
+    for one in lengths {
+        for part in one.split(",") {
+            val n = number_of(part.trim(), 10) ?? fail broken("a wrong `Content-Length`");
+            if length is some(m) && m != n { fail broken("two different `Content-Length`"); }
+            length = some(n);
+        }
+    }
+    match length {
+        some(n) if n > 0 => .Bytes(n),
+        _ => .Done,
+    }
+}
+
+/// How long the body of a response is.
+fn body_of_response(h: Headers, status: Int, old: Bool, bodyless: Bool) -> Left fails Broken {
+    if bodyless || status < 200 || status == 204 || status == 304 { return .Done; }
+    if h.contains("Transfer-Encoding") || h.contains("Content-Length") {
+        return try body_of(h, old);
+    }
+    .Rest
+}
+
+/// A number that has only digits, and not too many.
+fn number_of(digits: Str, base: Int) -> Option<Int> {
+    if digits.is_empty() || digits.len() > 15 { return none; }
+    mut n = 0;
+    for b in digits.bytes() {
+        val d = digit_of(b) ?? return none;
+        if d >= base { return none; }
+        n = n * base + d;
+    }
+    some(n)
+}
+
+fn digit_of(b: Byte) -> Option<Int> => match b {
+    b'0'..=b'9' => some(Int(b - b'0')),
+    b'a'..=b'f' => some(Int(b - b'a') + 10),
+    b'A'..=b'F' => some(Int(b - b'A') + 10),
+    _ => none,
+};
+
+/// `text` with every `%20` replaced by its byte; `none` when a `%` isn't
+/// followed by two digits, or the result isn't text.
+fn decoded(text: Str, plus: Bool) -> Option<Str> {
+    if !text.contains("%") && !(plus && text.contains("+")) { return some(text.copy()); }
+    val data = text.to_bytes();
+    mut out = BytesBuilder.with_capacity(data.len());
+    mut i = 0;
+    while i < data.len() {
+        val b = data[i];
+        i += 1;
+        if b == b'+' && plus {
+            out.write_byte(b' ');
+        } else if b == b'%' {
+            if i + 2 > data.len() { return none; }
+            val high = digit_of(data[i]) ?? return none;
+            val low = digit_of(data[i + 1]) ?? return none;
+            out.write_byte(Byte(high * 16 + low));
+            i += 2;
+        } else {
+            out.write_byte(b);
+        }
+    }
+    val all = Str.from_utf8(out.finish()) catch { _ => return none };
+    some(all)
+}
+
+/// Why a body can't be read.
+@derive(Error, Debug)
+enum BodyError {
+    @{ msg: "body larger than {limit} bytes" }
+    TooLarge(limit: Int),
+
+    @{ msg: "{why}" }
+    Wrong(why: Str),
+
+    @{ msg: "the connection ended before the body" }
+    Cut,
+}
+
+/// The client has left.
+@derive(Error, Debug)
+@{ msg: "the client is gone" }
+struct Gone {}
+
+/// The side of a connection from which messages come. The connection and the
+/// message that is being read share it.
+struct Source {
+    /// None for a message in memory.
+    conn: Option<TcpStream>,
+    state: Mutex<Reading>,
+}
+
+struct Reading {
+    /// What came and nobody has read yet.
+    waiting: Bytes,
+    left: Left,
+    /// How many bytes of the body were read, and how many there can be.
+    taken: Int,
+    limit: Int,
+    /// The client waits for a word before it sends the body.
+    asks: Bool,
+    /// Nobody knows where the next message begins.
+    lost: Bool,
+}
+
+impl Source {
+    fn new(own conn: Option<TcpStream>, own waiting: Bytes) -> Source {
+        val state = Reading { waiting, left: .Done, taken: 0, limit: 0, asks: false, lost: false };
+        Source { conn, state: Mutex.new(state) }
+    }
+
+    /// Waits for more. False at the end.
+    fn read_more(self, mut r: Reading) -> Bool fails IoError {
+        val more = match self.conn {
+            some(conn) => try conn.receive(PIECE),
+            none => b"",
+        };
+        if more.is_empty() { return false; }
+        r.waiting = if r.waiting.is_empty() { more } else { r.waiting + more };
+        true
+    }
+
+    /// Waits for the first byte of the next message. False when the connection
+    /// ends instead.
+    fn await_message(self) -> Bool => self.state.lock(fn(mut r) {
+        !r.waiting.is_empty() || (self.read_more(&r) catch { _ => false })
+    });
+
+    /// Fails when the client goes away. Ends when it sends something.
+    fn watch(self) -> () fails Gone {
+        if !self.await_message() { fail Gone {}; }
+    }
+
+    /// Reads for a moment what the client still sends: when a connection ends
+    /// with unread data, the system tells the client to forget the answer.
+    fn read_rest(self) -> () {
+        self.state.lock(fn(mut r) {
+            mut left = 1048576;
+            loop {
+                r.waiting = b"";
+                if left <= 0 || !(self.read_more(&r) catch { _ => false }) { return; }
+                left -= r.waiting.len();
+            }
+        });
+    }
+
+    /// The next head, if all of it is there.
+    fn head_at_hand(self) -> Option<Bytes> => self.state.lock(fn(mut r) {
+        val at = r.waiting.find(b"\r\n\r\n") ?? return none;
+        if at > MOST_HEAD || r.waiting.starts_with(b"\r\n") { return none; }
+        val out = r.waiting.slice(0..at);
+        r.waiting = r.waiting.slice(at + 4..r.waiting.len());
+        some(out)
+    });
+
+    /// The next head, without the empty line after it; `none` when the
+    /// connection ends before it begins.
+    fn next_head(self) -> Option<Bytes> fails Broken, IoError {
+        try self.state.lock(fn(mut r) {
+            mut seen = 0;
+            loop {
+                // An empty line before a message does no harm.
+                while seen == 0 && r.waiting.starts_with(b"\r\n") {
+                    r.waiting = r.waiting.slice(2..r.waiting.len());
+                }
+                val all = r.waiting;
+                if all.slice(seen..all.len()).find(b"\r\n\r\n") is some(at) {
+                    val end = seen + at;
+                    if end > MOST_HEAD { fail too_long(all); }
+                    r.waiting = all.slice(end + 4..all.len());
+                    return some(all.slice(0..end));
+                }
+                if all.len() > MOST_HEAD { fail too_long(all); }
+                seen = (all.len() - 3).max(0);
+                if !try self.read_more(&r) {
+                    if r.waiting.is_empty() { return none; }
+                    fail broken("the connection ended before the headers");
+                }
+            }
+        })
+    }
+
+    /// From now on, this is the body that is read.
+    fn expect_body(self, left: Left, limit: Int, asks: Bool) -> () {
+        self.state.lock(fn(mut r) {
+            r.left = left;
+            r.taken = 0;
+            r.limit = limit;
+            r.asks = asks && left != .Done;
+        });
+    }
+
+    /// Allows a body of another size.
+    fn allow(self, limit: Int) -> () {
+        self.state.lock(fn(mut r) => { r.limit = limit; });
+    }
+
+    /// The whole body, if its length is known and all of it is there.
+    fn body_at_hand(self) -> Option<Bytes> => self.state.lock(fn(mut r) {
+        guard r.left is .Bytes(n) && n <= r.waiting.len() && n <= r.limit else { return none; }
+        val out = r.waiting.slice(0..n);
+        r.waiting = r.waiting.slice(n..r.waiting.len());
+        r.left = .Done;
+        some(out)
+    });
+
+    /// Up to `max` of the next bytes of the body; none at its end.
+    fn read_body(self, max: Int) -> Bytes fails BodyError {
+        try self.state.lock(fn(mut r) {
+            if r.lost { fail BodyError.Wrong(why: "the body has an error"); }
+            errdefer { r.lost = true; }
+            try self.next_piece(&r, max)
+        })
+    }
+
+    fn next_piece(self, mut r: Reading, max: Int) -> Bytes fails BodyError {
+        if r.left == .Done || max <= 0 { return b""; }
+        if r.left is .Bytes(n) && r.taken + n > r.limit { fail .TooLarge(limit: r.limit); }
+        if r.asks {
+            r.asks = false;
+            if self.conn is some(conn) {
+                conn.send(b"HTTP/1.1 100 Continue\r\n\r\n") catch { _ => fail .Cut };
+            }
+        }
+        if r.left == .Chunk(0) {
+            try self.next_chunk(&r);
+            if r.left == .Done { return b""; }
+        }
+        if r.waiting.is_empty() && !(self.read_more(&r) catch { _ => fail .Cut }) {
+            if r.left != .Rest { fail .Cut; }
+            r.left = .Done;
+            return b"";
+        }
+        val most = match r.left {
+            .Bytes(n) => n,
+            .Chunk(n) => n,
+            _ => r.waiting.len(),
+        };
+        val n = most.min(max).min(r.waiting.len());
+        val out = r.waiting.slice(0..n);
+        r.waiting = r.waiting.slice(n..r.waiting.len());
+        r.taken += n;
+        if r.taken > r.limit { fail .TooLarge(limit: r.limit); }
+        match r.left {
+            .Bytes(left) => { r.left = if left == n { .Done } else { .Bytes(left - n) }; }
+            .Chunk(left) => {
+                if left == n && try self.next_line(&r) != "" {
+                    fail .Wrong(why: "a chunk is longer than its size");
+                }
+                r.left = .Chunk(left - n);
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// The size of the next chunk. After the last one, headers can follow.
+    fn next_chunk(self, mut r: Reading) -> () fails BodyError {
+        val line = try self.next_line(&r);
+        val (digits, _) = line.split_once(";") ?? (line, "");
+        val size = number_of(digits.trim_end(), 16) ?? fail .Wrong(why: "a chunk without its size");
+        if size > 0 {
+            if r.taken + size > r.limit { fail .TooLarge(limit: r.limit); }
+            r.left = .Chunk(size);
+            return;
+        }
+        mut left = MOST_HEADERS;
+        while try self.next_line(&r) != "" {
+            left -= 1;
+            if left == 0 { fail .Wrong(why: "too many headers after the body"); }
+        }
+        r.left = .Done;
+    }
+
+    /// The next line of a body in chunks, without its end.
+    fn next_line(self, mut r: Reading) -> Str fails BodyError {
+        loop {
+            if r.waiting.find(b"\r\n") is some(at) {
+                val line = Str.from_utf8(r.waiting.slice(0..at)) catch {
+                    _ => fail .Wrong(why: "a chunk without its size"),
+                };
+                r.waiting = r.waiting.slice(at + 2..r.waiting.len());
+                if at <= MOST_CHUNK_LINE { return line; }
+            }
+            if r.waiting.len() > MOST_CHUNK_LINE { fail .Wrong(why: "a chunk with a long line"); }
+            if !(self.read_more(&r) catch { _ => fail .Cut }) { fail .Cut; }
+        }
+    }
+
+    /// Whether nothing of the body is left to come.
+    fn is_done(self) -> Bool => self.state.lock(fn(mut r) => r.left == .Done);
+
+    /// Whether nothing at all is left: neither of the body nor after it.
+    fn is_empty(self) -> Bool {
+        self.state.lock(fn(mut r) => r.left == .Done && r.waiting.is_empty())
+    }
+
+    /// Whether another message can follow. It can't when too much of the body
+    /// is left, or when the client waits for a word before it sends the body:
+    /// then it may send it or not.
+    fn can_go_on(self) -> Bool => self.state.lock(fn(mut r) {
+        val much = match r.left {
+            .Bytes(n) => r.taken + n > r.limit,
+            _ => false,
+        };
+        !r.lost && !much && !r.asks
+    });
+
+    /// Reads what is left of the body, for the next message. False when there
+    /// is too much of it, or it can't be read.
+    fn skip_body(self) -> Bool {
+        loop {
+            val piece = self.read_body(PIECE) catch { _ => return false };
+            if piece.is_empty() { return true; }
+        }
+    }
+}
+
+fn too_long(head: Bytes) -> Broken {
+    if head.find(b"\r\n") is some(at) && at <= MOST_HEAD {
+        return Broken { status: .RequestHeaderFieldsTooLarge, why: "the headers are too long" };
+    }
+    Broken { status: .UriTooLong, why: "the first line is too long" }
+}
+
+/// A body as a stream.
+struct BodyReader { source: Arc<Source> }
+
+impl Read for BodyReader {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val piece = self.source.read_body(max) catch {
+            .Cut => fail .UnexpectedEof,
+            e => fail .Other(detail: "{e}"),
+        };
+        buf.write(piece);
+        piece.len()
+    }
+}

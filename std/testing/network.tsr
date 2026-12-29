@@ -1,0 +1,457 @@
+//! A network in memory (`https://github.com/tsootr/std-docs/blob/main/net.md`, testing).
+
+import std/http.{Headers, Method, read_request, rendered, Response, route_of};
+import std/io.{IoError, Write};
+import std/net.{
+    IpAddr,
+    ListenerHandle,
+    NetError,
+    SocketAddr,
+    StreamHandle,
+    TcpListener,
+    TcpStream,
+    UdpHandle,
+    UdpSocket,
+};
+import std/sync.{Mutex};
+
+/// A network without any computer at first. A copy is the same network.
+pub struct FakeNet { state: Arc<Mutex<Hosts>>, script: Arc<Mutex<Script>> }
+
+/// The HTTP servers that only give fixed responses.
+struct Script {
+    /// The responses for each route, as they go over the network.
+    answers: Map<Str, List<Bytes>>,
+    requests: List<RecordedRequest>,
+}
+
+/// A request that a server of `respond` got.
+@derive(Copy, Debug)
+pub struct RecordedRequest {
+    pub method: Method,
+    /// The whole address, with the query.
+    pub url: Str,
+    pub headers: Headers,
+    pub body: Bytes,
+}
+
+/// Everything that can be reached.
+struct Hosts {
+    /// The addresses of the names that somebody mentioned.
+    names: Map<Str, IpAddr>,
+    failing: Map<Str, NetError>,
+    /// Who waits for connections. The address `::` stands for every host.
+    listening: Map<SocketAddr, Arc<Sender<TcpStream>>>,
+    serving: Map<SocketAddr, Arc<Handler>>,
+    /// Who waits for datagrams.
+    sockets: Map<SocketAddr, Arc<Sender<(Bytes, SocketAddr)>>>,
+    /// The next port that the system would choose.
+    next_port: Int,
+}
+
+/// What a server of `serve` does with a connection.
+struct Handler { run: fn(own TcpStream) -> (), secure: Bool }
+
+/// How much can wait for its reader.
+val ROOM: Int = 1024;
+
+impl FakeNet {
+    /// Without any host.
+    pub fn new() -> FakeNet {
+        val state = Hosts {
+            names: ["localhost": IpAddr.v4(127, 0, 0, 1)],
+            failing: [:],
+            listening: [:],
+            serving: [:],
+            sockets: [:],
+            next_port: 49152,
+        };
+        val script = Script { answers: [:], requests: [] };
+        FakeNet { state: Arc.new(Mutex.new(state)), script: Arc.new(Mutex.new(script)) }
+    }
+
+    /// A server at `addr`. Its handler runs when the client waits for the
+    /// answer.
+    pub fn serve(own self, addr: Str, own handler: fn(own TcpStream) -> ()) -> FakeNet {
+        val at = self.place(addr, true) catch { e => panic("{e}") };
+        val shared = Arc.new(Handler { run: handler, secure: false });
+        self.state.lock(fn(mut s) => { discard(s.serving.insert(at, shared)); });
+        self
+    }
+
+    /// Responses for a route, such as `"GET https://example.com/items"`, in
+    /// order. The last one is for every request after it.
+    pub fn respond(own self, route: Str, own responses: List<Response>) -> FakeNet {
+        assert(!responses.is_empty(), "`respond` needs a response for {route:?}");
+        val (name, addr, secure) = route_of(route);
+        mut left = responses;
+        mut answers: List<Bytes> = [];
+        while left.pop() is some(r) { answers.push(rendered(r)); }
+        answers.reverse();
+        self.script.lock(fn(mut s) => { discard(s.answers.insert(name, answers.copy())); });
+        val at = self.place(addr, true) catch { e => panic("{e}") };
+        val script = self.script;
+        val run = fn[script, secure](own conn: TcpStream) => answer(script, conn, secure);
+        val shared = Arc.new(Handler { run, secure });
+        self.state.lock(fn(mut s) => { discard(s.serving.insert(at, shared)); });
+        self
+    }
+
+    /// Every request that a server of `respond` got, in order.
+    pub fn requests(self) -> List<RecordedRequest> {
+        self.script.lock(fn(mut s) => s.requests.copy())
+    }
+
+    /// Connections to `host` fail with `e`, and so does finding its address.
+    pub fn fail(own self, host: Str, e: NetError) -> FakeNet {
+        self.state.lock(fn(mut s) => { discard(s.failing.insert(host.to_lower(), e.copy())); });
+        self
+    }
+
+    /// The address of a host. A new host gets one if `adds` is true.
+    fn find(self, host: Str, adds: Bool) -> IpAddr fails NetError {
+        val name = host.to_lower();
+        try self.state.lock(fn(mut s) {
+            if s.failing[name] is some(e) { fail e.copy(); }
+            val ip = IpAddr.parse(name) catch {
+                _ => {
+                    if s.names[name] is some(known) { return known; }
+                    if !adds { fail NetError.DnsFailed(host: host.copy()); }
+                    // `localhost` is the first name.
+                    val n = s.names.len();
+                    val new = IpAddr.v4(10, 0, Byte(n / 256), Byte(n % 256));
+                    discard(s.names.insert(name.copy(), new));
+                    new
+                }
+            };
+            ip
+        })
+    }
+
+    /// Where `host:port` is. Without a host it is every host.
+    fn place(self, addr: Str, adds: Bool) -> SocketAddr fails NetError {
+        val (before, after) = addr.rsplit_once(":") ?? fail .BadAddr(addr: addr.copy());
+        val port = after.parse<Int>() catch { _ => fail .BadAddr(addr: addr.copy()) };
+        if port < 0 || port > 65535 { fail .BadAddr(addr: addr.copy()); }
+        if before.is_empty() {
+            if !adds { fail .BadAddr(addr: addr.copy()); }
+            return SocketAddr.new(EVERY, port);
+        }
+        val bare = if before.starts_with("[") && before.ends_with("]") {
+            before.slice(1..before.len() - 1)
+        } else {
+            before
+        };
+        SocketAddr.new(try self.find(bare, adds), port)
+    }
+}
+
+/// Answers a request as the script says.
+fn answer(script: Mutex<Script>, own conn: TcpStream, secure: Bool) -> () {
+    val (method, url, headers, body) = read_request(conn, secure) ?? return;
+    val name = "{method} {url}";
+    val request = RecordedRequest { method, url, headers, body };
+    val out = script.lock(fn(mut s) {
+        s.requests.push(request.copy());
+        mut all = s.answers.remove(name)
+            ?? panic("`FakeNet` has no response for {name:?}: give one with `respond`");
+        val first = if all.len() > 1 { all.remove(0) } else { all[0] };
+        discard(s.answers.insert(name, all));
+        first
+    });
+    mut to = conn.writer();
+    to.write(out) catch { _ => {} };
+    to.flush() catch { _ => {} };
+}
+
+val EVERY: IpAddr = IpAddr.v6(0, 0);
+
+/// The address at which this computer starts its connections.
+val HERE: IpAddr = IpAddr.v4(127, 0, 0, 1);
+
+impl Hosts {
+    /// A port that nobody has yet, if `at` has the port 0.
+    fn with_port(mut self, at: SocketAddr) -> SocketAddr {
+        if at.port() != 0 { return at; }
+        val port = self.next_port;
+        self.next_port = if port == 65535 { 49152 } else { port + 1 };
+        SocketAddr.new(at.ip(), port)
+    }
+}
+
+/// What `at` leads to: an entry for its host, or one for every host.
+fn entry<V>(all: Map<SocketAddr, Arc<V>>, at: SocketAddr) -> Option<Arc<V>> {
+    if all[at] is some(v) { return some(v.copy()); }
+    all[SocketAddr.new(EVERY, at.port())].map(fn(v) => v.copy())
+}
+
+impl Copy for FakeNet {
+    fn copy(self) -> Self => FakeNet { state: self.state, script: self.script };
+}
+
+impl Net for FakeNet {
+    fn listen(self, addr: Str) -> TcpListener fails NetError {
+        val wanted = try self.place(addr, true);
+        val (to, from) = channel<TcpStream>(capacity: ROOM);
+        val sender = Arc.new(to);
+        val at = try self.state.lock(fn(mut s) {
+            val here = s.with_port(wanted);
+            if s.listening.contains_key(here) || s.serving.contains_key(here) {
+                fail NetError.AddrInUse(addr: addr.copy());
+            }
+            discard(s.listening.insert(here, sender));
+            here
+        });
+        TcpListener.over(FakeListener { net: self.copy(), at, from })
+    }
+
+    fn connect(self, addr: Str) -> TcpStream fails NetError {
+        val to = try self.place(addr, false);
+        val from = self.state.lock(fn(mut s) => s.with_port(SocketAddr.new(HERE, 0)));
+        if self.state.lock(fn(mut s) => entry(s.serving, to)) is some(handler) {
+            return TcpStream.over(Served {
+                handler,
+                sent: Mutex.new(Sent { data: b"", ended: false, answer: none }),
+                here: from,
+                there: to,
+            });
+        }
+        val listener = self.state.lock(fn(mut s) => entry(s.listening, to))
+            ?? fail .Refused(addr: addr.copy());
+        val (a_to, b_from) = channel<Bytes>(capacity: ROOM);
+        val (b_to, a_from) = channel<Bytes>(capacity: ROOM);
+        val ours = b_to.copy();
+        val theirs = End {
+            ends: a_to.copy(),
+            to: b_to,
+            from: b_from,
+            rest: Mutex.new(b""),
+            here: to,
+            there: from,
+        };
+        listener.send(TcpStream.over(theirs)) catch { _ => fail .Refused(addr: addr.copy()) };
+        TcpStream.over(End {
+            ends: ours,
+            to: a_to,
+            from: a_from,
+            rest: Mutex.new(b""),
+            here: from,
+            there: to,
+        })
+    }
+
+    fn bind_udp(self, addr: Str) -> UdpSocket fails NetError {
+        val wanted = try self.place(addr, true);
+        val (to, from) = channel<(Bytes, SocketAddr)>(capacity: ROOM);
+        val sender = Arc.new(to);
+        val at = try self.state.lock(fn(mut s) {
+            val here = s.with_port(wanted);
+            if s.sockets.contains_key(here) { fail NetError.AddrInUse(addr: addr.copy()); }
+            discard(s.sockets.insert(here, sender));
+            here
+        });
+        UdpSocket.over(FakeSocket { net: self.copy(), at, from })
+    }
+
+    fn lookup(self, host: Str) -> List<IpAddr> fails NetError => [try self.find(host, false)];
+}
+
+/// Waits for connections in memory.
+struct FakeListener { net: FakeNet, at: SocketAddr, from: Receiver<TcpStream> }
+
+impl ListenerHandle for FakeListener {
+    fn accept(self) -> TcpStream fails NetError {
+        self.from.recv() ?? fail .Other(detail: "the listener is closed")
+    }
+
+    fn local_addr(self) -> SocketAddr => self.at;
+}
+
+impl Drop for FakeListener {
+    fn drop(mut self) -> () {
+        self.net.state.lock(fn(mut s) => { discard(s.listening.remove(self.at)); });
+    }
+}
+
+/// One end of a connection in memory.
+struct End {
+    to: Sender<Bytes>,
+    from: Receiver<Bytes>,
+    /// The other end's way to send, which this one can close too.
+    ends: Sender<Bytes>,
+    /// What came with the last text and nobody has read yet.
+    rest: Mutex<Bytes>,
+    here: SocketAddr,
+    there: SocketAddr,
+}
+
+/// The other end has a sender for the same channel, so it doesn't close alone.
+impl Drop for End {
+    fn drop(mut self) -> () {
+        self.to.close();
+    }
+}
+
+impl StreamHandle for End {
+    fn read(self, max: Int) -> Bytes fails IoError => self.rest.lock(fn(mut rest) {
+        if max <= 0 { return b""; }
+        while rest.is_empty() { rest = self.from.recv() ?? return b""; }
+        taken(&rest, max)
+    });
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        if data.is_empty() { return; }
+        self.to.send(data) catch { _ => fail .BrokenPipe }
+    }
+
+    fn shutdown(self) -> () {
+        self.to.close();
+    }
+
+    fn stop_reading(self) -> () {
+        self.ends.close();
+    }
+
+    fn local_addr(self) -> SocketAddr => self.here;
+
+    fn peer_addr(self) -> SocketAddr => self.there;
+}
+
+/// Takes at most `max` bytes from the start of `data`.
+fn taken(mut data: Bytes, max: Int) -> Bytes {
+    val n = max.min(data.len());
+    val out = data.slice(0..n);
+    data = data.slice(n..data.len());
+    out
+}
+
+/// The client's end of a connection to a server of `serve`.
+struct Served { handler: Arc<Handler>, sent: Mutex<Sent>, here: SocketAddr, there: SocketAddr }
+
+struct Sent {
+    data: Bytes,
+    /// The client closed its writing side.
+    ended: Bool,
+    /// What is left of the answer, once the handler has run.
+    answer: Option<Bytes>,
+}
+
+impl Served {
+    /// Runs the handler, unless it ran already.
+    fn run(self) -> () {
+        val request = self.sent.lock(fn(mut s) {
+            if s.answer.is_some() { return none; }
+            s.answer = some(b"");
+            some((s.data, s.ended))
+        });
+        val (data, ended) = request ?? return;
+        val written = Arc.new(Mutex.new(b""));
+        val conn = Serving {
+            left: Mutex.new(data),
+            ended,
+            written,
+            here: self.there,
+            there: self.here,
+        };
+        (self.handler.run)(TcpStream.over(conn));
+        val all = written.lock(fn(mut w) => w);
+        self.sent.lock(fn(mut s) => { s.answer = some(all); });
+    }
+}
+
+impl StreamHandle for Served {
+    fn read(self, max: Int) -> Bytes fails IoError {
+        self.run();
+        self.sent.lock(fn(mut s) {
+            mut left = s.answer.take() ?? b"";
+            val out = taken(&left, max.max(0));
+            s.answer = some(left);
+            out
+        })
+    }
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        try self.sent.lock(fn(mut s) {
+            // The server has closed the connection.
+            if s.answer.is_some() || s.ended { fail IoError.BrokenPipe; }
+            s.data = s.data + data;
+        });
+    }
+
+    fn shutdown(self) -> () {
+        self.sent.lock(fn(mut s) => { s.ended = true; });
+    }
+
+    fn is_secure(self) -> Bool => self.handler.secure;
+
+    fn local_addr(self) -> SocketAddr => self.here;
+
+    fn peer_addr(self) -> SocketAddr => self.there;
+}
+
+/// A server sees the request also when the client doesn't read the answer.
+impl Drop for Served {
+    fn drop(mut self) -> () {
+        self.shutdown();
+        self.run();
+    }
+}
+
+/// The end that the handler of `serve` gets.
+struct Serving {
+    left: Mutex<Bytes>,
+    /// Nothing comes after `left`.
+    ended: Bool,
+    written: Arc<Mutex<Bytes>>,
+    here: SocketAddr,
+    there: SocketAddr,
+}
+
+impl StreamHandle for Serving {
+    fn read(self, max: Int) -> Bytes fails IoError {
+        val out = self.left.lock(fn(mut left) => taken(&left, max.max(0)));
+        if out.is_empty() && max > 0 && !self.ended {
+            val both = "the handler of `FakeNet.serve` waits for more, and its client for the answer";
+            panic("{both}: use `TcpListener.bind` and a task for a dialogue");
+        }
+        out
+    }
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        self.written.lock(fn(mut w) => { w = w + data; });
+    }
+
+    fn shutdown(self) -> () {}
+
+    fn local_addr(self) -> SocketAddr => self.here;
+
+    fn peer_addr(self) -> SocketAddr => self.there;
+}
+
+/// Sends and receives datagrams in memory.
+struct FakeSocket { net: FakeNet, at: SocketAddr, from: Receiver<(Bytes, SocketAddr)> }
+
+impl UdpHandle for FakeSocket {
+    fn send_to(self, data: Bytes, to: SocketAddr) -> () fails NetError {
+        val found = self.net.state.lock(fn(mut s) => entry(s.sockets, to)) ?? return;
+        val from = if self.at.ip() == EVERY {
+            SocketAddr.new(HERE, self.at.port())
+        } else {
+            self.at
+        };
+        // Lost if there is no room.
+        found.try_send((data, from)) catch { _ => {} }
+    }
+
+    fn recv_from(self) -> (Bytes, SocketAddr) fails NetError {
+        self.from.recv() ?? fail .Other(detail: "the socket is closed")
+    }
+
+    fn local_addr(self) -> SocketAddr => self.at;
+}
+
+impl Drop for FakeSocket {
+    fn drop(mut self) -> () {
+        self.net.state.lock(fn(mut s) => { discard(s.sockets.remove(self.at)); });
+    }
+}

@@ -1,0 +1,163 @@
+//! `@derive(Problem)` (`https://github.com/tsootr/reference/blob/main/errors.md`, HTTP responses).
+
+import std/data.{Data, Encoder};
+import std/json;
+import std/prelude.{Error as AnyError};
+
+/// `IntoResponse` for an error type.
+pub derive Problem(ty: Type) -> Impl attrs {
+    status: Int = 500,
+    private: List<Field> = [],
+    source: Option<Field> = none,
+} {
+    if ty.kind() == .Enum {
+        val arms = ty.variants().map(fn(v) {
+            val shown = without(v.fields, v.attr("private"), v.attr("source"));
+            val status = checked(v.attr("status"), v.name);
+            quote { {v.pattern()} => { {answer(status, shown, is_struct: false)} } }
+        });
+        if arms.is_empty() { panic("`{ty}` has no variants, so it has no values"); }
+        return quote {
+            impl IntoResponse for {ty} {
+                fn into_response(own self) -> Response => match self { {arms} };
+            }
+        };
+    }
+    val shown = without(ty.fields(), ty.attr("private"), ty.attr("source"));
+    quote {
+        impl IntoResponse for {ty} {
+            fn into_response(own self) -> Response { {answer(checked(ty.attr("status"), ty.name()), shown, is_struct: true)} }
+        }
+    }
+}
+
+/// The fields that the client can see.
+comptime fn without(all: List<Field>, private: List<Field>, source: Option<Field>) -> List<Field> {
+    mut hidden = private.map(fn(f) => f.name.copy());
+    if source is some(f) { hidden.push(f.name.copy()); }
+    all.filter(fn(f) => !(f.name in hidden))
+}
+
+comptime fn checked(status: Int, what: Str) -> Int {
+    if status < 400 || status > 599 || Status.from_int(status).is_none() {
+        panic("`{what}`: an error has a registered status from 400 to 599, not {status}");
+    }
+    status
+}
+
+/// The code that makes the response, with these fields.
+comptime fn answer(status: Int, shown: List<Field>, is_struct: Bool) -> Code {
+    // The server's own mistakes are for its log only.
+    if status >= 500 { return quote { internal_problem({status}, self) }; }
+    val each = shown.map(fn(f) {
+        val bare = f.name.take(1) in "0123456789";
+        val value = if is_struct {
+            if bare {
+                quote { self.{Int.parse(f.name) catch { _ => 0 }} }
+            } else {
+                quote { self.{ident(f.name)} }
+            }
+        } else if bare {
+            ident("_{f.name}")
+        } else {
+            ident(f.name)
+        };
+        val key = if f.name in ["type", "title", "status", "code"] {
+            "{f.name}_"
+        } else {
+            f.name.copy()
+        };
+        quote { add_member<{f.ty}>(&__to, {key}, {value}); }
+    });
+    quote {
+        mut __to = begin_problem();
+        {each}
+        end_problem({status}, "{self}", self.code(), &__to)
+    }
+}
+
+/// Where a derived `into_response` writes the fields that the client sees.
+fn begin_problem() -> Encoder {
+    mut to = json.encoder();
+    to.begin_object();
+    to
+}
+
+fn end_problem(status: Int, title: Str, code: Str, mut to: Encoder) -> Response {
+    to.end_object();
+    Details { members: to.finish(), ..Details.new(title, some(code)) }.answer(status)
+}
+
+fn add_member<T: Data>(mut to: Encoder, key: Str, x: T) -> () {
+    to.key(key);
+    x.encode(&to);
+}
+
+/// What a problem says. The router adds the base URI and the request id, which
+/// an error doesn't know.
+@derive(Copy)
+struct Details {
+    title: Str,
+    code: Option<Str>,
+    /// The other fields of the error: a JSON object, or nothing.
+    members: Str,
+    request_id: Option<Str>,
+}
+
+impl Details {
+    fn new(title: Str, code: Option<Str>) -> Details {
+        Details { title: title.copy(), code: code.copy(), members: "", request_id: none }
+    }
+
+    /// The body: a JSON object. `type` is `base` and the code.
+    fn to_json(self, status: Int, base: Option<Str>) -> Str {
+        val kind = match (base, self.code) {
+            (some(b), some(c)) => "{b}{c}",
+            _ => "about:blank",
+        };
+        mut to = json.encoder();
+        to.begin_object();
+        add_member(&to, "type", kind);
+        add_member(&to, "title", self.title);
+        add_member(&to, "status", status);
+        if self.code is some(c) { add_member(&to, "code", c); }
+        if self.request_id is some(id) { add_member(&to, "request_id", id); }
+        to.end_object();
+        val own_members = to.finish();
+        if self.members.len() <= 2 { return own_members; }
+        // Two objects become one.
+        val start = own_members.slice(0..own_members.len() - 1);
+        "{start},{self.members.slice(1..self.members.len())}"
+    }
+
+    fn answer(own self, status: Int) -> Response {
+        val known = Status.from_int(status) ?? .InternalServerError;
+        val body = self.to_json(status, none).to_bytes();
+        Response { problem: some(self), ..Response.bytes(body, "application/problem+json", known) }
+    }
+}
+
+/// The answer to a mistake of the server. The client gets nothing but its
+/// code; the message and its causes are for the log.
+fn internal_problem<E: AnyError>(status: Int, e: E) -> Response {
+    mut report = "{e}";
+    mut cause = e.source();
+    while cause is some(c) {
+        report += ": {c}";
+        cause = c.source();
+    }
+    reported(status, some(e.code()), report)
+}
+
+/// An answer that says only that there was an error, and the text for the log.
+fn reported(status: Int, code: Option<Str>, own report: Str) -> Response {
+    Response { report: some(report), ..Details.new("internal error", code).answer(status) }
+}
+
+/// The id that a request came with. One that could confuse a reader of the log
+/// counts as none.
+fn id_of(req: Request) -> Option<Str> {
+    val id = req.header("X-Request-Id") ?? return none;
+    val is_plain = id.chars().all(fn(c) => c.is_ascii() && c.is_alphanumeric() || c in "-_.");
+    if is_plain && !id.is_empty() && id.len() <= 128 { some(id) } else { none }
+}

@@ -1,0 +1,103 @@
+//! TOML (`https://github.com/tsootr/std-docs/blob/main/toml.md`).
+
+import std/data;
+import std/data.{Data, Decoder};
+import std/io.{IoError, Read, Reader};
+
+/// Why a text couldn't be decoded. A path names a value by its keys:
+/// `worker[1].concurrency`, and `$` for the whole document. The line is 0 for a value
+/// that comes from no text.
+@derive(Eq, Debug, Copy)
+pub enum TomlError {
+    Syntax(line: Int, column: Int, reason: Str),
+    WrongType(path: Str, line: Int, expected: Str, found: Str),
+    MissingKey(path: Str),
+    UnknownKey(path: Str),
+    UnknownVariant(path: Str, line: Int, value: Str),
+}
+
+impl Error for TomlError {}
+
+impl Show for TomlError {
+    fn show(self) -> Str => match self {
+        .Syntax(line, column, reason) => {
+            "invalid TOML at line {line}, column {column}: {reason}"
+        }
+        .WrongType(path, line, expected, found) => {
+            "{before(line)}expected {expected} for `{path}`, found {found}"
+        }
+        .MissingKey(path) => "missing key `{path}`",
+        .UnknownKey(path) => "unknown key `{path}`",
+        .UnknownVariant(path, line, value) => {
+            "{before(line)}unknown variant {value:?} for `{path}`"
+        }
+    };
+}
+
+/// The value that `text` describes.
+pub fn decode<T: Data>(text: Str) -> T fails TomlError {
+    val entries = parse_with_places(text) catch e { fail syntax(text, e) };
+    try decode_from<T>(.Table(entries), text)
+}
+
+/// The value that the rest of a stream describes.
+pub fn decode_reader<T: Data>(mut r: Reader) -> T fails TomlError, IoError {
+    val data = try r.read_all();
+    val text = Str.from_utf8(data) catch {
+        e => {
+            val before = Str.from_utf8_lossy(data.slice(0..e.at));
+            val at = Place { start: before.len(), end: before.len() };
+            fail syntax(before, NotToml { at, reason: "a byte that isn't UTF-8" });
+        }
+    };
+    try decode<T>(text)
+}
+
+/// `value` as TOML. It is a struct or a map, because a document is a table.
+pub fn encode<T: Data>(value: T) -> Str => Value.of(value).to_str();
+
+/// `text` as a value of any shape.
+pub fn parse(text: Str) -> Value fails TomlError {
+    Value.from_content(.Table(parse_with_places(text) catch e { fail syntax(text, e) }))
+}
+
+/// Reads a value. `text` is where it comes from, and empty if it comes from none.
+fn decode_from<T: Data>(own c: Content, text: Str) -> T fails TomlError {
+    val seen = Rc.new(Cell.new(0));
+    mut from: Decoder = TomlDecoder.new(c, seen.copy());
+    T.decode(&from) catch {
+        e => {
+            val line = if text.is_empty() {
+                0
+            } else {
+                text.slice(0..seen.read(fn(at) => at)).count("\n") + 1
+            };
+            fail with_line(e, line);
+        }
+    }
+}
+
+/// The error of the reader of a type, with its line.
+fn with_line(e: data.DecodeError, line: Int) -> TomlError => match e {
+    .Syntax(_, l, column, reason) => .Syntax(line: l, column: column, reason: reason),
+    .WrongType(path, expected, found) => {
+        .WrongType(path: path, line: line, expected: expected, found: found)
+    }
+    .MissingKey(path) => .MissingKey(path: path),
+    .UnknownKey(path) => .UnknownKey(path: path),
+    .UnknownVariant(path, value) => .UnknownVariant(path: path, line: line, value: value),
+};
+
+/// `line 3: `, if a value has a line.
+fn before(line: Int) -> Str => if line > 0 { "line {line}: " } else { "" };
+
+/// The error for a mistake in the text.
+fn syntax(text: Str, e: NotToml) -> TomlError {
+    val start = text.slice(0..e.at.start);
+    val line_start = start.rfind("\n").map_or(0, fn(i) => i + 1);
+    .Syntax(
+        line: start.count("\n") + 1,
+        column: start.slice(line_start..start.len()).chars().count() + 1,
+        reason: e.reason,
+    )
+}

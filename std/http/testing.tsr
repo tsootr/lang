@@ -1,0 +1,108 @@
+//! Calling a router in memory (`https://github.com/tsootr/std-docs/blob/main/http.md`, testing).
+
+import std/data.{Data};
+import std/io;
+import std/json;
+import std/json.{Json};
+import std/net.{IpAddr, SocketAddr};
+import std/sync.{Atomic, Mutex};
+
+/// Calls a router without a port and without a network.
+pub struct TestClient {
+    service: Arc<Service>,
+    headers: Headers,
+    /// The id of the next request that needs one.
+    ids: Arc<Atomic<Int>>,
+}
+
+impl TestClient {
+    pub fn new(own r: Router) -> TestClient {
+        TestClient {
+            service: Arc.new(Service.new(r)),
+            headers: Headers.new(),
+            ids: Arc.new(Atomic.new(1)),
+        }
+    }
+
+    /// A client for the same router that sends this header with every request.
+    pub fn with_header(self, name: Str, value: Str) -> TestClient {
+        mut headers = self.headers.copy();
+        headers.set(name, value);
+        TestClient { service: self.service, headers, ids: self.ids }
+    }
+
+    pub fn get(self, path: Str) -> TestResponse => self.send(.Get, path, none);
+
+    pub fn head(self, path: Str) -> TestResponse => self.send(.Head, path, none);
+
+    pub fn delete(self, path: Str) -> TestResponse => self.send(.Delete, path, none);
+
+    pub fn options(self, path: Str) -> TestResponse => self.send(.Options, path, none);
+
+    pub fn post<T: Data>(self, path: Str, json: T) -> TestResponse {
+        self.send(.Post, path, some(encoded(json)))
+    }
+
+    pub fn put<T: Data>(self, path: Str, json: T) -> TestResponse {
+        self.send(.Put, path, some(encoded(json)))
+    }
+
+    pub fn patch<T: Data>(self, path: Str, json: T) -> TestResponse {
+        self.send(.Patch, path, some(encoded(json)))
+    }
+
+    fn send(self, method: Method, target: Str, own body: Option<Bytes>) -> TestResponse {
+        val asked = read_first("{method} {target} HTTP/1.1") catch {
+            e => panic("{target:?}: {e}"),
+        };
+        mut headers = self.headers.copy();
+        if !headers.contains("Host") { headers.add("Host", "localhost"); }
+        if body is some(data) {
+            if !headers.contains("Content-Type") {
+                headers.add("Content-Type", "application/json");
+            }
+            headers.add("Content-Length", "{data.len()}");
+        }
+        val message = Message {
+            method,
+            path: asked.path,
+            query: asked.query,
+            headers,
+            peer: SocketAddr.new(IpAddr.v4(127, 0, 0, 1), 0),
+            source: Arc.new(Source.new(none, b"")),
+            body: Mutex.new(some(body ?? b"")),
+            is_whole: true,
+        };
+        val req = Request { message: Arc.new(message), params: [] };
+        // Counted and not random, so that a test gets the same each time.
+        val ids = self.ids;
+        val new_id = fn() => "{ids.add(1)}".pad_start(32, fill: '0');
+        val out = self.service.complete(req, self.service.answer(req), new_id);
+        val (status, sent) = (out.status, out.headers.copy());
+        val data = match out.body {
+            .Whole(data) => data,
+            .Stream(mut r, _) => r.read_all() catch { e => panic("the body of the response: {e}") },
+        };
+        TestResponse { status, headers: sent, body: if method == .Head { b"" } else { data } }
+    }
+}
+
+/// What a `TestClient` got.
+pub struct TestResponse { pub status: Status, pub headers: Headers, body: Bytes }
+
+impl TestResponse {
+    pub fn bytes(self) -> Bytes => self.body;
+
+    /// The body as text.
+    pub fn text(self) -> Str {
+        Str.from_utf8(self.body) catch { _ => panic("the body of the response isn't text") }
+    }
+
+    /// The body as JSON.
+    pub fn json(self) -> Json {
+        val text = self.text();
+        json.parse(text) catch { e => panic("the response isn't JSON: {e}\n{text}") }
+    }
+}
+
+fn encoded<T: Data>(value: T) -> Bytes => json.encode_bytes(value);

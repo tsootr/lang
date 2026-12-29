@@ -1,0 +1,320 @@
+import std/template.{Slot, TemplateError, TemplateFormat};
+
+/// The colour of a text or of what is behind it.
+@derive(Eq, Copy, Debug)
+pub enum Color {
+    /// A number of the table of 256 colours. The first 16 are the basic ones.
+    Ansi(Int),
+    Rgb(Int, Int, Int),
+}
+
+impl Color {
+    /// A number of the table of 256 colours.
+    pub fn ansi(n: UInt8) -> Color => .Ansi(Int(n));
+
+    /// Shares of red, green and blue.
+    pub fn rgb(r: UInt8, g: UInt8, b: UInt8) -> Color => .Rgb(Int(r), Int(g), Int(b));
+
+    /// The nearest colour that `support` has.
+    fn reduced(self, support: ColorSupport) -> Color => match (self.copy(), support.copy()) {
+        (.Ansi(n), .Basic) if n > 15 => nearest(rgb_of(n), 0..16),
+        (.Rgb(r, g, b), .Basic) => nearest((r, g, b), 0..16),
+        // The first 16 look different in every terminal.
+        (.Rgb(r, g, b), .Ansi256) => nearest((r, g, b), 16..256),
+        _ => self.copy(),
+    };
+
+    /// The code of the colour in an escape sequence: `first` is 30 for a
+    /// text, and 40 for what is behind it.
+    fn code(self, first: Int) -> Str => match self {
+        .Ansi(n) if n < 8 => "{first + n}",
+        .Ansi(n) if n < 16 => "{first + 52 + n}",
+        .Ansi(n) => "{first + 8};5;{n}",
+        .Rgb(r, g, b) => "{first + 8};2;{r};{g};{b}",
+    };
+}
+
+/// The usual red, green and blue of a number of the table of 256 colours.
+fn rgb_of(n: Int) -> (Int, Int, Int) {
+    if n >= 232 {
+        val gray = 8 + 10 * (n - 232);
+        return (gray, gray, gray);
+    }
+    if n >= 16 {
+        val level = fn(i: Int) => if i == 0 { 0 } else { 55 + 40 * i };
+        val i = n - 16;
+        return (level(i / 36), level(i / 6 % 6), level(i % 6));
+    }
+    if n == 7 { return (192, 192, 192); }
+    if n == 8 { return (128, 128, 128); }
+    val on = if n < 8 { 128 } else { 255 };
+    val part = fn(bit: Int) => if n % 8 / bit % 2 == 1 { on } else { 0 };
+    (part(1), part(2), part(4))
+}
+
+/// The colour with a number in `among` that is nearest to `want`.
+fn nearest(want: (Int, Int, Int), among: Range<Int>) -> Color {
+    mut best = among.start;
+    mut least = Int.MAX;
+    for n in among {
+        val (r, g, b) = rgb_of(n);
+        val (x, y, z) = (r - want.0, g - want.1, b - want.2);
+        val far = x * x + y * y + z * z;
+        if far < least {
+            least = far;
+            best = n;
+        }
+    }
+    .Ansi(best)
+}
+
+/// How a piece of text looks.
+@derive(Eq, Copy, Debug, Default)
+struct Look {
+    bold: Bool,
+    dim: Bool,
+    italic: Bool,
+    underline: Bool,
+    reverse: Bool,
+    strikethrough: Bool,
+    text: Option<Color>,
+    behind: Option<Color>,
+}
+
+impl Look {
+    /// This look inside `outer`, whose colours it takes only where it has
+    /// none.
+    fn inside(self, outer: Look) -> Look => Look {
+        bold: self.bold || outer.bold,
+        dim: self.dim || outer.dim,
+        italic: self.italic || outer.italic,
+        underline: self.underline || outer.underline,
+        reverse: self.reverse || outer.reverse,
+        strikethrough: self.strikethrough || outer.strikethrough,
+        text: self.text.copy().or(outer.text.copy()),
+        behind: self.behind.copy().or(outer.behind.copy()),
+    };
+
+    /// The codes of an escape sequence; none for plain text.
+    fn codes(self, support: ColorSupport) -> List<Str> {
+        mut out: List<Str> = [];
+        if self.bold { out.push("1"); }
+        if self.dim { out.push("2"); }
+        if self.italic { out.push("3"); }
+        if self.underline { out.push("4"); }
+        if self.reverse { out.push("7"); }
+        if self.strikethrough { out.push("9"); }
+        if self.text is some(c) { out.push(c.reduced(support).code(30)); }
+        if self.behind is some(c) { out.push(c.reduced(support).code(40)); }
+        out
+    }
+}
+
+/// A piece of text with one look.
+@derive(Eq, Copy, Debug)
+struct Piece { text: Str, look: Look }
+
+/// Text with styles.
+@derive(Eq, Copy, Debug)
+pub struct Styled { pieces: List<Piece> }
+
+impl Styled {
+    /// How many columns it takes in a terminal.
+    pub fn width(self) -> Int => self.pieces.sum_by(fn(p) => p.text.chars().count());
+
+    /// The text without styles.
+    pub fn plain(self) -> Str => self.pieces.map(fn(p) => p.text.copy()).join("");
+
+    /// The same text inside `outer`.
+    fn with_look(self, outer: Look) -> Styled => Styled {
+        pieces: self.pieces.map(fn(p) => Piece { text: p.text.copy(), look: p.look.inside(outer) }),
+    };
+
+    /// The same text in at most `width` columns: with `…` where it is cut.
+    fn cut(self, width: Int) -> Styled {
+        if self.width() <= width { return self.copy(); }
+        mut left = width - 1;
+        mut pieces: List<Piece> = [];
+        for p in self.pieces {
+            if left <= 0 { break; }
+            val text = p.text.take(left);
+            left -= text.chars().count();
+            pieces.push(Piece { text, look: p.look.copy() });
+        }
+        pieces.push(Piece { text: "…", look: pieces.last()?.look ?? Look.default() });
+        Styled { pieces }
+    }
+}
+
+/// The text without styles.
+impl Show for Styled {
+    fn show(self) -> Str => self.plain();
+}
+
+impl From<Str> for Styled {
+    fn from(own s: Str) -> Styled => styled(visible(s, lines: true));
+}
+
+fn styled(text: Str) -> Styled => Styled {
+    pieces: [Piece { text: text.copy(), look: Look.default() }],
+};
+
+/// What can have styles: `Str` and `Styled`. In `"a {b.red()} c".green()`,
+/// `b` stays red: a colour applies to the text that has none yet.
+pub trait Style {
+    /// The value as text with styles.
+    fn styled(self) -> Styled;
+
+    fn bold(self) -> Styled => self.styled().with_look(Look { bold: true, ..Look.default() });
+    fn dim(self) -> Styled => self.styled().with_look(Look { dim: true, ..Look.default() });
+    fn italic(self) -> Styled => self.styled().with_look(Look { italic: true, ..Look.default() });
+    fn underline(self) -> Styled => self.styled().with_look(Look {
+        underline: true,
+        ..Look.default(),
+    });
+    fn reverse(self) -> Styled => self.styled().with_look(Look { reverse: true, ..Look.default() });
+    fn strikethrough(self) -> Styled => self.styled().with_look(Look {
+        strikethrough: true,
+        ..Look.default(),
+    });
+
+    /// The text in the colour `c`.
+    fn color(self, c: Color) -> Styled => self.styled().with_look(Look {
+        text: some(c.copy()),
+        ..Look.default(),
+    });
+
+    /// The colour `c` behind the text.
+    fn on(self, c: Color) -> Styled => self.styled().with_look(Look {
+        behind: some(c.copy()),
+        ..Look.default(),
+    });
+
+    fn black(self) -> Styled => self.color(.Ansi(0));
+    fn red(self) -> Styled => self.color(.Ansi(1));
+    fn green(self) -> Styled => self.color(.Ansi(2));
+    fn yellow(self) -> Styled => self.color(.Ansi(3));
+    fn blue(self) -> Styled => self.color(.Ansi(4));
+    fn magenta(self) -> Styled => self.color(.Ansi(5));
+    fn cyan(self) -> Styled => self.color(.Ansi(6));
+    fn white(self) -> Styled => self.color(.Ansi(7));
+    fn gray(self) -> Styled => self.color(.Ansi(8));
+
+    fn on_black(self) -> Styled => self.on(.Ansi(0));
+    fn on_red(self) -> Styled => self.on(.Ansi(1));
+    fn on_green(self) -> Styled => self.on(.Ansi(2));
+    fn on_yellow(self) -> Styled => self.on(.Ansi(3));
+    fn on_blue(self) -> Styled => self.on(.Ansi(4));
+    fn on_magenta(self) -> Styled => self.on(.Ansi(5));
+    fn on_cyan(self) -> Styled => self.on(.Ansi(6));
+    fn on_white(self) -> Styled => self.on(.Ansi(7));
+    fn on_gray(self) -> Styled => self.on(.Ansi(8));
+}
+
+impl Style for Str {
+    fn styled(self) -> Styled => Styled.from(self.copy());
+}
+
+impl Style for Styled {
+    fn styled(self) -> Styled => self.copy();
+}
+
+/// The text of `s` for a stream that shows `colors`: with escape sequences,
+/// or without any for `.None`.
+pub fn render(s: Styled, colors: ColorSupport) -> Str {
+    if colors == .None { return s.plain(); }
+    mut out = StrBuilder.new();
+    for p in s.pieces {
+        val codes = p.look.codes(colors);
+        if codes.is_empty() || p.text.is_empty() {
+            out.write(p.text);
+        } else {
+            out.write("\u{1B}[{codes.join(";")}m{p.text}\u{1B}[0m");
+        }
+    }
+    out.finish()
+}
+
+// ---- Control characters -----------------------------------------------------
+
+/// `s` with its control characters as escapes, such as `\u{1b}`. With
+/// `lines`, line feeds and tabs stay.
+fn visible(s: Str, lines: Bool = false) -> Str {
+    if !s.chars().any(fn(c) => is_control(c)) { return s.copy(); }
+    mut out = StrBuilder.new();
+    for c in s.chars() {
+        match c {
+            '\n' | '\t' if lines => out.write_char(c),
+            '\n' => out.write("\\n"),
+            '\t' => out.write("\\t"),
+            '\r' => out.write("\\r"),
+            '\0' => out.write("\\0"),
+            _ if is_control(c) => out.write("\\u{{{c.to_int():x}}}"),
+            _ => out.write_char(c),
+        }
+    }
+    out.finish()
+}
+
+/// `s` on one line and in one column of a table.
+fn one_line(s: Str) -> Str => s.replace("\n", "\\n").replace("\t", "\\t");
+
+fn is_control(c: Char) -> Bool {
+    val n = c.to_int();
+    n < 32 || n >= 127 && n < 160
+}
+
+// ---- The literal ------------------------------------------------------------
+
+/// The format of `term"…"`.
+pub struct term;
+
+/// A value in a `term"…"` literal.
+@derive(Copy)
+pub struct Inserted { value: Styled }
+
+/// Every control character is made visible, line feeds too: a value can't
+/// write a line that looks like one of the program.
+impl From<Str> for Inserted {
+    fn from(own s: Str) -> Inserted => Inserted { value: styled(visible(s)) };
+}
+
+impl From<Styled> for Inserted {
+    fn from(own s: Styled) -> Inserted => Inserted { value: s };
+}
+
+impl TemplateFormat for term {
+    type Output = Styled;
+    /// The text before each value, and after the last one.
+    type Plan = List<Str>;
+    type Value = Inserted;
+
+    comptime fn parse(text: Str, slots: List<Slot>) -> List<Str> fails TemplateError {
+        for (at, c) in text.char_indices() {
+            if is_control(c) && c != '\n' && c != '\t' {
+                val shown = visible("{c}");
+                fail TemplateError {
+                    at,
+                    reason: "a `term` literal can't hold the control character `{shown}`: use styles, such as `.bold()`",
+                };
+            }
+        }
+        mut out: List<Str> = [];
+        mut from = 0;
+        for s in slots {
+            out.push(text[from..s.at]);
+            from = s.at;
+        }
+        out.push(text[from..text.len()]);
+        out
+    }
+
+    fn build(plan: List<Str>, values: List<Inserted>) -> Styled {
+        mut pieces: List<Piece> = [];
+        for (i, text) in plan.enumerate() {
+            if !text.is_empty() { pieces.push(Piece { text, look: Look.default() }); }
+            if i < values.len() { pieces.extend(values[i].value.pieces.copy()); }
+        }
+        Styled { pieces }
+    }
+}

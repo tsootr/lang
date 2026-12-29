@@ -1,0 +1,286 @@
+//! How compiled programs keep a `Str` and a `Bytes`
+//! (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, layout of values).
+
+import std/sys.{atomic_add, atomic_load, bits_of, copy_bytes, PtrMut, read_at};
+
+/// The bytes of a `Str` or a `Bytes`. The owner is a block of memory that
+/// starts with how many values share it, and how many bytes follow after
+/// these two numbers. It is 0 for text that is part of the program.
+///
+/// A *valid* text has `len` bytes at `data`, in the memory of its owner, and is
+/// one of the values that share it.
+@derive(Plain)
+pub struct Text { pub data: UInt, pub len: Int, pub owner: UInt }
+
+/// The size of the two numbers.
+val HEAD: Int = 16;
+
+fn count_at(owner: UInt) -> PtrMut<Int> => PtrMut.at(owner);
+
+/// Whether several values have a text. Several tasks can change the number.
+///
+/// Safety: `owner` is that of a valid text, and not 0.
+@system
+fn is_shared(owner: UInt) -> Bool {
+    // Safety: the caller answers for `owner`.
+    @system { atomic_load<Int>(owner) != 1 }
+}
+
+/// The text of a `Str` or a `Bytes`, which keeps it.
+///
+/// Safety: `T` is `Str` or `Bytes`, and the result isn't used after `x`.
+@system
+pub fn text_of<T>(x: T) -> Text {
+    // Safety: the caller answers for `T`, which has the layout of a `Text`.
+    @system { bits_of(x) }
+}
+
+/// Safety: `T` is `Str` or `Bytes`, `t` is valid, and nothing else owns it. For
+/// a `Str`, it is UTF-8.
+@system
+pub fn made<T>(own t: Text) -> T {
+    // Safety: the caller answers for all of it.
+    @system { bits_of(t) }
+}
+
+/// An empty text. It needs no memory.
+pub fn empty_text() -> Text => Text { data: 0, len: 0, owner: 0 };
+
+/// An empty text with room for `room` bytes.
+pub fn text_with(room: Int) -> Text {
+    if room <= 0 { return empty_text(); }
+    // Safety: the memory is new, and has room for the two numbers.
+    @system {
+        val owner = allocate(room + HEAD);
+        count_at(owner).write(1);
+        count_at(owner).offset(1).write(room);
+        Text { data: owner + UInt(HEAD), len: 0, owner: owner }
+    }
+}
+
+/// The same text for one more value.
+///
+/// Safety: `t` is valid.
+@system
+pub fn share_text(t: Text) -> Text {
+    if t.owner != 0 {
+        // Safety: the number is at the start of the owner's memory.
+        _ = @system { atomic_add<Int>(t.owner, 1) };
+    }
+    t
+}
+
+/// One more value has the text.
+///
+/// Safety: `t` is valid.
+@system
+pub fn keep_text(t: Text) -> () {
+    // Safety: the caller answers for `t`.
+    _ = @system { share_text(t) };
+}
+
+/// Called when a `Str` or a `Bytes` is destroyed.
+///
+/// Safety: `t` is valid, and isn't used afterwards.
+@system
+pub fn end_text(own t: Text) -> () {
+    if t.owner == 0 { return; }
+    // Safety: the caller answers for `t`. Only the last value frees the memory,
+    // whose size is in its second number.
+    @system {
+        // With one value left, nothing else can change the number.
+        if is_shared(t.owner) && atomic_add<Int>(t.owner, -1) > 1 { return; }
+        free(t.owner, count_at(t.owner).offset(1).read() + HEAD);
+    }
+}
+
+/// Makes sure that nothing else shares the text, and that `more` bytes fit
+/// after it.
+///
+/// Safety: `t` is valid.
+@system
+pub fn make_room(mut t: Text, more: Int) -> () {
+    if t.owner != 0 {
+        // Safety: the caller answers for `t`.
+        @system {
+            val n = count_at(t.owner);
+            val room = n.offset(1).read() - Int(t.data - t.owner) + HEAD;
+            if t.len + more <= room && !is_shared(t.owner) { return; }
+        }
+    }
+    val room = if more == 0 { t.len } else { (t.len * 2).max(t.len + more).max(32) };
+    mut out = text_with(room);
+    // Safety: `out` has room for all bytes of `t`, and takes its place.
+    @system {
+        copy_bytes(out.data, t.data, t.len);
+        out.len = t.len;
+        end_text(t);
+    }
+    t = out;
+}
+
+/// Adds `n` bytes at the end.
+///
+/// Safety: `t` is valid, and `from` has `n` bytes. They may be those of `t`
+/// itself.
+@system
+pub fn append(mut t: Text, from: UInt, n: Int) -> () {
+    if n == 0 { return; }
+    // A text that is added to itself moves with its bytes. Sharing it for
+    // that long would make `make_room` copy it every time.
+    val old = t.data;
+    val is_own = from >= old && from < old + UInt(t.len);
+    // Safety: `make_room` leaves room for `n` bytes behind those of `t`.
+    @system {
+        make_room(&t, n);
+        val start = if is_own { t.data + (from - old) } else { from };
+        copy_bytes(t.data + UInt(t.len), start, n);
+    }
+    t.len += n;
+}
+
+/// The texts at `at`, one after the other, as one. They are gone
+/// afterwards.
+///
+/// Safety: `n` valid texts are at `at`, and nothing uses them afterwards.
+@system
+pub fn join(at: UInt, n: Int) -> Text {
+    val parts: PtrMut<Text> = PtrMut.at(at);
+    mut len = 0;
+    // Safety: the caller answers for the texts.
+    for i in 0..n { len += @system { parts.offset(i).read() }.len; }
+    mut out = text_with(len);
+    for i in 0..n {
+        // Safety: `out` has room for the bytes of all texts.
+        @system {
+            val part = parts.offset(i).read();
+            copy_bytes(out.data + UInt(out.len), part.data, part.len);
+            out.len += part.len;
+            end_text(part);
+        }
+    }
+    out
+}
+
+/// Which text comes first: below 0 for `a`, above 0 for `b`.
+///
+/// Safety: both are valid.
+@system
+pub fn compare(a: Text, b: Text) -> Int {
+    val (x, y): (PtrMut<Byte>, PtrMut<Byte>) = (PtrMut.at(a.data), PtrMut.at(b.data));
+    for i in 0..a.len.min(b.len) {
+        // Safety: `i` is below the length of both.
+        val (p, q) = @system { (x.offset(i).read(), y.offset(i).read()) };
+        if p != q { return Int(p) - Int(q); }
+    }
+    a.len - b.len
+}
+
+/// Safety: both are valid.
+@system
+pub fn same_text(a: Text, b: Text) -> Bool {
+    if a.len != b.len { return false; }
+    if a.data == b.data { return true; }
+    // Eight bytes at once, and then the rest.
+    mut at = 0;
+    while at + 8 <= a.len {
+        val n = UInt(at);
+        // Safety: eight more bytes are in both.
+        if @system { read_at<UInt>(a.data + n) != read_at<UInt>(b.data + n) } { return false; }
+        at += 8;
+    }
+    while at < a.len {
+        val n = UInt(at);
+        // Safety: one more byte is in both.
+        if @system { read_at<Byte>(a.data + n) != read_at<Byte>(b.data + n) } { return false; }
+        at += 1;
+    }
+    true
+}
+
+/// The digits of a number. Counts down from 0, so that the smallest `Int`
+/// has them too.
+pub fn show_int(n: Int) -> Str {
+    mut digits = 1;
+    mut left = if n > 0 { -n } else { n };
+    mut rest = left / 10;
+    while rest != 0 {
+        digits += 1;
+        rest = rest / 10;
+    }
+    val len = if n < 0 { digits + 1 } else { digits };
+    mut t = text_with(len);
+    val to: PtrMut<Byte> = PtrMut.at(t.data);
+    for i in 0..digits {
+        // Safety: the text has room for `len` bytes.
+        @system { to.offset(len - 1 - i).write(Byte(48 - left % 10)); }
+        left = left / 10;
+    }
+    // Safety: the first byte is left for the sign.
+    if n < 0 { @system { to.write(45); } }
+    t.len = len;
+    // Safety: every byte is written, and is ASCII. Only `t` has the text.
+    @system { made(t) }
+}
+
+pub fn show_uint(n: UInt) -> Str {
+    mut len = 1;
+    mut left = n;
+    while left >= 10 {
+        len += 1;
+        left = left / 10;
+    }
+    left = n;
+    mut t = text_with(len);
+    val to: PtrMut<Byte> = PtrMut.at(t.data);
+    for i in 0..len {
+        // Safety: the text has room for `len` bytes.
+        @system { to.offset(len - 1 - i).write(Byte(48 + left % 10)); }
+        left = left / 10;
+    }
+    t.len = len;
+    // Safety: every byte is written, and is ASCII. Only `t` has the text.
+    @system { made(t) }
+}
+
+pub fn show_bool(b: Bool) -> Str => if b { "true" } else { "false" };
+
+/// The bytes of a character in UTF-8.
+pub fn show_char(c: Char) -> Str {
+    mut t = text_with(4);
+    // Safety: only `t` has the text, which is one character.
+    @system {
+        append_char(&t, c);
+        made(t)
+    }
+}
+
+/// Adds a character in UTF-8 at the end.
+///
+/// Safety: `t` is valid.
+@system
+pub fn append_char(mut t: Text, c: Char) -> () {
+    val n = c.to_int();
+    val (first, len) = if n < 128 {
+        (n, 1)
+    } else if n < 2048 {
+        (192 + n / 64, 2)
+    } else if n < 65536 {
+        (224 + n / 4096, 3)
+    } else {
+        (240 + n / 262144, 4)
+    };
+    mut left = n;
+    // Safety: `make_room` leaves room for `len` bytes, which are all written,
+    // as UTF-8 says.
+    @system {
+        make_room(&t, len);
+        val to: PtrMut<Byte> = PtrMut.at(t.data + UInt(t.len));
+        to.write(Byte(first));
+        for i in 1..len {
+            to.offset(len - i).write(Byte(128 + left % 64));
+            left = left / 64;
+        }
+    }
+    t.len += len;
+}

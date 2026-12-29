@@ -1,0 +1,264 @@
+//! Files and directories (`https://github.com/tsootr/std-docs/blob/main/fs.md`).
+
+import std/io.{IoError, Read, Write};
+
+/// Why a file operation failed.
+@derive(Error, Eq, Debug, Copy)
+pub enum FsError {
+    @{ msg: "{path}: no such file or directory" }
+    NotFound(path: Path),
+
+    @{ msg: "{path}: permission denied" }
+    PermissionDenied(path: Path),
+
+    @{ msg: "{path}: already exists" }
+    AlreadyExists(path: Path),
+
+    @{ msg: "{path}: is a directory" }
+    IsDir(path: Path),
+
+    @{ msg: "{path}: directory not empty" }
+    NotEmpty(path: Path),
+
+    @{ msg: "{path}: {detail}" }
+    Other(path: Path, detail: Str),
+}
+
+/// What is known about a file or a directory.
+@open
+@derive(Eq, Debug, Copy)
+pub struct Metadata {
+    size: Int,
+    kind: FileKind,
+    modified: Time,
+    created: Option<Time>,
+    read_only: Bool,
+    /// Whether it can be started as a program.
+    executable: Bool = false,
+}
+
+/// What a path names.
+@derive(Plain, Eq, Debug)
+pub enum FileKind { File, Dir, Symlink }
+
+/// Something in a directory.
+@open
+@derive(Eq, Debug, Copy)
+pub struct DirEntry { path: Path, kind: FileKind }
+
+/// The file system.
+pub capability trait Fs {
+    /// Opens a file as `how` says.
+    fn open(self, p: Path, how: OpenOptions) -> File fails FsError;
+
+    /// Size, kind and times of what `p` names; a link is followed.
+    fn metadata(self, p: Path) -> Metadata fails FsError;
+
+    /// What is in a directory, sorted by name.
+    fn read_dir(self, p: Path) -> List<DirEntry> fails FsError;
+
+    /// Moves or renames, replacing the file `to`.
+    fn rename(self, from: Path, to: Path) -> () fails FsError;
+
+    /// Removes a file, a link or an empty directory.
+    fn remove(self, p: Path) -> () fails FsError;
+
+    /// Creates one directory.
+    fn create_dir(self, p: Path) -> () fails FsError;
+
+    /// Allows or forbids that a file is started as a program.
+    fn set_executable(self, p: Path, on: Bool) -> () fails FsError {
+        fail .Other(path: p.copy(), detail: "this file system has no programs");
+    }
+
+    /// The whole file.
+    fn read(self, p: Path) -> Bytes fails FsError {
+        mut file = try self.open(p, OpenOptions.new().read());
+        file.read_all() catch { e => fail failed(p, e) }
+    }
+
+    /// The whole file as text.
+    fn read_to_str(self, p: Path) -> Str fails FsError, Utf8Error {
+        try Str.from_utf8(try self.read(p))
+    }
+
+    /// Creates or replaces a file.
+    fn write(self, p: Path, data: Bytes) -> () fails FsError {
+        mut file = try self.open(p, OpenOptions.new().write().create().truncate());
+        file.write(data) catch { e => fail failed(p, e) }
+    }
+
+    /// Creates or replaces a file with the text `text`.
+    fn write_str(self, p: Path, text: Str) -> () fails FsError {
+        try self.write(p, text.to_bytes());
+    }
+
+    /// Creates or replaces a file in one step: who reads it sees the old
+    /// content or the new one.
+    fn write_atomic(self, p: Path, data: Bytes) -> () fails FsError {
+        val name = p.file_name() ?? fail .IsDir(p.copy());
+        val dir = p.parent() ?? "";
+        mut n = 0;
+        loop {
+            val part = dir / ".{name}.{n}.part";
+            mut file = self.open(part, OpenOptions.new().write().create_new()) catch {
+                .AlreadyExists(..) => {
+                    n += 1;
+                    continue;
+                }
+                e => fail e,
+            };
+            file.write(data) catch {
+                e => {
+                    self.remove(part) catch {};
+                    fail failed(p, e);
+                }
+            };
+            try file.sync();
+            self.rename(part, p) catch {
+                e => {
+                    self.remove(part) catch {};
+                    fail e;
+                }
+            };
+            return;
+        }
+    }
+
+    /// Adds to the end of a file, which is created if needed.
+    fn append(self, p: Path, data: Bytes) -> () fails FsError {
+        mut file = try self.open(p, OpenOptions.new().append().create());
+        file.write(data) catch { e => fail failed(p, e) }
+    }
+
+    /// Whether `p` names something. False when it can't be checked.
+    fn exists(self, p: Path) -> Bool {
+        discard(self.metadata(p) catch { _ => return false });
+        true
+    }
+
+    /// Creates a directory, and those above it that are missing.
+    fn create_dir_all(self, p: Path) -> () fails FsError {
+        mut missing: List<Path> = [];
+        mut at = p.copy();
+        while !self.is_dir(at) {
+            missing.push(at.copy());
+            at = at.parent() ?? break;
+            if at.components().is_empty() { break; }
+        }
+        for dir in missing.iter().rev() {
+            self.create_dir(dir) catch {
+                // Someone else may have created it just now.
+                .AlreadyExists(..) if self.is_dir(dir) => {}
+                e => fail e,
+            };
+        }
+    }
+
+    /// Removes a file, or a directory and everything in it. A link is
+    /// removed, not followed.
+    fn remove_all(self, p: Path) -> () fails FsError {
+        self.remove(p) catch {
+            .NotEmpty(..) => {
+                for entry in try self.read_dir(p) { try self.remove_all(entry.path); }
+                try self.remove(p);
+            }
+            e => fail e,
+        };
+    }
+
+    /// Everything below a directory: each directory comes before what is in
+    /// it. Links aren't followed.
+    fn walk(self, p: Path) -> List<DirEntry> fails FsError {
+        mut out: List<DirEntry> = [];
+        for entry in try self.read_dir(p) {
+            val inside = if entry.kind == .Dir { try self.walk(entry.path) } else { [] };
+            out.push(entry.copy());
+            for e in inside { out.push(e.copy()); }
+        }
+        out
+    }
+
+    /// Whether `p` names a directory.
+    fn is_dir(self, p: Path) -> Bool {
+        val found = self.metadata(p) catch { _ => return false };
+        found.kind == .Dir
+    }
+}
+
+fn failed(p: Path, e: IoError) -> FsError => FsError.Other(path: p.copy(), detail: "{e}");
+
+/// The whole file.
+pub fn read(p: Path) -> Bytes fails FsError with Fs => try Fs.read(p);
+
+/// The whole file as text.
+pub fn read_to_str(p: Path) -> Str fails FsError, Utf8Error with Fs => try Fs.read_to_str(p);
+
+/// Creates or replaces a file.
+pub fn write(p: Path, data: Bytes) -> () fails FsError with Fs {
+    try Fs.write(p, data);
+}
+
+/// Creates or replaces a file with the text `text`.
+pub fn write_str(p: Path, text: Str) -> () fails FsError with Fs {
+    try Fs.write_str(p, text);
+}
+
+/// Creates or replaces a file in one step.
+pub fn write_atomic(p: Path, data: Bytes) -> () fails FsError with Fs {
+    try Fs.write_atomic(p, data);
+}
+
+/// Adds to the end of a file, which is created if needed.
+pub fn append(p: Path, data: Bytes) -> () fails FsError with Fs {
+    try Fs.append(p, data);
+}
+
+/// Whether `p` names something. False when it can't be checked.
+pub fn exists(p: Path) -> Bool with Fs => Fs.exists(p);
+
+/// Size, kind and times of what `p` names.
+pub fn metadata(p: Path) -> Metadata fails FsError with Fs => try Fs.metadata(p);
+
+/// Copies the content of a file, replacing `to`.
+pub fn copy(from: Path, to: Path) -> () fails FsError with Fs {
+    // Opened first: a missing `from` must not empty `to`.
+    val data = try Fs.read(from);
+    try Fs.write(to, data);
+}
+
+/// Moves or renames, replacing the file `to`.
+pub fn rename(from: Path, to: Path) -> () fails FsError with Fs {
+    try Fs.rename(from, to);
+}
+
+/// Removes a file, a link or an empty directory.
+pub fn remove(p: Path) -> () fails FsError with Fs {
+    try Fs.remove(p);
+}
+
+/// Removes a file, or a directory and everything in it.
+pub fn remove_all(p: Path) -> () fails FsError with Fs {
+    try Fs.remove_all(p);
+}
+
+/// Creates one directory.
+pub fn create_dir(p: Path) -> () fails FsError with Fs {
+    try Fs.create_dir(p);
+}
+
+/// Creates a directory, and those above it that are missing.
+pub fn create_dir_all(p: Path) -> () fails FsError with Fs {
+    try Fs.create_dir_all(p);
+}
+
+/// Allows or forbids that a file is started as a program.
+pub fn set_executable(p: Path, on: Bool) -> () fails FsError with Fs {
+    try Fs.set_executable(p, on);
+}
+
+/// What is in a directory, sorted by name.
+pub fn read_dir(p: Path) -> List<DirEntry> fails FsError with Fs => try Fs.read_dir(p);
+
+/// Everything below a directory.
+pub fn walk(p: Path) -> List<DirEntry> fails FsError with Fs => try Fs.walk(p);

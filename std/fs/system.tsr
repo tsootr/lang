@@ -1,0 +1,205 @@
+//! The file system of the computer.
+
+import std/io.{io_error, IoError};
+import std/runtime.{
+    allow_start,
+    close_file,
+    entries_of,
+    error_text,
+    Facts,
+    facts_of,
+    facts_of_file,
+    Failed,
+    make_dir,
+    Moment,
+    open_path,
+    read_file,
+    remove_path,
+    rename_path,
+    sync_file,
+    text_of,
+    write_file,
+};
+
+/// The file system of the computer.
+pub struct SystemFs;
+
+impl SystemFs {
+    /// Opens a file and gives its number.
+    @builtin
+    fn open_file(self, p: Path, how: OpenOptions) -> Int fails FsError {
+        val file = open_path(p.text, flags_of(how)) catch { e => fail about(p, e) };
+        // The system opens a directory for reading like a file.
+        val facts = facts_of_file(file) catch {
+            e => {
+                // Safety: nobody else has the file.
+                @system { close_file(file); }
+                fail about(p, e);
+            }
+        };
+        if facts.is_dir() {
+            // Safety: nobody else has the file.
+            @system { close_file(file); }
+            fail .IsDir(path: p.copy());
+        }
+        file
+    }
+}
+
+impl Fs for SystemFs {
+    fn open(self, p: Path, how: OpenOptions) -> File fails FsError {
+        try how.check(p);
+        val number = try self.open_file(p, how);
+        File.over(SystemFile { number, path: p.copy() })
+    }
+
+    @builtin
+    fn metadata(self, p: Path) -> Metadata fails FsError {
+        metadata_of(facts_of(p.text, true) catch { e => fail about(p, e) })
+    }
+
+    @builtin
+    fn read_dir(self, p: Path) -> List<DirEntry> fails FsError {
+        val found = entries_of(p.text) catch { e => fail about(p, e) };
+        mut out: List<DirEntry> = [];
+        for entry in found {
+            val name = Str.from_utf8(entry.name) catch {
+                _ => {
+                    val shown = Str.from_utf8_lossy(entry.name);
+                    fail .Other(path: p.copy(), detail: "{shown:?} isn't UTF-8");
+                }
+            };
+            val sep = if p.text.is_empty() || p.text.ends_with("/") { "" } else { "/" };
+            val path = Path { text: "{p.text}{sep}{name}" };
+            val kind = match entry.kind {
+                // Some file systems don't say it here.
+                0 => {
+                    val facts = facts_of(path.text, false) catch { e => fail about(p, e) };
+                    kind_of(facts)
+                }
+                4 => .Dir,
+                10 => .Symlink,
+                _ => .File,
+            };
+            out.push(DirEntry { path, kind });
+        }
+        out.sort_by_key(fn(e) => e.path.text.copy());
+        out
+    }
+
+    @builtin
+    fn rename(self, from: Path, to: Path) -> () fails FsError {
+        rename_path(from.text, to.text) catch {
+            e => {
+                if from.text.is_empty() { fail about(from, e); }
+                // The error is about `to` when there is something to move.
+                discard(facts_of(from.text, false) catch { _ => fail about(from, e) });
+                fail about(to, e);
+            }
+        }
+    }
+
+    @builtin
+    fn remove(self, p: Path) -> () fails FsError {
+        val facts = facts_of(p.text, false) catch { e => fail about(p, e) };
+        remove_path(p.text, facts.is_dir()) catch { e => fail about(p, e) }
+    }
+
+    @builtin
+    fn create_dir(self, p: Path) -> () fails FsError {
+        make_dir(p.text) catch { e => fail about(p, e) }
+    }
+
+    @builtin
+    fn set_executable(self, p: Path, on: Bool) -> () fails FsError {
+        val facts = facts_of(p.text, true) catch { e => fail about(p, e) };
+        if facts.is_dir() { fail .IsDir(path: p.copy()); }
+        allow_start(p.text, on) catch { e => fail about(p, e) }
+    }
+}
+
+/// An open file of the system.
+struct SystemFile { number: Int, path: Path }
+
+impl SystemFile {
+    /// Safety: `self` isn't used afterwards.
+    @builtin
+    @system
+    fn close(self) -> () {
+        // Safety: the caller answers for it.
+        @system { close_file(self.number); }
+    }
+}
+
+impl FileHandle for SystemFile {
+    @builtin
+    fn read(self, max: Int) -> Bytes fails IoError {
+        read_file(self.number, max) catch { e => fail io_error(e.number) }
+    }
+
+    @builtin
+    fn write(self, data: Bytes) -> () fails IoError {
+        // Safety: `data` keeps the bytes.
+        @system {
+            val error = write_file(self.number, text_of(data));
+            if error != 0 { fail io_error(error); }
+        }
+    }
+
+    @builtin
+    fn sync(self) -> () fails FsError {
+        sync_file(self.number) catch { e => fail about(self.path, e) }
+    }
+
+    @builtin
+    fn metadata(self) -> Metadata fails FsError {
+        metadata_of(facts_of_file(self.number) catch { e => fail about(self.path, e) })
+    }
+}
+
+impl Drop for SystemFile {
+    fn drop(mut self) -> () {
+        // Safety: nothing uses the value after `drop`.
+        @system { self.close(); }
+    }
+}
+
+/// The error of the system about `p`.
+fn about(p: Path, e: Failed) -> FsError => match e.number {
+    2 => .NotFound(path: p.copy()),
+    1 | 13 => .PermissionDenied(path: p.copy()),
+    17 => .AlreadyExists(path: p.copy()),
+    21 => .IsDir(path: p.copy()),
+    39 => .NotEmpty(path: p.copy()),
+    n => .Other(path: p.copy(), detail: error_text(n)),
+};
+
+/// How the system is told what `how` allows.
+fn flags_of(how: OpenOptions) -> Int {
+    val writes = how.writes || how.appends;
+    val use = if !writes { 0 } else if how.reads { 2 } else { 1 };
+    val end = if how.appends { 1024 } else { 0 };
+    val make = if how.creates_new {
+        64 + 128
+    } else {
+        (if how.creates { 64 } else { 0 }) + (if how.truncates { 512 } else { 0 })
+    };
+    // Closed in programs that this one starts.
+    use + end + make + 524288
+}
+
+fn metadata_of(f: Facts) -> Metadata => Metadata {
+    // What a system stores for a directory says nothing about it.
+    size: if f.is_dir() { 0 } else { f.size },
+    kind: kind_of(f),
+    modified: time_of(f.changed),
+    created: f.created.map(time_of),
+    read_only: f.read_only(),
+    executable: f.starts(),
+};
+
+fn kind_of(f: Facts) -> FileKind {
+    if f.is_dir() { .Dir } else if f.is_link() { .Symlink } else { .File }
+}
+
+fn time_of(m: Moment) -> Time => Time.from_unix(m.seconds) + 1ns * m.nanos;

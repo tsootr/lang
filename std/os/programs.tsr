@@ -1,0 +1,250 @@
+//! Other programs (`https://github.com/tsootr/std-docs/blob/main/os.md`, `Command`).
+
+import std/io.{IoError, Read, Reader, Write};
+
+/// Starts other programs. No capability limits what those do.
+pub capability trait Programs {
+    /// Starts the program of `c`. The implementation doesn't use `c.input`.
+    fn start(self, c: Command, streams: Streams) -> Child fails ProcessError;
+}
+
+/// Where the streams of a program lead.
+@derive(Plain, Eq, Debug)
+pub enum Streams {
+    /// To its `Child`.
+    Piped,
+    /// To those of this program.
+    Shared,
+    /// The same, but its input comes from the `Child`.
+    SharedOutput,
+}
+
+/// Why another program didn't do its work.
+@derive(Error, Eq, Debug, Copy)
+pub enum ProcessError {
+    @{ msg: "program {program:?} not found" }
+    NotFound(program: Str),
+
+    @{ msg: "{program} exited with code {code}: {stderr}" }
+    /// With everything that it wrote.
+    Failed(program: Str, code: Int, stdout: Str, stderr: Str),
+
+    @{ msg: "could not start {program}: {detail}" }
+    Spawn(program: Str, detail: Str),
+
+    @{ msg: "could not read what {program} writes: {detail}" }
+    Broken(program: Str, detail: Str),
+}
+
+/// A program, and how to start it.
+@open
+@derive(Eq, Debug, Copy)
+pub struct Command {
+    program: Str,
+    arguments: List<Str>,
+    /// Variables of its environment, besides those of this program.
+    variables: List<(Str, Str)>,
+    /// Whether it gets only `variables`.
+    clears_env: Bool,
+    /// Its directory; that of this program without one.
+    directory: Option<Path>,
+    /// What it reads from its standard input.
+    input: Option<Bytes>,
+}
+
+impl Command {
+    /// Runs `program`, which is searched in the directories of `PATH` unless
+    /// it contains a `/`.
+    pub fn new(program: Str) -> Command => Command {
+        program: program.copy(),
+        arguments: [],
+        variables: [],
+        clears_env: false,
+        directory: none,
+        input: none,
+    };
+
+    /// Adds an argument.
+    pub fn arg(own self, a: Str) -> Command {
+        mut c = self;
+        c.arguments.push(a.copy());
+        c
+    }
+
+    /// Adds arguments.
+    pub fn args(own self, a: List<Str>) -> Command {
+        mut c = self;
+        c.arguments.extend(a.copy());
+        c
+    }
+
+    /// Sets a variable of its environment.
+    pub fn env(own self, name: Str, value: Str) -> Command {
+        mut c = self;
+        c.variables.retain(fn(v) => v.0 != name);
+        c.variables.push((name.copy(), value.copy()));
+        c
+    }
+
+    /// Without the variables of this program, and those set so far.
+    pub fn clear_env(own self) -> Command => Command { variables: [], clears_env: true, ..self };
+
+    /// Starts it in the directory `p`.
+    pub fn dir(own self, p: Path) -> Command => Command { directory: some(p.copy()), ..self };
+
+    /// What it reads from its standard input.
+    pub fn stdin(own self, data: Bytes) -> Command => Command { input: some(data), ..self };
+
+    /// Runs it to its end, and gives what it wrote. A code other than 0 is an
+    /// error. Without `stdin`, its input is empty.
+    pub fn output(own self) -> Output fails ProcessError with Programs {
+        val name = self.program.copy();
+        val Child { stdin, stdout, stderr, handle, .. } = try Programs.start(self, .Piped);
+        mut running = handle;
+        val data = self.input ?? b"";
+        // All at once: a program that waits until somebody reads one stream
+        // doesn't go on with the others.
+        val (out, err) = try scope {
+            spawn { feed(stdin, data) };
+            val errors = spawn { try rest_of(stderr, name) };
+            val out = try rest_of(stdout, name);
+            (out, try errors.join())
+        };
+        val o = Output { status: running.wait(), stdout: out, stderr: err };
+        if o.status != 0 {
+            fail .Failed(
+                program: name,
+                code: o.status,
+                stdout: o.stdout_str(),
+                stderr: o.stderr_str().trim(),
+            );
+        }
+        o
+    }
+
+    /// Runs it to its end, and gives its code. It writes where this program
+    /// does, and reads there too, unless `stdin` says what.
+    pub fn status(own self) -> Int fails ProcessError with Programs {
+        val streams: Streams = if self.input.is_some() { .SharedOutput } else { .Shared };
+        val Child { stdin, handle, .. } = try Programs.start(self, streams);
+        mut running = handle;
+        feed(stdin, self.input ?? b"");
+        running.wait()
+    }
+
+    /// Starts it, and doesn't wait. It reads what is written to the `stdin` of
+    /// the `Child`.
+    pub fn spawn(own self) -> Child fails ProcessError with Programs {
+        assert(self.input.is_none(), "with `spawn`, write to the `stdin` of the `Child`");
+        try Programs.start(self, .Piped)
+    }
+}
+
+/// Writes `data` to a program, which may end before it has read everything.
+fn feed(own to: ChildInput, data: Bytes) -> () {
+    mut input = to;
+    input.write(data) catch { _ => {} };
+    input.close();
+}
+
+fn rest_of(own from: Reader, program: Str) -> Bytes fails ProcessError {
+    mut stream = from;
+    stream.read_all() catch { e => fail .Broken(program: program.copy(), detail: "{e}") }
+}
+
+/// What a program wrote, and how it ended.
+@open
+@derive(Eq, Debug, Copy)
+pub struct Output { status: Int, stdout: Bytes, stderr: Bytes }
+
+impl Output {
+    /// A program that wrote `stdout` and ended with 0: for fakes.
+    pub fn ok(stdout: Str) -> Output => Output {
+        status: 0,
+        stdout: stdout.to_bytes(),
+        stderr: b"",
+    };
+
+    /// A program that wrote `stderr` and ended with `status`: for fakes.
+    pub fn failed(status: Int, stderr: Str) -> Output => Output {
+        status,
+        stdout: b"",
+        stderr: stderr.to_bytes(),
+    };
+
+    /// Its standard output as text. Bytes that aren't UTF-8 become `\u{fffd}`.
+    pub fn stdout_str(self) -> Str => Str.from_utf8_lossy(self.stdout);
+
+    /// Its standard error as text.
+    pub fn stderr_str(self) -> Str => Str.from_utf8_lossy(self.stderr);
+}
+
+/// A program that runs. An implementation of `Programs` has its own, which it
+/// gives to `Child.over`. Dropping it ends the program.
+pub trait ChildHandle: Send {
+    /// Waits for the end. Later calls give the same code.
+    fn wait(mut self) -> Int;
+
+    /// Ends the program at once.
+    fn kill(mut self) -> ();
+}
+
+/// A program that runs. Dropping it ends the program.
+pub struct Child {
+    /// What it reads.
+    pub stdin: ChildInput,
+    /// What it writes to its standard output.
+    pub stdout: Reader,
+    /// What it writes to its standard error.
+    pub stderr: Reader,
+    handle: ChildHandle,
+}
+
+impl Child {
+    /// The program behind `h`, and this side of its streams.
+    pub fn over<H: ChildHandle>(
+        own h: H,
+        own stdin: ChildInput,
+        own stdout: Reader,
+        own stderr: Reader,
+    ) -> Child => Child { stdin, stdout, stderr, handle: h };
+
+    /// Closes its input, and waits for its end. The result is its code, or 128
+    /// and the number of the signal that ended it.
+    pub fn wait(mut self) -> Int {
+        self.stdin.close();
+        self.handle.wait()
+    }
+
+    /// Ends it at once.
+    pub fn kill(mut self) -> () {
+        self.handle.kill();
+    }
+}
+
+/// The input of a program that runs.
+pub struct ChildInput { to: Option<Write + Send> }
+
+impl ChildInput {
+    /// Input that goes to `w`.
+    pub fn over<W: Write + Send>(own w: W) -> ChildInput => ChildInput { to: some(w) };
+
+    /// Input that is closed already.
+    pub fn closed() -> ChildInput => ChildInput { to: none };
+
+    /// The program reads the end of its input.
+    pub fn close(mut self) -> () {
+        self.to = none;
+    }
+}
+
+impl Write for ChildInput {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        match &self.to {
+            some(mut w) => try w.write(data),
+            none => fail .BrokenPipe,
+        }
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}

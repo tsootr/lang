@@ -1,0 +1,160 @@
+//! What a command line can hold, as `@derive(Cli)` describes it.
+
+/// What a command accepts.
+@derive(Copy)
+pub struct Spec {
+    /// The name in the help text, and whether the program chose it.
+    pub name: Str,
+    pub named: Bool = false,
+    pub about: Str = "",
+    pub version: Option<Str> = none,
+    pub options: List<Opt> = [],
+    pub commands: List<Sub> = [],
+}
+
+/// A command below another one.
+@derive(Copy)
+pub struct Sub { pub name: Str, pub hidden: Bool = false, pub spec: Spec }
+
+/// How the arguments give a value.
+@derive(Plain, Eq, Debug)
+pub enum Kind {
+    /// `--admin`, without a value.
+    Flag,
+    /// `--port 80`.
+    One,
+    /// `--tag a --tag b`.
+    Many,
+    /// By its position.
+    Place,
+    /// Every position that is left.
+    Places,
+}
+
+/// An option, or an argument given by position.
+@derive(Copy)
+pub struct Opt {
+    /// The long name, without `--`.
+    pub name: Str,
+    pub kind: Kind,
+    pub short: Option<Char> = none,
+    pub env: Option<Str> = none,
+    pub about: Str = "",
+    pub hidden: Bool = false,
+    pub required: Bool = false,
+    /// The default value, for the help text.
+    pub default: Option<Str> = none,
+}
+
+impl Opt {
+    fn is_place(self) -> Bool => self.kind == .Place || self.kind == .Places;
+
+    /// The name in messages: `--port` or `<email>`.
+    fn shown(self) -> Str => if self.is_place() { "<{self.name}>" } else { "--{self.name}" };
+}
+
+impl Spec {
+    /// One more option or argument.
+    pub fn add(mut self, own o: Opt) -> () {
+        if self.options.any(
+            fn(x) => x.name == o.name || (x.short == o.short && o.short.is_some()),
+        ) {
+            panic("two options have the name {o.shown()}, or its short form");
+        }
+        if o.is_place() && self.options.any(fn(x) => x.kind == .Places) {
+            panic("{o.shown()} comes after a list that takes every argument");
+        }
+        self.options.push(o);
+    }
+
+    /// The options, arguments and commands of another type.
+    pub fn flatten(mut self, own other: Spec) -> () {
+        for o in other.options { self.add(o.copy()); }
+        if !self.commands.is_empty() && !other.commands.is_empty() {
+            panic("two flattened types have commands");
+        }
+        for c in other.commands { self.commands.push(c.copy()); }
+    }
+
+    fn places(self) -> List<Opt> => self.options.filter(fn(o) => o.is_place());
+
+    /// The options that the help text shows.
+    fn visible(self) -> List<Opt> => self.options.filter(fn(o) => !o.is_place() && !o.hidden);
+}
+
+/// `file` as `[file]` when it isn't required, and `<file...>` for several.
+fn placeholder(o: Opt) -> Str {
+    val name = if o.kind == .Places { "{o.name}..." } else { o.name.copy() };
+    if o.required { "<{name}>" } else { "[{name}]" }
+}
+
+/// `Usage: shop user create [options] <email>`.
+fn usage(levels: List<Spec>) -> Str {
+    val last = levels[levels.len() - 1].copy();
+    mut out = "Usage: {command_line(levels)}";
+    for o in last.visible() { if o.required { out += " --{o.name} <{o.name}>"; } }
+    if last.visible().any(fn(o) => !o.required) { out += " [options]"; }
+    if !last.commands.is_empty() { out += " <command>"; }
+    for o in last.places() { if !o.hidden { out += " {placeholder(o)}"; } }
+    out
+}
+
+/// The program and the commands: `shop user create`.
+fn command_line(levels: List<Spec>) -> Str => levels.map(fn(l) => l.name.copy()).join(" ");
+
+/// The help text of the last of `levels`; the ones before are the commands
+/// above it.
+fn help_text(levels: List<Spec>) -> Str {
+    val last = levels[levels.len() - 1].copy();
+    mut out = if last.about.is_empty() { "" } else { "{last.about}\n\n" };
+    out += usage(levels);
+    val commands = last.commands.filter(fn(c) => !c.hidden);
+    out += table(
+        "Commands",
+        commands.map(fn(c) { (c.name.copy(), c.spec.about.lines().first() ?? "") }),
+    );
+    val places = last.places().filter(fn(o) => !o.hidden);
+    out += table("Arguments", places.map(fn(o) => (placeholder(o), about(o))));
+    mut options = last.visible().map(fn(o) => (option_text(o), about(o)));
+    options.push(("-h, --help", "Print help"));
+    if last.version.is_some() { options.push(("    --version", "Print version")); }
+    out += table("Options", options);
+    mut global: List<(Str, Str)> = [];
+    for l in levels.slice(0..levels.len() - 1) {
+        for o in l.visible() { global.push((option_text(o), about(o))); }
+    }
+    out + table("Global options", global)
+}
+
+/// `-n, --limit <limit>`.
+fn option_text(o: Opt) -> Str {
+    val short = match o.short {
+        some(c) => "-{c}, ",
+        none => "    ",
+    };
+    match o.kind {
+        .Flag => "{short}--{if o.default == some("true") { "[no-]" } else { "" }}{o.name}",
+        .Many => "{short}--{o.name} <{o.name}>...",
+        _ => "{short}--{o.name} <{o.name}>",
+    }
+}
+
+/// The description of an option with its other sources.
+fn about(o: Opt) -> Str {
+    mut parts: List<Str> = [];
+    if !o.about.is_empty() { parts.push(o.about.lines().join(" ")); }
+    if o.env is some(name) { parts.push("[env: {name}]"); }
+    if o.kind != .Flag && o.default is some(d) && !d.is_empty() { parts.push("[default: {d}]"); }
+    parts.join(" ")
+}
+
+/// Rows of two columns below a title; nothing without rows.
+fn table(title: Str, rows: List<(Str, Str)>) -> Str {
+    if rows.is_empty() { return ""; }
+    val width = rows.map(fn(r) => r.0.chars().count()).max() ?? 0;
+    val lines = rows.map(fn(r) {
+        val pad = " ".repeat(width - r.0.chars().count());
+        "  {r.0}{pad}  {r.1}".trim_end().to_str()
+    });
+    "\n\n{title}:\n{lines.join("\n")}"
+}

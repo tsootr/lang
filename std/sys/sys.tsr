@@ -1,0 +1,798 @@
+//! The system layer: addresses, system calls and the layout of values
+//! (`https://github.com/tsootr/reference/blob/main/system-layer.md`). Only compiled programs have it: the
+//! interpreter stops at each of the `@builtin` functions.
+
+/// The address of a `T`, for reading.
+@derive(Plain)
+pub struct Ptr<T> { at: UInt }
+
+impl<T> Ptr<T> {
+    /// The address that is never valid.
+    pub fn null() -> Ptr<T> => Ptr { at: 0 };
+
+    /// The address with this number.
+    pub fn at(n: UInt) -> Ptr<T> => Ptr { at: n };
+
+    pub fn is_null(self) -> Bool => self.at == 0;
+
+    pub fn addr(self) -> UInt => self.at;
+
+    /// The value at the address, which has no owner there afterwards.
+    ///
+    /// Safety: the address holds a valid `T`, and nothing uses that one again
+    /// unless `T` is `Plain`.
+    @system
+    pub fn read(self) -> T {
+        // Safety: the caller answers for the address.
+        @system { read_at<T>(self.at) }
+    }
+
+    /// The value of a register of a device: exactly one read, which stays
+    /// where it is among the other volatile ones.
+    ///
+    /// Safety: the address is a multiple of the size and allows the read, and
+    /// the bytes there are a valid `T`.
+    @system
+    pub fn volatile_read(self) -> T
+        where T: Plain
+    {
+        comptime assert(one_step<T>(), "a volatile access has 1, 2, 4 or 8 bytes");
+        // Safety: the caller answers for the address.
+        @system { volatile_read_at<T>(self.at) }
+    }
+
+    /// The address `n` elements further.
+    pub fn offset(self, n: Int) -> Ptr<T> => Ptr { at: further<T>(self.at, n) };
+
+    /// The same address, seen as another type.
+    pub fn cast<U>(self) -> Ptr<U> => Ptr { at: self.at };
+
+    /// The same address, also for writing. The memory has to allow that.
+    pub fn as_mut(self) -> PtrMut<T> => PtrMut { at: self.at };
+}
+
+/// The address of a `T`, for reading and writing.
+@derive(Plain)
+pub struct PtrMut<T> { at: UInt }
+
+impl<T> PtrMut<T> {
+    /// The address that is never valid.
+    pub fn null() -> PtrMut<T> => PtrMut { at: 0 };
+
+    /// The address with this number.
+    pub fn at(n: UInt) -> PtrMut<T> => PtrMut { at: n };
+
+    pub fn is_null(self) -> Bool => self.at == 0;
+
+    pub fn addr(self) -> UInt => self.at;
+
+    /// The value at the address, which has no owner there afterwards.
+    ///
+    /// Safety: as for `Ptr.read`.
+    @system
+    pub fn read(self) -> T {
+        // Safety: the caller answers for the address.
+        @system { read_at<T>(self.at) }
+    }
+
+    /// Puts `x` at the address. A value that was there isn't destroyed.
+    ///
+    /// Safety: the memory is large enough for a `T`, and nothing else uses it.
+    @system
+    pub fn write(self, own x: T) -> () {
+        // Safety: the caller answers for the address.
+        @system { write_at<T>(self.at, x); }
+    }
+
+    /// The value of a register of a device: exactly one read, which stays
+    /// where it is among the other volatile ones.
+    ///
+    /// Safety: the address is a multiple of the size and allows the read, and
+    /// the bytes there are a valid `T`.
+    @system
+    pub fn volatile_read(self) -> T
+        where T: Plain
+    {
+        comptime assert(one_step<T>(), "a volatile access has 1, 2, 4 or 8 bytes");
+        // Safety: the caller answers for the address.
+        @system { volatile_read_at<T>(self.at) }
+    }
+
+    /// Writes a register of a device: exactly one write, which stays where it
+    /// is among the other volatile accesses.
+    ///
+    /// Safety: the address is a multiple of the size, and allows the write.
+    @system
+    pub fn volatile_write(self, x: T) -> ()
+        where T: Plain
+    {
+        comptime assert(one_step<T>(), "a volatile access has 1, 2, 4 or 8 bytes");
+        // Safety: the caller answers for the address.
+        @system { volatile_write_at<T>(self.at, x); }
+    }
+
+    /// The address `n` elements further.
+    pub fn offset(self, n: Int) -> PtrMut<T> => PtrMut { at: further<T>(self.at, n) };
+
+    /// The same address, seen as another type.
+    pub fn cast<U>(self) -> PtrMut<U> => PtrMut { at: self.at };
+
+    /// The same address, only for reading.
+    pub fn as_const(self) -> Ptr<T> => Ptr { at: self.at };
+}
+
+/// Whether the processor reads and writes a `T` at once.
+fn one_step<T>() -> Bool => [1, 2, 4, 8].contains(size_of<T>());
+
+/// The address `n` values of type `T` after `at`.
+fn further<T>(at: UInt, n: Int) -> UInt {
+    // Safety: an `Int` and a `UInt` have the same size, and any bytes are right
+    // for both.
+    @system { at.wrapping_add(bits_of<Int, UInt>(n * size_of<T>())) }
+}
+
+/// The value at an address.
+///
+/// Safety: as for `Ptr.read`.
+@builtin
+@system
+pub fn read_at<T>(at: UInt) -> T;
+
+/// Puts `x` at an address.
+///
+/// Safety: as for `PtrMut.write`.
+@builtin
+@system
+pub fn write_at<T>(at: UInt, own x: T) -> ();
+
+/// The address of `x`, which is valid until the function that calls this one
+/// ends.
+@builtin
+pub fn address_of<T>(mut x: T) -> UInt;
+
+/// Calls `f` with the address of `x`, which is valid until `f` ends.
+pub fn with_ptr<T, R, E: Error>(mut x: T, f: fn(PtrMut<T>) -> R fails E) -> R fails E {
+    try f(PtrMut.at(address_of(&x)))
+}
+
+/// Lends the value at `at` to `f`, where it is. The value stays there, also when
+/// `f` fails or panics.
+///
+/// Safety: a valid `T` is at `at`, and nothing else uses this memory until `f`
+/// ends.
+@system
+pub fn lend_at<T, R, E: Error>(at: PtrMut<T>, f: fn(mut T) -> R fails E) -> R fails E {
+    // Safety: a `Box` is the address of its value. This one never gives the
+    // memory back, and only `f` uses it.
+    @system {
+        mut lent = bits_of<UInt, Box<T>>(at.addr());
+        defer forget(lent);
+        try f(&lent)
+    }
+}
+
+/// The address of `size` bytes that the allocator of the runtime gives.
+@builtin
+fn take_memory(size: Int) -> UInt;
+
+/// Safety: `at` came from `take_memory(size)`, and nothing uses it any more.
+@builtin
+@system
+fn return_memory(at: UInt, size: Int) -> ();
+
+/// New memory with `size` bytes, aligned to 16. The bytes have no known value.
+pub fn allocate(size: Int) -> PtrMut<Byte> {
+    assert(size > 0, "`sys.allocate` needs a size above 0");
+    PtrMut.at(take_memory(size))
+}
+
+/// Tells `--sys-check` that nothing may use `size` bytes from `p` on until
+/// `mark_used`, as in memory that a package divides itself. Without it, this
+/// does nothing. Only whole groups of 8 bytes are marked.
+pub fn mark_free(p: PtrMut<Byte>, size: Int) -> () {
+    _ = (p, size);
+}
+
+/// Tells `--sys-check` that `size` bytes from `p` on are in use again.
+pub fn mark_used(p: PtrMut<Byte>, size: Int) -> () {
+    _ = (p, size);
+}
+
+/// Gives memory back.
+///
+/// Safety: `p` came from `allocate(size)`, and nothing uses it any more.
+@system
+pub fn free(p: PtrMut<Byte>, size: Int) -> () {
+    // Safety: the caller answers for the memory.
+    @system { return_memory(p.addr(), size); }
+}
+
+/// The value at an address, read in one step.
+///
+/// Safety: as for `Ptr.volatile_read`.
+@builtin
+@system
+fn volatile_read_at<T>(at: UInt) -> T;
+
+/// Puts `x` at an address in one step.
+///
+/// Safety: as for `PtrMut.volatile_write`.
+@builtin
+@system
+fn volatile_write_at<T>(at: UInt, x: T) -> ();
+
+/// Copies `n` bytes, from the first one on.
+///
+/// Safety: both places have `n` bytes. If they overlap, `to` is below `from`.
+@builtin
+@system
+pub fn copy_bytes(to: UInt, from: UInt, n: Int) -> ();
+
+/// The bytes of `x`, seen as a `U`. `x` stays what it is.
+///
+/// Safety: `U` has the size of `T`, and the caller answers for having two
+/// values where the program knows of one.
+@builtin
+@system
+pub fn bits_of<T, U>(x: T) -> U;
+
+/// Puts the bytes of `bits` into `x`, whose old value isn't destroyed.
+///
+/// Safety: as for `bits_of`.
+@builtin
+@system
+pub fn set_bits<T, U>(mut x: T, own bits: U) -> ();
+
+/// Ends the life of `x` without destroying it.
+///
+/// Safety: what `x` owns has another owner now.
+@builtin
+@system
+pub fn forget<T>(own x: T) -> ();
+
+/// The square root.
+@builtin
+pub fn square_root(x: Float) -> Float;
+
+/// Whether anything happens when a `T` is destroyed.
+@builtin
+pub fn destroys<T>() -> Bool;
+
+/// The address of the function that destroys a `T`, or 0 when nothing happens
+/// then. It is called with the address of the value and that of a list of
+/// steps (`std/runtime/steps.tsr`), to which it can add some of them.
+@builtin
+pub fn step_of<T>() -> UInt;
+
+/// Calls the function at `f`, which `step_of` or a table of the compiler
+/// gave.
+///
+/// Safety: there is a value at `at` that isn't used afterwards.
+@builtin
+@system
+pub fn call_at(f: UInt, at: UInt, list: UInt) -> ();
+
+/// Whether `a` is smaller than `b`.
+///
+/// Safety: `T` is an integer type or `Char`.
+@builtin
+@system
+pub fn scalar_less<T>(a: T, b: T) -> Bool;
+
+/// The value after `x`, or before it.
+///
+/// Safety: as for `scalar_less`, and there is such a value.
+@builtin
+@system
+pub fn scalar_next<T>(x: T, up: Bool) -> T;
+
+/// The size of a `T` in bytes.
+@builtin
+pub fn size_of<T>() -> Int;
+
+/// The alignment of a `T` in bytes.
+@builtin
+pub fn align_of<T>() -> Int;
+
+/// The byte at which the field `field` of a struct with a fixed layout starts.
+/// The name is written as a text in the call.
+@builtin
+pub fn offset_of<T>(field: Str) -> Int;
+
+/// The address of memory that exists once in the process, with room for one
+/// `T`. Every byte is 0 at the start. The address is a multiple of `align`, a
+/// power of two up to 4096, and of the alignment of `T`.
+///
+/// Safety: a `T` whose bytes are all 0 is valid.
+@builtin
+@system
+pub fn static_of<T>(comptime align: Int = 1) -> UInt;
+
+/// The size of the memory that each thread has for itself.
+pub val LOCALS: Int = 4096;
+
+/// The address of memory that exists once for each thread, with room for one
+/// `T`. A task can go on in another thread after it waited, so the address is
+/// only valid until then.
+///
+/// Safety: as for `static_of`.
+@builtin
+@system
+pub fn local_of<T>() -> UInt;
+
+/// Which reads and writes of the same thread stay before or after an atomic
+/// operation, as other threads see them.
+pub enum Order {
+    /// None. The operation is still one step.
+    Relaxed,
+    /// What comes later stays after this read.
+    Acquire,
+    /// What comes earlier stays before this write.
+    Release,
+    /// Both, for an operation that reads and writes.
+    AcquireRelease,
+    /// Both, and all threads see all these operations in the same order.
+    Sequential,
+}
+
+/// The value at an address. This function and the next ones are one step for
+/// all threads.
+///
+/// Safety: `T` is a whole number, `Bool` or `Char`. The memory is valid, and
+/// the address is a multiple of the size.
+@builtin
+@system
+pub fn atomic_load<T>(at: UInt, comptime order: Order = .Sequential) -> T;
+
+/// Safety: as for `atomic_load`, and `T` has at most 64 bits.
+@builtin
+@system
+pub fn atomic_store<T>(at: UInt, x: T, comptime order: Order = .Sequential) -> ();
+
+/// Puts `x` at an address, and gives the old value.
+///
+/// Safety: as for `atomic_store`.
+@builtin
+@system
+pub fn atomic_swap<T>(at: UInt, x: T, comptime order: Order = .Sequential) -> T;
+
+/// Adds `x` to the number at an address without looking whether the result
+/// fits, and gives the old value.
+///
+/// Safety: as for `atomic_store`.
+@builtin
+@system
+pub fn atomic_add<T>(at: UInt, x: T, comptime order: Order = .Sequential) -> T;
+
+/// Puts `new` at an address if `expected` is there, and gives the old value.
+///
+/// Safety: as for `atomic_load`.
+@builtin
+@system
+pub fn atomic_compare_swap<T>(
+    at: UInt,
+    expected: T,
+    new: T,
+    comptime order: Order = .Sequential,
+) -> T;
+
+/// Orders the reads and writes before it and after it, without an access of
+/// its own, for other threads and for devices.
+@builtin
+pub fn fence(comptime order: Order) -> ();
+
+/// The same, but only for the compiler: enough between a thread and an
+/// interrupt or a signal on the same processor.
+@builtin
+pub fn compiler_fence(comptime order: Order) -> ();
+
+/// The address of the frame of the function that calls this one. The frame
+/// starts with the address of the caller's frame, or 0, and then the address
+/// in the caller where the function returns to.
+@builtin
+pub fn this_frame() -> UInt;
+
+/// Starts a thread with the call `clone` of Linux: its flags, and the address
+/// of a frame at the end of its stack, as for `switch_stack`. The result is
+/// the number of the thread, or below 0 that of an error. `locals` is the
+/// address of its own memory, for `local_of`.
+///
+/// Safety: the function of the frame never returns.
+@builtin
+@system
+pub fn start_thread(flags: UInt, stack: UInt, locals: UInt) -> Int;
+
+/// The address of the limit of the stack in this thread (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, the stack
+/// check). It is 0 at the start, which no stack reaches.
+@builtin
+pub fn stack_limit() -> UInt;
+
+/// Goes on with another stack. The address of this one's state is written to
+/// `from`; it looks like a frame. Returns when something switches back.
+///
+/// Safety: `to` was written by a switch, or is the address of a frame with 0
+/// and the address of a function that never returns.
+@builtin
+@system
+pub fn switch_stack(from: UInt, to: UInt) -> ();
+
+/// The address of the table of calls (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, panics).
+@builtin
+pub fn call_table() -> UInt;
+
+/// Leaves this function, and goes on in the cleanup block at `to` of the
+/// active function whose frame is at `frame`.
+///
+/// Safety: both come from the frames and the table of calls. Nothing in the
+/// functions between them is destroyed.
+@builtin
+@system
+pub fn land_at(frame: UInt, to: UInt) -> Never;
+
+/// Calls `f`. The result is `none` when it panicked: the panic waits for
+/// `caught` of `std/runtime`.
+@builtin
+pub fn catching<T, E>(f: fn() -> T fails E) -> Option<Result<T, E>>;
+
+/// Whether the program calls functions of C libraries. Only then the C library
+/// is there.
+@builtin
+pub fn has_c() -> Bool;
+
+/// The address of the number of C functions that the program calls, followed
+/// by the address of the name of each. There are none in an object file.
+@builtin
+pub fn c_names() -> UInt;
+
+/// Where the addresses of these functions are.
+@builtin
+pub fn c_table() -> UInt;
+
+/// The function for `pthread_create`. The thread goes on with the frame that it
+/// gets, as for `switch_stack`. The address of its own memory comes after the
+/// frame.
+@builtin
+pub fn c_thread() -> UInt;
+
+/// The function that the system calls for a signal. It writes the number of the
+/// signal to a file, whose number takes the place of the address that a handler
+/// returns to. Everything else goes on as before.
+@builtin
+pub fn on_signal() -> UInt;
+
+/// Calls the C function at `f`: with a block of arguments and the size of the
+/// part for the stack, as `crates/lir/src/interop.rs` makes them.
+///
+/// Safety: `has_c()` is true, and the block fits the function.
+@builtin
+@system
+pub fn run_c(block: UInt, f: UInt, size: UInt) -> ();
+
+/// Calls the function of the C library with this number in
+/// `crates/lir/src/interop.rs`.
+///
+/// Safety: `has_c()` is true, and the arguments are what the function expects.
+@builtin
+@system
+pub fn call_c<comptime K: Int>(comptime f: Int, args: [UInt; K]) -> UInt;
+
+/// Calls the function at `f`, which follows the rules of C, on the current
+/// stack.
+///
+/// Safety: the function needs little stack and no memory of a C library.
+@builtin
+@system
+pub fn call_here(f: UInt, a: UInt, b: UInt) -> UInt;
+
+// ---- Programs without an operating system ----
+
+struct StartValue { n: UInt }
+
+/// The number that the loader left for a program without an operating system:
+/// what the first argument of a C function would be.
+pub fn start_value() -> UInt {
+    // Safety: any bytes are right for a number.
+    @system { read_at<UInt>(static_of<StartValue>()) }
+}
+
+pub(pkg) fn set_start_value(n: UInt) -> () {
+    // Safety: the runtime does this before anything reads it.
+    @system { write_at<UInt>(static_of<StartValue>(), n); }
+}
+
+/// What a program without an operating system shows when it ends with a panic
+/// or a fatal error.
+pub struct PanicReport { at: UInt }
+
+/// The most bytes in a line of a report.
+val LINE_SIZE: Int = 256;
+
+/// The bytes of a text that is part of the program, or stays until its end.
+struct Words { data: UInt, len: Int, owner: UInt }
+
+/// Safety: there is UTF-8 of `len` bytes at `data`, which stays as it is.
+@system
+fn line_at(data: UInt, len: Int) -> Str {
+    // Safety: the caller answers for the bytes. No owner has to free them.
+    @system {
+        mut n = len.min(LINE_SIZE);
+        // Not in the middle of a character.
+        while n < len && n > 0 && read_at<Byte>(data + UInt(n)) / 64 == 2 { n -= 1; }
+        bits_of<Words, Str>(Words { data, len: n, owner: 0 })
+    }
+}
+
+impl PanicReport {
+    /// Safety: `at` is the address of a complete report of the runtime
+    /// (`std/runtime/bare.tsr`).
+    @system
+    pub(pkg) fn of(at: UInt) -> PanicReport => PanicReport { at };
+
+    /// Whether the program ended at once: after a second panic, or because the
+    /// stack or the memory is used up. Then nothing was cleaned up.
+    pub fn is_fatal(self) -> Bool {
+        // Safety: a report starts with this number.
+        @system { read_at<UInt>(self.at) != 0 }
+    }
+
+    /// Calls `f` with each line: the message, then the calls that led there.
+    /// A line has at most 256 bytes, and no end of a line.
+    pub fn lines(self, f: fn(Str) -> ()) -> () {
+        // Safety: a report has the number of its parts, and for each one its
+        // kind, its address and its size: a text, or the addresses of lines
+        // that start with their size.
+        @system {
+            val report: PtrMut<UInt> = PtrMut.at(self.at);
+            for i in 0..Int(report.offset(1).read()) {
+                val part = report.offset(2 + i * 3);
+                val (at, n) = (part.offset(1).read(), Int(part.offset(2).read()));
+                if part.read() == 1 {
+                    for j in 0..n {
+                        val line = read_at<UInt>(at + UInt(j * 8));
+                        // The two highest bits aren't part of the size.
+                        f(line_at(line + 8, read_at<Int>(line) & 4611686018427387903));
+                    }
+                    continue;
+                }
+                mut start = 0;
+                for j in 0..=n {
+                    if j == n || read_at<Byte>(at + UInt(j)) == 10 {
+                        f(line_at(at + UInt(start), j - start));
+                        start = j + 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Calls the function of the program with `@supplies(pages)`.
+///
+/// Safety: the size is a multiple of 4096, and above 0.
+@builtin
+@system
+pub(pkg) fn more_pages(size: Int) -> Option<PtrMut<Byte>>;
+
+/// Calls the function of the program with `@supplies(panic)`.
+@builtin
+pub(pkg) fn show_panic(report: PanicReport) -> Never;
+
+/// Turns interrupts off and stops the processor for ever.
+@builtin
+pub fn halt() -> Never;
+
+/// What an instruction for ports takes. Nothing else can implement it.
+pub(pkg) trait PortValue: Plain {}
+
+impl PortValue for UInt8 {}
+impl PortValue for UInt16 {}
+impl PortValue for UInt32 {}
+
+/// Reads from a port: a `UInt8`, a `UInt16` or a `UInt32`.
+///
+/// Safety: a device has this port, and it can be read now.
+@system
+pub fn port_read<T: PortValue>(port: UInt16) -> T {
+    // Safety: the caller answers for the port.
+    @system { read_port<T>(port) }
+}
+
+/// Safety: as for `port_read`.
+@builtin
+@system
+fn read_port<T>(port: UInt16) -> T;
+
+/// Writes to a port: a `UInt8`, a `UInt16` or a `UInt32`.
+///
+/// Safety: a device has this port, and what it does with `x` changes no memory
+/// that belongs to something else.
+@system
+pub fn port_write<T: PortValue>(port: UInt16, x: T) -> () {
+    // Safety: the caller answers for the port.
+    @system { write_port<T>(port, x); }
+}
+
+/// Safety: as for `port_write`.
+@builtin
+@system
+fn write_port<T>(port: UInt16, x: T) -> ();
+
+/// The control register 0, 2, 3, 4 or 8.
+///
+/// Safety: the program runs with all rights.
+@builtin
+@system
+pub fn read_control(comptime n: Int) -> UInt;
+
+/// Changes the control register 0, 3, 4 or 8.
+///
+/// Safety: the program runs with all rights, and the memory that it uses stays
+/// where it is.
+@builtin
+@system
+pub fn write_control(comptime n: Int, x: UInt) -> ();
+
+/// A register that belongs to a model of the processor.
+///
+/// Safety: this processor has it.
+@builtin
+@system
+pub fn read_msr(n: UInt32) -> UInt;
+
+/// Changes a register that belongs to a model of the processor.
+///
+/// Safety: this processor has it and allows `x`, and what it changes doesn't
+/// break this program.
+@builtin
+@system
+pub fn write_msr(n: UInt32, x: UInt) -> ();
+
+/// What the processor says about itself.
+@repr(C)
+@derive(Plain, Debug, Eq)
+pub struct CpuId { pub a: UInt32, pub b: UInt32, pub c: UInt32, pub d: UInt32 }
+
+/// Safety: there is room for a `CpuId` at `to`.
+@builtin
+@system
+fn cpuid_to(leaf: UInt32, part: UInt32, to: UInt) -> ();
+
+/// The answer of the processor to the question `leaf`, some of which have
+/// several parts.
+pub fn cpuid(leaf: UInt32, part: UInt32 = 0) -> CpuId {
+    mut found = CpuId { a: 0, b: 0, c: 0, d: 0 };
+    // Safety: the address is that of a `CpuId`.
+    @system { cpuid_to(leaf, part, address_of(&found)); }
+    found
+}
+
+/// Safety: as for `load_gdt`. The last byte of the table is in the highest 16
+/// bits of `last`.
+@builtin
+@system
+fn load_gdt_at(table: UInt, last: UInt) -> ();
+
+/// Safety: as for `load_gdt_at`.
+@builtin
+@system
+fn load_idt_at(table: UInt, last: UInt) -> ();
+
+/// The position of the last byte of a table, as the processor takes it.
+fn last_byte(size: Int) -> UInt {
+    assert(size > 0 && size <= 65536, "a table of the processor has 1 to 65536 bytes");
+    UInt(size - 1) << 48
+}
+
+/// Uses another table of segments, with `size` bytes. The segments in use stay
+/// as they are until `load_segments`.
+///
+/// Safety: the table is right, and stays where it is.
+@system
+pub fn load_gdt(table: Ptr<UInt>, size: Int) -> () {
+    // Safety: the caller answers for the table.
+    @system { load_gdt_at(table.addr(), last_byte(size)); }
+}
+
+/// Uses another table of interrupts, with `size` bytes.
+///
+/// Safety: the table is right, and stays where it is. Each function in it fits
+/// its interrupt.
+@system
+pub fn load_idt(table: Ptr<UInt>, size: Int) -> () {
+    // Safety: the caller answers for the table.
+    @system { load_idt_at(table.addr(), last_byte(size)); }
+}
+
+/// Uses the segment `code` for code, and `data` for data and the stack.
+///
+/// Safety: the table of segments has both, for 64-bit code with all rights.
+@builtin
+@system
+pub fn load_segments(code: UInt16, data: UInt16) -> ();
+
+/// Uses the segment that names the stacks for interrupts.
+///
+/// Safety: the table of segments has it, and it isn't in use yet.
+@builtin
+@system
+pub fn load_task(segment: UInt16) -> ();
+
+/// Lets the processor look up the page at this address again.
+@builtin
+pub fn forget_page(at: UInt) -> ();
+
+/// Turns interrupts off. Says whether they were on.
+@builtin
+pub fn interrupts_off() -> Bool;
+
+/// Turns interrupts on.
+///
+/// Safety: the table of interrupts is ready, and nothing that an interrupt uses
+/// is being changed.
+@builtin
+@system
+pub fn interrupts_on() -> ();
+
+/// Turns interrupts on and stops the processor until one came. None can come
+/// between the two.
+///
+/// Safety: as for `interrupts_on`.
+@builtin
+@system
+pub fn wait_for_interrupt() -> ();
+
+/// The lowest address of the first stack of the program.
+@builtin
+pub(pkg) fn first_stack() -> UInt;
+
+/// The start of the 2 GiB with the program: 0, or the highest ones.
+@builtin
+pub(pkg) fn code_start() -> UInt;
+
+/// A system call of Linux. A negative result is an error number.
+///
+/// Safety: the arguments are what the call `n` expects.
+@builtin
+@system
+pub fn syscall<comptime K: Int>(comptime n: Int, args: [UInt; K]) -> Int;
+
+/// What the processor saved when an interrupt came: where the interrupted code
+/// goes on, and with what.
+@repr(C)
+pub struct Interrupted {
+    pub address: UInt,
+    pub code_segment: UInt,
+    pub flags: UInt,
+    pub stack: UInt,
+    pub stack_segment: UInt,
+}
+
+/// The address of `x`, as `address_of`, for reading.
+@builtin
+fn place_of<T>(x: T) -> UInt;
+
+impl Interrupted {
+    /// One with zeros, for a test that calls such a function itself.
+    pub fn example() -> Interrupted => Interrupted {
+        address: 0,
+        code_segment: 0,
+        flags: 0,
+        stack: 0,
+        stack_segment: 0,
+    };
+
+    /// Lets the interrupted code go on with `next`.
+    ///
+    /// Safety: `self` is what the function got from the interrupt, and code can
+    /// go on at the address in `next`, with its segments and its stack.
+    @system
+    pub fn go_on_with(self, next: Interrupted) -> () {
+        // Safety: the processor reads these numbers when the function ends.
+        @system { write_at<[UInt; 5]>(place_of(self), bits_of<Interrupted, [UInt; 5]>(next)); }
+    }
+}
+
+/// The address for the table of interrupts: of the code that saves the
+/// registers and calls `f`, the name of a function with `@interrupt`.
+@builtin
+pub fn interrupt_entry<F>(f: F) -> UInt;

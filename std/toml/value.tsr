@@ -1,0 +1,172 @@
+//! `Value`, for documents whose shape isn't known
+//! (`https://github.com/tsootr/std-docs/blob/main/toml.md`).
+
+import std/data.{Data, DecodeError, Decoder, Encoder, wrong};
+
+/// A value of TOML. Dates and times are the texts that are written there.
+@derive(Eq, Debug, Copy)
+pub enum Value {
+    Str(Str),
+    Int(Int),
+    Float(Float),
+    Bool(Bool),
+    /// A date and a time with their zone: `2026-03-01T09:00:00Z`.
+    Time(Str),
+    Date(Str),
+    LocalDateTime(Str),
+    LocalTime(Str),
+    Array(List<Value>),
+    Table(Map<Str, Value>),
+}
+
+impl Value {
+    /// `value` in this form.
+    pub fn of<T: Data>(value: T) -> Value {
+        val result: Rc<Cell<Option<Value>>> = Rc.new(Cell.new(none));
+        mut to: Encoder = TomlEncoder.new(result.copy());
+        value.encode(&to);
+        result.replace(none) ?? panic("a value was written")
+    }
+
+    /// The typed value that it describes.
+    pub fn decode<T: Data>(self) -> T fails TomlError {
+        try decode_from<T>(self.to_content(), "")
+    }
+
+    /// What is at a dotted path: `v.get("database.url")`.
+    pub fn get(self, path: Str) -> Option<Value> {
+        mut found = self.copy();
+        for key in path.split(".") {
+            found = match found {
+                .Table(t) => try t.get(key),
+                _ => return none,
+            };
+        }
+        some(found)
+    }
+
+    /// The text of a string.
+    pub fn as_str(self) -> Option<Str> => match self {
+        .Str(s) => some(s.copy()),
+        _ => none,
+    };
+
+    /// The integer.
+    pub fn as_int(self) -> Option<Int> => match self {
+        .Int(n) => some(n),
+        _ => none,
+    };
+
+    /// The float.
+    pub fn as_float(self) -> Option<Float> => match self {
+        .Float(f) => some(f),
+        _ => none,
+    };
+
+    /// The boolean.
+    pub fn as_bool(self) -> Option<Bool> => match self {
+        .Bool(b) => some(b),
+        _ => none,
+    };
+
+    /// The items of an array.
+    pub fn as_array(self) -> Option<List<Value>> => match self {
+        .Array(items) => some(items.copy()),
+        _ => none,
+    };
+
+    /// The entries of a table.
+    pub fn as_table(self) -> Option<Map<Str, Value>> => match self {
+        .Table(t) => some(t.copy()),
+        _ => none,
+    };
+
+    /// The value as TOML: a table as a whole document, and any other value as it is
+    /// written behind a key.
+    pub fn to_str(self) -> Str {
+        mut out = "";
+        match self {
+            .Table(t) => write_table(&out, "", t),
+            _ => write_inline(&out, self),
+        }
+        out
+    }
+
+    /// The same without the places.
+    fn from_content(own c: Content) -> Value => match c {
+        .Str(s) => .Str(s),
+        .Int(n) => .Int(n),
+        .Float(f) => .Float(f),
+        .Bool(b) => .Bool(b),
+        .Time(s) => .Time(s),
+        .Date(s) => .Date(s),
+        .LocalDateTime(s) => .LocalDateTime(s),
+        .LocalTime(s) => .LocalTime(s),
+        .Array(all) => .Array(all.map(fn(p) => Value.from_content(p.content.copy()))),
+        .Table(all) => .Table(Map.of(all.map(
+            fn(e) => (e.key.copy(), Value.from_content(e.value.content.copy())),
+        ))),
+    };
+
+    /// The same with places that say nothing.
+    fn to_content(self) -> Content {
+        val at = Place { start: 0, end: 0 };
+        match self {
+            .Str(s) => .Str(s.copy()),
+            .Int(n) => .Int(n),
+            .Float(f) => .Float(f),
+            .Bool(b) => .Bool(b),
+            .Time(s) => .Time(s.copy()),
+            .Date(s) => .Date(s.copy()),
+            .LocalDateTime(s) => .LocalDateTime(s.copy()),
+            .LocalTime(s) => .LocalTime(s.copy()),
+            .Array(all) => .Array(all.map(fn(v) => Placed { content: v.to_content(), at })),
+            .Table(t) => {
+                mut entries: List<Entry> = [];
+                for (key, v) in t {
+                    val value = Placed { content: v.to_content(), at };
+                    entries.push(Entry { key: key.copy(), key_at: at, value });
+                }
+                .Table(entries)
+            }
+        }
+    }
+}
+
+impl Show for Value {
+    fn show(self) -> Str => self.to_str();
+}
+
+/// Other formats have no dates, so they get the texts. `to_str` keeps them.
+impl Data for Value {
+    fn encode(self, mut to: Encoder) -> () {
+        match self {
+            .Str(s) | .Time(s) | .Date(s) | .LocalDateTime(s) | .LocalTime(s) => to.str(s),
+            .Int(n) => n.encode(&to),
+            .Float(f) => f.encode(&to),
+            .Bool(b) => to.bool(b),
+            .Array(items) => items.encode(&to),
+            .Table(t) => t.encode(&to),
+        }
+    }
+    fn decode(mut from: Decoder) -> Value fails DecodeError => match try from.kind() {
+        "boolean" => .Bool(try from.bool()),
+        "integer" => .Int(try Int.decode(&from)),
+        "float" => .Float(try Float.decode(&from)),
+        "number" => value_of_number(try from.number("number")),
+        "string" => .Str(try from.str()),
+        "date-time" => .Time(try from.str()),
+        "date" => .Date(try from.str()),
+        "local date-time" => .LocalDateTime(try from.str()),
+        "local time" => .LocalTime(try from.str()),
+        "array" => .Array(try List<Value>.decode(&from)),
+        "table" | "object" => .Table(try Map<Str, Value>.decode(&from)),
+        _ => fail try wrong(&from, "a value that TOML has"),
+    };
+}
+
+/// The integer or the float with these digits.
+fn value_of_number(text: Str) -> Value {
+    if Result.of(fn() => try Int.parse(text)) is ok(n) { return .Int(n); }
+    .Float(Float.parse(text) catch { _ => panic("{text} isn't a number") })
+}

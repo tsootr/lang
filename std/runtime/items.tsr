@@ -1,0 +1,166 @@
+//! How compiled programs keep a `List` (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, layout
+//! of values).
+
+import std/sys.{copy_bytes, destroys, PtrMut, size_of};
+
+/// The items of a `List`: where they are, how many there are, and for how
+/// many there is room. The room is 0 for items that are part of the program.
+///
+/// *Valid* items are the only ones with their memory. Values are at its first
+/// `len` places.
+@derive(Plain)
+pub struct Items { pub data: UInt, pub len: Int, pub room: Int }
+
+/// The items of a list that are taken one by one, from `next` on.
+@derive(Plain)
+pub struct Taken { pub items: Items, pub next: Int }
+
+/// The place of the item `i`.
+pub(pkg) fn item_at<T>(l: Items, i: Int) -> PtrMut<T> => PtrMut.at(l.data).offset(i);
+
+/// No items, with room for `room` of them.
+pub fn items_with<T>(room: Int) -> Items {
+    if room <= 0 { return Items { data: 0, len: 0, room: 0 }; }
+    Items { data: allocate(room * size_of<T>()), len: 0, room: room }
+}
+
+/// Gives back the memory of a list, whose items have other owners.
+///
+/// Safety: `l` came from `items_with<T>` or `grow<T>`, or is part of the
+/// program. Nothing uses it afterwards.
+@system
+pub fn free_items<T>(l: Items) -> () {
+    // Safety: the caller answers for `l`.
+    if l.room > 0 { @system { free(l.data, l.room * size_of<T>()); } }
+}
+
+/// Makes room for `more` items at the end.
+///
+/// Safety: `l` has valid items of type `T`.
+@system
+pub fn grow<T>(mut l: Items, more: Int) -> () {
+    if l.len + more <= l.room { return; }
+    // Without a call that could give way to another task: the list can belong
+    // to a channel.
+    mut room = if l.room < 2 { 4 } else { l.room * 2 };
+    if room < l.len + more { room = l.len + more; }
+    // Safety: if the pages move, the list has only the new address.
+    val moved = @system { move_pages(l.data, l.room * size_of<T>(), room * size_of<T>()) };
+    if moved != 0 {
+        l.data = moved;
+        l.room = room;
+        return;
+    }
+    mut out = items_with<T>(room);
+    out.len = l.len;
+    // Safety: `out` has room for all items, which move there.
+    @system {
+        copy_bytes(out.data, l.data, l.len * size_of<T>());
+        free_items<T>(l);
+    }
+    l = out;
+}
+
+/// Makes a hole at `at`, which the caller fills.
+///
+/// Safety: `l` has valid items of type `T`, and `at` is from 0 to their number.
+/// Nothing reads the hole before a value is there.
+@system
+pub fn open_at<T>(mut l: Items, at: Int) -> PtrMut<T> {
+    // Safety: there is room for one more, and the items after `at` move there,
+    // starting with the last one.
+    @system {
+        grow<T>(&l, 1);
+        mut i = l.len;
+        while i > at {
+            item_at<T>(l, i).write(item_at<T>(l, i - 1).read());
+            i -= 1;
+        }
+    }
+    l.len += 1;
+    item_at<T>(l, at)
+}
+
+/// Takes the item `at` out, and closes the hole.
+///
+/// Safety: `l` has valid items of type `T`, and `at` is one of them.
+@system
+pub fn close_at<T>(mut l: Items, at: Int) -> T {
+    // Safety: the item leaves the list, and those after it move down by one.
+    @system {
+        val x = item_at<T>(l, at).read();
+        // A list that is part of the program can't be written.
+        grow<T>(&l, if l.room == 0 { 1 } else { 0 });
+        l.len -= 1;
+        val here = item_at<T>(l, at);
+        copy_bytes(here.addr(), here.offset(1).addr(), (l.len - at) * size_of<T>());
+        x
+    }
+}
+
+/// Safety: `l` has valid items of type `T` that can be written, and `i` and `j`
+/// are two of them.
+@system
+pub fn swap_items<T>(l: Items, i: Int, j: Int) -> () {
+    val (a, b) = (item_at<T>(l, i), item_at<T>(l, j));
+    // Safety: the caller answers for both. Each value is at one place at the
+    // end.
+    @system {
+        val x = a.read();
+        a.write(b.read());
+        b.write(x);
+    }
+}
+
+pub fn bad_index(i: Int, len: Int) -> Never => panic_ints(
+    "index ",
+    i,
+    " is out of bounds for length ",
+    len,
+    "",
+);
+
+pub fn check_index(i: Int, len: Int) -> () {
+    if i < 0 || i >= len { bad_index(i, len); }
+}
+
+/// Called when a `List<T>` is destroyed.
+///
+/// Safety: `l` has valid items of type `T`, and nothing uses it afterwards.
+@system
+pub fn end_list<T>(own l: Items) -> () {
+    // Safety: the caller answers for `l`.
+    @system { end_from<T>(l, 0); }
+}
+
+/// Called when an `OwnItems<T>` is destroyed.
+///
+/// Safety: as for `end_list`. The items before `next` were taken.
+@system
+pub fn end_taken<T>(own t: Taken) -> () {
+    // Safety: the caller answers for `t`.
+    @system { end_from<T>(t.items, t.next); }
+}
+
+/// Destroys the items from `start` on, and then the memory. When the `drop`
+/// of an item panics, the others are destroyed all the same.
+///
+/// Safety: values of type `T` are in `l` from `start` on, and nothing uses it
+/// afterwards.
+@system
+fn end_from<T>(l: Items, start: Int) -> () {
+    // Safety: the caller answers for `l`. `i` counts an item before it is
+    // destroyed, so none is destroyed twice.
+    @system {
+        if !destroys<T>() {
+            free_items<T>(l);
+            return;
+        }
+        mut i = start;
+        defer if i < l.len { end_from<T>(l, i); } else { free_items<T>(l); };
+        while i < l.len {
+            i += 1;
+            _ = item_at<T>(l, i - 1).read();
+        }
+    }
+}

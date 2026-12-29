@@ -1,0 +1,604 @@
+//! Stand-ins for the standard capabilities (`https://github.com/tsootr/std-docs/blob/main/testing.md`, fakes).
+
+import std/fs.{DirEntry, File, FileHandle, FileKind, FsError, Metadata, OpenOptions};
+import std/io;
+import std/io.{IoError};
+import std/os.{Child, ChildHandle, ChildInput, Command, Output, ProcessError, Programs, Streams};
+import std/prelude.{Timeline};
+import std/sync.{Mutex};
+import std/term.{ColorSupport, Stream, TermSize, with_marks};
+
+/// Standard input from a text, and what the program writes. A copy is the
+/// same streams.
+pub struct CaptureStdio {
+    streams: Arc<Mutex<Captured>>,
+    terminal: Option<TermSize>,
+    colors: ColorSupport,
+}
+
+struct Captured { input: Bytes, out: Bytes, err: Bytes }
+
+impl CaptureStdio {
+    /// Streams whose input is `stdin`. With `terminal`, each of them is a
+    /// terminal of that size. `colors` is what they show.
+    pub fn new(
+        stdin: Str = "",
+        terminal: Option<TermSize> = none,
+        colors: ColorSupport = .None,
+    ) -> CaptureStdio {
+        val s = Captured { input: stdin.to_bytes(), out: b"", err: b"" };
+        CaptureStdio {
+            streams: Arc.new(Mutex.new(s)),
+            terminal: terminal.copy(),
+            colors: colors.copy(),
+        }
+    }
+
+    /// What was written to standard output so far, with styles as marks such
+    /// as `[bold]…[/bold]`.
+    pub fn stdout(self) -> Str => with_marks(Str.from_utf8_lossy(self.streams.lock(
+        fn(mut s) => s.out,
+    )));
+
+    /// What was written to standard error so far, like `stdout`.
+    pub fn stderr(self) -> Str => with_marks(Str.from_utf8_lossy(self.streams.lock(
+        fn(mut s) => s.err,
+    )));
+}
+
+impl Copy for CaptureStdio {
+    fn copy(self) -> Self => CaptureStdio {
+        streams: self.streams,
+        terminal: self.terminal.copy(),
+        colors: self.colors.copy(),
+    };
+}
+
+impl Stdio for CaptureStdio {
+    fn read(self, max: Int) -> Bytes fails IoError => self.streams.lock(fn(mut s) {
+        val n = max.min(s.input.len());
+        val data = s.input.slice(0..n);
+        s.input = s.input.slice(n..s.input.len());
+        data
+    });
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        self.streams.lock(fn(mut s) => { s.out = s.out + data; });
+    }
+
+    fn write_err(self, data: Bytes) -> () fails IoError {
+        self.streams.lock(fn(mut s) => { s.err = s.err + data; });
+    }
+
+    fn is_terminal(self, s: Stream) -> Bool => self.terminal.is_some();
+
+    fn terminal_size(self) -> Option<TermSize> => self.terminal.copy();
+
+    fn colors(self, s: Stream) -> ColorSupport => self.colors.copy();
+}
+
+/// What the files of a `MemFs` can be made from: text or bytes.
+pub trait FileData {
+    fn file_bytes(self) -> Bytes;
+}
+
+impl FileData for Str {
+    fn file_bytes(self) -> Bytes => self.to_bytes();
+}
+
+impl FileData for Bytes {
+    fn file_bytes(self) -> Bytes => self;
+}
+
+/// A file system in memory. A copy is the same file system.
+pub struct MemFs { disk: Arc<Mutex<Disk>>, read_only: Bool }
+
+impl MemFs {
+    /// Without any file.
+    pub fn new() -> MemFs {
+        MemFs { disk: Arc.new(Mutex.new(Disk { nodes: [:], changes: 0 })), read_only: false }
+    }
+
+    /// With these files, and the directories they are in.
+    pub fn with_files<T: FileData>(files: Map<Str, T>) -> MemFs {
+        val out = MemFs.new();
+        for (name, data) in files {
+            val p = Path.new(name);
+            if p.parent() is some(dir) { out.create_dir_all(dir) catch { e => panic("{e}") }; }
+            out.write(p, data.file_bytes()) catch { e => panic("{e}") };
+        }
+        out
+    }
+
+    /// The same files, which can't be changed any more.
+    pub fn read_only(own self) -> MemFs => MemFs { disk: self.disk, read_only: true };
+
+    /// The content of every file.
+    pub fn files(self) -> Map<Path, Bytes> {
+        val nodes = self.disk.lock(fn(mut d) => d.nodes.to_list());
+        mut out: Map<Path, Bytes> = [:];
+        for (p, node) in nodes.sorted_by_key(fn(n) => n.0.copy()) {
+            if node is .File(c) {
+                discard(out.insert(p.copy(), c.lock(fn(mut held) => held.data)));
+            }
+        }
+        out
+    }
+
+    /// Stops a change of a file system that can only be read.
+    fn check_writable(self, p: Path) -> () fails FsError {
+        if self.read_only { fail .PermissionDenied(p.copy()); }
+    }
+}
+
+impl Copy for MemFs {
+    fn copy(self) -> Self => MemFs { disk: self.disk, read_only: self.read_only };
+}
+
+/// The nodes by their normalised path. `.` and `/` exist without one.
+struct Disk {
+    nodes: Map<Path, Node>,
+    /// How many changes were made: the time is that many seconds after 1970.
+    changes: Int,
+}
+
+@derive(Copy)
+enum Node { Dir(modified: Time), File(Arc<Mutex<Content>>) }
+
+struct Content { data: Bytes, created: Time, modified: Time, executable: Bool }
+
+fn other(p: Path, detail: Str) -> FsError => FsError.Other(path: p.copy(), detail: detail);
+
+impl Disk {
+    /// The time of a new change.
+    fn now(mut self) -> Time {
+        self.changes += 1;
+        Time.from_unix(self.changes)
+    }
+
+    /// What `p` names, if anything.
+    fn find(self, p: Path) -> Option<Node> fails FsError {
+        val key = p.normalize();
+        if is_top(key) { return some(.Dir(modified: Time.from_unix(0))); }
+        if self.nodes[key] is some(n) { return some(n.copy()); }
+        // Something below a file is another error than something missing.
+        mut at = key.parent();
+        while at is some(dir) {
+            if self.nodes[dir] is some(.File(_)) { fail other(p, "not a directory"); }
+            at = dir.parent();
+        }
+        none
+    }
+
+    fn get(self, p: Path) -> Node fails FsError => try self.find(p) ?? fail .NotFound(p.copy());
+
+    /// Checks that something can be created at `p`.
+    fn check_parent(self, p: Path) -> () fails FsError {
+        val dir = p.normalize().parent() ?? return;
+        match try self.find(dir) {
+            some(.Dir(..)) => {}
+            some(.File(_)) => fail other(p, "not a directory"),
+            none => fail .NotFound(p.copy()),
+        }
+    }
+
+    /// The names in a directory, sorted.
+    fn names(self, dir: Path) -> List<(Str, Node)> {
+        val key = dir.normalize();
+        mut out: List<(Str, Node)> = [];
+        for (p, node) in self.nodes {
+            if above(p) == key { out.push((p.file_name() ?? p.to_str(), node.copy())); }
+        }
+        out.sorted_by_key(fn(e) => e.0)
+    }
+}
+
+fn is_top(key: Path) -> Bool => key == "." || key == "/";
+
+/// The normalised path of the directory that `key` is in.
+fn above(key: Path) -> Path => (key.parent() ?? Path.new("")).normalize();
+
+fn content(data: Bytes, now: Time) -> Arc<Mutex<Content>> {
+    Arc.new(Mutex.new(Content { data: data, created: now, modified: now, executable: false }))
+}
+
+impl Fs for MemFs {
+    fn open(self, p: Path, how: OpenOptions) -> File fails FsError {
+        try how.check(p);
+        val changes = how.writes || how.appends;
+        if changes { try self.check_writable(p); }
+        val file = try self.disk.lock(fn(mut d) {
+            val found = try d.find(p);
+            if found is some(_) && how.creates_new { fail FsError.AlreadyExists(p.copy()); }
+            match found {
+                some(.File(c)) => {
+                    if how.truncates {
+                        val now = d.now();
+                        c.lock(fn(mut old) => {
+                            old.data = b"";
+                            old.modified = now;
+                        });
+                    }
+                    c
+                }
+                some(.Dir(..)) => fail FsError.IsDir(p.copy()),
+                none => {
+                    try d.check_parent(p);
+                    if !(how.creates || how.creates_new) { fail FsError.NotFound(p.copy()); }
+                    val c = content(b"", d.now());
+                    d.nodes[p.normalize()] = .File(c);
+                    c
+                }
+            }
+        });
+        File.over(MemFile { disk: self.disk, file, how, at: Arc.new(Mutex.new(0)) })
+    }
+
+    fn metadata(self, p: Path) -> Metadata fails FsError {
+        match try self.disk.lock(fn(mut d) => try d.get(p)) {
+            .File(c) => describe(c, self.read_only),
+            .Dir(modified) => Metadata {
+                size: 0,
+                kind: .Dir,
+                modified,
+                created: none,
+                read_only: self.read_only,
+            },
+        }
+    }
+
+    fn read_dir(self, p: Path) -> List<DirEntry> fails FsError {
+        try self.disk.lock(fn(mut d) {
+            if try d.get(p) is .File(_) { fail other(p, "not a directory"); }
+            mut out: List<DirEntry> = [];
+            for (name, node) in d.names(p) {
+                val kind: FileKind = if node is .File(_) { .File } else { .Dir };
+                out.push(DirEntry { path: p / name, kind });
+            }
+            out
+        })
+    }
+
+    fn rename(self, from: Path, to: Path) -> () fails FsError {
+        try self.check_writable(from);
+        try self.disk.lock(fn(mut d) {
+            val moved = try d.get(from);
+            val (old, new) = (from.normalize(), to.normalize());
+            if old == new { return; }
+            try d.check_parent(to);
+            val is_dir = moved is .Dir(..);
+            if is_dir && new.starts_with(old) { fail other(to, "invalid argument"); }
+            match try d.find(to) {
+                none => {}
+                some(.File(_)) => if is_dir { fail other(to, "not a directory"); }
+                some(.Dir(..)) => {
+                    if !is_dir { fail FsError.IsDir(to.copy()); }
+                    if !d.names(to).is_empty() { fail FsError.NotEmpty(to.copy()); }
+                }
+            }
+            mut nodes: Map<Path, Node> = [:];
+            for (p, node) in d.nodes {
+                val rest = p.relative_to(old);
+                if p == new && rest.is_none() { continue; }
+                val at = match rest {
+                    some(r) => if r.to_str().is_empty() { new.copy() } else { new / r.to_str() }
+                    none => p.copy(),
+                };
+                nodes[at] = node.copy();
+            }
+            d.nodes = nodes;
+        });
+    }
+
+    fn remove(self, p: Path) -> () fails FsError {
+        try self.check_writable(p);
+        try self.disk.lock(fn(mut d) {
+            if try d.get(p) is .Dir(..) && !d.names(p).is_empty() {
+                fail FsError.NotEmpty(p.copy());
+            }
+            if is_top(p.normalize()) { fail other(p, "invalid argument"); }
+            discard(d.nodes.remove(p.normalize()));
+        });
+    }
+
+    fn create_dir(self, p: Path) -> () fails FsError {
+        try self.check_writable(p);
+        try self.disk.lock(fn(mut d) {
+            if try d.find(p) is some(_) { fail FsError.AlreadyExists(p.copy()); }
+            try d.check_parent(p);
+            val now = d.now();
+            d.nodes[p.normalize()] = .Dir(modified: now);
+        });
+    }
+
+    fn set_executable(self, p: Path, on: Bool) -> () fails FsError {
+        try self.check_writable(p);
+        match try self.disk.lock(fn(mut d) => try d.get(p)) {
+            .File(c) => c.lock(fn(mut held) => { held.executable = on; }),
+            .Dir(..) => fail .IsDir(p.copy()),
+        }
+    }
+}
+
+fn describe(file: Mutex<Content>, read_only: Bool) -> Metadata => file.lock(
+    fn(mut c) => Metadata {
+        size: c.data.len(),
+        kind: .File,
+        modified: c.modified,
+        created: some(c.created),
+        read_only: read_only,
+        executable: c.executable,
+    },
+);
+
+/// An open file of a `MemFs`. It works also after the file was removed.
+struct MemFile {
+    disk: Arc<Mutex<Disk>>,
+    file: Arc<Mutex<Content>>,
+    how: OpenOptions,
+    at: Arc<Mutex<Int>>,
+}
+
+impl FileHandle for MemFile {
+    fn read(self, max: Int) -> Bytes fails IoError {
+        if !self.how.reads { fail .Other("bad file descriptor"); }
+        val data = self.file.lock(fn(mut c) => c.data);
+        self.at.lock(fn(mut at) {
+            val lo = at.min(data.len());
+            val hi = (lo + max).min(data.len());
+            at = hi;
+            data.slice(lo..hi)
+        })
+    }
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        if !(self.how.writes || self.how.appends) { fail .Other("bad file descriptor"); }
+        val now = self.disk.lock(fn(mut d) => d.now());
+        val start = self.at.lock(fn(mut at) => at);
+        val end = self.file.lock(fn(mut c) {
+            val lo = if self.how.appends { c.data.len() } else { start.min(c.data.len()) };
+            val hi = lo + data.len();
+            val after = c.data.slice(hi.min(c.data.len())..c.data.len());
+            c.data = c.data.slice(0..lo) + data + after;
+            c.modified = now;
+            hi
+        });
+        self.at.lock(fn(mut at) => { at = end; });
+    }
+
+    fn sync(self) -> () fails FsError {}
+
+    fn metadata(self) -> Metadata fails FsError => describe(self.file, false);
+}
+
+/// The file system of a documentation example.
+fn example_fs() -> MemFs => MemFs.new();
+
+/// An environment with these variables and arguments. The program is `app`,
+/// and it was started in `/`.
+pub struct MapEnv { vars: Map<Str, Str>, args: List<Str> }
+
+impl MapEnv {
+    pub fn new(vars: Map<Str, Str> = [:], args: List<Str> = []) -> MapEnv {
+        MapEnv { vars: vars.copy(), args: args.copy() }
+    }
+}
+
+impl Env for MapEnv {
+    fn var(self, name: Str) -> Option<Str> => self.vars[name];
+    fn vars(self) -> Map<Str, Str> => self.vars.copy();
+    fn args(self) -> List<Str> => self.args.copy();
+    fn program(self) -> Str => "app";
+    fn cwd(self) -> Path => Path.new("/");
+    fn home(self) -> Option<Path> => self.vars["HOME"].map(fn(p) => Path.new(p));
+}
+
+/// The environment of a documentation example.
+fn example_env() -> MapEnv => MapEnv.new();
+
+/// A clock that a test moves. It stands still while a task runs. When every
+/// task waits, it goes on at once to the moment that the next one waits for. A
+/// copy is the same clock.
+pub struct FakeClock { line: Timeline, start: Arc<Mutex<Time>> }
+
+impl FakeClock {
+    /// A clock that shows a time such as `2026-03-01T09:30:00Z` (RFC 3339).
+    /// Panics when the text is no such time.
+    pub fn at(rfc3339: Str) -> FakeClock {
+        val t = time_of(rfc3339)
+            ?? panic("`{rfc3339}` isn't a time such as `2026-03-01T09:30:00Z`");
+        FakeClock { line: Timeline.fake(), start: Arc.new(Mutex.new(t)) }
+    }
+
+    /// A clock that shows 1970-01-01T00:00:00Z.
+    pub fn epoch() -> FakeClock => FakeClock.at("1970-01-01T00:00:00Z");
+
+    /// Moves it forward, and wakes the tasks whose time has come. Panics when
+    /// `d` is negative.
+    pub fn advance(self, d: Duration) -> () {
+        assert(!d.is_negative(), "a clock can't go back by {d}: use `set`");
+        self.line.advance(d);
+    }
+
+    /// Moves it to `t`. Backwards, only the date changes, as on a real
+    /// computer: `Instant` and the tasks that sleep see nothing of it.
+    pub fn set(self, t: Time) -> () {
+        val by = t - self.now();
+        if by.is_negative() {
+            self.start.lock(fn(mut s) => { s = s + by; });
+        } else {
+            self.line.advance(by);
+        }
+    }
+}
+
+impl Copy for FakeClock {
+    fn copy(self) -> Self => FakeClock { line: self.line, start: self.start };
+}
+
+impl Clock for FakeClock {
+    fn now(self) -> Time => self.start.lock(fn(mut s) => s) + self.line.passed();
+    fn timeline(self) -> Timeline => self.line;
+}
+
+/// Reads a time in the format of RFC 3339.
+fn time_of(text: Str) -> Option<Time> {
+    val b = text.to_bytes();
+    if b.len() < 20 { return none; }
+    for (at, sign) in [(4, "-"), (7, "-"), (10, "T"), (13, ":"), (16, ":")] {
+        if b.slice(at..at + 1) != sign.to_bytes() { return none; }
+    }
+    val (year, month, day) = (
+        (digits(b, 0..4) ?? return none),
+        (digits(b, 5..7) ?? return none),
+        (digits(b, 8..10) ?? return none),
+    );
+    val (hour, minute, second) = (
+        (digits(b, 11..13) ?? return none),
+        (digits(b, 14..16) ?? return none),
+        (digits(b, 17..19) ?? return none),
+    );
+    if hour > 23 || minute > 59 || second > 59 || month < 1 || month > 12 { return none; }
+    if day < 1 || day > days_in(year, month) { return none; }
+    mut nanos = 0;
+    mut at = 19;
+    if b[at] == b'.' {
+        at += 1;
+        mut unit = 1_000_000_000;
+        while at < b.len() && b[at] >= b'0' && b[at] <= b'9' {
+            unit /= 10;
+            nanos += unit * (digits(b, at..at + 1) ?? return none);
+            at += 1;
+        }
+        if at == 20 { return none; }
+    }
+    val zone = b.slice(at..b.len());
+    val ahead = if zone == b"Z" {
+        0
+    } else {
+        if zone.len() != 6 || zone[3] != b':' || zone[0] != b'+' && zone[0] != b'-' { return none; }
+        val (h, m) = ((digits(zone, 1..3) ?? return none), (digits(zone, 4..6) ?? return none));
+        if h > 23 || m > 59 { return none; }
+        if zone[0] == b'-' { -(h * 60 + m) } else { h * 60 + m }
+    };
+    val minutes = (day_number(year, month, day) * 24 + hour) * 60 + minute - ahead;
+    some(Time.from_unix(minutes * 60 + second) + 1ns * nanos)
+}
+
+/// The number that these digits are.
+fn digits(b: Bytes, r: Range<Int>) -> Option<Int> {
+    mut n = 0;
+    for x in b.slice(r) {
+        if x < b'0' || x > b'9' { return none; }
+        n = n * 10 + Int(x) - 48;
+    }
+    some(n)
+}
+
+fn days_in(year: Int, month: Int) -> Int {
+    val is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        2 => if is_leap { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The days from 1970-01-01 to this one.
+fn day_number(year: Int, month: Int, day: Int) -> Int {
+    // Years that begin in March, so that a leap day is the last one.
+    val (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
+    // Rounded down, also for the year -1.
+    val centuries = (y + 400) / 100 - 4;
+    val leap_days = (y + 400) / 4 - 100 - centuries + (y + 400) / 400 - 1;
+    365 * y + leap_days + (153 * m + 2) / 5 + day - 1 - 719468
+}
+
+/// Random numbers that are the same on every run with the same seed. A copy
+/// goes on with the same sequence.
+pub struct SeededRand { source: Arc<Mutex<Source>> }
+
+impl SeededRand {
+    pub fn new(seed: Int) -> SeededRand {
+        SeededRand { source: Arc.new(Mutex.new(Source.random(seed))) }
+    }
+}
+
+impl Copy for SeededRand {
+    fn copy(self) -> Self => SeededRand { source: self.source };
+}
+
+impl Rand for SeededRand {
+    fn bytes(self, n: Int) -> Bytes => self.source.lock(fn(mut s) {
+        mut out = BytesBuilder.with_capacity(n);
+        mut left = n;
+        while left > 0 {
+            mut bits = s.next();
+            for _ in 0..left.min(8) {
+                out.write_byte((bits & 255).truncate<Byte>());
+                bits >>= 8;
+            }
+            left -= 8;
+        }
+        out.finish()
+    });
+}
+
+/// The random numbers of a documentation example.
+fn example_rand() -> SeededRand => SeededRand.new(0);
+
+/// Programs that don't exist, for `Command`. A copy is the same programs.
+pub struct FakePrograms { state: Arc<Mutex<Known>> }
+
+struct Known { programs: Map<Str, Arc<Answer>>, started: List<List<Str>> }
+
+/// What a program does with its arguments.
+struct Answer { run: fn(List<Str>) -> Output }
+
+impl FakePrograms {
+    /// Without any program.
+    pub fn new() -> FakePrograms => FakePrograms {
+        state: Arc.new(Mutex.new(Known { programs: [:], started: [] })),
+    };
+
+    /// What `program` does when it gets some arguments.
+    pub fn on(own self, program: Str, own run: fn(List<Str>) -> Output) -> FakePrograms {
+        val answer = Arc.new(Answer { run });
+        self.state.lock(fn(mut s) => { discard(s.programs.insert(program.copy(), answer)); });
+        self
+    }
+
+    /// Every command that was started, in order: the program and its arguments.
+    pub fn commands(self) -> List<List<Str>> => self.state.lock(fn(mut s) => s.started.copy());
+}
+
+impl Copy for FakePrograms {
+    fn copy(self) -> Self => FakePrograms { state: self.state };
+}
+
+impl Programs for FakePrograms {
+    fn start(self, c: Command, streams: Streams) -> Child fails ProcessError {
+        val found = self.state.lock(fn(mut s) {
+            mut all = [c.program.copy()];
+            all.extend(c.arguments.copy());
+            s.started.push(all);
+            s.programs.get(c.program)
+        });
+        val answer = found ?? fail .NotFound(program: c.program.copy());
+        val out = (answer.run)(c.arguments);
+        Child.over(
+            FakeChild { code: out.status },
+            stdin: ChildInput.over(io.sink()),
+            stdout: io.from_bytes(out.stdout),
+            stderr: io.from_bytes(out.stderr),
+        )
+    }
+}
+
+/// A program that has done its work already.
+struct FakeChild { code: Int }
+
+impl ChildHandle for FakeChild {
+    fn wait(mut self) -> Int => self.code;
+    fn kill(mut self) -> () {}
+}

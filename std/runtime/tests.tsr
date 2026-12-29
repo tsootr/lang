@@ -1,0 +1,141 @@
+//! A compiled test and the `tsootr test` that runs it
+//! (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, compiled tests). They talk through a socket.
+
+import std/sys.{PtrMut, read_at, static_of, syscall, this_frame};
+
+/// The descriptor of the socket, or 0 outside a test.
+struct Runner { to: UInt }
+
+val OF_RUNNER: UInt = 3;
+
+fn runner() -> PtrMut<UInt> {
+    // Safety: the number may start with 0.
+    @system { number_at(static_of<Runner>()) }
+}
+
+/// Called at the start of a test. The socket is the standard input, which is
+/// empty from now on.
+pub fn start_test() -> () {
+    // Safety: the path ends with a 0, and the memory has room for both numbers.
+    @system {
+        _ = syscall(292, [0, OF_RUNNER, 524288]);
+        val path = text_of("/dev/null\0");
+        val empty = syscall(2, [path.data, 0, 0]);
+        if empty > 0 {
+            _ = syscall(33, [UInt(empty), 0]);
+            _ = syscall(3, [UInt(empty)]);
+        }
+        runner().write(OF_RUNNER);
+        // A test that C stops is reported, so nobody needs a copy of its memory.
+        val limit = zeros(16);
+        number_at(limit).write(1);
+        number_at(limit + 8).write(1);
+        _ = syscall(160, [4, limit]);
+        free(limit, 16);
+    }
+}
+
+/// Called when the last statement of a test was reached.
+pub fn end_test() -> () {
+    tell("done", []);
+}
+
+/// Writes the report about the end of the program: to the standard error, or
+/// to who runs the test.
+///
+/// Safety: `t` is valid.
+@system
+pub fn write_end(t: Text) -> () {
+    // Safety: the caller answers for `t`.
+    @system {
+        if runner().read() == 0 { _ = write_all(2, t); } else { tell("stopped", [copy_of(t)]); }
+    }
+}
+
+/// Reports a panic of a test. Whether this is one.
+///
+/// Safety: the texts of `p` are valid.
+@system
+fn tell_panic(p: Panic) -> Bool {
+    // Safety: the caller answers for both. A panic has only text.
+    @system {
+        if runner().read() == 0 { return false; }
+        tell("panic", [copy_of(p.message), copy_of(p.trace)]);
+        true
+    }
+}
+
+/// Safety: `t` is valid, and UTF-8.
+@system
+fn copy_of(t: Text) -> Str {
+    // Safety: the caller answers for `t`, and only `out` has the copy.
+    @system {
+        mut out = text_with(t.len);
+        append(&out, t.data, t.len);
+        made(out)
+    }
+}
+
+/// Sends a message: how many texts it has, and the length and the bytes of
+/// each. The first one says what it is about.
+fn tell(about: Str, texts: List<Str>) -> () {
+    // Safety: only this function has `out`, which is given back once.
+    @system {
+        mut out = text_with(256);
+        add_number(&out, texts.len() + 1);
+        add_number(&out, about.len());
+        add_str(&out, about);
+        for t in texts {
+            add_number(&out, t.len());
+            add_str(&out, t);
+        }
+        _ = write_all(OF_RUNNER, out);
+        end_text(out);
+    }
+}
+
+/// Safety: `out` is valid.
+@system
+fn add_number(mut out: Text, n: Int) -> () {
+    // Safety: the caller answers for `out`. The memory has room for the number,
+    // and is given back once.
+    @system {
+        val at = allocate(8);
+        number_at(at).write(UInt(n));
+        append(&out, at, 8);
+        free(at, 8);
+    }
+}
+
+/// Calls a function of the tests, which runs in `tsootr test`, and gives its
+/// result.
+pub fn ask_runner(name: Str, texts: List<Str>) -> Int {
+    // Safety: the memory has room for the answer, and is given back once.
+    @system {
+        // Outside a test, nobody answers.
+        if runner().read() == 0 { return 0; }
+        tell(name, texts);
+        val at = allocate(8);
+        mut done = 0;
+        while done < 8 {
+            val n = syscall(0, [OF_RUNNER, at + UInt(done), UInt(8 - done)]);
+            if n > 0 { done += n; } else if n != -4 { end_process(1); }
+        }
+        val answer = read_at<Int>(at);
+        free(at, 8);
+        answer
+    }
+}
+
+/// Records an assertion that doesn't hold, at the place that called it.
+pub fn ask_runner_here(name: Str, texts: List<Str>) -> () {
+    // Safety: the frame is that of an active function. A line is UTF-8, and
+    // only `line` has it.
+    @system {
+        mut line = empty_text();
+        add_line(&line, this_frame());
+        mut all: List<Str> = [made(line)];
+        for t in texts { all.push(t); }
+        _ = ask_runner(name, all);
+    }
+}

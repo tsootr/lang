@@ -1,0 +1,205 @@
+//! Gives a document to the types that `@derive(Data)` makes readable.
+
+import std/data.{DecodeError, Decoder, Mark};
+
+/// Goes through a finished document, one part after the other.
+struct TomlDecoder {
+    parts: List<Part>,
+    /// The next part.
+    at: Int,
+    /// Where the part is that was looked at last, for the line of a mistake. `decode`
+    /// reads it after the type is done with this decoder.
+    seen: Rc<Cell<Int>>,
+    /// The tables and arrays around the next value.
+    open: List<Level>,
+}
+
+/// A part of a document, and where it is.
+struct Part { what: What, start: Int }
+
+/// The parts of a table and of an array come before their end.
+@derive(Eq, Debug)
+enum What { Table, Array, End, Key(Str), Value(Content) }
+
+/// An open table or array: how many items were read, or the last key.
+struct Level { count: Int, key: Option<Str> }
+
+impl What {
+    /// The kind of a value, for messages.
+    fn describe(self) -> Str => match self {
+        .Table => "table",
+        .Array => "array",
+        .Value(c) => c.kind(),
+        .End | .Key(_) => panic("a value comes next"),
+    };
+}
+
+impl TomlDecoder {
+    fn new(own c: Content, own seen: Rc<Cell<Int>>) -> TomlDecoder {
+        mut d = TomlDecoder { parts: [], at: 0, seen, open: [] };
+        d.add(c, 0);
+        d
+    }
+
+    /// Adds a value with all that is in it.
+    fn add(mut self, own c: Content, start: Int) -> () {
+        match c {
+            .Array(all) => {
+                self.parts.push(Part { what: .Array, start });
+                for p in own all { self.add(p.content, p.at.start); }
+                self.parts.push(Part { what: .End, start });
+            }
+            .Table(all) => {
+                self.parts.push(Part { what: .Table, start });
+                for e in own all {
+                    self.parts.push(Part { what: .Key(e.key), start: e.key_at.start });
+                    self.add(e.value.content, e.value.at.start);
+                }
+                self.parts.push(Part { what: .End, start });
+            }
+            simple => self.parts.push(Part { what: .Value(simple), start }),
+        }
+    }
+
+    /// Remembers the next part.
+    fn look(self) -> () => discard(self.seen.replace(self.parts[self.at].start));
+
+    /// The error for the next value, which isn't what the type needs.
+    fn wrong(self, expected: Str) -> DecodeError => .WrongType(
+        path: self.path(),
+        expected: expected,
+        found: self.parts[self.at].what.describe(),
+    );
+
+    /// The next value, if it is a simple one that `accept` takes.
+    fn simple<T>(mut self, expected: Str, accept: fn(Content) -> Option<T>) -> T fails DecodeError {
+        self.look();
+        val found = match self.parts[self.at].what {
+            .Value(c) => accept(c),
+            _ => none,
+        };
+        match found {
+            some(v) => {
+                self.at += 1;
+                v
+            }
+            none => fail self.wrong(expected),
+        }
+    }
+
+    /// Goes into a table or an array.
+    fn begin(mut self, what: What, name: Str) -> () fails DecodeError {
+        self.look();
+        if self.parts[self.at].what != what { fail self.wrong(name); }
+        self.at += 1;
+        self.open.push(Level { count: 0, key: none });
+    }
+
+    /// Whether the table or the array goes on. Otherwise it is left.
+    fn goes_on(mut self) -> Bool {
+        if self.parts[self.at].what is .End {
+            self.at += 1;
+            _ = self.open.pop();
+            return false;
+        }
+        true
+    }
+}
+
+impl Decoder for TomlDecoder {
+    fn kind(mut self) -> Str fails DecodeError {
+        self.look();
+        self.parts[self.at].what.describe()
+    }
+
+    /// TOML has no null.
+    fn null(mut self) -> Bool fails DecodeError => false;
+
+    fn bool(mut self) -> Bool fails DecodeError => try self.simple(
+        "boolean",
+        fn(c) => match c {
+            .Bool(b) => some(b),
+            _ => none,
+        },
+    );
+
+    fn number(mut self, expected: Str) -> Str fails DecodeError => try self.simple(
+        expected,
+        fn(c) => match c {
+            .Int(n) => some("{n}"),
+            .Float(f) => some("{f}"),
+            _ => none,
+        },
+    );
+
+    /// A date or a time gives its text.
+    fn str(mut self) -> Str fails DecodeError => try self.simple(
+        "string",
+        fn(c) => match c {
+            .Str(s) | .Time(s) | .Date(s) | .LocalDateTime(s) | .LocalTime(s) => some(s.copy()),
+            _ => none,
+        },
+    );
+
+    fn begin_list(mut self) -> () fails DecodeError {
+        try self.begin(.Array, "array");
+    }
+
+    fn next_item(mut self) -> Bool fails DecodeError {
+        if !self.goes_on() { return false; }
+        val level = self.open.len() - 1;
+        self.open[level].count += 1;
+        true
+    }
+
+    fn begin_object(mut self) -> () fails DecodeError {
+        try self.begin(.Table, "table");
+    }
+
+    fn next_key(mut self) -> Option<Str> fails DecodeError {
+        if !self.goes_on() { return none; }
+        val key = match self.parts[self.at].what {
+            .Key(k) => k.copy(),
+            _ => panic("a key comes next"),
+        };
+        self.look();
+        self.at += 1;
+        val level = self.open.len() - 1;
+        self.open[level].key = some(key.copy());
+        some(key)
+    }
+
+    fn skip(mut self) -> () fails DecodeError {
+        mut inside = 0;
+        loop {
+            match self.parts[self.at].what {
+                .Table | .Array => { inside += 1; }
+                .End => { inside -= 1; }
+                .Key(_) | .Value(_) => {}
+            }
+            self.at += 1;
+            if inside == 0 { return; }
+        }
+    }
+
+    fn path(self) -> Str {
+        mut out = "";
+        for l in self.open {
+            match l.key {
+                some(k) => { out += if out.is_empty() { k } else { ".{k}" }; }
+                none => if l.count > 0 { out += "[{l.count - 1}]"; }
+            }
+        }
+        if out.is_empty() { "$" } else { out }
+    }
+
+    fn mark(self) -> Mark => Mark { at: self.at, depth: self.open.len() };
+
+    fn rewind(mut self, to: Mark) -> () {
+        self.at = to.at;
+        self.open.truncate(to.depth);
+    }
+
+    /// The reader has looked at the whole text already.
+    fn finish(mut self) -> () fails DecodeError {}
+}

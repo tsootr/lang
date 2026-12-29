@@ -1,0 +1,592 @@
+//! `Str`: UTF-8 text (`https://github.com/tsootr/std-docs/blob/main/str.md`).
+
+import std/runtime.{
+    all_lower,
+    all_upper,
+    append,
+    append_char,
+    bad_index,
+    bounds,
+    byte_at,
+    char_at,
+    check_edge,
+    compare,
+    feed_text,
+    find_from,
+    find_last,
+    is_at,
+    is_edge,
+    is_white,
+    made,
+    make_room,
+    place_or_none,
+    quoted,
+    repeated,
+    replaced,
+    same_text,
+    share_text,
+    shared_part,
+    text_of,
+    trimmed,
+};
+import std/sys.{set_bits};
+
+/// UTF-8 text, shared until it is changed. String literals are `Str`.
+@builtin
+pub struct Str;
+
+impl Str {
+    /// The length in bytes.
+    @builtin
+    pub fn len(self) -> Int {
+        // Safety: `self` keeps the text.
+        @system { text_of(self).len }
+    }
+
+    /// The empty text.
+    pub fn new() -> Str => "";
+
+    /// The text made of these characters.
+    pub fn from_chars(cs: List<Char>) -> Str {
+        mut out = "";
+        for c in cs { out.push(c); }
+        out
+    }
+
+    /// The text of UTF-8 bytes.
+    pub fn from_utf8(b: Bytes) -> Str fails Utf8Error {
+        val at = b.wrong_utf8();
+        if at >= 0 { fail Utf8Error { at }; }
+        b.as_text()
+    }
+
+    /// The text of UTF-8 bytes, with `\u{fffd}` for what isn't UTF-8.
+    pub fn from_utf8_lossy(b: Bytes) -> Str => b.as_text();
+
+    /// The UTF-8 bytes.
+    pub fn to_bytes(self) -> Bytes => Bytes.from(self);
+
+    /// Whether the length is 0.
+    pub fn is_empty(self) -> Bool {
+        self.len() == 0
+    }
+
+    /// Whether the text is empty or only whitespace.
+    pub fn is_blank(self) -> Bool {
+        self.trim().is_empty()
+    }
+
+    /// Whether the text begins with `prefix`.
+    @builtin
+    pub fn starts_with(self, prefix: Str) -> Bool {
+        // Safety: both values keep their texts.
+        @system { is_at(text_of(self), at: 0, x: text_of(prefix)) }
+    }
+
+    /// Whether the text ends with `suffix`.
+    @builtin
+    pub fn ends_with(self, suffix: Str) -> Bool {
+        // Safety: both values keep their texts.
+        @system { is_at(text_of(self), self.len() - suffix.len(), text_of(suffix)) }
+    }
+
+    /// The byte offset of the first occurrence of `part`.
+    @builtin
+    pub fn find(self, part: Str) -> Option<Int> {
+        // Safety: both values keep their texts.
+        @system { place_or_none(find_from(text_of(self), text_of(part), start: 0)) }
+    }
+
+    /// The byte offset of the last occurrence of `part`.
+    @builtin
+    pub fn rfind(self, part: Str) -> Option<Int> {
+        // Safety: both values keep their texts.
+        @system { place_or_none(find_last(text_of(self), text_of(part))) }
+    }
+
+    /// How often `part` occurs, without overlaps.
+    pub fn count(self, part: Str) -> Int => self.split(part).len() - 1;
+
+    /// Whether the texts are equal apart from upper and lower case.
+    pub fn eq_ignore_case(self, other: Str) -> Bool {
+        val (a, b) = (self.to_bytes(), other.to_bytes());
+        for i in 0..a.len().min(b.len()) {
+            // From here on, the lower case can have another length.
+            if a[i] >= 128 || b[i] >= 128 { return self.to_lower() == other.to_lower(); }
+            if lower_letter(a[i]) != lower_letter(b[i]) { return false; }
+        }
+        a.len() == b.len()
+    }
+
+    /// The text of a byte range, or `none` where `slice` panics.
+    pub fn get(self, r: Range<Int>) -> Option<Str> {
+        val end = r.end_before();
+        val inside = r.start >= 0 && r.start <= end && end <= self.len();
+        if inside && self.is_boundary(r.start) && self.is_boundary(end) {
+            some(self.slice(r))
+        } else {
+            none
+        }
+    }
+
+    /// Whether the byte offset `at` is between two characters.
+    @builtin
+    fn is_boundary(self, at: Int) -> Bool {
+        // Safety: `self` keeps the text.
+        @system { is_edge(text_of(self), at) }
+    }
+
+    /// Panics if `at` is inside a character.
+    fn check_boundary(self, at: Int) -> () {
+        // Safety: `self` keeps the text.
+        @system { check_edge(text_of(self), at); }
+    }
+
+    /// The first `n` characters.
+    pub fn take(self, n: Int) -> Str => self.slice(0..self.offset_of(n));
+
+    /// Everything after the first `n` characters.
+    pub fn skip(self, n: Int) -> Str => self.slice(self.offset_of(n)..self.len());
+
+    /// The byte offset of the character number `n`.
+    fn offset_of(self, n: Int) -> Int {
+        match self.char_indices().nth(n.max(0)) {
+            some((at, _)) => at,
+            none => self.len(),
+        }
+    }
+
+    /// The text of a byte range; panics off a character boundary.
+    @builtin
+    pub fn slice(self, r: Range<Int>) -> Str {
+        // Safety: both places are checked, and the part gets an owner.
+        @system {
+            val t = text_of(self);
+            val (start, end) = bounds(r, t.len);
+            check_edge(t, start);
+            check_edge(t, end);
+            made(shared_part(t, start, end))
+        }
+    }
+
+    /// The rest, if the text starts with `prefix`.
+    pub fn strip_prefix(self, prefix: Str) -> Option<Str> {
+        if self.starts_with(prefix) { some(self.slice(prefix.len()..self.len())) } else { none }
+    }
+
+    /// The rest, if the text ends with `suffix`.
+    pub fn strip_suffix(self, suffix: Str) -> Option<Str> {
+        if self.ends_with(suffix) { some(self.slice(0..self.len() - suffix.len())) } else { none }
+    }
+
+    /// The parts between each `sep`.
+    @builtin
+    pub fn split(self, sep: Str) -> List<Str> => self.splitn(sep, self.len() + 1);
+
+    /// At most `n` parts; the last one has the rest.
+    @builtin
+    pub fn splitn(self, sep: Str, n: Int) -> List<Str> {
+        // Safety: UTF-8 is found only between characters, and each part gets an
+        // owner.
+        @system {
+            if sep.is_empty() { panic("an empty separator"); }
+            val (t, by) = (text_of(self), text_of(sep));
+            mut out: List<Str> = [];
+            mut start = 0;
+            while out.len() < n {
+                val end = if out.len() == n - 1 { -1 } else { find_from(t, by, start) };
+                if end < 0 {
+                    out.push(made(shared_part(t, start, t.len)));
+                    break;
+                }
+                out.push(made(shared_part(t, start, end)));
+                start = end + by.len;
+            }
+            out
+        }
+    }
+
+    /// The parts between runs of whitespace.
+    @builtin
+    pub fn split_whitespace(self) -> List<Str> {
+        // Safety: `at` goes from one character to the next, and each part gets
+        // an owner.
+        @system {
+            val t = text_of(self);
+            mut out: List<Str> = [];
+            mut start = 0;
+            mut at = 0;
+            while at < t.len {
+                val c = char_at(t, at);
+                val next = at + c.len_utf8();
+                if is_white(c) {
+                    if at > start { out.push(made(shared_part(t, start, at))); }
+                    start = next;
+                }
+                at = next;
+            }
+            if at > start { out.push(made(shared_part(t, start, at))); }
+            out
+        }
+    }
+
+    /// The parts before and after the last `sep`.
+    pub fn rsplit_once(self, sep: Str) -> Option<(Str, Str)> {
+        val at = self.rfind(sep) ?? return none;
+        some((self.slice(0..at), self.slice(at + sep.len()..self.len())))
+    }
+
+    /// The parts before and after the first `sep`.
+    pub fn split_once(self, sep: Str) -> Option<(Str, Str)> {
+        val at = self.find(sep) ?? return none;
+        some((self.slice(0..at), self.slice(at + sep.len()..self.len())))
+    }
+
+    /// The lines, split on `\n` and `\r\n`.
+    @builtin
+    pub fn lines(self) -> List<Str> {
+        // Safety: both kinds of line ends are characters, and each part gets an
+        // owner.
+        @system {
+            val t = text_of(self);
+            mut out: List<Str> = [];
+            mut start = 0;
+            while start < t.len {
+                mut end = find_from(t, text_of("\n"), start);
+                val next = if end < 0 { t.len } else { end + 1 };
+                if end < 0 {
+                    end = t.len;
+                } else if end > start && byte_at(t, end - 1) == 13 {
+                    end -= 1;
+                }
+                out.push(made(shared_part(t, start, end)));
+                start = next;
+            }
+            out
+        }
+    }
+
+    /// The text without leading and trailing whitespace.
+    @builtin
+    pub fn trim(self) -> Str {
+        // Safety: `trimmed` gives two places between characters, and the part
+        // gets an owner.
+        @system {
+            val (start, end) = trimmed(text_of(self), at_start: true, at_end: true);
+            made(shared_part(text_of(self), start, end))
+        }
+    }
+
+    /// The text without leading whitespace.
+    @builtin
+    pub fn trim_start(self) -> Str {
+        // Safety: `trimmed` gives two places between characters, and the part
+        // gets an owner.
+        @system {
+            val (start, end) = trimmed(text_of(self), at_start: true, at_end: false);
+            made(shared_part(text_of(self), start, end))
+        }
+    }
+
+    /// The text without trailing whitespace.
+    @builtin
+    pub fn trim_end(self) -> Str {
+        // Safety: `trimmed` gives two places between characters, and the part
+        // gets an owner.
+        @system {
+            val (start, end) = trimmed(text_of(self), at_start: false, at_end: true);
+            made(shared_part(text_of(self), start, end))
+        }
+    }
+
+    /// The text in lower case.
+    @builtin
+    pub fn to_lower(self) -> Str {
+        // Safety: `self` keeps the text.
+        @system { all_lower(text_of(self)) }
+    }
+
+    /// The text in upper case.
+    @builtin
+    pub fn to_upper(self) -> Str {
+        // Safety: `self` keeps the text.
+        @system { all_upper(text_of(self)) }
+    }
+
+    /// Every occurrence of `from` replaced by `to`.
+    @builtin
+    pub fn replace(self, from: Str, to: Str) -> Str => self.replacen(from, to, self.len() + 1);
+
+    /// The first `n` occurrences of `from` replaced by `to`.
+    @builtin
+    pub fn replacen(self, from: Str, to: Str, n: Int) -> Str {
+        // Safety: the three values keep their texts, and only the result has
+        // the new one.
+        @system { made(replaced(text_of(self), text_of(from), text_of(to), n)) }
+    }
+
+    /// The text with `fill` before it, `width` characters long.
+    pub fn pad_start(self, width: Int, fill: Char = ' ') -> Str {
+        "{fill.to_str().repeat((width - self.chars().count()).max(0))}{self}"
+    }
+
+    /// The text with `fill` after it, `width` characters long.
+    pub fn pad_end(self, width: Int, fill: Char = ' ') -> Str {
+        "{self}{fill.to_str().repeat((width - self.chars().count()).max(0))}"
+    }
+
+    /// The characters from the last one to the first one.
+    pub fn reverse(self) -> Str => Str.from_chars(self.chars().rev().collect());
+
+    /// The characters.
+    pub fn chars(self) -> Chars => Chars { text: self, at: 0 };
+
+    /// The characters with their byte offsets.
+    pub fn char_indices(self) -> CharIndices => CharIndices { text: self, at: 0 };
+
+    /// The UTF-8 bytes.
+    pub fn bytes(self) -> ByteIter => self.to_bytes().iter();
+
+    @builtin
+    pub(pkg) fn char_list(self) -> List<Char> {
+        // Safety: `at` goes from one character to the next.
+        @system {
+            val t = text_of(self);
+            mut out: List<Char> = List.with_capacity(t.len);
+            mut at = 0;
+            while at < t.len {
+                val c = char_at(t, at);
+                out.push(c);
+                at += c.len_utf8();
+            }
+            out
+        }
+    }
+
+    /// The character that starts at the byte `at`.
+    ///
+    /// Safety: a character starts there.
+    @builtin
+    @system
+    fn char_from(self, at: Int) -> Char {
+        // Safety: `self` keeps the text, and the caller answers for `at`.
+        @system { char_at(text_of(self), at) }
+    }
+
+    /// `n` copies joined.
+    @builtin
+    pub fn repeat(self, n: Int) -> Str {
+        // Safety: only the result has the new text.
+        @system { made(repeated(text_of(self), n)) }
+    }
+
+    /// Appends one character.
+    @builtin
+    pub fn push(mut self, c: Char) -> () {
+        // Safety: `self` keeps its text, and gets the one with the character.
+        @system {
+            mut t = text_of(self);
+            append_char(&t, c);
+            set_bits(&self, t);
+        }
+    }
+
+    /// Makes room for `more` bytes at the end.
+    @builtin
+    fn reserve(mut self, more: Int) -> () {
+        // Safety: `self` keeps its text, and gets the one with more room.
+        @system {
+            mut t = text_of(self);
+            make_room(&t, more);
+            set_bits(&self, t);
+        }
+    }
+
+    /// Appends text; the same as `s += part`.
+    @builtin
+    pub fn push_str(mut self, s: Str) -> () {
+        // Safety: both values keep their texts. `self` gets the text that
+        // `append` made of its own one.
+        @system {
+            mut t = text_of(self);
+            val more = text_of(s);
+            append(&t, more.data, more.len);
+            set_bits(&self, t);
+        }
+    }
+
+    /// Inserts `s` at the byte offset `at`.
+    @builtin
+    pub fn insert(mut self, s: Str, at: Int) -> () {
+        if at < 0 || at > self.len() { bad_index(at, self.len()); }
+        self.check_boundary(at);
+        self = "{self.slice(0..at)}{s}{self.slice(at..self.len())}";
+    }
+
+    /// Keeps the first `len` bytes.
+    @builtin
+    pub fn truncate(mut self, len: Int) -> () {
+        val n = len.max(0);
+        if n < self.len() {
+            self.check_boundary(n);
+            self = self.slice(0..n);
+        }
+    }
+
+    /// Removes everything.
+    pub fn clear(mut self) -> () {
+        self = "";
+    }
+
+    /// A value read from the text: `"42".parse<Int>()`.
+    pub fn parse<T: Parse>(self) -> T fails T.Error => try T.parse(self);
+
+    /// A copy.
+    pub fn to_str(self) -> Str => self.copy();
+}
+
+impl Parse for Str {
+    type Error = Never;
+    fn parse(s: Str) -> Str => s.copy();
+}
+
+/// The lower case of an ASCII letter; any other byte as it is.
+fn lower_letter(b: Byte) -> Byte => if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+
+/// `s.chars()`.
+pub struct Chars { text: Str, at: Int }
+
+impl Iterator for Chars {
+    type Item = Char;
+    fn next(mut self) -> Option<Char> {
+        if self.at == self.text.len() { return none; }
+        // Safety: `at` goes from one character to the next.
+        val c = @system { self.text.char_from(self.at) };
+        self.at += c.len_utf8();
+        some(c)
+    }
+}
+
+/// `s.char_indices()`.
+pub struct CharIndices { text: Str, at: Int }
+
+impl Iterator for CharIndices {
+    type Item = (Int, Char);
+    fn next(mut self) -> Option<(Int, Char)> {
+        if self.at == self.text.len() { return none; }
+        val at = self.at;
+        // Safety: `at` goes from one character to the next.
+        val c = @system { self.text.char_from(at) };
+        self.at += c.len_utf8();
+        some((at, c))
+    }
+}
+
+/// Whether `part` occurs in the text; used by `part in s`.
+impl Contains<Str> for Str {
+    @builtin
+    fn contains(self, part: Str) -> Bool {
+        // Safety: both values keep their texts.
+        @system { find_from(text_of(self), text_of(part), start: 0) >= 0 }
+    }
+}
+
+/// Whether the character `c` occurs in the text; used by `c in s`.
+impl Contains<Char> for Str {
+    @builtin
+    fn contains(self, c: Char) -> Bool => self.contains(c.show());
+}
+
+impl Eq for Str {
+    @builtin
+    fn eq(self, other: Self) -> Bool {
+        // Safety: both values keep their texts.
+        @system { same_text(text_of(self), text_of(other)) }
+    }
+}
+
+impl Ord for Str {
+    @builtin
+    fn cmp(self, other: Self) -> Ordering {
+        // Safety: both values keep their texts.
+        @system { compare(text_of(self), text_of(other)).cmp(0) }
+    }
+}
+
+impl Hash for Str {
+    @builtin
+    fn hash(self, mut h: Hasher) -> () {
+        // Safety: `self` keeps the text, and a hasher is only its state.
+        @system {
+            mut state = h.finish();
+            feed_text(&state, text_of(self));
+            set_bits(&h, state);
+        }
+    }
+}
+
+impl Show for Str {
+    @builtin
+    fn show(self) -> Str {
+        // Safety: the text gets one more owner.
+        @system { made(share_text(text_of(self))) }
+    }
+}
+
+impl Debug for Str {
+    @builtin
+    fn debug(self) -> Str => quoted(self);
+}
+
+impl Copy for Str {
+    @builtin
+    fn copy(self) -> Self {
+        // Safety: the text gets one more owner.
+        @system { made(share_text(text_of(self))) }
+    }
+}
+
+impl Default for Str {
+    fn default() -> Self => "";
+}
+
+/// `a + b` joins two texts.
+/// `s += part`, when `part` isn't in the same variable.
+fn add_to_str(mut s: Str, part: Str) -> () => s.push_str(part);
+
+impl Add for Str {
+    @builtin
+    fn add(self, other: Str) -> Str {
+        mut out = self.copy();
+        out.push_str(other);
+        out
+    }
+}
+
+/// Builds a text from many parts.
+pub struct StrBuilder { text: Str }
+
+impl StrBuilder {
+    /// An empty builder.
+    pub fn new() -> StrBuilder => StrBuilder { text: "" };
+
+    /// An empty builder with room for `bytes` bytes.
+    pub fn with_capacity(bytes: Int) -> StrBuilder {
+        assert(bytes >= 0, "a capacity can't be negative");
+        mut out = StrBuilder.new();
+        out.text.reserve(bytes);
+        out
+    }
+
+    /// Adds `s` at the end.
+    pub fn write(mut self, s: Str) -> () => self.text.push_str(s);
+
+    /// Adds one character at the end.
+    pub fn write_char(mut self, c: Char) -> () => self.text.push(c);
+
+    /// The number of bytes written so far.
+    pub fn len(self) -> Int => self.text.len();
+
+    /// The text.
+    pub fn finish(own self) -> Str => self.text;
+}

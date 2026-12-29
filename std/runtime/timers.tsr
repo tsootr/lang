@@ -1,0 +1,518 @@
+//! Tasks that wait for a time (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, tasks).
+
+import std/sys.{
+    atomic_load,
+    atomic_store,
+    bits_of,
+    call_here,
+    copy_bytes,
+    PtrMut,
+    static_of,
+    syscall,
+};
+
+/// The tasks that wait for a time, as a heap: each one is due no later than
+/// the two at twice its position. Then how many waited so far, and how many
+/// turns passed since the last look at the clock.
+struct Timers { data: UInt, count: Int, room: Int, waited: UInt, turns: Int }
+
+/// The time of a program that is compared with the interpreter. It stands
+/// still while a task runs, and moves on to the next timer when every task
+/// waits.
+struct FixedTime { now: Duration, on: Bool }
+
+/// The times of the fake clocks, in nanoseconds: `times` is the address of the
+/// one with the number 1. Then the tasks that wait for one of them. There are
+/// few, so they are in no order.
+struct Fakes { times: UInt, clocks: Int, tasks: UInt, count: Int, room: Int }
+
+/// How many tasks take their turns before one looks at the clock.
+val TURNS: Int = 32;
+
+fn timers() -> PtrMut<Timers> {
+    // Safety: the numbers may start with 0.
+    @system { PtrMut.at(static_of<Timers>()) }
+}
+
+fn fixed_time() -> PtrMut<FixedTime> {
+    // Safety: a time of 0 that isn't on is a right start.
+    @system { PtrMut.at(static_of<FixedTime>()) }
+}
+
+fn fakes() -> PtrMut<Fakes> {
+    // Safety: the numbers may start with 0.
+    @system { PtrMut.at(static_of<Fakes>()) }
+}
+
+fn has_fixed_time() -> Bool {
+    // Safety: it is set only at the start of the program.
+    @system { fixed_time().read().on }
+}
+
+/// Called at the start of a program that runs at a fixed time.
+///
+/// Safety: the program has only one task.
+@system
+pub fn fix_time(now: Duration) -> () {
+    // Safety: the caller answers for it.
+    @system { fixed_time().write(FixedTime { now, on: true }); }
+}
+
+/// The time of a clock of the system: 0 since 1970, and 1 since some moment
+/// before the program.
+pub fn read_clock(clock: UInt) -> Duration {
+    // Safety: the memory has room for both numbers, and is given back once. The
+    // fixed time is changed only when nobody runs.
+    @system {
+        val fixed = fixed_time().read();
+        if fixed.on { return fixed.now; }
+        // The seconds, and then the nanoseconds.
+        val at = allocate(16);
+        defer free(at, 16);
+        if !ask_clock(clock, at) { stop("error: the system has no clock\n"); }
+        val parts: PtrMut<Int> = PtrMut.at(at);
+        1s * parts.read() + 1ns * parts.offset(1).read()
+    }
+}
+
+/// The address of the function that reads a clock without a system call: 0
+/// until somebody has looked for it, and 1 when there is none.
+struct ClockAt { f: UInt }
+
+/// Writes the seconds and the nanoseconds of a clock to `at`; false when there
+/// is no such clock.
+///
+/// Safety: there is room for two numbers at `at`.
+@system
+fn ask_clock(clock: UInt, at: UInt) -> Bool {
+    // Safety: the caller answers for `at`. The function comes from the system,
+    // and needs little stack.
+    @system {
+        val known = static_of<ClockAt>();
+        mut f = atomic_load<UInt>(known);
+        if f == 0 {
+            f = lent_function(text_of(b"__vdso_clock_gettime"));
+            atomic_store<UInt>(known, f);
+        }
+        f > 1 && call_here(f, clock, at) == 0 || syscall(228, [clock, at]) >= 0
+    }
+}
+
+/// Nanoseconds since some moment before the program.
+fn time_now() -> Int {
+    // Safety: a duration is a number of nanoseconds.
+    @system { bits_of(read_clock(1)) }
+}
+
+/// The same on the fake clock `line`, if it isn't 0. Needs the lock then.
+///
+/// Safety: `line` is 0 or came from `start_line`. Then this worker has the
+/// lock.
+@system
+fn time_on(line: Int) -> Int {
+    // Safety: the caller answers for `line`, so the clock has a time.
+    @system { if line == 0 { time_now() } else { bits_of(get(fakes().read().times, line - 1)) } }
+}
+
+/// When `d` is over on the clock `line`.
+///
+/// Safety: as for `time_on`.
+@system
+fn time_after(d: Duration, line: Int) -> Int {
+    // Safety: the caller answers for `line`. A duration is a number of
+    // nanoseconds.
+    @system {
+        val n: Int = bits_of(d);
+        time_on(line).saturating_add(n.max(0))
+    }
+}
+
+/// Waits until the time `until`, or until something else wakes the task.
+///
+/// Safety: `line` is 0 or came from `start_line`, and this worker has the lock.
+@system
+fn wait_until(until: Int, line: Int, what: UInt) -> () {
+    // Safety: the caller answers for both.
+    @system {
+        set_timer(until, line);
+        wait(what);
+    }
+}
+
+// ---- Fake clocks ----------------------------------------------------------------
+
+/// The number of a new clock that stands at 0. It moves on when every task
+/// waits, and when `advance_line` says so. Clocks are never given back.
+pub fn start_line() -> Int {
+    // Safety: the clocks are used with the lock, and there is room for one
+    // more.
+    @system {
+        _ = current();
+        lock_tasks();
+        defer unlock_tasks();
+        val all = fakes().read();
+        val times = with_room(all.times, all.clocks, all.clocks + 1);
+        set(times, all.clocks, 0);
+        fakes().write(Fakes { times, clocks: all.clocks + 1, ..all });
+        all.clocks + 1
+    }
+}
+
+/// The time on the clock `line`.
+///
+/// Safety: `line` is 0 or came from `start_line`.
+@system
+pub fn read_line_time(line: Int) -> Duration {
+    // Safety: the caller answers for `line`, and this function takes the lock.
+    @system {
+        if line == 0 { return read_clock(1); }
+        _ = current();
+        lock_tasks();
+        defer unlock_tasks();
+        bits_of(time_on(line))
+    }
+}
+
+/// Moves a fake clock by `d`, and wakes the tasks whose time has come.
+///
+/// Safety: `line` came from `start_line`.
+@system
+pub fn advance_line(line: Int, d: Duration) -> () {
+    // Safety: the caller answers for `line`, and this function takes the lock.
+    @system {
+        _ = current();
+        lock_tasks();
+        defer unlock_tasks();
+        move_line(line, time_after(d, line));
+    }
+}
+
+/// The numbers at `data`, `count` of them, in memory for `room`.
+///
+/// Safety: there are `count` numbers at `data`, which isn't used afterwards.
+/// `room` isn't below `count`.
+@system
+fn with_room(data: UInt, count: Int, room: Int) -> UInt {
+    // Safety: the caller answers for the numbers, which move to the new memory.
+    @system {
+        val out = allocate(room * 8);
+        if count > 0 { copy_bytes(out, data, count * 8); }
+        if data != 0 { free(data, count * 8); }
+        out
+    }
+}
+
+/// Safety: `line` came from `start_line`, and this worker has the lock.
+@system
+fn move_line(line: Int, now: Int) -> () {
+    // Safety: the caller answers for both.
+    @system {
+        set(fakes().read().times, line - 1, bits_of(now));
+        loop {
+            // The one that is due first, so that the order is that of the times.
+            val t = first_on(line);
+            if t == 0 || time_of(t) > now { return; }
+            rouse(t);
+        }
+    }
+}
+
+/// The task that is due first on the clock `line`; 0 if none waits for it.
+///
+/// Safety: this worker has the lock.
+@system
+fn first_on(line: Int) -> UInt {
+    // Safety: a task leaves the list before it ends.
+    @system {
+        val all = fakes().read();
+        mut first: UInt = 0;
+        for i in 0..all.count {
+            val t = get(all.tasks, i);
+            if get(t, LINE) != UInt(line) { continue; }
+            if first == 0 || is_due_before(t, first) { first = t; }
+        }
+        first
+    }
+}
+
+/// When no task can run, moves the fake clock whose next task is due soonest.
+/// Says whether there was one.
+///
+/// Safety: this worker has the lock.
+@system
+fn move_fakes() -> Bool {
+    // Safety: as for `first_on`.
+    @system {
+        val all = fakes().read();
+        if all.count == 0 || of_all(BUSY) + of_all(CALLS) + of_all(LINED_UP) != 0 { return false; }
+        mut next: UInt = 0;
+        mut least = 0;
+        for line in 1..=all.clocks {
+            val t = first_on(line);
+            if t == 0 { continue; }
+            val left = time_of(t) - time_on(line);
+            if next == 0 || left < least {
+                next = t;
+                least = left;
+            }
+        }
+        move_line(Int(get(next, LINE)), time_of(next));
+        true
+    }
+}
+
+/// `set_timer` for a fake clock.
+///
+/// Safety: `t` is a task that exists, and this worker has the lock.
+@system
+fn set_fake_timer(t: UInt) -> () {
+    // Safety: there is room for one more after `with_room`.
+    @system {
+        val all = fakes().read();
+        mut (tasks, room) = (all.tasks, all.room);
+        if all.count == room {
+            room = (room * 2).max(16);
+            tasks = with_room(tasks, all.count, room);
+        }
+        set(tasks, all.count, t);
+        fakes().write(Fakes { tasks, room, count: all.count + 1, ..all });
+    }
+}
+
+/// Safety: `t` waits for a fake clock, and this worker has the lock.
+@system
+fn end_fake_timer(t: UInt) -> () {
+    // Safety: the caller answers for both, so the list isn't empty.
+    @system {
+        set(t, LINE, 0);
+        val all = fakes().read();
+        val last = all.count - 1;
+        for i in 0..last { if get(all.tasks, i) == t { set(all.tasks, i, get(all.tasks, last)); } }
+        fakes().write(Fakes { count: last, ..all });
+    }
+}
+
+// ---- Timers ---------------------------------------------------------------------
+
+/// Wakes the current task at the time `until` of the clock `line`. This
+/// function and the next ones need the lock for tasks.
+///
+/// Safety: `line` is 0 or came from `start_line`, the current task waits for no
+/// other time, and this worker has the lock.
+@system
+fn set_timer(until: Int, line: Int) -> () {
+    // Safety: the list has room for one more, and starts at the position 1.
+    @system {
+        val me = current();
+        mut t = timers().read();
+        if line != 0 {
+            timers().write(Timers { waited: t.waited + 1, ..t });
+            set(me, UNTIL, bits_of(until));
+            set(me, WAITED, t.waited);
+            set(me, LINE, UInt(line));
+            set_fake_timer(me);
+            return;
+        }
+        if t.count + 1 >= t.room {
+            val room = if t.room == 0 { 16 } else { t.room * 2 };
+            val data = allocate(room * 8);
+            if t.room > 0 {
+                copy_bytes(data, t.data, t.room * 8);
+                free(t.data, t.room * 8);
+            }
+            t = Timers { data, room, ..t };
+        }
+        timers().write(Timers { count: t.count + 1, waited: t.waited + 1, ..t });
+        set(me, UNTIL, bits_of(until));
+        set(me, WAITED, t.waited);
+        raise_timer(me, t.count + 1);
+        if get(me, TIMER) == 1 { reset_alarm(); }
+        wake_watch();
+    }
+}
+
+/// Whether the task `a` is due before `b`. With the same time, the one that
+/// waited first is.
+///
+/// Safety: both are tasks that exist, and this worker has the lock.
+@system
+fn is_due_before(a: UInt, b: UInt) -> Bool {
+    // Safety: the caller answers for all of it.
+    @system {
+        val (x, y) = (time_of(a), time_of(b));
+        x < y || x == y && get(a, WAITED) < get(b, WAITED)
+    }
+}
+
+/// Safety: as for `is_due_before`.
+@system
+fn time_of(t: UInt) -> Int {
+    // Safety: the caller answers for `t`. The two types have the same size.
+    @system { bits_of(get(t, UNTIL)) }
+}
+
+/// Safety: `t` waits for a time, and `at` is a place in the list. This worker
+/// has the lock.
+@system
+fn put_timer(t: UInt, at: Int) -> () {
+    // Safety: the caller answers for both.
+    @system {
+        set(timers().read().data, at, t);
+        set(t, TIMER, UInt(at));
+    }
+}
+
+/// Puts `t` at `at`, or nearer to the start.
+///
+/// Safety: as for `put_timer`.
+@system
+fn raise_timer(t: UInt, start: Int) -> () {
+    // Safety: the places above `start` are in the list too.
+    @system {
+        mut at = start;
+        while at > 1 {
+            val above = get(timers().read().data, at / 2);
+            if !is_due_before(t, above) { break; }
+            put_timer(above, at);
+            at /= 2;
+        }
+        put_timer(t, at);
+    }
+}
+
+/// Takes a task out that doesn't wait for its time any more.
+///
+/// Safety: `t` is a task that exists, and this worker has the lock.
+@system
+fn end_timer(t: UInt) -> () {
+    // Safety: a task that waits for a time is in the list, and leaves it here.
+    // Every place that is read is below the number of tasks.
+    @system {
+        if get(t, LINE) != 0 { return end_fake_timer(t); }
+        val at = Int(get(t, TIMER));
+        if at == 0 { return; }
+        set(t, TIMER, 0);
+        val all = timers().read();
+        timers().write(Timers { count: all.count - 1, ..all });
+        // The last one fills the gap, and then finds its place.
+        val last = get(all.data, all.count);
+        if last == t { return; }
+        mut here = at;
+        loop {
+            mut below = here * 2;
+            if below >= all.count { break; }
+            if below + 1 < all.count
+                && is_due_before(get(all.data, below + 1), get(all.data, below)) {
+                below += 1;
+            }
+            val next = get(all.data, below);
+            if is_due_before(last, next) { break; }
+            put_timer(next, here);
+            here = below;
+        }
+        raise_timer(last, here);
+    }
+}
+
+/// Whether a task waits for a time. This needs no lock, because it looks at no
+/// task: one that wakes up now may be gone a moment later.
+fn has_timer() -> Bool {
+    // Safety: the number stays for ever. An old one does no harm: the watch
+    // looks again.
+    @system { timers().read().count != 0 }
+}
+
+/// The time of the first timer, or 0 without any.
+///
+/// Safety: this worker has the lock. Without it, the task could end, and its
+/// memory belong to something else.
+@system
+fn first_time() -> UInt {
+    // Safety: a task in the list exists.
+    @system {
+        val t = timers().read();
+        if t.count == 0 { return 0; }
+        get(get(t.data, 1), UNTIL)
+    }
+}
+
+/// Wakes the tasks whose time has come. It doesn't look at the clock every
+/// time, unless it has to.
+///
+/// Safety: this worker has the lock.
+@system
+fn look_at_timers(now_too: Bool) -> () {
+    // Safety: `rouse` takes the task out of the list each time.
+    @system {
+        val t = timers().read();
+        if t.count == 0 { return; }
+        timers().write(Timers { turns: t.turns + 1, ..t });
+        if !now_too && t.turns < TURNS { return; }
+        timers().write(Timers { turns: 0, ..t });
+        val now = time_now();
+        while timers().read().count > 0 {
+            val first = get(timers().read().data, 1);
+            if time_of(first) > now { return; }
+            rouse(first);
+        }
+    }
+}
+
+/// Moves a clock that stands still to the first timer. Says whether it did.
+///
+/// Safety: this worker has the lock.
+@system
+fn move_clock() -> Bool {
+    // Safety: no task runs, so nobody reads the time now.
+    @system {
+        val until = first_time();
+        if until == 0 || !has_fixed_time() { return false; }
+        fixed_time().write(FixedTime { now: bits_of(until), on: true });
+        true
+    }
+}
+
+/// Lets the current task wait for `d` on the clock `line`.
+///
+/// Safety: `line` is 0 or came from `start_line`.
+@system
+pub fn sleep_for(d: Duration, line: Int) -> () {
+    // Safety: the caller answers for `line`, and this function takes the lock.
+    @system {
+        _ = current();
+        lock_tasks();
+        val until = time_after(d, line);
+        stop_locked();
+        // Even if the time is over already, the others get a turn.
+        mut waits = time_on(line) < until || bits_of<Duration, Int>(d) > 0;
+        while waits {
+            wait_until(until, line, IN_SLEEP);
+            stop_locked();
+            waits = time_on(line) < until;
+        }
+        unlock_tasks();
+    }
+}
+
+/// Waits for the end of a task, but not longer than `d` on `line`. Says whether it has
+/// ended.
+///
+/// Safety: `t` is a task whose scope is open, and `line` is 0 or came from
+/// `start_line`. This worker doesn't have the lock.
+@system
+pub fn ends_in(t: UInt, d: Duration, line: Int) -> Bool {
+    // Safety: the caller answers for all of it.
+    @system {
+        lock_tasks();
+        val until = time_after(d, line);
+        stop_locked();
+        while !has_ended(t) && time_on(line) < until {
+            wait_in(t + UInt(JOINING * 8));
+            wait_until(until, line, IN_TIMEOUT);
+            stop_locked();
+        }
+        val ended = has_ended(t);
+        unlock_tasks();
+        ended
+    }
+}

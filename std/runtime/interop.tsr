@@ -1,0 +1,75 @@
+//! What calls of C need (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, calling C).
+
+import std/sys.{c_names, c_table, call_c, local_of, syscall};
+
+/// The end of the stack on which this thread calls C, or 0.
+struct ForC { stack: UInt }
+
+/// Its size, and that of the pages below it, which nobody may use.
+val STACK_FOR_C: Int = 8388608;
+val GUARD_FOR_C: Int = 65536;
+
+/// Called at the start of a program with C. `at_end` is a function for the end
+/// of the program, or 0.
+///
+/// Safety: the program has C, and only one thread. `at_end` is 0 or the address
+/// of a function.
+@system
+fn start_c(at_end: UInt) -> () {
+    // Safety: the table has a place for each name, and can be changed until the
+    // last step.
+    @system {
+        if at_end != 0 { _ = call_c(1, [at_end, 0, 0]); }
+        // The loader took the oldest version of each function. The library itself
+        // gives the one that a C compiler takes.
+        val names = number_at(c_names());
+        val table = number_at(c_table());
+        val count = Int(names.read());
+        if count == 0 { return; }
+        for n in 0..count {
+            val found = call_c(2, [0, names.offset(1 + n).read()]);
+            if found != 0 { table.offset(n).write(found); }
+        }
+        // Nothing changes the addresses any more.
+        val start = table.addr() / 4096 * 4096;
+        _ = syscall(10, [start, table.addr() + UInt(count * 8) - start, 1]);
+    }
+}
+
+/// The end of the stack for C of this thread.
+pub fn c_stack() -> UInt {
+    // Safety: the stack is new, and belongs to this thread for ever.
+    @system {
+        val at = number_at(local_of<ForC>());
+        val known = at.read();
+        if known != 0 { return known; }
+        val start = stack_pages(GUARD_FOR_C + STACK_FOR_C);
+        _ = syscall(10, [start, UInt(GUARD_FOR_C), 0]);
+        val end = start + UInt(GUARD_FOR_C + STACK_FOR_C);
+        at.write(end);
+        end
+    }
+}
+
+/// A copy of the text at `at` for a `CStr`: with the zero at its end. No text
+/// for the null address.
+///
+/// Safety: `at` is 0, or C gave the address of a text there that ends with a 0.
+@system
+pub fn c_text(at: UInt) -> Bytes {
+    // Safety: the caller answers for `at`.
+    @system {
+        mut t = empty_text();
+        if at != 0 { append(&t, at, length_until_zero(at) + 1); }
+        made(t)
+    }
+}
+
+/// Makes sure that nothing else has the bytes that C will change.
+///
+/// Safety: `t` is valid.
+@system
+pub fn own_bytes(mut t: Text) -> () {
+    // Safety: the caller answers for `t`.
+    @system { if t.len > 0 { make_room(&t, 0); } }
+}

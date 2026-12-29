@@ -1,0 +1,414 @@
+//! `Box`, `Rc`, `Arc`, `Weak` and `Cell` (`https://github.com/tsootr/std-docs/blob/main/sync.md`).
+//!
+//! The value in a `Box`, `Rc` or `Arc` is read through the wrapper
+//! (`https://github.com/tsootr/reference/blob/main/memory.md`, reading through). Their implementations of
+//! the core traits use the functions at the end of this file, whose
+//! parameters are the value inside.
+
+import std/runtime.{
+    boxed,
+    Held,
+    keep_handle,
+    keep_weak,
+    look_cell,
+    looked_cell,
+    put_cell,
+    shared,
+    strong_at,
+    take_cell,
+    unboxed,
+    weak_at,
+};
+import std/sys.{bits_of, forget};
+
+/// A value on the heap with a single owner.
+@builtin
+pub struct Box<T>;
+
+impl<T> Box<T> {
+    /// Moves `x` to the heap.
+    @builtin
+    pub fn new(own x: T) -> Box<T> {
+        // Safety: `boxed` takes the memory, and a `Box` is a `Held`.
+        @system { bits_of(Held { at: boxed(x) }) }
+    }
+
+    /// Takes the value out.
+    @builtin
+    pub fn into_inner(own self) -> T {
+        // Safety: nothing uses the box afterwards.
+        @system {
+            val h: Held = bits_of(self);
+            forget(self);
+            unboxed(h)
+        }
+    }
+}
+
+impl<T: Copy> Copy for Box<T> {
+    fn copy(self) -> Self => Box.new(copy_of<T>(self));
+}
+
+impl<T: Eq> Eq for Box<T> {
+    fn eq(self, other: Self) -> Bool => same<T>(self, other);
+}
+
+impl<T: Ord> Ord for Box<T> {
+    fn cmp(self, other: Self) -> Ordering => order<T>(self, other);
+}
+
+impl<T: Hash> Hash for Box<T> {
+    fn hash(self, mut h: Hasher) -> () {
+        hash_of<T>(self, &h);
+    }
+}
+
+impl<T: Show> Show for Box<T> {
+    fn show(self) -> Str => shown<T>(self);
+}
+
+impl<T: Debug> Debug for Box<T> {
+    fn debug(self) -> Str => debugged<T>(self);
+}
+
+/// A shared, read-only value for one task. It is destroyed with its last
+/// handle.
+@builtin
+pub struct Rc<T>;
+
+impl<T> Rc<T> {
+    /// The first handle to a new shared value.
+    @builtin
+    pub fn new(own x: T) -> Rc<T> {
+        // Safety: `shared` makes the first handle, and `Rc` is a `Held`.
+        @system { bits_of(shared(x)) }
+    }
+
+    /// Runs `f` on the value: in place when this is the only handle, and
+    /// otherwise on a copy, which this handle then has.
+    pub fn make_mut<R, E>(mut self, f: fn(mut T) -> R fails E) -> R
+        fails E
+        where T: Copy
+    {
+        if !self.is_only() { self = Rc.new(copy_of<T>(self)); }
+        // Safety: this is the only handle now, and `put` gives the value back.
+        mut x = @system { self.take() };
+        // Safety: as above.
+        defer @system { self.put(x) };
+        try f(&x)
+    }
+
+    /// The number of handles, without the weak ones.
+    @builtin
+    pub fn count(self) -> Int {
+        // Safety: `self` keeps the value.
+        @system { strong_at(held(self)).read() }
+    }
+
+    /// Whether two handles have the same value, not only an equal one.
+    @builtin
+    pub fn ptr_eq(self, other: Rc<T>) -> Bool {
+        // Safety: only the addresses are compared.
+        @system { held(self).at == held(other).at }
+    }
+
+    /// A handle that doesn't keep the value alive.
+    @builtin
+    pub fn downgrade(self) -> Weak<T> {
+        // Safety: the new handle is counted, and a `Weak` is a `Held`.
+        @system {
+            keep_weak(held(self));
+            bits_of(held(self))
+        }
+    }
+
+    /// Whether there is no other handle, not even a weak one.
+    @builtin
+    fn is_only(self) -> Bool {
+        // Safety: `self` keeps the value.
+        @system {
+            val h = held(self);
+            strong_at(h).read() == 1 && weak_at(h).read() == 0
+        }
+    }
+
+    /// Takes the value out for a moment; only for the only handle.
+    ///
+    /// Safety: this is the only handle. `put` comes next.
+    @builtin
+    @system
+    fn take(mut self) -> T {
+        // Safety: the caller answers for it. Without other handles, the memory
+        // can be used like a cell.
+        @system { take_cell(held(self)) }
+    }
+
+    /// Gives back what `take` took.
+    ///
+    /// Safety: `take` has taken the value out.
+    @builtin
+    @system
+    fn put(mut self, own x: T) -> () {
+        // Safety: the caller answers for it.
+        @system { put_cell(held(self), x); }
+    }
+}
+
+impl<T> Copy for Rc<T> {
+    /// Another handle to the same value.
+    @builtin
+    fn copy(self) -> Self {
+        // Safety: the new handle is counted.
+        @system {
+            keep_handle(held(self));
+            bits_of(held(self))
+        }
+    }
+}
+
+impl<T: Eq> Eq for Rc<T> {
+    fn eq(self, other: Self) -> Bool => same<T>(self, other);
+}
+
+impl<T: Ord> Ord for Rc<T> {
+    fn cmp(self, other: Self) -> Ordering => order<T>(self, other);
+}
+
+impl<T: Hash> Hash for Rc<T> {
+    fn hash(self, mut h: Hasher) -> () {
+        hash_of<T>(self, &h);
+    }
+}
+
+impl<T: Show> Show for Rc<T> {
+    fn show(self) -> Str => shown<T>(self);
+}
+
+impl<T: Debug> Debug for Rc<T> {
+    fn debug(self) -> Str => debugged<T>(self);
+}
+
+/// A shared, read-only value for any task. It is destroyed with its last
+/// handle.
+@builtin
+pub struct Arc<T>;
+
+impl<T> Arc<T> {
+    /// The first handle to a new shared value.
+    @builtin
+    pub fn new(own x: T) -> Arc<T> {
+        // Safety: `shared` makes the first handle, and `Arc` is a `Held`.
+        @system { bits_of(shared(x)) }
+    }
+
+    /// Runs `f` on the value: in place when this is the only handle, and
+    /// otherwise on a copy, which this handle then has.
+    pub fn make_mut<R, E>(mut self, f: fn(mut T) -> R fails E) -> R
+        fails E
+        where T: Copy
+    {
+        if !self.is_only() { self = Arc.new(copy_of<T>(self)); }
+        // Safety: this is the only handle now, and `put` gives the value back.
+        mut x = @system { self.take() };
+        // Safety: as above.
+        defer @system { self.put(x) };
+        try f(&x)
+    }
+
+    /// The number of handles, without the weak ones.
+    @builtin
+    pub fn count(self) -> Int {
+        // Safety: `self` keeps the value.
+        @system { strong_at(held(self)).read() }
+    }
+
+    /// Whether two handles have the same value, not only an equal one.
+    @builtin
+    pub fn ptr_eq(self, other: Arc<T>) -> Bool {
+        // Safety: only the addresses are compared.
+        @system { held(self).at == held(other).at }
+    }
+
+    /// Whether there is no other handle, not even a weak one.
+    @builtin
+    fn is_only(self) -> Bool {
+        // Safety: `self` keeps the value.
+        @system {
+            val h = held(self);
+            strong_at(h).read() == 1 && weak_at(h).read() == 0
+        }
+    }
+
+    /// Takes the value out for a moment; only for the only handle.
+    ///
+    /// Safety: this is the only handle. `put` comes next.
+    @builtin
+    @system
+    fn take(mut self) -> T {
+        // Safety: the caller answers for it. Without other handles, the memory
+        // can be used like a cell.
+        @system { take_cell(held(self)) }
+    }
+
+    /// Gives back what `take` took.
+    ///
+    /// Safety: `take` has taken the value out.
+    @builtin
+    @system
+    fn put(mut self, own x: T) -> () {
+        // Safety: the caller answers for it.
+        @system { put_cell(held(self), x); }
+    }
+}
+
+impl<T> Copy for Arc<T> {
+    /// Another handle to the same value.
+    @builtin
+    fn copy(self) -> Self {
+        // Safety: the new handle is counted.
+        @system {
+            keep_handle(held(self));
+            bits_of(held(self))
+        }
+    }
+}
+
+impl<T: Eq> Eq for Arc<T> {
+    fn eq(self, other: Self) -> Bool => same<T>(self, other);
+}
+
+impl<T: Ord> Ord for Arc<T> {
+    fn cmp(self, other: Self) -> Ordering => order<T>(self, other);
+}
+
+impl<T: Hash> Hash for Arc<T> {
+    fn hash(self, mut h: Hasher) -> () {
+        hash_of<T>(self, &h);
+    }
+}
+
+impl<T: Show> Show for Arc<T> {
+    fn show(self) -> Str => shown<T>(self);
+}
+
+impl<T: Debug> Debug for Arc<T> {
+    fn debug(self) -> Str => debugged<T>(self);
+}
+
+/// A handle to the value of an `Rc` that doesn't keep it alive.
+@builtin
+pub struct Weak<T>;
+
+impl<T> Weak<T> {
+    /// Another `Rc` to the value, or `none` when it was destroyed.
+    @builtin
+    pub fn get(self) -> Option<Rc<T>> {
+        // Safety: the weak handle keeps the numbers, and the new handle is
+        // counted while there is a value.
+        @system {
+            val h = held(self);
+            if strong_at(h).read() == 0 { return none; }
+            keep_handle(h);
+            some(bits_of(h))
+        }
+    }
+}
+
+impl<T> Copy for Weak<T> {
+    @builtin
+    fn copy(self) -> Self {
+        // Safety: the new handle is counted.
+        @system {
+            keep_weak(held(self));
+            bits_of(held(self))
+        }
+    }
+}
+
+/// A value that can change although it is shared. The cell checks while the
+/// program runs that nothing else looks at it at that moment.
+@builtin
+pub struct Cell<T>;
+
+impl<T> Cell<T> {
+    /// A cell holding `x`.
+    @builtin
+    pub fn new(own x: T) -> Cell<T> {
+        // Safety: as for `Rc.new`.
+        @system { bits_of(shared(x)) }
+    }
+
+    /// Changes the value with `f`. Panics when `f` uses the cell again.
+    pub fn update<E>(self, f: fn(mut T) -> () fails E) -> () fails E {
+        mut x = self.take();
+        // Safety: the value was taken one line above.
+        defer @system { self.put(x) };
+        try f(&x);
+    }
+
+    /// Runs `f` with read access to the value. Panics when called from
+    /// inside `update`.
+    pub fn read<R, E>(self, f: fn(T) -> R fails E) -> R fails E {
+        val x = self.look();
+        // Safety: this belongs to the `look` one line above.
+        defer @system { self.looked() };
+        try f(x)
+    }
+
+    /// Stores `x` and returns the previous value.
+    pub fn replace(self, own x: T) -> T {
+        val old = self.take();
+        // Safety: the old value was taken one line above.
+        @system { self.put(x); }
+        old
+    }
+
+    /// Takes the value out. Until `put`, any other use of the cell panics.
+    @builtin
+    fn take(self) -> T {
+        // Safety: `self` keeps the cell, and `take_cell` panics if the value
+        // isn't there.
+        @system { take_cell(held(self)) }
+    }
+
+    /// Gives a value back after `take`.
+    ///
+    /// Safety: `take` has taken the value out.
+    @builtin
+    @system
+    fn put(self, own x: T) -> () {
+        // Safety: the caller answers for it.
+        @system { put_cell(held(self), x); }
+    }
+
+    /// A handle to the value, which can't be taken until `looked`.
+    @builtin
+    fn look(self) -> Rc<T> {
+        // Safety: as for `take`, and the handle is counted.
+        @system { bits_of(look_cell(held(self))) }
+    }
+
+    /// Safety: `look` was called, and this is called once for it.
+    @builtin
+    @system
+    fn looked(self) -> () {
+        // Safety: the caller answers for it.
+        @system { looked_cell(held(self)); }
+    }
+}
+
+fn copy_of<T: Copy>(x: T) -> T => x.copy();
+fn same<T: Eq>(a: T, b: T) -> Bool => a.eq(b);
+fn order<T: Ord>(a: T, b: T) -> Ordering => a.cmp(b);
+fn hash_of<T: Hash>(x: T, mut h: Hasher) -> () {
+    x.hash(&h);
+}
+fn shown<T: Show>(x: T) -> Str => x.show();
+fn debugged<T: Debug>(x: T) -> Str => x.debug();
+
+/// Safety: `H` is one of the types of this file, except for `Atomic`.
+@system
+fn held<H>(h: H) -> Held {
+    // Safety: each of them is a `Held`.
+    @system { bits_of(h) }
+}

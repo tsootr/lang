@@ -1,0 +1,261 @@
+//! Requests (`https://github.com/tsootr/std-docs/blob/main/http.md`).
+
+import std/data.{Data};
+import std/io;
+import std/io.{Reader};
+import std/json;
+import std/net.{IpAddr, SocketAddr};
+import std/sync.{Mutex};
+
+/// What a client asks for.
+///
+/// A copy is the same request: its body is read once, and kept.
+pub struct Request {
+    message: Arc<Message>,
+    /// What the pattern of the route captured.
+    params: List<(Str, Str)>,
+}
+
+struct Message {
+    method: Method,
+    path: Str,
+    query: Str,
+    headers: Headers,
+    peer: SocketAddr,
+    source: Arc<Source>,
+    /// The body, once it was read.
+    body: Mutex<Option<Bytes>>,
+    /// The body is there, so nothing waits for the connection.
+    is_whole: Bool,
+}
+
+impl Copy for Request {
+    fn copy(self) -> Self => Request { message: self.message, params: self.params.copy() };
+}
+
+/// Why a request can't be answered: it lacks something, or has something
+/// wrong.
+@derive(Error, Problem, Debug)
+pub enum BadRequest {
+    @{ status: 400, msg: "missing path parameter {name}" }
+    MissingParam(name: Str),
+
+    @{ status: 400, msg: "parameter {name} is not a valid {expected}" }
+    InvalidParam(name: Str, expected: Str),
+
+    @{ status: 400, msg: "invalid body: {reason}" }
+    InvalidBody(reason: Str),
+
+    @{ status: 413, msg: "body larger than {limit} bytes" }
+    TooLarge(limit: Int),
+
+    @{ status: 415, msg: "expected content type {expected}" }
+    UnsupportedMediaType(expected: Str),
+}
+
+impl Request {
+    pub fn method(self) -> Method => self.message.method;
+
+    /// The path as the client sent it, without the query string.
+    pub fn path(self) -> Str => self.message.path;
+
+    /// What the pattern of the route captured as `name`.
+    pub fn param(self, name: Str) -> Str fails BadRequest {
+        for (n, v) in self.params { if n == name { return v.copy(); } }
+        fail .MissingParam(name: name.copy())
+    }
+
+    /// The same as an integer.
+    pub fn param_int(self, name: Str) -> Int fails BadRequest {
+        (try self.param(name)).parse<Int>() catch {
+            _ => fail .InvalidParam(name: name.copy(), expected: "integer"),
+        }
+    }
+
+    /// The first value with this name in the query string.
+    pub fn query(self, name: Str) -> Option<Str> {
+        for (n, v) in pairs_in(self.message.query) { if n == name { return some(v.copy()); } }
+        none
+    }
+
+    /// Every value in the query string, by name.
+    pub fn query_all(self) -> Map<Str, List<Str>> {
+        mut out: Map<Str, List<Str>> = [:];
+        for (n, v) in pairs_in(self.message.query) {
+            out.upsert(n.copy(), [v.copy()], fn(mut all) => { all.push(v.copy()); });
+        }
+        out
+    }
+
+    /// The first header with this name.
+    pub fn header(self, name: Str) -> Option<Str> => self.message.headers.get(name);
+
+    pub fn headers(self) -> Headers => self.message.headers.copy();
+
+    /// The value of a cookie.
+    pub fn cookie(self, name: Str) -> Option<Str> {
+        for all in self.message.headers.get_all("Cookie") {
+            if cookie_in(all, name) is some(v) { return some(v); }
+        }
+        none
+    }
+
+    /// The whole body. It is kept, so it can be read again.
+    pub fn body(self) -> Bytes fails BadRequest {
+        try self.message.body.lock(fn(mut kept) {
+            if kept is some(data) { return data; }
+            mut out = BytesBuilder.new();
+            loop {
+                val piece = self.message.source.read_body(PIECE) catch {
+                    .TooLarge(limit) => fail BadRequest.TooLarge(limit: limit),
+                    e => fail BadRequest.InvalidBody(reason: "{e}"),
+                };
+                if piece.is_empty() { break; }
+                out.write(piece);
+            }
+            val data = out.finish();
+            kept = some(data);
+            data
+        })
+    }
+
+    /// The whole body as text.
+    pub fn text(self) -> Str fails BadRequest {
+        Str.from_utf8(try self.body()) catch { e => fail .InvalidBody(reason: "{e}") }
+    }
+
+    /// The value that the body describes, in JSON.
+    pub fn json<T: Data>(self) -> T fails BadRequest {
+        if self.header("Content-Type") is some(kind) {
+            val (name, _) = kind.split_once(";") ?? (kind, "");
+            val plain = name.trim().to_lower();
+            if plain != "application/json" && !plain.ends_with("+json") {
+                fail .UnsupportedMediaType(expected: "application/json");
+            }
+        }
+        json.decode_bytes<T>(try self.body()) catch { e => fail .InvalidBody(reason: "{e}") }
+    }
+
+    /// The body as a stream, for one that is too large for the memory. What it
+    /// gives isn't kept.
+    pub fn body_reader(self) -> Reader {
+        if self.message.body.lock(fn(mut kept) => kept) is some(data) {
+            return io.from_bytes(data);
+        }
+        Reader.new(BodyReader { source: self.message.source })
+    }
+
+    /// The other end of the connection.
+    pub fn remote_addr(self) -> SocketAddr => self.message.peer;
+
+    fn with_params(self, own params: List<(Str, Str)>) -> Request {
+        Request { message: self.message, params }
+    }
+}
+
+/// The names and values of a query string.
+fn pairs_in(query: Str) -> List<(Str, Str)> {
+    mut out: List<(Str, Str)> = [];
+    for part in query.split("&") {
+        if part.is_empty() { continue; }
+        val (n, v) = part.split_once("=") ?? (part, "");
+        // What isn't encoded as it should be stays as it is.
+        out.push((decoded(n, true) ?? n.copy(), decoded(v, true) ?? v.copy()));
+    }
+    out
+}
+
+/// The method, the path and the query of a first line, and whether the client
+/// uses HTTP/1.0.
+struct Asked { method: Method, path: Str, query: Str, old: Bool }
+
+fn read_first(line: Str) -> Asked fails Broken {
+    val parts = line.split(" ");
+    if parts.len() != 3 { fail broken("the first line isn't a method, a path and a version"); }
+    val old = match parts[2] {
+        "HTTP/1.1" => false,
+        "HTTP/1.0" => true,
+        v if v.starts_with("HTTP/") && v.len() == 8 => fail Broken {
+            status: .HttpVersionNotSupported,
+            why: "only HTTP/1.0 and HTTP/1.1 are supported",
+        },
+        _ => fail broken("a wrong version of HTTP"),
+    };
+    if !is_token(parts[0].to_bytes()) { fail broken("a wrong method"); }
+    val method = Method.from_name(parts[0])
+        ?? fail Broken { status: .NotImplemented, why: "the method isn't supported" };
+    if !parts[1].bytes().all(fn(b) => b > 32 && b < 127 && b != b'#') {
+        fail broken("a character that a path can't have");
+    }
+    val target = if parts[1].starts_with("/") {
+        parts[1]
+    } else if parts[1] == "*" && method == .Options {
+        parts[1]
+    } else {
+        // For a proxy, the whole address is there.
+        val (scheme, rest) = parts[1].split_once("://") ?? fail broken("a wrong path");
+        if scheme.to_lower() != "http" && scheme.to_lower() != "https" {
+            fail broken("a wrong path");
+        }
+        match rest.find("/") {
+            some(at) => rest.slice(at..rest.len()),
+            none => "/",
+        }
+    };
+    val (path, query) = target.split_once("?") ?? (target, "");
+    if decoded(path, false).is_none() { fail broken("a path that isn't encoded as it should be"); }
+    Asked { method, path: path.copy(), query: query.copy(), old }
+}
+
+fn may_be_in_host(b: Byte) -> Bool => match b {
+    b' ' | b'/' | b'?' | b'#' | b'@' | b',' | b'\\' => false,
+    _ => true,
+};
+
+/// The request of a head. `source` gives its body.
+fn request_of(head: Bytes, own source: Arc<Source>, peer: SocketAddr, limit: Int) -> (Request, Bool)
+    fails Broken
+{
+    val h = try read_head(head);
+    val asked = try read_first(h.first);
+    val hosts = h.headers.get_all("Host");
+    if hosts.len() > 1 || hosts.is_empty() && !asked.old {
+        fail broken("a request has one `Host`");
+    }
+    if !hosts.all(fn(x) => are_all(x.to_bytes(), may_be_in_host)) { fail broken("a wrong `Host`"); }
+    val left = try body_of(h.headers, asked.old);
+    val asks = !asked.old && (h.headers.get("Expect") ?? "").to_lower() == "100-continue";
+    // Nearly always it came together with the head.
+    source.expect_body(left, limit, asks);
+    val whole = if left == .Done { some(b"") } else { source.body_at_hand() };
+    val is_whole = whole.is_some();
+    val message = Message {
+        method: asked.method,
+        path: asked.path,
+        query: asked.query,
+        headers: h.headers,
+        peer,
+        source,
+        body: Mutex.new(whole),
+        is_whole,
+    };
+    (Request { message: Arc.new(message), params: [] }, asked.old)
+}
+
+/// The largest body when nobody says anything else.
+val MOST_BODY: Int = 1_000_000;
+
+/// Reads a whole request, as a client sends it.
+pub fn parse_request(data: Bytes) -> Request fails BadRequest {
+    val source = Arc.new(Source.new(none, data));
+    val wrong = fn(e: Broken) => BadRequest.InvalidBody(reason: "{e}");
+    val head = source.next_head() catch {
+        e @ Broken => fail wrong(e),
+        _ => fail .InvalidBody(reason: "no request"),
+    };
+    val whole = head ?? fail .InvalidBody(reason: "no request");
+    val nowhere = SocketAddr.new(IpAddr.v4(127, 0, 0, 1), 0);
+    val (request, _) = request_of(whole, source, nowhere, MOST_BODY) catch { e => fail wrong(e) };
+    discard(try request.body());
+    request
+}

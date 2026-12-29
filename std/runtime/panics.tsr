@@ -1,0 +1,575 @@
+//! Panics of compiled programs (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, panics).
+
+import std/sys.{
+    call_table,
+    land_at,
+    local_of,
+    PtrMut,
+    read_at,
+    stack_limit,
+    syscall,
+    this_frame,
+    write_at,
+};
+
+/// A panic that hasn't ended. `frame` is the one of the function whose
+/// cleanup block runs, and `before` the address of the panic that it
+/// interrupts, or 0. `why` is `PANICKED`, or `STOPS` when the task was
+/// cancelled, or the address of a scope whose block is stopped.
+@derive(Plain)
+struct Panic { message: Text, trace: Text, frame: UInt, before: UInt, why: UInt }
+
+val PANICKED: UInt = 0;
+val STOPS: UInt = 1;
+
+/// Where the address of the newest panic of the current task is, until it
+/// waits.
+fn newest() -> PtrMut<UInt> {
+    // Safety: the number may start with 0.
+    @system { number_at(local_of<UInt>()) }
+}
+
+struct Cleaning { count: UInt }
+
+/// How many `drop`s and `defer` actions the current task runs, one inside the
+/// other: nothing stops it in them. A panic that leaves one doesn't count it
+/// down, so whoever catches the panic puts the number back.
+///
+/// A task can go on with another worker at any call. So these functions make
+/// none between finding the number and using it.
+pub fn cleanups() -> UInt {
+    // Safety: the number belongs to this thread.
+    @system { read_at<UInt>(local_of<Cleaning>()) }
+}
+
+pub fn set_cleanups(n: UInt) -> () {
+    // Safety: as for `cleanups`.
+    @system { write_at<UInt>(local_of<Cleaning>(), n); }
+}
+
+/// A `drop` or the action of a `defer` begins.
+pub fn begin_cleanup() -> () {
+    // Safety: as for `cleanups`.
+    @system {
+        val at = local_of<Cleaning>();
+        write_at<UInt>(at, read_at<UInt>(at) + 1);
+    }
+}
+
+pub fn end_cleanup() -> () {
+    // Safety: as for `cleanups`.
+    @system {
+        val at = local_of<Cleaning>();
+        write_at<UInt>(at, read_at<UInt>(at) - 1);
+    }
+}
+
+fn panic_at(at: UInt) -> PtrMut<Panic> => PtrMut.at(at);
+
+/// Runs the cleanup blocks of the active functions, and then ends the
+/// program or goes on in `isolate`.
+pub fn start_panic(message: Str) -> Never {
+    // Safety: the message gets one more owner. The panic is new, and only
+    // `newest` leads to it. The frame is that of an active function.
+    @system {
+        val p = Panic {
+            message: share_text(text_of(message)),
+            trace: trace_from(this_frame()),
+            frame: 0,
+            before: newest().read(),
+            why: PANICKED,
+        };
+        newest().write(boxed(p));
+        check_cleaning(this_frame());
+        unwind(this_frame())
+    }
+}
+
+/// Like `start_panic`, for a task or a block that is stopped.
+///
+/// Safety: `why` is `STOPS`, or a scope of the current task whose block is
+/// active.
+@system
+pub fn unwind_for(message: Str, why: UInt) -> Never {
+    // Safety: as for `start_panic`.
+    @system {
+        val p = Panic {
+            message: share_text(text_of(message)),
+            trace: empty_text(),
+            frame: 0,
+            before: newest().read(),
+            why,
+        };
+        newest().write(boxed(p));
+        unwind(this_frame())
+    }
+}
+
+/// Ends the program if the newest panic would go through a function that cleans
+/// up because of the one before.
+///
+/// Safety: there is a newest panic, and `start` is the frame of an active
+/// function.
+@system
+fn check_cleaning(start: UInt) -> () {
+    // Safety: the caller answers for both. The frames lead to each other, and
+    // the last one to 0.
+    @system {
+        val second = newest().read();
+        val before = panic_at(second).read().before;
+        if before == 0 { return; }
+        val first = panic_at(before).read();
+        mut at = start;
+        loop {
+            val site = site_of(read_at<UInt>(at + 8));
+            at = read_at<UInt>(at);
+            if at == first.frame { end_with(first, second); }
+            if at == 0 || site != 0 && short_at(site + 8) >= MARK { return; }
+        }
+    }
+}
+
+/// Reports a panic and ends the program without cleaning up.
+fn end_at_once(message: Str) -> Never {
+    // Safety: as for `start_panic`.
+    @system {
+        val p = Panic {
+            message: share_text(text_of(message)),
+            trace: trace_from(this_frame()),
+            frame: 0,
+            before: 0,
+            why: PANICKED,
+        };
+        end_with(p, 0)
+    }
+}
+
+/// Goes on with the panic of another task.
+///
+/// Safety: `at` is the address of a panic that nobody else uses.
+@system
+pub fn panic_again(at: UInt) -> Never {
+    // Safety: the caller answers for `at`, which is the newest panic now.
+    @system {
+        panic_at(at).write(Panic { before: newest().read(), frame: 0, ..panic_at(at).read() });
+        newest().write(at);
+        check_cleaning(this_frame());
+        unwind(this_frame())
+    }
+}
+
+/// Forgets a panic.
+///
+/// Safety: `at` is the address of a panic that isn't used afterwards.
+@system
+pub fn end_panic(at: UInt) -> () {
+    // Safety: the caller answers for `at`, and `boxed` made it.
+    @system {
+        val p = unboxed<Panic>(Held { at: at });
+        end_text(p.message);
+        end_text(p.trace);
+    }
+}
+
+/// A message of two parts.
+pub fn panic_with(before: Str, message: Str) -> Never => start_panic("{before}{message}");
+
+pub fn panic_int(before: Str, n: Int, after: Str) -> Never => start_panic("{before}{n}{after}");
+
+pub fn panic_uint(before: Str, n: UInt, after: Str) -> Never => start_panic("{before}{n}{after}");
+
+pub fn panic_ints(before: Str, a: Int, between: Str, b: Int, after: Str) -> Never => start_panic(
+    "{before}{a}{between}{b}{after}",
+);
+
+pub fn panic_uints(before: Str, a: UInt, between: Str, b: UInt, after: Str) -> Never => start_panic(
+    "{before}{a}{between}{b}{after}",
+);
+
+pub fn bad_range(start: Int, end: Int, inclusive: Bool, len: Int) -> Never {
+    val dots = if inclusive { "..=" } else { ".." };
+    start_panic("range {start}{dots}{end} is out of bounds for length {len}")
+}
+
+/// At the end of a cleanup block.
+///
+/// Safety: the newest panic goes through the function that calls this one.
+@system
+pub fn go_on() -> Never {
+    // Safety: the caller answers for the panic, and the frame is that of an
+    // active function.
+    @system { unwind(this_frame()) }
+}
+
+/// Goes from the function whose frame is at `start` to the innermost caller
+/// with a cleanup block.
+///
+/// Safety: there is a newest panic, and `start` is the frame of an active
+/// function.
+@system
+fn unwind(start: UInt) -> Never {
+    // Safety: the caller answers for both. A cleanup block belongs to the
+    // function whose frame was found, and the functions below it have cleaned
+    // up already.
+    @system {
+        mut now = panic_at(newest().read());
+        mut p = now.read();
+        val busy = if p.before == 0 { 0 } else { panic_at(p.before).read().frame };
+        mut at = start;
+        loop {
+            val site = site_of(read_at<UInt>(at + 8));
+            at = read_at<UInt>(at);
+            if at == 0 { end_with(p, 0); }
+            if p.why > STOPS && at == frame_of(p.why) {
+                val other = panic_of(p.why);
+                if other != 0 {
+                    end_panic(now.addr());
+                    newest().write(other);
+                    now = panic_at(other);
+                    p = Panic { before: p.before, ..now.read() };
+                }
+            }
+            if at == busy { end_with(panic_at(p.before).read(), now.addr()); }
+            val to = if site == 0 { 0 } else { short_at(site + 4) % MARK };
+            if to != 0 {
+                p.frame = at;
+                now.write(p);
+                land_at(at, to);
+            }
+        }
+    }
+}
+
+/// Ends the program, with the text of `p` and of the panic at `second` that
+/// happened while `p` was cleaning up.
+///
+/// Safety: the texts of `p` are valid, and `second` is 0 or the address of a
+/// panic.
+@system
+fn end_with(p: Panic, second: UInt) -> Never {
+    // Safety: the caller answers for both, and the program ends here.
+    @system {
+        if second == 0 && tell_panic(p) { end_process(101); }
+        mut out = report_of(p);
+        if second != 0 {
+            out += report_of(panic_at(second).read());
+            out += "error: a panic while another panic was cleaning up\n";
+        }
+        write_end(text_of(out));
+        _ = syscall(231, [if second == 0 { 101 } else { 134 }]);
+        go_on()
+    }
+}
+
+/// The message, and an indented line for each function.
+///
+/// Safety: the texts of `p` are valid.
+@system
+fn report_of(p: Panic) -> Str {
+    // Safety: every byte that is read is in one of these texts, whose parts end
+    // where a line or the text does.
+    @system {
+        mut out = text_with(p.message.len + p.trace.len + 32);
+        add_str(&out, if p.why == PANICKED { "panic: " } else { "stopped: " });
+        append(&out, p.message.data, p.message.len);
+        add_str(&out, "\n");
+        mut start = 0;
+        for i in 0..p.trace.len {
+            if read_at<Byte>(p.trace.data + UInt(i)) == 10 {
+                add_str(&out, "  ");
+                append(&out, p.trace.data + UInt(start), i + 1 - start);
+                start = i + 1;
+            }
+        }
+        if start < p.trace.len {
+            add_str(&out, "  ");
+            append(&out, p.trace.data + UInt(start), p.trace.len - start);
+            add_str(&out, "\n");
+        }
+        made(out)
+    }
+}
+
+/// Safety: `t` is valid.
+@system
+fn add_str(mut t: Text, text: Str) -> () {
+    // Safety: the caller answers for `t`, and `s` isn't used after `text`.
+    @system {
+        val s = text_of(text);
+        append(&t, s.data, s.len);
+    }
+}
+
+/// Goes on unless the newest panic is a real one.
+///
+/// Safety: as for `go_on`.
+@system
+pub fn check_panicked() -> () {
+    // Safety: the caller answers for the panic.
+    @system { if panic_at(newest().read()).read().why != PANICKED { unwind(this_frame()); } }
+}
+
+/// The message and the backtrace of the newest panic, which ends here.
+/// `before` is what `cleanups` said when the function that caught it began.
+///
+/// Safety: `catching` has just given `none`, and nobody has taken the panic
+/// yet.
+@system
+pub fn caught(before: UInt) -> (Str, Str) {
+    // Safety: the caller answers for the panic, whose texts belong to the
+    // result now.
+    @system {
+        set_cleanups(before);
+        val p = unboxed<Panic>(Held { at: newest().read() });
+        newest().write(p.before);
+        (made(p.message), made(p.trace))
+    }
+}
+
+/// The lines in the backtrace of a panic.
+val TRACED: Int = 100;
+
+/// A line for each active function that isn't of the standard library, the
+/// innermost first, up to a limit.
+///
+/// Safety: `start` is the frame of an active function, or of one of a task that
+/// waits.
+@system
+fn trace_from(start: UInt) -> Text {
+    // Safety: the frames lead to each other, and the last one to 0. Each line
+    // in the table starts with its length.
+    @system {
+        mut out = empty_text();
+        mut lines = 0;
+        mut at = start;
+        while at != 0 {
+            val site = site_of(read_at<UInt>(at + 8));
+            at = read_at<UInt>(at);
+            if at == 0 || site == 0 { continue; }
+            mut line = line_of(site);
+            while line != 0 {
+                if !is_hidden(line) {
+                    if out.len > 0 { add_str(&out, "\n"); }
+                    lines += 1;
+                    if lines > TRACED {
+                        add_str(&out, "… and more");
+                        return out;
+                    }
+                    append(&out, line + 8, line_len(line));
+                }
+                line = next_line(line);
+            }
+        }
+        out
+    }
+}
+
+/// Adds the line of the innermost function that isn't of the standard
+/// library.
+///
+/// Safety: `out` is valid, and `start` is as for `trace_from`.
+@system
+pub fn add_line(mut out: Text, start: UInt) -> () {
+    // Safety: as for `trace_from`.
+    @system {
+        mut at = start;
+        while at != 0 {
+            val site = site_of(read_at<UInt>(at + 8));
+            at = read_at<UInt>(at);
+            if at == 0 || site == 0 { continue; }
+            val line = line_of(site);
+            if line == 0 || is_hidden(line) { continue; }
+            append(&out, line + 8, line_len(line));
+            return;
+        }
+        add_str(&out, "in the standard library");
+    }
+}
+
+/// Is added to the address of the cleanup block of a guarded call, and to that
+/// of the text of a call that stops a panic.
+val MARK: UInt = 2147483648;
+
+/// Whether the function whose frame is at `frame` is in a guarded call. It
+/// is active.
+///
+/// Safety: `frame` is that of an active function of the current task, and not
+/// of the calling one.
+@system
+pub fn is_guarded(frame: UInt) -> Bool {
+    // Safety: the caller answers for `frame`, so the search ends.
+    @system {
+        mut at = this_frame();
+        while read_at<UInt>(at) != frame { at = read_at<UInt>(at); }
+        val site = site_of(read_at<UInt>(at + 8));
+        site != 0 && short_at(site + 4) >= MARK
+    }
+}
+
+/// The lines of a backtrace that a report of a stack overflow shows.
+val SHOWN: Int = 20;
+
+/// Called by a function that has no room for its frame, or when the task has
+/// to give way.
+pub fn at_limit() -> () {
+    // Safety: the frames are those of active functions, as for `trace_from`.
+    // The system ends the program.
+    @system {
+        if gives_way() { return; }
+        // The report needs functions with a check.
+        number_at(stack_limit()).write(0);
+        end_with_lines("error: stack overflow\n", this_frame());
+    }
+}
+
+/// Writes `what` and the lines of the active functions from `start` on, and
+/// ends the program at once.
+///
+/// Safety: `start` is as for `trace_from`.
+@system
+fn end_with_lines(what: Str, start: UInt) -> () {
+    // Safety: as for `trace_from`. The system ends the program.
+    @system {
+        mut out = empty_text();
+        add_str(&out, what);
+        mut lines = 0;
+        mut at = start;
+        while at != 0 {
+            val site = site_of(read_at<UInt>(at + 8));
+            at = read_at<UInt>(at);
+            if at == 0 || site == 0 { continue; }
+            mut line = line_of(site);
+            while line != 0 {
+                if !is_hidden(line) {
+                    lines += 1;
+                    if lines <= SHOWN {
+                        add_str(&out, "  ");
+                        append(&out, line + 8, line_len(line));
+                        add_str(&out, "\n");
+                    }
+                }
+                line = next_line(line);
+            }
+        }
+        if lines > SHOWN { add_str(&out, "  … and {lines - SHOWN} more\n"); }
+        write_end(out);
+        _ = syscall(231, [134]);
+    }
+}
+
+/// Whether the line at `line` is one of the standard library, which only the
+/// reports of contracts show.
+///
+/// Safety: `line` came from `line_of`, and isn't 0.
+@system
+fn is_hidden(line: UInt) -> Bool {
+    // Safety: the caller answers for `line`, which starts with a number.
+    @system { read_at<Int>(line) < 0 }
+}
+
+/// Is added to the length of a line that another one follows: the call is in a
+/// function that became part of its caller.
+val MORE: Int = 4611686018427387904;
+
+/// The length of the text of a line.
+///
+/// Safety: as for `is_hidden`.
+@system
+pub fn line_len(line: UInt) -> Int {
+    // Safety: the caller answers for `line`, which starts with a number.
+    @system { read_at<Int>(line) & (MORE - 1) }
+}
+
+/// The line of the caller that belongs to the same call, or 0.
+///
+/// Safety: as for `is_hidden`.
+@system
+pub fn next_line(line: UInt) -> UInt {
+    // Safety: the caller answers for `line`. The next one begins at a multiple
+    // of 8 bytes from there.
+    @system {
+        if read_at<Int>(line) & MORE == 0 { return 0; }
+        line + 8 + UInt((line_len(line) + 7) / 8 * 8)
+    }
+}
+
+/// Panics because a clause of the calling function doesn't hold. `text` is
+/// about the clause, and `here` is the place of the function, or of its type.
+/// `blame` is 0 for the caller, 1 for the function and 2 for the type.
+pub fn broken_contract(text: Str, here: Str, blame: Int) -> Never {
+    // Safety: the frame of an active function starts with that of its caller.
+    @system {
+        val report = match blame {
+            0 => {
+                val at = calling_place(read_at<UInt>(this_frame()));
+                val caller = if at.is_empty() { "" } else { "\n  caller:   {at}  <- blamed" };
+                "{caller}\n  callee:   {here}"
+            }
+            1 => "\n  function: {here}  <- blamed",
+            _ => "\n  type:     {here}  <- blamed",
+        };
+        start_panic("contract violated: {text}{report}")
+    }
+}
+
+/// Where the function whose frame is at `start` was called: the first place
+/// that isn't in the standard library, or is in a clause.
+///
+/// Safety: `start` is the frame of an active function.
+@system
+fn calling_place(start: UInt) -> Str {
+    // Safety: as for `trace_from`. The bytes are a copy of a line, which is
+    // UTF-8.
+    @system {
+        mut at = start;
+        while at != 0 {
+            val site = site_of(read_at<UInt>(at + 8));
+            at = read_at<UInt>(at);
+            if at == 0 || site == 0 { continue; }
+            val line = line_of(site);
+            if line == 0 { continue; }
+            // `at main.tsr:2:5 in …`
+            mut t = empty_text();
+            append(&t, line + 8, line_len(line));
+            val whole: Str = made(t);
+            return whole.slice(3..(whole.rfind(" in `") ?? whole.len()));
+        }
+        ""
+    }
+}
+
+/// Safety: there are four bytes at `at`.
+@system
+fn short_at(at: UInt) -> UInt {
+    // Safety: the caller answers for `at`.
+    @system { UInt(read_at<UInt32>(at)) }
+}
+
+/// The address of the text of a call in a backtrace, or 0.
+///
+/// Safety: `site` came from `site_of`, and isn't 0.
+@system
+fn line_of(site: UInt) -> UInt {
+    // Safety: an entry has twelve bytes.
+    @system { short_at(site + 8) % MARK }
+}
+
+/// The entry of the table for the call that ends at `after`, or 0. Each
+/// entry has three numbers of four bytes.
+fn site_of(after: UInt) -> UInt {
+    // Safety: the table starts with the number of its entries, and `mid` is
+    // below it.
+    @system {
+        val table = call_table();
+        mut lo = 0;
+        mut hi = read_at<UInt>(table);
+        while lo < hi {
+            val mid = (lo + hi) / 2;
+            val at = table + 8 + mid * 12;
+            val found = short_at(at);
+            if found == after { return at; }
+            if found < after { lo = mid + 1; } else { hi = mid; }
+        }
+        0
+    }
+}

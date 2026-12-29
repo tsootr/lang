@@ -1,0 +1,780 @@
+//! Reads TOML 1.0, with the place of every value.
+
+/// How deep values can be inside each other: a text from outside must not use up the
+/// stack.
+val MAX_DEPTH: Int = 128;
+
+/// A part of a text, in bytes.
+@open
+@derive(Plain, Eq, Debug)
+pub struct Place { start: Int, end: Int }
+
+/// A value, and where it is written. That of a `[table]` is its name, and that of a
+/// `[[table]]` its line.
+@open
+@derive(Eq, Debug, Copy)
+pub struct Placed { content: Content, at: Place }
+
+/// `key = value`
+@open
+@derive(Eq, Debug, Copy)
+pub struct Entry { key: Str, key_at: Place, value: Placed }
+
+/// A value whose parts have their places.
+@derive(Eq, Debug, Copy)
+pub enum Content {
+    Str(Str),
+    Int(Int),
+    Float(Float),
+    Bool(Bool),
+    /// A date and a time with their zone: `2026-03-01T09:00:00Z`.
+    Time(Str),
+    Date(Str),
+    LocalDateTime(Str),
+    LocalTime(Str),
+    Array(List<Placed>),
+    /// In the order in which they are written.
+    Table(List<Entry>),
+}
+
+/// Where a text isn't TOML, and why.
+@open
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "{reason}" }
+pub struct NotToml { at: Place, reason: Str }
+
+/// The entries of a document, with the place of each key and value. This is for programs
+/// that report mistakes in a file, as `tsootr` does for `tsootr.toml`.
+pub fn parse_with_places(text: Str) -> List<Entry> fails NotToml {
+    mut r = TomlReader {
+        text,
+        bytes: text.to_bytes(),
+        next: 0,
+        depth: 0,
+        document: Draft { sections: [], repeated: [], root: 0 },
+    };
+    _ = r.document.add_section(0, has_header: false);
+    try r.read_all();
+    r.document.entries(r.document.root)
+}
+
+impl Content {
+    /// Its kind, for messages: `string`, `local time`, `table`.
+    pub fn kind(self) -> Str => match self {
+        .Str(_) => "string",
+        .Int(_) => "integer",
+        .Float(_) => "float",
+        .Bool(_) => "boolean",
+        .Time(_) => "date-time",
+        .Date(_) => "date",
+        .LocalDateTime(_) => "local date-time",
+        .LocalTime(_) => "local time",
+        .Array(_) => "array",
+        .Table(_) => "table",
+    };
+}
+
+// ---- The document while it is read ------------------------------------------------
+
+/// The tables read so far. A later line can add to each one, so they name each other by
+/// their positions here.
+struct Draft {
+    sections: List<Section>,
+    /// The tables of each `[[name]]`, with the places of their lines.
+    repeated: List<List<(Int, Place)>>,
+    root: Int,
+}
+
+/// A table of the document.
+struct Section {
+    entries: List<Line>,
+    /// Where each key is in `entries`.
+    positions: Map<Str, Int>,
+    /// How many tables it is in.
+    depth: Int,
+    /// Whether it has a line `[name]`, so that a second one is a mistake.
+    has_header: Bool,
+    /// Whether it is written between braces, so that nothing can be added later.
+    closed: Bool,
+}
+
+/// An entry of it.
+struct Line { key: Str, key_at: Place, item: Item, at: Place }
+
+/// What stands behind a `=`.
+@derive(Copy)
+enum Item {
+    Str(Str),
+    Int(Int),
+    Float(Float),
+    Bool(Bool),
+    Time(Str),
+    Date(Str),
+    LocalDateTime(Str),
+    LocalTime(Str),
+    Array(List<(Item, Place)>),
+    /// A position in `Draft.sections`.
+    Section(Int),
+    /// A position in `Draft.repeated`.
+    Repeated(Int),
+}
+
+/// One part of a key such as `release.lto`.
+type Key = (Str, Place);
+
+impl Item {
+    /// What it is, for messages.
+    fn describe(self) -> Str => match self {
+        .Str(_) => "a string",
+        .Int(_) => "an integer",
+        .Float(_) => "a float",
+        .Bool(_) => "a boolean",
+        .Time(_) | .Date(_) | .LocalDateTime(_) | .LocalTime(_) => "a date or a time",
+        .Array(_) | .Repeated(_) => "an array",
+        .Section(_) => "a table",
+    };
+}
+
+impl Draft {
+    /// Adds an empty table that no entry names yet.
+    fn add_section(mut self, depth: Int, has_header: Bool) -> Int {
+        self.sections.push(Section {
+            entries: [],
+            positions: [:],
+            depth,
+            has_header,
+            closed: false,
+        });
+        self.sections.len() - 1
+    }
+
+    /// The table that a header or a dotted key goes on with. It is made if it isn't
+    /// there. A `[[name]]` stands for its last table, but only in a header.
+    fn enter(mut self, s: Int, key: Key, in_header: Bool) -> Int fails NotToml {
+        val (name, at) = key;
+        val i = self.sections[s].positions.get(name)
+            ?? {
+                val new = self.add_section(self.sections[s].depth + 1, has_header: false);
+                self.push(s, key, .Section(new), at);
+                return new;
+            };
+        val inner = match self.sections[s].entries[i].item {
+            .Section(inner) => inner,
+            .Repeated(all) if in_header => {
+                val last = self.repeated[all].last() ?? panic("a `[[name]]` has a table");
+                last.0
+            }
+            .Repeated(_) => fail NotToml { at, reason: "`{name}` is an array of tables" },
+            other => {
+                val reason = "`{name}` is already {other.describe()}, not a table";
+                fail NotToml { at, reason }
+            }
+        };
+        if self.sections[inner].closed {
+            fail NotToml { at, reason: "the inline table `{name}` can't be extended" };
+        }
+        // What a dotted key adds to must not have a header of its own.
+        if !in_header && self.sections[inner].has_header {
+            fail NotToml { at, reason: "the table `{name}` can't be extended here" };
+        }
+        inner
+    }
+
+    /// Adds `key = value`, where the key can have several parts.
+    fn insert(mut self, s: Int, path: List<Key>, own item: Item, at: Place) -> () fails NotToml {
+        mut inner = s;
+        for key in path.slice(0..path.len() - 1) {
+            inner = try self.enter(inner, key, in_header: false);
+        }
+        val (name, key_at) = path[path.len() - 1].copy();
+        if self.sections[inner].positions.contains_key(name) {
+            fail NotToml { at: key_at, reason: "the key `{name}` is defined twice" };
+        }
+        self.push(inner, (name, key_at), item, at);
+    }
+
+    /// Adds an entry that isn't there yet.
+    fn push(mut self, s: Int, key: Key, own item: Item, at: Place) -> () {
+        self.sections[s].positions[key.0.copy()] = self.sections[s].entries.len();
+        self.sections[s].entries.push(Line { key: key.0.copy(), key_at: key.1, item, at });
+    }
+
+    /// `[name]`, or `[[name]]` if it is `repeated`. `at` is the place of the line.
+    fn open(mut self, path: List<Key>, repeated: Bool, at: Place) -> Int fails NotToml {
+        if path.len() > MAX_DEPTH { fail too_deep(at); }
+        mut outer = self.root;
+        for key in path.slice(0..path.len() - 1) {
+            outer = try self.enter(outer, key, in_header: true);
+        }
+        val (name, name_at) = path[path.len() - 1].copy();
+        val i = self.sections[outer].positions.get(name)
+            ?? {
+                val new = self.add_section(path.len(), has_header: true);
+                if repeated { self.repeated.push([(new, at)]); }
+                val item: Item = if repeated {
+                    .Repeated(self.repeated.len() - 1)
+                } else {
+                    .Section(new)
+                };
+                self.push(outer, (name, name_at), item, name_at);
+                return new;
+            };
+        match self.sections[outer].entries[i].item.copy() {
+            .Repeated(all) if repeated => {
+                val new = self.add_section(path.len(), has_header: true);
+                self.repeated[all].push((new, at));
+                new
+            }
+            .Section(old) if !repeated => {
+                if self.sections[old].has_header || self.sections[old].closed {
+                    val reason = "the table `{name}` is defined twice";
+                    fail NotToml { at: name_at, reason };
+                }
+                self.sections[old].has_header = true;
+                old
+            }
+            other => {
+                val reason = "`{name}` is already {other.describe()}";
+                fail NotToml { at: name_at, reason }
+            }
+        }
+    }
+
+    // ---- The finished document ---------------------------------------------------
+
+    /// The entries of a table, with all that is in them.
+    fn entries(self, s: Int) -> List<Entry> => self.sections[s].entries.map(
+        fn(l) => Entry {
+            key: l.key.copy(),
+            key_at: l.key_at,
+            value: Placed { content: self.content(l.item), at: l.at },
+        },
+    );
+
+    /// A value with all that is in it.
+    fn content(self, item: Item) -> Content => match item {
+        .Str(s) => .Str(s.copy()),
+        .Int(n) => .Int(n),
+        .Float(f) => .Float(f),
+        .Bool(b) => .Bool(b),
+        .Time(s) => .Time(s.copy()),
+        .Date(s) => .Date(s.copy()),
+        .LocalDateTime(s) => .LocalDateTime(s.copy()),
+        .LocalTime(s) => .LocalTime(s.copy()),
+        .Array(all) => .Array(all.map(fn((i, at)) => Placed { content: self.content(i), at })),
+        .Section(s) => .Table(self.entries(s)),
+        .Repeated(r) => .Array(self.repeated[r].map(
+            fn((s, at)) => Placed { content: .Table(self.entries(s)), at },
+        )),
+    };
+}
+
+// ---- The text -----------------------------------------------------------------------
+
+/// Goes through the text once.
+struct TomlReader {
+    text: Str,
+    bytes: Bytes,
+    next: Int,
+    /// How many arrays and inline tables are around the next value.
+    depth: Int,
+    document: Draft,
+}
+
+/// The escapes of one letter.
+val ESCAPES: List<(Byte, Char)> = [
+    (b'b', '\u{8}'),
+    (b't', '\t'),
+    (b'n', '\n'),
+    (b'f', '\u{c}'),
+    (b'r', '\r'),
+    (b'"', '"'),
+    (b'\\', '\\'),
+];
+
+/// What begins a whole number that isn't decimal, and its base.
+val BASES: List<(Str, Int)> = [("0x", 16), ("0o", 8), ("0b", 2)];
+
+impl TomlReader {
+    /// The headers and entries of the whole file.
+    fn read_all(mut self) -> () fails NotToml {
+        // Some editors begin a file with this mark.
+        _ = self.take("\u{feff}");
+        mut section = self.document.root;
+        loop {
+            try self.skip_lines();
+            if self.is_at_end() { return; }
+            val start = self.next;
+            if self.take("[") {
+                val repeated = self.take("[");
+                self.skip_spaces();
+                val path = try self.path();
+                self.skip_spaces();
+                val close = if repeated { "]]" } else { "]" };
+                try self.expect(close, "`{close}` to end the table header");
+                section = try self.document.open(path, repeated, self.since(start));
+            } else {
+                try self.entry(section);
+            }
+            self.skip_spaces();
+            try self.skip_comment();
+            if !(self.is_at_end() || self.take("\n") || self.take("\r\n")) {
+                fail self.unexpected("the end of the line");
+            }
+        }
+    }
+
+    /// `key = value`
+    fn entry(mut self, section: Int) -> () fails NotToml {
+        val path = try self.path();
+        self.skip_spaces();
+        try self.expect("=", "`=` after the key");
+        self.skip_spaces();
+        val before = self.depth;
+        self.depth = self.document.sections[section].depth + path.len();
+        if self.depth > MAX_DEPTH { fail too_deep(path[0].1); }
+        val (value, at) = try self.value();
+        self.depth = before;
+        try self.document.insert(section, path, value, at);
+    }
+
+    // ---- Moving ------------------------------------------------------------------
+
+    /// The next byte. Behind the end, it is 0.
+    fn peek(self) -> Byte => self.bytes.get(self.next) ?? 0;
+
+    /// Whether the whole text is read.
+    fn is_at_end(self) -> Bool => self.next >= self.bytes.len();
+
+    /// Whether this is what comes next.
+    fn is_at(self, part: Str) -> Bool {
+        val end = self.next + part.len();
+        end <= self.bytes.len() && self.bytes.slice(self.next..end) == part.to_bytes()
+    }
+
+    /// Goes behind `part`, if it comes next.
+    fn take(mut self, part: Str) -> Bool {
+        val found = self.is_at(part);
+        if found { self.next += part.len(); }
+        found
+    }
+
+    /// The same for something that has to come next.
+    fn expect(mut self, part: Str, what: Str) -> () fails NotToml {
+        if !self.take(part) { fail self.unexpected(what); }
+    }
+
+    /// Goes behind all bytes up to the next one that ends a text or has a meaning in it,
+    /// and adds them.
+    fn plain(mut self, mut out: Str, end: Byte) -> () fails NotToml {
+        val start = self.next;
+        while !self.is_at_end() {
+            val b = self.peek();
+            if b == end || b == b'\\' || b == b'\n' || b == b'\r' { break; }
+            try self.no_control();
+            self.next += 1;
+        }
+        out.push_str(self.text.slice(start..self.next));
+    }
+
+    /// Control characters other than a tab can't be in a text or a comment.
+    fn no_control(self) -> () fails NotToml {
+        val b = self.peek();
+        if b < b' ' && b != b'\t' || b == b'\x7f' {
+            fail NotToml {
+                at: Place { start: self.next, end: self.next + 1 },
+                reason: "a control character has to be written as an escape",
+            };
+        }
+    }
+
+    fn skip_spaces(mut self) -> () {
+        while self.take(" ") || self.take("\t") {}
+    }
+
+    fn skip_comment(mut self) -> () fails NotToml {
+        if self.peek() != b'#' { return; }
+        while !self.is_at_end() && !self.is_at("\n") && !self.is_at("\r\n") {
+            try self.no_control();
+            self.next += 1;
+        }
+    }
+
+    /// Goes to the next line that isn't empty, or to the next value of a list.
+    fn skip_lines(mut self) -> () fails NotToml {
+        loop {
+            self.skip_spaces();
+            try self.skip_comment();
+            if !(self.take("\n") || self.take("\r\n")) { return; }
+        }
+    }
+
+    // ---- Mistakes ----------------------------------------------------------------
+
+    /// The part from `start` up to the next byte.
+    fn since(self, start: Int) -> Place => Place { start, end: self.next };
+
+    /// The mistake in the part from `start` up to the next byte.
+    fn wrong(self, start: Int, own reason: Str) -> NotToml {
+        NotToml { at: self.since(start), reason }
+    }
+
+    /// The mistake that something else stands at the next character.
+    fn unexpected(self, what: Str) -> NotToml {
+        val rest = self.text.slice(self.next..self.text.len());
+        val length = rest.take(1).len();
+        val at = Place { start: self.next, end: self.next + length };
+        NotToml { at, reason: "expected {what}" }
+    }
+
+    // ---- Keys and values ---------------------------------------------------------
+
+    /// `a.b."c d"`
+    fn path(mut self) -> List<Key> fails NotToml {
+        mut all = [try self.key()];
+        loop {
+            val before = self.next;
+            self.skip_spaces();
+            if !self.take(".") {
+                self.next = before;
+                return all;
+            }
+            self.skip_spaces();
+            all.push(try self.key());
+        }
+    }
+
+    /// One part of it.
+    fn key(mut self) -> Key fails NotToml {
+        val start = self.next;
+        val name = if self.peek() == b'"' {
+            try self.quoted()
+        } else if self.peek() == b'\'' {
+            try self.raw()
+        } else {
+            while is_bare(self.peek()) { self.next += 1; }
+            if self.next == start { fail self.unexpected("a key"); }
+            self.text.slice(start..self.next)
+        };
+        (name, self.since(start))
+    }
+
+    /// Any value, with its place.
+    fn value(mut self) -> (Item, Place) fails NotToml {
+        val start = self.next;
+        val first = self.peek();
+        val value: Item = if self.is_at("\"\"\"") || self.is_at("'''") {
+            .Str(try self.long_text())
+        } else if first == b'"' {
+            .Str(try self.quoted())
+        } else if first == b'\'' {
+            .Str(try self.raw())
+        } else if self.take("[") {
+            try self.list()
+        } else if self.take("\{") {
+            try self.inline_table()
+        } else if self.take("true") {
+            .Bool(true)
+        } else if self.take("false") {
+            .Bool(false)
+        } else if is_digit(first) || "+-in".to_bytes().to_list().contains(first) {
+            try self.number()
+        } else {
+            fail self.unexpected("a value")
+        };
+        (value, self.since(start))
+    }
+
+    /// The rest of `[1, 2]`, which can have several lines.
+    fn list(mut self) -> Item fails NotToml {
+        try self.go_deeper();
+        mut items: List<(Item, Place)> = [];
+        loop {
+            try self.skip_lines();
+            if self.take("]") {
+                self.depth -= 1;
+                return .Array(items);
+            }
+            items.push(try self.value());
+            try self.skip_lines();
+            if !self.take(",") && self.peek() != b']' {
+                fail self.unexpected("`,` or `]` in the array");
+            }
+        }
+    }
+
+    /// The rest of `{ a = 1, b = 2 }`, on one line.
+    fn inline_table(mut self) -> Item fails NotToml {
+        try self.go_deeper();
+        val section = self.document.add_section(self.depth, has_header: false);
+        self.skip_spaces();
+        if !self.take("\}") {
+            loop {
+                self.skip_spaces();
+                try self.entry(section);
+                self.skip_spaces();
+                if self.take("\}") { break; }
+                try self.expect(",", "`,` or `\}` in the inline table, on one line");
+            }
+        }
+        self.document.sections[section].closed = true;
+        self.depth -= 1;
+        .Section(section)
+    }
+
+    /// Counts an array or an inline table inside another.
+    fn go_deeper(mut self) -> () fails NotToml {
+        if self.depth == MAX_DEPTH { fail too_deep(self.since(self.next - 1)); }
+        self.depth += 1;
+    }
+
+    // ---- Texts -------------------------------------------------------------------
+
+    /// `"a\n"`
+    fn quoted(mut self) -> Str fails NotToml {
+        val start = self.next;
+        self.next += 1;
+        mut out = "";
+        loop {
+            try self.plain(&out, b'"');
+            if self.take("\"") { return out; }
+            if self.is_at_end() || self.peek() != b'\\' { break; }
+            out.push(try self.escape());
+        }
+        fail self.wrong(start, "string with no closing `\"`")
+    }
+
+    /// `'a\n'`, where a `\` is only that.
+    fn raw(mut self) -> Str fails NotToml {
+        val start = self.next;
+        self.next += 1;
+        while !self.is_at_end() && self.peek() != b'\n' && self.peek() != b'\r' {
+            if self.take("'") { return self.text.slice(start + 1..self.next - 1); }
+            try self.no_control();
+            self.next += 1;
+        }
+        fail self.wrong(start, "string with no closing `'`")
+    }
+
+    /// `"""…"""` or `'''…'''`. A new line right behind the first quotes doesn't belong
+    /// to the text.
+    fn long_text(mut self) -> Str fails NotToml {
+        val start = self.next;
+        val mark = if self.peek() == b'"' { "\"" } else { "'" };
+        val quotes = mark.repeat(3);
+        self.next += 3;
+        _ = self.take("\n") || self.take("\r\n");
+        mut out = "";
+        while !self.is_at_end() {
+            if self.take(quotes) {
+                // One or two quotes before the last three belong to the text.
+                for _ in 0..2 { if self.take(mark) { out.push_str(mark); } }
+                return out;
+            }
+            if self.take("\r\n") {
+                out.push_str("\r\n");
+            } else if self.take("\n") {
+                out.push_str("\n");
+            } else if mark == "\"" && self.peek() == b'\\' {
+                if !self.joins_lines() { out.push(try self.escape()); }
+            } else if self.take(mark) {
+                out.push_str(mark);
+            } else if self.take("\\") {
+                out.push_str("\\");
+            } else {
+                try self.no_control();
+                try self.plain(&out, mark.to_bytes()[0]);
+            }
+        }
+        fail self.wrong(start, "multi-line string with no closing quotes")
+    }
+
+    /// Goes behind a `\` at the end of a line, and behind all spaces that follow.
+    fn joins_lines(mut self) -> Bool {
+        val before = self.next;
+        self.next += 1;
+        self.skip_spaces();
+        if self.peek() != b'\n' && self.peek() != b'\r' {
+            self.next = before;
+            return false;
+        }
+        while [b' ', b'\t', b'\n', b'\r'].contains(self.peek()) { self.next += 1; }
+        true
+    }
+
+    /// `\n` or `\u00e9`
+    fn escape(mut self) -> Char fails NotToml {
+        val start = self.next;
+        self.next += 1;
+        if self.is_at_end() { fail self.wrong(start, "unknown escape in a string"); }
+        val letter = self.peek();
+        val length = match letter {
+            b'u' => 4,
+            b'U' => 8,
+            _ => {
+                val (_, c) = ESCAPES.find(fn(e) => e.0 == letter)
+                    ?? fail self.wrong(start, "unknown escape in a string");
+                self.next += 1;
+                return c;
+            }
+        };
+        self.next += 1;
+        val from = self.next;
+        while self.next < from + length && digit(self.peek()) < 16 { self.next += 1; }
+        val number = whole(self.text.slice(from..self.next), 16);
+        if self.next == from + length && number.and_then(fn(n) => Char.from_int(n)) is some(c) {
+            return c;
+        }
+        fail self.wrong(start, "invalid unicode escape")
+    }
+
+    // ---- Numbers -----------------------------------------------------------------
+
+    /// A date, a time, or both, if the text goes on with one.
+    fn time(mut self) -> Option<Item> fails NotToml {
+        val rest = self.bytes.slice(self.next..self.bytes.len().min(self.next + 11));
+        val has_date = fits(rest, "0000-00-00");
+        if !has_date && !fits(rest, "00:00:00") { return none; }
+        val start = self.next;
+        mut item: Item = .Date("");
+        if has_date {
+            self.next += 10;
+            // `T` or a space goes on with a time.
+            val ahead = self.bytes.slice(self.next..self.bytes.len().min(self.next + 9));
+            if !(fits(ahead, "T00:00:00") || fits(ahead, "t00:00:00") || fits(ahead, " 00:00:00")) {
+                return some(try self.checked(start, .Date(self.text.slice(start..self.next))));
+            }
+            self.next += 1;
+        }
+        self.next += 8;
+        if self.peek() == b'.' && is_digit(self.bytes.get(self.next + 1) ?? 0) {
+            self.next += 1;
+            while is_digit(self.peek()) { self.next += 1; }
+        }
+        val zone = self.bytes.slice(self.next..self.bytes.len().min(self.next + 6));
+        val has_offset = has_date && (fits(zone, "+00:00") || fits(zone, "-00:00"));
+        if has_offset { self.next += 6; }
+        val has_zone = has_offset || has_date && (self.take("Z") || self.take("z"));
+        val written = self.text.slice(start..self.next);
+        some(
+            try self.checked(
+                start,
+                if has_zone {
+                    .Time(written)
+                } else if has_date {
+                    .LocalDateTime(written)
+                } else {
+                    .LocalTime(written)
+                },
+            ),
+        )
+    }
+
+    /// The date or the time from `start` on, if there is one like it.
+    fn checked(self, start: Int, own found: Item) -> Item fails NotToml {
+        val written = self.text.slice(start..self.next);
+        val has_date = written.get(4..5) == some("-");
+        val clock = if has_date { written.skip(11) } else { written.copy() };
+        val number = fn(s: Str, from: Int, to: Int) => whole(s.get(from..to) ?? "0", 10) ?? 0;
+        val zone = clock.find("+").or(clock.find("-")).map_or("", fn(i) => clock.skip(i + 1));
+        val is_time = number(clock, 0, 2) < 24 && number(clock, 3, 5) < 60
+        // A leap second.
+        && number(clock, 6, 8) <= 60 && number(zone, 0, 2) < 24 && number(zone, 3, 5) < 60;
+        val is_date = !has_date
+            || {
+                val (month, day) = (number(written, 5, 7), number(written, 8, 10));
+                1 <= month
+                    && month <= 12
+                    && 1 <= day
+                    && day <= days_of(number(written, 0, 4), month)
+            };
+        if !is_date || !is_time { fail self.wrong(start, "there is no such date or time"); }
+        found
+    }
+
+    /// `-1_000`, `0xff`, `1.5e3` or `inf`
+    fn number(mut self) -> Item fails NotToml {
+        val start = self.next;
+        if try self.time() is some(found) { return found; }
+        while is_bare(self.peek()) || self.peek() == b'+' || self.peek() == b'.' { self.next += 1; }
+        val written = self.text.slice(start..self.next);
+        val negative = written.starts_with("-");
+        val has_sign = negative || written.starts_with("+");
+        val body = if has_sign { written.skip(1) } else { written.copy() };
+        if body == "inf" { return .Float(if negative { -Float.INFINITY } else { Float.INFINITY }); }
+        if body == "nan" { return .Float(Float.NAN); }
+        if ["__", "_.", "._"].any(fn(p) => body.contains(p))
+            || body.starts_with("_")
+            || body.ends_with("_") {
+            fail self.wrong(start, "`_` must be between digits");
+        }
+        val digits = body.replace("_", "");
+        if BASES.find(fn(b) => digits.starts_with(b.0)) is some((_, base)) {
+            if has_sign {
+                fail self.wrong(start, "a hexadecimal, octal or binary number has no sign");
+            }
+            val n = whole(digits.skip(2), base) ?? fail self.wrong(start, "invalid number");
+            return .Int(n);
+        }
+        if [".", "e", "E"].any(fn(p) => digits.contains(p)) {
+            if !is_fraction(digits) { fail self.wrong(start, "invalid number"); }
+            val f = Float.parse(digits) catch { _ => fail self.wrong(start, "invalid number") };
+            return .Float(if negative { -f } else { f });
+        }
+        if digits.len() > 1 && digits.starts_with("0") {
+            fail self.wrong(start, "a decimal integer can't start with `0`");
+        }
+        // With its sign, because the lowest `Int` has no positive one.
+        val signed = if negative { "-{digits}" } else { digits.copy() };
+        if !digits.bytes().all(is_digit) { fail self.wrong(start, "invalid integer"); }
+        .Int(Int.parse(signed) catch { _ => fail self.wrong(start, "the integer is too large") })
+    }
+}
+
+/// Whether a byte can be in a key without quotes.
+fn is_bare(b: Byte) -> Bool => digit(b) < 36 || b == b'_' || b == b'-';
+
+/// Whether a byte is a decimal digit.
+fn is_digit(b: Byte) -> Bool => digit(b) < 10;
+
+/// The value of a digit. What isn't one has a value larger than every base.
+fn digit(b: Byte) -> Int => (Char.from_int(Int(b)).and_then(fn(c) => c.to_digit(36))) ?? 99;
+
+/// The number that these digits stand for. `none` if there is another character, or if
+/// it doesn't fit `Int`.
+fn whole(digits: Str, base: Int) -> Option<Int> {
+    if digits.is_empty() { return none; }
+    mut n = 0;
+    for b in digits.bytes() {
+        if digit(b) >= base { return none; }
+        n = try (try n.checked_mul(base)).checked_add(digit(b));
+    }
+    some(n)
+}
+
+/// Whether this is `1.5`, `1e3` or `1.5e-3`.
+fn is_fraction(written: Str) -> Bool {
+    val are_digits = fn(s: Str) => !s.is_empty() && s.bytes().all(is_digit);
+    val (number, exponent) = written.replace("E", "e").split_once("e") ?? (written.copy(), "0");
+    val power = exponent.strip_prefix("-") ?? exponent.strip_prefix("+") ?? exponent;
+    val (before, after) = number.split_once(".") ?? (number.copy(), "0");
+    are_digits(before) && are_digits(after) && are_digits(power)
+}
+
+/// The mistake of a value that is inside too many others.
+fn too_deep(at: Place) -> NotToml => NotToml { at, reason: "more than {MAX_DEPTH} levels" };
+
+/// Whether a text begins like this, where `0` stands for any digit.
+fn fits(text: Bytes, form: Str) -> Bool {
+    text.len() >= form.len()
+        && form.bytes().enumerate().all(
+            fn((i, b)) => if b == b'0' { is_digit(text[i]) } else { text[i] == b },
+        )
+}
+
+/// How many days a month has.
+fn days_of(year: Int, month: Int) -> Int => match month {
+    2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+    4 | 6 | 9 | 11 => 30,
+    _ => 31,
+};

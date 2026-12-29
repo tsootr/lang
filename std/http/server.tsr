@@ -1,0 +1,376 @@
+//! The server (`https://github.com/tsootr/std-docs/blob/main/http.md`, how requests are handled).
+
+import std/io.{IoError, Read, Stdio};
+import std/net;
+import std/net.{NetError, SocketAddr, TcpListener, TcpStream};
+import std/os;
+import std/os.{Signal};
+import std/sync.{Atomic, Mutex};
+
+/// Answers requests that come over the network.
+pub struct Server { listener: TcpListener, limits: Limits }
+
+@derive(Plain)
+struct Limits { body: Int, request: Duration, idle: Duration, grace: Duration }
+
+impl Server {
+    /// Listens on `addr`, such as `":8080"`.
+    pub fn bind(addr: Str) -> Server fails NetError with Net {
+        val limits = Limits { body: MOST_BODY, request: 30s, idle: 60s, grace: 30s };
+        Server { listener: try TcpListener.bind(addr), limits }
+    }
+
+    /// The address on which it listens.
+    pub fn local_addr(self) -> SocketAddr => self.listener.local_addr();
+
+    /// The largest body of a request, instead of 1 MB.
+    pub fn max_body(own self, bytes: Int) -> Server {
+        Server { limits: Limits { body: bytes, ..self.limits }, listener: self.listener }
+    }
+
+    /// How long a request can take, instead of 30 seconds.
+    pub fn request_timeout(own self, d: Duration) -> Server {
+        Server { limits: Limits { request: d, ..self.limits }, listener: self.listener }
+    }
+
+    /// How long a connection stays open without a request, instead of a minute.
+    pub fn idle_timeout(own self, d: Duration) -> Server {
+        Server { limits: Limits { idle: d, ..self.limits }, listener: self.listener }
+    }
+
+    /// How long the requests that run at the end have, instead of 30 seconds.
+    pub fn shutdown_grace(own self, d: Duration) -> Server {
+        Server { limits: Limits { grace: d, ..self.limits }, listener: self.listener }
+    }
+
+    /// Answers requests until the program is asked to end, by `SIGTERM` or
+    /// Ctrl-C. Then no new connection is accepted, and the requests that run
+    /// can finish. A second signal, or the end of `shutdown_grace`, cancels
+    /// them. Fails when the system gives no more connections; then too, the
+    /// requests that run can finish.
+    pub fn serve(own self, own r: Router) -> () fails NetError with Clock, Process, Rand, Stdio {
+        val shared = Arc.new(Shared {
+            service: Service.new(r),
+            limits: self.limits,
+            stopping: Atomic.new(false),
+            peers: Mutex.new([:]),
+        });
+        // Leaving the scope with an error cancels what still runs.
+        val why = run_all(self.listener, shared) catch { e => e.why };
+        if why is some(e) { fail e; }
+    }
+}
+
+/// What all connections share.
+struct Shared {
+    service: Service,
+    limits: Limits,
+    stopping: Atomic<Bool>,
+    peers: Mutex<Map<Int, Arc<Peer>>>,
+}
+
+/// A connection, and what it does: whether it waits for a request, answers
+/// one, or was told to end.
+struct Peer { conn: TcpStream, state: Atomic<Int> }
+
+val IDLE: Int = 0;
+val BUSY: Int = 1;
+val ENDING: Int = 2;
+
+/// The time for the last requests is over.
+@derive(Error, Debug)
+@{ msg: "the time is over" }
+struct Over { why: Option<NetError> }
+
+/// Gives the error that ended it, if it wasn't a signal.
+fn run_all(own listener: TcpListener, shared: Arc<Shared>) -> Option<NetError>
+    fails Over
+    with  Clock, Process, Rand, Stdio
+{
+    val (to, arrived) = channel<TcpStream>(capacity: 0);
+    val (tell, asked) = channel<Signal>(capacity: 1);
+    // Nobody sends anything here: the last connection closes it.
+    val (alive, all_gone) = channel<Bool>(capacity: 0);
+    val limits = shared.limits;
+    scope {
+        val door = spawn { accept_all(listener, to) };
+        val ears = spawn {
+            loop { tell.send(os.next_signal([.Terminate, .Interrupt])) catch { _ => return } }
+        };
+        mut n = 0;
+        mut has_door = true;
+        loop {
+            select {
+                next = arrived.recv() => {
+                    val conn = next
+                        ?? {
+                            has_door = false;
+                            break
+                        };
+                    n += 1;
+                    val id = n;
+                    val mine = alive.copy();
+                    spawn {
+                        converse(conn, id, shared);
+                        discard(mine);
+                    };
+                }
+                _ = asked.recv() => break,
+            }
+        }
+        val why = if has_door {
+            door.cancel();
+            none
+        } else {
+            some(door.join())
+        };
+        stop(shared);
+        discard(alive);
+        select {
+            _ = all_gone.recv() => {}
+            _ = asked.recv() => fail Over { why },
+            after(limits.grace) => fail Over { why },
+        }
+        ears.cancel();
+        why
+    }
+}
+
+/// Accepts connections until that isn't possible any more, and says why.
+fn accept_all(own listener: TcpListener, own to: Sender<TcpStream>) -> NetError with Clock {
+    loop {
+        val (conn, _) = listener.accept() catch {
+            // That can pass when a connection ends.
+            .Exhausted(_) => {
+                sleep(50ms);
+                continue
+            }
+            e => return e,
+        };
+        to.send(conn) catch { e => return .Other(detail: "{e}") };
+    }
+}
+
+/// Lets the connections end that wait for a request. The others see that they
+/// are to end after their answer.
+fn stop(shared: Shared) -> () {
+    shared.stopping.store(true);
+    shared.peers.lock(fn(mut all) {
+        for p in all.values() {
+            if p.state.compare_swap(IDLE, ENDING) is ok(_) { p.conn.stop_reading(); }
+        }
+    });
+}
+
+/// Answers the requests of a connection, one after the other.
+fn converse(own conn: TcpStream, id: Int, shared: Arc<Shared>) -> () with Clock, Rand, Stdio {
+    val peer = Arc.new(Peer { conn: conn.shared(), state: Atomic.new(IDLE) });
+    shared.peers.lock(fn(mut all) => { discard(all.insert(id, peer)); });
+    defer shared.peers.lock(fn(mut all) => { discard(all.remove(id)); });
+    val source = Arc.new(Source.new(some(conn.shared()), b""));
+    val limits = shared.limits;
+    val there = conn.peer_addr();
+    loop {
+        peer.state.store(IDLE);
+        if shared.stopping.load() { return; }
+        val came = timeout(limits.idle) { source.await_message() } catch { _ => false };
+        if !came || peer.state.compare_swap(IDLE, BUSY) is err(_) { return; }
+        val head = next_head(source, limits) catch {
+            e @ Broken => {
+                refuse(conn, source, e);
+                return
+            }
+            _ => return,
+        };
+        val whole = head ?? return;
+        val (req, old) = request_of(whole, source, there, limits.body) catch {
+            e => {
+                refuse(conn, source, e);
+                return
+            }
+        };
+        val out = attend(shared.service, req, source, limits) ?? return;
+        // What the client wants, and what is possible.
+        val wants = (req.header("Connection") ?? "").to_lower().split(",").map(fn(w) => w.trim());
+        val stays = !("close" in wants)
+            && (!old || "keep-alive" in wants)
+            && !shared.stopping.load()
+            && source.can_go_on();
+        val sent = send_response(
+            conn,
+            out,
+            How { bodyless: req.method() == .Head, stays, old, limit: limits.request },
+        );
+        if !sent { return; }
+        if !stays || !has_skipped(source, limits) {
+            end_softly(conn, source);
+            return;
+        }
+    }
+}
+
+/// The rest of a head whose first bytes are there.
+fn next_head(source: Source, limits: Limits) -> Option<Bytes> fails Broken, IoError with Clock {
+    if source.head_at_hand() is some(h) { return some(h); }
+    timeout(limits.request) { try source.next_head() } catch {
+        TimedOut => fail Broken { status: .RequestTimeout, why: "the headers took too long" },
+        e @ Broken => fail e,
+        e @ IoError => fail e,
+    }
+}
+
+fn has_skipped(source: Source, limits: Limits) -> Bool with Clock {
+    source.is_done() || (timeout(limits.request) { source.skip_body() } catch { _ => false })
+}
+
+/// Answers a message that isn't a request, and ends the connection.
+fn refuse(conn: TcpStream, source: Source, e: Broken) -> () with Clock, Stdio {
+    val how = How { bodyless: false, stays: false, old: false, limit: 5s };
+    if send_response(conn, Response.problem(e.status, e.why), how) { end_softly(conn, source); }
+}
+
+fn end_softly(conn: TcpStream, source: Source) -> () with Clock {
+    mut c = conn.shared();
+    c.shutdown();
+    timeout(1s) { source.read_rest() } catch { _ => {} };
+}
+
+/// The answer of the handler; `none` when the client went away meanwhile.
+fn attend(service: Service, req: Request, source: Source, limits: Limits) -> Option<Response>
+    with Clock, Rand, Stdio
+{
+    val out = timeout(limits.request) {
+        // Otherwise the handler reads from the connection, and sees its end.
+        if req.message.is_whole {
+            val watcher = spawn { try source.watch() };
+            val r = isolate(fn() => service.answer(req));
+            watcher.cancel();
+            r
+        } else {
+            isolate(fn() => service.answer(req))
+        }
+    } catch {
+        Gone => return none,
+        TimedOut => return some(Response.problem(.ServiceUnavailable, "the request took too long")),
+    };
+    val made = match out {
+        ok(r) => r,
+        err(p) => reported(500, none, "{p}"),
+    };
+    val answer = service.complete(req, made, fn() => Rand.bytes(16).to_hex());
+    if answer.report is some(text) {
+        val id = if answer.problem is some(d) { d.request_id.copy() } else { none };
+        log(req, id ?? "", text);
+    }
+    some(answer)
+}
+
+fn log(req: Request, id: Str, text: Str) -> () with Stdio {
+    Stdio.write_err("error: {req.method()} {req.path()} (request {id}): {text}\n".to_bytes()) catch {
+        _ => {}
+    };
+}
+
+/// How a response is sent.
+@derive(Plain)
+struct How { bodyless: Bool, stays: Bool, old: Bool, limit: Duration }
+
+/// Sends a response. False when that failed, and the connection has to end.
+fn send_response(conn: TcpStream, own r: Response, how: How) -> Bool with Clock, Stdio {
+    val status = r.status;
+    val has_none = status == .NoContent || status == .NotModified || status.code() < 200;
+    mut to = BytesBuilder.with_capacity(512);
+    to.write("HTTP/1.1 {status}\r\n".to_bytes());
+    for (name, value) in r.headers.to_list() {
+        // The server knows these better.
+        if name.to_lower() in ["connection", "content-length", "transfer-encoding"] { continue; }
+        to.write("{name}: {value}\r\n".to_bytes());
+    }
+    if !r.headers.contains("Date") { to.write("Date: {date_of(Time.now_utc())}\r\n".to_bytes()); }
+    val size = match r.body {
+        .Whole(data) => some(data.len()),
+        .Stream(_, n) => n,
+    };
+    // HTTP/1.0 knows no chunks: there the end of the connection is the end.
+    val chunks = size.is_none() && !how.old;
+    val stays = how.stays && (size.is_some() || chunks);
+    if !has_none {
+        if size is some(n) { to.write("Content-Length: {n}\r\n".to_bytes()); }
+        if chunks { to.write(b"Transfer-Encoding: chunked\r\n"); }
+    }
+    if !stays { to.write(b"Connection: close\r\n"); }
+    if stays && how.old { to.write(b"Connection: keep-alive\r\n"); }
+    to.write(b"\r\n");
+    if how.bodyless || has_none { return has_sent(conn, to.finish(), how) && stays == how.stays; }
+    match r.body {
+        .Whole(data) => {
+            to.write(data);
+            has_sent(conn, to.finish(), how)
+        }
+        .Stream(mut from, _) => {
+            if !has_sent(conn, to.finish(), how) { return false; }
+            mut total = 0;
+            loop {
+                mut piece = BytesBuilder.new();
+                val n = from.read(&piece, 65536) catch {
+                    e => {
+                        // Without its end, the client knows that something is missing.
+                        Stdio.write_err("error: the body of a response: {e}\n".to_bytes()) catch {
+                            _ => {}
+                        };
+                        return false
+                    }
+                };
+                if n == 0 { break; }
+                total += n;
+                if size is some(all) && total > all { return false; }
+                val data = piece.finish();
+                val framed = if chunks { "{n:x}\r\n".to_bytes() + data + b"\r\n" } else { data };
+                if !has_sent(conn, framed, how) { return false; }
+            }
+            if size is some(all) && total != all { return false; }
+            (!chunks || has_sent(conn, b"0\r\n\r\n", how)) && stays == how.stays
+        }
+    }
+}
+
+/// Sends `data`, unless the client takes nothing for too long.
+fn has_sent(conn: TcpStream, data: Bytes, how: How) -> Bool with Clock {
+    timeout(how.limit) {
+        try conn.send(data);
+        true
+    } catch { _ => false }
+}
+
+val DAYS: List<Str> = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+val MONTHS: List<Str> = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+];
+
+/// A time as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn date_of(t: Time) -> Str {
+    val secs = (t - Time.from_unix(0)).as_secs();
+    val (days, rest) = (secs / 86400, secs % 86400);
+    // Years that begin in March, in groups of 400 years with 146,097 days.
+    val z = days + 719468;
+    val era = z / 146097;
+    val day = z % 146097;
+    val year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
+    val in_year = day - (365 * year + year / 4 - year / 100);
+    val m = (5 * in_year + 2) / 153;
+    val date = in_year - (153 * m + 2) / 5 + 1;
+    val month = if m < 10 { m + 2 } else { m - 10 };
+    val y = year + era * 400 + (if month < 2 { 1 } else { 0 });
+    "{DAYS[days % 7]}, {date:02} {MONTHS[month]} {y} {rest / 3600:02}:{rest / 60 % 60:02}:{rest % 60:02} GMT"
+}

@@ -1,0 +1,417 @@
+//! Streams of bytes: files, sockets, memory, and standard input and output
+//! (`https://github.com/tsootr/std-docs/blob/main/io.md`).
+
+import std/runtime.{
+    error_text,
+    is_terminal,
+    read_file,
+    size_of_terminal,
+    text_of,
+    variable_named,
+    write_out,
+};
+import std/term.{ColorSupport, Stream, TermSize};
+
+/// How much a buffered stream reads or writes at once.
+val BLOCK: Int = 65536;
+
+/// Why reading or writing failed.
+@derive(Error, Eq, Debug, Copy)
+pub enum IoError {
+    @{ msg: "unexpected end of input" }
+    UnexpectedEof,
+
+    @{ msg: "connection reset" }
+    ConnectionReset,
+
+    @{ msg: "broken pipe" }
+    BrokenPipe,
+
+    @{ msg: "{detail}" }
+    Other(detail: Str),
+}
+
+/// Where bytes come from.
+pub trait Read {
+    /// Adds up to `max` bytes to `buf` and returns how many; 0 is the end.
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError;
+
+    /// Everything up to the end.
+    fn read_all(mut self) -> Bytes fails IoError {
+        mut out = BytesBuilder.new();
+        while try self.read(&out, BLOCK) > 0 {}
+        out.finish()
+    }
+
+    /// Everything up to the end, as text.
+    fn read_to_str(mut self) -> Str fails IoError, Utf8Error {
+        try Str.from_utf8(try self.read_all())
+    }
+
+    /// The next `n` bytes; `UnexpectedEof` if there are fewer.
+    fn read_exact(mut self, n: Int) -> Bytes fails IoError {
+        mut out = BytesBuilder.new();
+        while out.len() < n { if try self.read(&out, n - out.len()) == 0 { fail .UnexpectedEof; } }
+        out.finish()
+    }
+
+    /// This stream, cut off after `n` more bytes.
+    fn take(own self, n: Int) -> Limited<Self> => Limited { inner: self, left: n };
+}
+
+/// Where bytes go.
+pub trait Write {
+    /// Writes all of `data`.
+    fn write(mut self, data: Bytes) -> () fails IoError;
+
+    /// Sends on what is still in a buffer.
+    fn flush(mut self) -> () fails IoError;
+
+    /// Writes text.
+    fn write_str(mut self, s: Str) -> () fails IoError {
+        try self.write(s.to_bytes());
+    }
+
+    /// Writes text and a new line.
+    fn writeln(mut self, s: Str) -> () fails IoError {
+        try self.write_str("{s}\n");
+    }
+}
+
+/// `r.take(n)`.
+pub struct Limited<R> { inner: R, left: Int }
+
+impl<R: Read> Read for Limited<R> {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val most = max.min(self.left);
+        if most <= 0 { return 0; }
+        val n = try self.inner.read(&buf, most);
+        self.left -= n;
+        n
+    }
+}
+
+/// Reads another stream in large blocks.
+pub struct Reader {
+    inner: Read + Send,
+    /// Bytes that were read from `inner` and not yet asked for.
+    waiting: Bytes,
+}
+
+impl Reader {
+    /// A buffered stream over `r`.
+    pub fn new<R: Read + Send>(own r: R) -> Reader => Reader { inner: r, waiting: b"" };
+
+    /// The next line without its line ending, or `none` at the end.
+    pub fn read_line(mut self) -> Option<Str> fails IoError, Utf8Error {
+        val line = try self.read_until(b'\n') ?? return none;
+        some(try without_ending(line))
+    }
+
+    /// The bytes up to and including the next `byte`, or up to the end if
+    /// there is none; `none` at the end.
+    pub fn read_until(mut self, byte: Byte) -> Option<Bytes> fails IoError {
+        try next_until(&self.waiting, byte, &self.inner)
+    }
+}
+
+/// The text of a line without `\n` or `\r\n` at its end.
+pub(pkg) fn without_ending(line: Bytes) -> Str fails Utf8Error {
+    mut end = line.len();
+    if end > 0 && line[end - 1] == b'\n' {
+        end -= 1;
+        if end > 0 && line[end - 1] == b'\r' { end -= 1; }
+    }
+    try Str.from_utf8(line.slice(0..end))
+}
+
+/// Takes the bytes up to and including the next `byte` from `waiting`, to
+/// which blocks of `from` are added; `none` at the end.
+pub(pkg) fn next_until<R: Read>(mut waiting: Bytes, byte: Byte, mut from: R) -> Option<Bytes>
+    fails IoError
+{
+    mut seen = 0;
+    loop {
+        if waiting.place_of(byte, start: seen) is some(at) { return some(first(&waiting, at + 1)); }
+        seen = waiting.len();
+        // `waiting` keeps its bytes when reading fails or is cancelled.
+        mut more = BytesBuilder.new();
+        if try from.read(&more, BLOCK) == 0 { break; }
+        if seen == 0 { waiting = more.finish(); } else { waiting.append(more.finish()); }
+    }
+    if seen == 0 { none } else { some(first(&waiting, seen)) }
+}
+
+/// Takes the first `n` bytes of `waiting`.
+pub(pkg) fn first(mut waiting: Bytes, n: Int) -> Bytes {
+    val out = waiting.slice(0..n);
+    waiting = waiting.slice(n..waiting.len());
+    out
+}
+
+impl Read for Reader {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        if self.waiting.is_empty() {
+            mut more = BytesBuilder.new();
+            discard(try self.inner.read(&more, BLOCK));
+            self.waiting = more.finish();
+        }
+        val n = max.min(self.waiting.len());
+        buf.write(first(&self.waiting, n));
+        n
+    }
+}
+
+/// Writes to another stream in large blocks.
+pub struct Writer<W: Write> {
+    /// Empty after `finish`.
+    inner: Option<W>,
+    waiting: BytesBuilder,
+}
+
+impl<W: Write> Writer<W> {
+    /// A buffered stream over `w`.
+    pub fn new(own w: W) -> Writer<W> => Writer { inner: some(w), waiting: BytesBuilder.new() };
+
+    /// Sends on everything, and gives back the stream inside.
+    pub fn finish(own self) -> W fails IoError {
+        mut this = self;
+        try this.flush();
+        this.inner.take() ?? unreachable()
+    }
+
+    /// Writes what is waiting to the stream inside.
+    fn send(mut self) -> () fails IoError {
+        val data = self.waiting.take();
+        if data.is_empty() { return; }
+        match &self.inner {
+            some(mut w) => try w.write(data),
+            none => {}
+        }
+    }
+}
+
+impl<W: Write> Write for Writer<W> {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        self.waiting.write(data);
+        if self.waiting.len() >= BLOCK { try self.send(); }
+    }
+
+    fn flush(mut self) -> () fails IoError {
+        try self.send();
+        match &self.inner {
+            some(mut w) => try w.flush(),
+            none => {}
+        }
+    }
+}
+
+/// What wasn't sent on yet is lost only if that fails.
+impl<W: Write> Drop for Writer<W> {
+    fn drop(mut self) -> () {
+        self.flush() catch {}
+    }
+}
+
+/// Writes to memory.
+pub struct BytesWriter { out: BytesBuilder }
+
+impl BytesWriter {
+    /// What was written.
+    pub fn finish(own self) -> Bytes => self.out.finish();
+}
+
+impl Write for BytesWriter {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        self.out.write(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+/// Discards what is written.
+pub struct Sink;
+
+impl Write for Sink {
+    fn write(mut self, data: Bytes) -> () fails IoError {}
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+struct Nothing;
+
+impl Read for Nothing {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError => 0;
+}
+
+/// Reads everything from `from` and writes it to `to`; the number of bytes.
+pub fn copy<R: Read, W: Write>(mut from: R, mut to: W) -> Int fails IoError {
+    mut total = 0;
+    loop {
+        mut block = BytesBuilder.new();
+        val n = try from.read(&block, BLOCK);
+        if n == 0 { return total; }
+        try to.write(block.finish());
+        total += n;
+    }
+}
+
+/// Reads from memory.
+pub fn from_bytes(b: Bytes) -> Reader => Reader { inner: Nothing, waiting: b };
+
+/// Writes to memory.
+pub fn to_bytes() -> BytesWriter => BytesWriter { out: BytesBuilder.new() };
+
+/// Reads nothing.
+pub fn empty() -> Reader => from_bytes(b"");
+
+/// Discards what is written.
+pub fn sink() -> Writer<Sink> => Writer.new(Sink);
+
+/// Standard input, output and error.
+pub capability trait Stdio {
+    /// Up to `max` bytes of standard input; none at the end.
+    fn read(self, max: Int) -> Bytes fails IoError;
+
+    /// Writes to standard output.
+    fn write(self, data: Bytes) -> () fails IoError;
+
+    /// Writes to standard error.
+    fn write_err(self, data: Bytes) -> () fails IoError;
+
+    /// Whether a stream is a terminal.
+    fn is_terminal(self, s: Stream) -> Bool => false;
+
+    /// The size of the terminal; `none` when standard output isn't one.
+    fn terminal_size(self) -> Option<TermSize> => none;
+
+    /// The colours that a stream shows.
+    fn colors(self, s: Stream) -> ColorSupport => .None;
+}
+
+/// The streams of the process.
+pub struct SystemStdio;
+
+/// The error of the system with this number.
+pub(pkg) fn io_error(number: Int) -> IoError => match number {
+    32 => .BrokenPipe,
+    104 => .ConnectionReset,
+    n => .Other(error_text(n)),
+};
+
+/// The error number that the system gives for a stream that the program was
+/// started without. What is written there is lost, and nothing can be read.
+val CLOSED: Int = 9;
+
+/// Fails unless the number of the error is 0.
+fn written(error: Int) -> () fails IoError {
+    if error != 0 && error != CLOSED { fail io_error(error); }
+}
+
+impl Stdio for SystemStdio {
+    @builtin
+    fn read(self, max: Int) -> Bytes fails IoError {
+        read_file(0, max) catch {
+            e if e.number == CLOSED => b"",
+            e => fail io_error(e.number),
+        }
+    }
+
+    @builtin
+    fn write(self, data: Bytes) -> () fails IoError {
+        // Safety: `data` keeps the bytes.
+        @system { try written(write_out(1, text_of(data))); }
+    }
+
+    @builtin
+    fn write_err(self, data: Bytes) -> () fails IoError {
+        // Safety: `data` keeps the bytes.
+        @system { try written(write_out(2, text_of(data))); }
+    }
+
+    fn is_terminal(self, s: Stream) -> Bool => SystemStdio.is_tty(number(s));
+
+    fn terminal_size(self) -> Option<TermSize> {
+        if !self.is_terminal(.Stdout) { return none; }
+        val (columns, rows) = SystemStdio.tty_size();
+        some(TermSize(columns, rows))
+    }
+
+    fn colors(self, s: Stream) -> ColorSupport => match SystemStdio.color_level(number(s)) {
+        1 => .Basic,
+        2 => .Ansi256,
+        3 => .TrueColor,
+        _ => .None,
+    };
+}
+
+impl SystemStdio {
+    @builtin
+    fn is_tty(stream: Int) -> Bool => is_terminal(stream);
+
+    /// The columns and rows of the terminal.
+    @builtin
+    fn tty_size() -> (Int, Int) => size_of_terminal(1);
+
+    /// 0 without colours, then one more for each larger `ColorSupport`.
+    @builtin
+    fn color_level(stream: Int) -> Int {
+        val kind = variable_named("TERM") ?? "";
+        if variable_named("NO_COLOR").is_some() { return 0; }
+        if variable_named("CLICOLOR_FORCE") != "1" {
+            if kind == "dumb" || !is_terminal(stream) { return 0; }
+        }
+        match variable_named("COLORTERM") ?? "" {
+            "truecolor" | "24bit" => 3,
+            _ => if kind.contains("256color") { 2 } else { 1 }
+        }
+    }
+}
+
+fn number(s: Stream) -> Int => match s {
+    .Stdin => 0,
+    .Stdout => 1,
+    .Stderr => 2,
+};
+
+/// Standard input as a stream.
+struct Stdin;
+
+impl Read for Stdin with Stdio {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val data = try Stdio.read(max);
+        buf.write(data);
+        data.len()
+    }
+}
+
+/// Standard output as a stream.
+pub struct Stdout;
+
+impl Write for Stdout with Stdio {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        try Stdio.write(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+/// Standard error as a stream.
+pub struct Stderr;
+
+impl Write for Stderr with Stdio {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        try Stdio.write_err(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+/// The program's standard input, buffered.
+pub fn stdin() -> Reader with Stdio => Reader.new(Stdin);
+
+/// The program's standard output, buffered.
+pub fn stdout() -> Writer<Stdout> with Stdio => Writer.new(Stdout);
+
+/// The program's standard error, buffered.
+pub fn stderr() -> Writer<Stderr> with Stdio => Writer.new(Stderr);

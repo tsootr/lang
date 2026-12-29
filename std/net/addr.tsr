@@ -1,0 +1,340 @@
+//! Addresses (`https://github.com/tsootr/std-docs/blob/main/net.md`, addresses and DNS).
+
+import std/data.{Data, DecodeError, Decoder, Encoder};
+import std/runtime.{Place};
+
+/// A text isn't an address.
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "invalid address {input:?}" }
+pub struct AddrParseError { pub input: Str }
+
+/// An address of IPv4 or IPv6.
+@derive(Plain, Eq, Ord, Hash)
+pub struct IpAddr {
+    v6: Bool,
+    /// The upper and the lower 64 bits. An IPv4 address is in the lower ones.
+    high: UInt,
+    low: UInt,
+}
+
+/// What stands before an IPv4 address that is written as IPv6.
+val MAPPED: UInt = 65535;
+
+impl IpAddr {
+    /// The IPv4 address `a.b.c.d`.
+    pub fn v4(a: Byte, b: Byte, c: Byte, d: Byte) -> IpAddr {
+        mut n: UInt = 0;
+        for part in [a, b, c, d] { n = n * 256 + UInt(part); }
+        IpAddr { v6: false, high: 0, low: n }
+    }
+
+    /// The address whose upper and lower 64 bits are these.
+    pub fn v6(high: UInt, low: UInt) -> IpAddr {
+        if high == 0 && low / 4294967296 == MAPPED {
+            return IpAddr { v6: false, high: 0, low: low % 4294967296 };
+        }
+        IpAddr { v6: true, high, low }
+    }
+
+    /// Reads `10.0.0.1` or `::1`.
+    pub fn parse(s: Str) -> IpAddr fails AddrParseError {
+        read_ip(s) ?? fail AddrParseError { input: s.copy() }
+    }
+
+    pub fn is_v4(self) -> Bool => !self.v6;
+
+    pub fn is_v6(self) -> Bool => self.v6;
+
+    /// Whether the address is this computer: `127.0.0.0/8` or `::1`.
+    pub fn is_loopback(self) -> Bool {
+        if self.v6 { self.high == 0 && self.low == 1 } else { self.low / 16777216 == 127 }
+    }
+
+    /// Whether the address is for networks that aren't part of the internet.
+    pub fn is_private(self) -> Bool {
+        if self.v6 { return self.high / 144115188075855872 == 126; }
+        val n = self.low;
+        n / 16777216 == 10 || n / 1048576 == 2753 || n / 65536 == 49320
+    }
+
+    /// The eight groups of an IPv6 address.
+    fn groups(self) -> List<UInt> {
+        mut out: List<UInt> = [];
+        for half in [self.high, self.low] {
+            mut unit: UInt = 281474976710656;
+            while unit > 0 {
+                out.push(half / unit % 65536);
+                unit /= 65536;
+            }
+        }
+        out
+    }
+}
+
+/// The address that `s` is, if any.
+pub(pkg) fn read_ip(s: Str) -> Option<IpAddr> {
+    if !s.contains(":") {
+        val n = read_v4(s) ?? return none;
+        return some(IpAddr { v6: false, high: 0, low: n });
+    }
+    if s.split_once("::") is some((before, after)) {
+        if after.contains("::") { return none; }
+        val (left, right) = (read_groups(before) ?? return none, read_groups(after) ?? return none);
+        // `::` stands for at least one group.
+        if left.len() + right.len() > 7 || ends_as_v4(before) { return none; }
+        mut all = left;
+        while all.len() + right.len() < 8 { all.push(0); }
+        all.extend(right);
+        return some(from_groups(all));
+    }
+    val all = read_groups(s) ?? return none;
+    if all.len() != 8 { return none; }
+    some(from_groups(all))
+}
+
+fn from_groups(all: List<UInt>) -> IpAddr {
+    mut (high, low): (UInt, UInt) = (0, 0);
+    for i in 0..8 {
+        if i < 4 { high = high * 65536 + all[i]; } else { low = low * 65536 + all[i]; }
+    }
+    IpAddr.v6(high, low)
+}
+
+fn ends_as_v4(s: Str) -> Bool => s.contains(".");
+
+/// Groups with `:` between them. The last one can be an IPv4 address.
+fn read_groups(s: Str) -> Option<List<UInt>> {
+    mut out: List<UInt> = [];
+    if s.is_empty() { return some(out); }
+    val parts = s.split(":");
+    for i in 0..parts.len() {
+        val part = parts[i];
+        if part.contains(".") {
+            if i + 1 != parts.len() { return none; }
+            val n = read_v4(part) ?? return none;
+            out.push(n / 65536);
+            out.push(n % 65536);
+        } else {
+            if part.is_empty() || part.len() > 4 { return none; }
+            mut n: UInt = 0;
+            for b in part.to_bytes() {
+                val digit = match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    b'A'..=b'F' => b - b'A' + 10,
+                    _ => return none,
+                };
+                n = n * 16 + UInt(digit);
+            }
+            out.push(n);
+        }
+    }
+    some(out)
+}
+
+fn read_v4(s: Str) -> Option<UInt> {
+    val parts = s.split(".");
+    if parts.len() != 4 { return none; }
+    mut n: UInt = 0;
+    for part in parts { n = n * 256 + UInt(read_number(part, 255) ?? return none); }
+    some(n)
+}
+
+/// A number of digits alone, without a 0 before it, that is at most `most`.
+pub(pkg) fn read_number(s: Str, most: Int) -> Option<Int> {
+    if s.is_empty() || s.len() > 5 || s.len() > 1 && s.starts_with("0") { return none; }
+    mut n = 0;
+    for b in s.to_bytes() {
+        if b < b'0' || b > b'9' { return none; }
+        n = n * 10 + Int(b - b'0');
+    }
+    if n > most { none } else { some(n) }
+}
+
+impl Show for IpAddr {
+    fn show(self) -> Str {
+        if !self.v6 {
+            val n = self.low;
+            return "{n / 16777216}.{n / 65536 % 256}.{n / 256 % 256}.{n % 256}";
+        }
+        val all = self.groups();
+        // The longest run of zeros.
+        mut (start, len) = (0, 1);
+        mut i = 0;
+        while i < 8 {
+            mut end = i;
+            while end < 8 && all[end] == 0 { end += 1; }
+            if end - i > len {
+                start = i;
+                len = end - i;
+            }
+            i = end + 1;
+        }
+        if len == 1 { return shown(all); }
+        "{shown(all.slice(0..start))}::{shown(all.slice(start + len..8))}"
+    }
+}
+
+fn shown(groups: List<UInt>) -> Str => groups.map(fn(n) => "{n:x}").join(":");
+
+impl Debug for IpAddr {
+    fn debug(self) -> Str => self.show();
+}
+
+impl Parse for IpAddr {
+    type Error = AddrParseError;
+    fn parse(s: Str) -> IpAddr fails AddrParseError => try IpAddr.parse(s);
+}
+
+/// An address and a port.
+@derive(Plain, Eq, Ord, Hash)
+pub struct SocketAddr { ip: IpAddr, port: Int }
+
+impl SocketAddr {
+    /// The port `port` of `ip`.
+    pub fn new(ip: IpAddr, port: Int) -> SocketAddr {
+        if port < 0 || port > 65535 { panic("{port} isn't a port"); }
+        SocketAddr { ip, port }
+    }
+
+    /// Reads `10.0.0.1:443` or `[::1]:80`.
+    pub fn parse(s: Str) -> SocketAddr fails AddrParseError {
+        val (host, port) = host_and_port(s) ?? fail AddrParseError { input: s.copy() };
+        val ip = read_ip(host) ?? fail AddrParseError { input: s.copy() };
+        SocketAddr { ip, port }
+    }
+
+    pub fn ip(self) -> IpAddr => self.ip;
+
+    pub fn port(self) -> Int => self.port;
+
+    /// As the runtime has it.
+    pub(pkg) fn place(self) -> Place => Place {
+        v6: self.ip.v6,
+        high: self.ip.high,
+        low: self.ip.low,
+        port: self.port,
+    };
+
+    pub(pkg) fn at(p: Place) -> SocketAddr => SocketAddr {
+        ip: if p.v6 { IpAddr.v6(p.high, p.low) } else { IpAddr { v6: false, high: 0, low: p.low } },
+        port: p.port,
+    };
+}
+
+/// The two parts of `host:port`. An IPv6 address loses its brackets; without
+/// them it isn't a host.
+pub(pkg) fn host_and_port(s: Str) -> Option<(Str, Int)> {
+    val at = s.rfind(":") ?? return none;
+    val port = read_number(s.slice(at + 1..s.len()), 65535) ?? return none;
+    val host = s.slice(0..at);
+    if host.starts_with("[") && host.ends_with("]") {
+        val inside = host.slice(1..host.len() - 1);
+        return if inside.contains(":") { some((inside, port)) } else { none };
+    }
+    if host.contains(":") || host.contains("[") || host.contains("]") { return none; }
+    some((host, port))
+}
+
+impl Show for SocketAddr {
+    fn show(self) -> Str {
+        if self.ip.v6 { "[{self.ip}]:{self.port}" } else { "{self.ip}:{self.port}" }
+    }
+}
+
+impl Debug for SocketAddr {
+    fn debug(self) -> Str => self.show();
+}
+
+impl Parse for SocketAddr {
+    type Error = AddrParseError;
+    fn parse(s: Str) -> SocketAddr fails AddrParseError => try SocketAddr.parse(s);
+}
+
+/// All addresses that start with the same bits.
+@derive(Plain, Eq, Ord, Hash)
+pub struct IpNet { first: IpAddr, bits: Int }
+
+impl IpNet {
+    /// Reads `10.0.0.0/8` or `fc00::/7`.
+    pub fn parse(s: Str) -> IpNet fails AddrParseError {
+        read_net(s) ?? fail AddrParseError { input: s.copy() }
+    }
+}
+
+fn read_net(s: Str) -> Option<IpNet> {
+    val (addr, after) = s.split_once("/") ?? return none;
+    val first = read_ip(addr) ?? return none;
+    val bits = read_number(after, if first.v6 { 128 } else { 32 }) ?? return none;
+    if start_of(first, bits) != first { return none; }
+    some(IpNet { first, bits })
+}
+
+/// `ip` with zeros after the first `bits` bits.
+fn start_of(ip: IpAddr, bits: Int) -> IpAddr {
+    if !ip.v6 { return IpAddr { low: cut(ip.low, 32 - bits), ..ip }; }
+    IpAddr { v6: true, high: cut(ip.high, 64 - bits), low: cut(ip.low, 128 - bits) }
+}
+
+/// `n` without its last `count` bits.
+fn cut(n: UInt, count: Int) -> UInt {
+    if count <= 0 { return n; }
+    if count >= 64 { return 0; }
+    (n >> count) << count
+}
+
+/// `ip in net`.
+impl Contains<IpAddr> for IpNet {
+    fn contains(self, ip: IpAddr) -> Bool {
+        ip.v6 == self.first.v6 && start_of(ip, self.bits) == self.first
+    }
+}
+
+impl Show for IpNet {
+    fn show(self) -> Str => "{self.first}/{self.bits}";
+}
+
+impl Debug for IpNet {
+    fn debug(self) -> Str => self.show();
+}
+
+impl Parse for IpNet {
+    type Error = AddrParseError;
+    fn parse(s: Str) -> IpNet fails AddrParseError => try IpNet.parse(s);
+}
+
+impl Data for IpAddr {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str(self.show());
+    }
+    fn decode(mut from: Decoder) -> IpAddr fails DecodeError {
+        val text = try from.str();
+        IpAddr.parse(text) catch {
+            _ => fail .WrongType(path: from.path(), expected: "address", found: text),
+        }
+    }
+}
+
+impl Data for SocketAddr {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str(self.show());
+    }
+    fn decode(mut from: Decoder) -> SocketAddr fails DecodeError {
+        val text = try from.str();
+        SocketAddr.parse(text) catch {
+            _ => fail .WrongType(path: from.path(), expected: "address with a port", found: text),
+        }
+    }
+}
+
+impl Data for IpNet {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str(self.show());
+    }
+    fn decode(mut from: Decoder) -> IpNet fails DecodeError {
+        val text = try from.str();
+        IpNet.parse(text) catch {
+            _ => fail .WrongType(path: from.path(), expected: "range of addresses", found: text),
+        }
+    }
+}

@@ -1,0 +1,210 @@
+//! Destroying values that can contain values of their own type, such as a long
+//! chain of boxes (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, destroying values).
+//!
+//! What is left to do is a list on the heap, whose last step is the next one.
+//! A step can add others, so no value is too deep for the stack.
+
+import std/sys.{atomic_add, call_at, PtrMut, read_at, size_of, step_of};
+
+/// Does something with the value at `at`, and then with the `count - 1`
+/// values after it, which have `size` bytes each. `does` is `FREES`, `LEAVES`
+/// or the address of a function, which gets `at` and the list.
+///
+/// A step is *right* when these values are there, and nothing else uses them.
+@derive(Plain)
+struct Step { does: UInt, at: UInt, size: Int, count: Int }
+
+/// Gives back memory of `size` bytes.
+val FREES: UInt = 0;
+/// One weak handle less, to a shared value of `size` bytes.
+val LEAVES: UInt = 1;
+
+/// The start of a block of steps. The address of a list is that of its first
+/// block, where `last` is the newest one and `len` the number of steps in it.
+/// Only the newest block has room.
+@derive(Plain)
+struct Steps { last: UInt, before: UInt, len: Int }
+
+/// So many steps are in a block, behind its start.
+val PER_BLOCK: Int = 127;
+val BLOCK_SIZE: Int = 4096;
+
+fn steps_at(list: UInt) -> PtrMut<Steps> => PtrMut.at(list);
+
+/// The step `n` of a block.
+fn step_at(block: UInt, n: Int) -> PtrMut<Step> => PtrMut<Step>.at(block + 32).offset(n);
+
+/// Destroys the value at `at`, starting with the step `does`.
+///
+/// Safety: `step_of` gave `does` for the type of the value, which isn't used
+/// afterwards.
+@system
+pub fn destroy_from(does: UInt, at: UInt) -> () {
+    val list = allocate(BLOCK_SIZE);
+    // Safety: the new block is the list, and the caller answers for its step.
+    @system {
+        steps_at(list).write(Steps { last: list, before: 0, len: 0 });
+        push_step(list, does, at, size: 0, count: 1);
+        do_steps(list);
+    }
+}
+
+/// Adds a step, which is done before those that are in the list.
+///
+/// Safety: `list` is a list of steps, and the new one is right.
+@system
+pub fn push_step(list: UInt, does: UInt, at: UInt, size: Int, count: Int) -> () {
+    // Safety: the caller answers for `list`. A full block gets another one
+    // behind it, so there is room.
+    @system {
+        mut l = steps_at(list).read();
+        if l.len == PER_BLOCK {
+            val more = allocate(BLOCK_SIZE);
+            steps_at(more).write(Steps { last: 0, before: l.last, len: 0 });
+            l = Steps { last: more, len: 0, ..l };
+        }
+        step_at(l.last, l.len).write(Step { does, at, size, count });
+        steps_at(list).write(Steps { len: l.len + 1, ..l });
+    }
+}
+
+/// Takes the last step out of the list, or one time less of it.
+///
+/// Safety: `list` is a list of steps, and isn't empty.
+@system
+fn next_step(list: UInt) -> Step {
+    // Safety: the caller answers for `list`. A block is given back when its last
+    // step leaves, except for the first one.
+    @system {
+        val l = steps_at(list).read();
+        val at = step_at(l.last, l.len - 1);
+        val s = at.read();
+        if s.count > 1 {
+            at.write(Step { at: s.at + UInt(s.size), count: s.count - 1, ..s });
+        } else if l.len > 1 || l.last == list {
+            steps_at(list).write(Steps { len: l.len - 1, ..l });
+        } else {
+            val before = steps_at(l.last).read().before;
+            steps_at(list).write(Steps { last: before, len: PER_BLOCK, ..l });
+            free(l.last, BLOCK_SIZE);
+        }
+        s
+    }
+}
+
+/// Does all steps. When the `drop` of a value panics, the others are done all
+/// the same.
+///
+/// Safety: `list` is a list of right steps, and isn't used afterwards.
+@system
+fn do_steps(list: UInt) -> () {
+    // Safety: the caller answers for `list`. Every step leaves it before it is
+    // done, so none is done twice.
+    @system {
+        defer if steps_at(list).read().len > 0 { do_steps(list); } else { free(list, BLOCK_SIZE); };
+        while steps_at(list).read().len > 0 {
+            // It leaves the list first: it can add others, or panic.
+            val s = next_step(list);
+            if s.does == FREES {
+                free(s.at, s.size);
+            } else if s.does == LEAVES {
+                leave_shared(Held { at: s.at }, s.size);
+            } else {
+                call_at(s.does, s.at, list);
+            }
+        }
+    }
+}
+
+/// The steps for `count` values of type `T`, the first of them at `at`.
+///
+/// Safety: `list` is a list of steps. The values are there, and nothing else
+/// uses them.
+@system
+fn push_values<T>(list: UInt, at: UInt, count: Int) -> () {
+    // Safety: the caller answers for the values, and `does` fits their type.
+    @system {
+        val does = step_of<T>();
+        if does != 0 && count > 0 { push_step(list, does, at, size_of<T>(), count); }
+    }
+}
+
+/// The steps for the `Box<T>` at `at`. Those for the other types below are
+/// alike.
+///
+/// Safety: `list` is a list of steps. The box is there, and nothing else uses
+/// it.
+@system
+pub fn spread_box<T>(at: UInt, list: UInt) -> () {
+    // Safety: the caller answers for the box. The step for the value is the
+    // newest one, so it is done before the memory is given back.
+    @system {
+        val h = read_at<UInt>(at);
+        push_step(list, FREES, h, size_of<T>(), count: 1);
+        push_values<T>(list, h, count: 1);
+    }
+}
+
+/// For an `Rc<T>` or an `Arc<T>`.
+///
+/// Safety: as for `spread_box`.
+@system
+pub fn spread_handle<T>(at: UInt, list: UInt) -> () {
+    // Safety: the caller answers for the handle. Only the last one destroys the
+    // value, and its weak one keeps the memory until then.
+    @system {
+        val h = read_at<Held>(at);
+        if atomic_add<Int>(strong_at(h).addr(), -1) > 1 { return; }
+        // The value can have weak handles to itself.
+        keep_weak(h);
+        push_step(list, LEAVES, h.at, size_of<T>(), count: 1);
+        push_values<T>(list, h.at, count: 1);
+    }
+}
+
+/// For a `Cell<T>`.
+///
+/// Safety: as for `spread_box`.
+@system
+pub fn spread_cell<T>(at: UInt, list: UInt) -> () {
+    // Safety: the caller answers for the cell. One whose value was taken has
+    // none to destroy.
+    @system {
+        val h = read_at<Held>(at);
+        push_step(list, FREES, h.at - UInt(COUNTS), size_of<T>() + COUNTS, count: 1);
+        if state_at(h).read() >= 0 { push_values<T>(list, h.at, count: 1); }
+    }
+}
+
+/// For a `List<T>`.
+///
+/// Safety: as for `spread_box`.
+@system
+pub fn spread_list<T>(at: UInt, list: UInt) -> () {
+    // Safety: the caller answers for the list of items.
+    @system { spread_items<T>(read_at<Items>(at), start: 0, list: list); }
+}
+
+/// For an `OwnItems<T>`.
+///
+/// Safety: as for `spread_box`.
+@system
+pub fn spread_taken<T>(at: UInt, list: UInt) -> () {
+    // Safety: the caller answers for the items. Those before `next` were taken.
+    @system {
+        val t = read_at<Taken>(at);
+        spread_items<T>(t.items, t.next, list);
+    }
+}
+
+/// Safety: `list` is a list of steps. Values of type `T` are in `l` from
+/// `start` on, and nothing else uses them.
+@system
+fn spread_items<T>(l: Items, start: Int, list: UInt) -> () {
+    // Safety: the caller answers for `l`. The memory is given back after the
+    // values are destroyed.
+    @system {
+        if l.room > 0 { push_step(list, FREES, l.data, l.room * size_of<T>(), count: 1); }
+        push_values<T>(list, item_at<T>(l, start).addr(), l.len - start);
+    }
+}

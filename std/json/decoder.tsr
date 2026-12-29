@@ -1,0 +1,433 @@
+//! Reads JSON and JSON5.
+
+import std/data.{Decoder, Mark};
+
+/// How deep lists and objects can be inside each other: a text from outside
+/// must not use up the stack.
+val MAX_DEPTH = 128;
+
+struct JsonDecoder {
+    text: Str,
+    data: Bytes,
+    at: Int,
+    json5: Bool,
+    /// The lists and objects around the next value.
+    open: List<Level>,
+}
+
+/// An open list or object: how many items or keys were read, and the last key.
+struct Level { count: Int, key: Option<Str> }
+
+impl JsonDecoder {
+    fn new(text: Str, dialect: Dialect) -> JsonDecoder => JsonDecoder {
+        text: text,
+        data: text.to_bytes(),
+        at: 0,
+        json5: dialect == .Json5,
+        open: [],
+    };
+
+    fn invalid(self, reason: Str) -> DecodeError => syntax(self.text, self.at, reason);
+
+    /// The next byte; 0 at the end.
+    fn peek(self) -> Byte => if self.at < self.data.len() { self.data[self.at] } else { 0 };
+
+    /// What is next, for an error.
+    fn seen(self) -> Str {
+        if self.at >= self.data.len() { return "the end of the text"; }
+        val c = self.text.slice(self.at..self.data.len()).chars().next() ?? ' ';
+        "{c:?}"
+    }
+
+    /// Goes to the next byte that isn't white space or a comment.
+    fn space(mut self) -> () fails DecodeError {
+        loop {
+            match self.peek() {
+                b' ' | b'\n' | b'\r' | b'\t' => { self.at += 1; }
+                b'/' if self.json5 => try self.comment(),
+                b if self.json5 && (b == 11 || b == 12 || b >= 128) => {
+                    val c = self.text.slice(self.at..self.data.len()).chars().next() ?? return;
+                    if !c.is_whitespace() && c != '\u{feff}' { return; }
+                    self.at += c.to_str().len();
+                }
+                _ => return,
+            }
+        }
+    }
+
+    fn comment(mut self) -> () fails DecodeError {
+        val rest = self.data.slice(self.at..self.data.len());
+        if rest.starts_with("//") {
+            self.at += rest.find("\n") ?? rest.len();
+        } else if rest.starts_with("/*") {
+            val end = rest.slice(2..rest.len()).find("*/")
+                ?? fail self.invalid("a comment without end");
+            self.at += end + 4;
+        } else {
+            fail self.invalid("a `/` that starts no comment");
+        }
+    }
+
+    /// Fails when the next value isn't of the `kind`.
+    fn need(mut self, kind: Str, expected: Str) -> () fails DecodeError {
+        val found = try self.kind();
+        if found != kind {
+            fail DecodeError.WrongType(path: self.path(), expected: expected, found: found);
+        }
+    }
+
+    /// Reads `word` if it is next.
+    fn word(mut self, word: Str) -> Bool {
+        val end = self.at + word.len();
+        if end > self.data.len() || self.data.slice(self.at..end) != word.to_bytes() {
+            return false;
+        }
+        // `nullable` isn't `null`.
+        if self.data.get(end) is some(b) && is_name(b) { return false; }
+        self.at = end;
+        true
+    }
+
+    fn begin(mut self, kind: Str) -> () fails DecodeError {
+        try self.need(kind, kind);
+        if self.open.len() == MAX_DEPTH { fail self.invalid("more than {MAX_DEPTH} levels"); }
+        self.at += 1;
+        self.open.push(Level { count: 0, key: none });
+    }
+
+    /// Goes to the next item or key; false at the `end`, which is read.
+    fn next(mut self, end: Byte, what: Str) -> Bool fails DecodeError {
+        try self.space();
+        val level = self.open.len() - 1;
+        val first = self.open[level].count == 0;
+        if !first && self.peek() == b',' {
+            self.at += 1;
+            try self.space();
+            if self.peek() == end && !self.json5 { fail self.invalid("a comma before the end"); }
+        } else if !first && self.peek() != end {
+            fail self.invalid("expected `,` or the end of the {what}, found {self.seen()}");
+        }
+        if self.peek() == end {
+            self.at += 1;
+            discard(self.open.pop());
+            return false;
+        }
+        self.open[level].count += 1;
+        true
+    }
+
+    /// Reads a string between quotes.
+    fn quoted(mut self) -> Str fails DecodeError {
+        val mark = self.peek();
+        self.at += 1;
+        mut out = StrBuilder.new();
+        mut from = self.at;
+        loop {
+            if self.at >= self.data.len() { fail self.invalid("a string without end"); }
+            val b = self.data[self.at];
+            if b != mark && b != b'\\' {
+                if b < 32 && (b == b'\n' || !self.json5) {
+                    fail self.invalid("a control character in a string: write {escape_of(b)}");
+                }
+                self.at += 1;
+                continue;
+            }
+            out.write(self.text.slice(from..self.at));
+            self.at += 1;
+            if b == mark { return out.finish(); }
+            try self.escape(&out);
+            from = self.at;
+        }
+    }
+
+    /// Reads what follows a `\`.
+    fn escape(mut self, mut out: StrBuilder) -> () fails DecodeError {
+        val b = self.peek();
+        val plain = match b {
+            b'"' => "\"",
+            b'\\' => "\\",
+            b'/' => "/",
+            b'n' => "\n",
+            b't' => "\t",
+            b'r' => "\r",
+            b'b' => "\u{8}",
+            b'f' => "\u{c}",
+            b'\'' if self.json5 => "'",
+            b'v' if self.json5 => "\u{b}",
+            b'0' if self.json5 => "\0",
+            b'\n' if self.json5 => "",
+            _ => "none",
+        };
+        if plain != "none" {
+            self.at += 1;
+            out.write(plain);
+            return;
+        }
+        if b == b'\r' && self.json5 {
+            self.at += if self.data.get(self.at + 1) == some(b'\n') { 2 } else { 1 };
+            return;
+        }
+        if b == b'x' && self.json5 {
+            self.at += 1;
+            out.write_char(Char.from_int(try self.hex(2)) ?? '\u{fffd}');
+            return;
+        }
+        if b != b'u' { fail self.invalid("an unknown escape: \\ and {self.seen()}"); }
+        self.at += 1;
+        val high = try self.hex(4);
+        val c = Char.from_int(high)
+            ?? {
+                // Characters above U+FFFF are written as two halves.
+                val rest = self.data.slice(self.at..self.data.len());
+                if high >= 0xdc00 || !rest.starts_with(r"\u") {
+                    fail self.invalid("half of a character");
+                }
+                self.at += 2;
+                val low = try self.hex(4);
+                if low < 0xdc00 || low > 0xdfff { fail self.invalid("half of a character"); }
+                Char.from_int(0x10000 + (high - 0xd800) * 0x400 + low - 0xdc00) ?? '\u{fffd}'
+            };
+        out.write_char(c);
+    }
+
+    /// Reads `n` hexadecimal digits.
+    fn hex(mut self, n: Int) -> Int fails DecodeError {
+        mut out = 0;
+        for _ in 0..n {
+            val digit = digit(self.peek(), 16)
+                ?? fail self.invalid("expected {n} hexadecimal digits");
+            out = out * 16 + digit;
+            self.at += 1;
+        }
+        out
+    }
+
+    /// Reads digits, at least one; whether the first is a 0.
+    fn digits(mut self) -> () fails DecodeError {
+        val from = self.at;
+        while is_digit(self.peek()) { self.at += 1; }
+        if self.at == from { fail self.invalid("expected a digit, found {self.seen()}"); }
+    }
+
+    /// Reads the digits before a point.
+    fn whole(mut self) -> () fails DecodeError {
+        val from = self.at;
+        try self.digits();
+        if self.data[from] == b'0' && self.at > from + 1 {
+            self.at = from;
+            fail self.invalid("a number that starts with 0");
+        }
+    }
+
+    /// Reads what can follow an `e`: the sign and the digits.
+    fn exponent(mut self) -> () fails DecodeError {
+        self.at += 1;
+        if self.peek() == b'+' || self.peek() == b'-' { self.at += 1; }
+        try self.digits();
+    }
+
+    /// Reads a number of JSON, which Tsootr writes in the same way.
+    fn plain_number(mut self) -> Str fails DecodeError {
+        val from = self.at;
+        if self.peek() == b'-' { self.at += 1; }
+        try self.whole();
+        if self.peek() == b'.' {
+            self.at += 1;
+            try self.digits();
+        }
+        if self.peek() == b'e' || self.peek() == b'E' { try self.exponent(); }
+        self.text.slice(from..self.at)
+    }
+
+    /// Reads a number of JSON5 and gives it as Tsootr writes it.
+    fn json5_number(mut self) -> Str fails DecodeError {
+        val sign = if self.peek() == b'-' { "-" } else { "" };
+        if self.peek() == b'-' || self.peek() == b'+' { self.at += 1; }
+        if self.word("Infinity") { return "{sign}inf"; }
+        if self.word("NaN") { return "nan"; }
+        val next = self.data.get(self.at + 1);
+        if self.peek() == b'0' && (next == some(b'x') || next == some(b'X')) {
+            self.at += 2;
+            mut out: Int128 = 0;
+            val first = self.at;
+            while digit(self.peek(), 16) is some(d) {
+                out = out * 16 + Int128(d);
+                self.at += 1;
+                if self.at - first > 16 { fail self.invalid("a number with too many digits"); }
+            }
+            if self.at == first { fail self.invalid("expected a hexadecimal digit"); }
+            return "{sign}{out}";
+        }
+        val from = self.at;
+        val short = self.peek() == b'.';
+        if !short { try self.whole(); }
+        mut text = sign + (if short { "0" } else { self.text.slice(from..self.at) });
+        if self.peek() == b'.' {
+            self.at += 1;
+            val part = self.at;
+            // `5.` is a number too.
+            if short || is_digit(self.peek()) { try self.digits(); }
+            text += "." + (if self.at == part { "0" } else { self.text.slice(part..self.at) });
+        }
+        if self.peek() == b'e' || self.peek() == b'E' {
+            val exp = self.at;
+            try self.exponent();
+            text += self.text.slice(exp..self.at);
+        }
+        text
+    }
+}
+
+fn is_digit(b: Byte) -> Bool => b >= b'0' && b <= b'9';
+
+/// The value of a digit in base 10 or 16.
+fn digit(b: Byte, base: Int) -> Option<Int> {
+    val n = Int(b);
+    val value = if b >= b'0' && b <= b'9' {
+        n - 48
+    } else if b >= b'a' && b <= b'f' {
+        n - 87
+    } else if b >= b'A' && b <= b'F' {
+        n - 55
+    } else {
+        return none;
+    };
+    if value < base { some(value) } else { none }
+}
+
+/// Whether a name without quotes can go on with `b`.
+fn is_name(b: Byte) -> Bool => b == b'_'
+    || b == b'$'
+    || b >= 128
+    || (b >= b'a' && b <= b'z')
+    || (b >= b'A' && b <= b'Z')
+    || (b >= b'0' && b <= b'9');
+
+fn escape_of(b: Byte) -> Str => match b {
+    b'\n' => r"\n",
+    b'\r' => r"\r",
+    b'\t' => r"\t",
+    _ => "\\u" + "{b:04x}",
+};
+
+impl Decoder for JsonDecoder {
+    fn kind(mut self) -> Str fails DecodeError {
+        try self.space();
+        val b = self.peek();
+        match b {
+            b'{' => return "object",
+            b'[' => return "array",
+            b'"' => return "string",
+            b'\'' if self.json5 => return "string",
+            b'+' | b'.' | b'I' | b'N' if self.json5 => return "number",
+            b'-' => return "number",
+            _ => {}
+        }
+        if is_digit(b) { return "number"; }
+        val at = self.at;
+        for (word, kind) in [("true", "boolean"), ("false", "boolean"), ("null", "null")] {
+            if self.word(word) {
+                self.at = at;
+                return kind;
+            }
+        }
+        fail self.invalid("expected a value, found {self.seen()}");
+    }
+
+    fn null(mut self) -> Bool fails DecodeError {
+        try self.space();
+        self.word("null")
+    }
+
+    fn bool(mut self) -> Bool fails DecodeError {
+        try self.need("boolean", "boolean");
+        if self.word("true") { return true; }
+        !self.word("false")
+    }
+
+    fn number(mut self, expected: Str) -> Str fails DecodeError {
+        try self.need("number", expected);
+        val text = if self.json5 { try self.json5_number() } else { try self.plain_number() };
+        if is_name(self.peek()) || self.peek() == b'.' {
+            fail self.invalid("a number followed by {self.seen()}");
+        }
+        text
+    }
+
+    fn str(mut self) -> Str fails DecodeError {
+        try self.need("string", "string");
+        try self.quoted()
+    }
+
+    fn begin_list(mut self) -> () fails DecodeError {
+        try self.begin("array");
+    }
+
+    fn next_item(mut self) -> Bool fails DecodeError => try self.next(b']', "array");
+
+    fn begin_object(mut self) -> () fails DecodeError {
+        try self.begin("object");
+    }
+
+    fn next_key(mut self) -> Option<Str> fails DecodeError {
+        if !try self.next(b'}', "object") { return none; }
+        val b = self.peek();
+        val key = if b == b'"' || (self.json5 && b == b'\'') {
+            try self.quoted()
+        } else if self.json5 && is_name(b) && digit(b, 10).is_none() {
+            val from = self.at;
+            while is_name(self.peek()) { self.at += 1; }
+            self.text.slice(from..self.at)
+        } else {
+            fail self.invalid("expected a key in quotes, found {self.seen()}");
+        };
+        try self.space();
+        if self.peek() != b':' { fail self.invalid("expected `:`, found {self.seen()}"); }
+        self.at += 1;
+        val level = self.open.len() - 1;
+        self.open[level].key = some(key);
+        some(key)
+    }
+
+    fn skip(mut self) -> () fails DecodeError {
+        match try self.kind() {
+            "null" => discard(try self.null()),
+            "boolean" => discard(try self.bool()),
+            "number" => discard(try self.number("number")),
+            "string" => discard(try self.str()),
+            "array" => {
+                try self.begin_list();
+                while try self.next_item() { try self.skip(); }
+            }
+            _ => {
+                try self.begin_object();
+                while try self.next_key() is some(_) { try self.skip(); }
+            }
+        }
+    }
+
+    fn path(self) -> Str {
+        mut out = "";
+        for l in self.open {
+            match l.key {
+                some(k) => { out += if out.is_empty() { k } else { ".{k}" }; }
+                none => if l.count > 0 { out += "[{l.count - 1}]"; }
+            }
+        }
+        if out.is_empty() { "$" } else { out }
+    }
+
+    fn mark(self) -> Mark => Mark { at: self.at, depth: self.open.len() };
+
+    fn rewind(mut self, to: Mark) -> () {
+        self.at = to.at;
+        self.open.truncate(to.depth);
+    }
+
+    fn finish(mut self) -> () fails DecodeError {
+        try self.space();
+        if self.at < self.data.len() {
+            fail self.invalid("expected the end of the text, found {self.seen()}");
+        }
+    }
+}

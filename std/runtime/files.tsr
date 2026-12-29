@@ -1,0 +1,303 @@
+//! Files and directories of the kernel. A path is a text, and the empty one
+//! is the current directory.
+
+import std/sys.{bits_of, PtrMut, syscall};
+
+/// An error of the system, by its number.
+@derive(Error, Debug)
+@{ msg: "error {number} of the system" }
+pub struct Failed { pub number: Int }
+
+/// The number for a path that has a 0 in it, which the system never gives.
+val ZERO_INSIDE: Int = -1;
+
+/// What the system knows about a file.
+@derive(Plain)
+pub struct Facts {
+    pub size: Int,
+    /// What it is, and who may use it how.
+    pub mode: Int,
+    pub changed: Moment,
+    pub created: Option<Moment>,
+}
+
+/// Seconds since 1970, and the nanoseconds after them.
+@derive(Plain)
+pub struct Moment { pub seconds: Int, pub nanos: Int }
+
+/// An entry of a directory. `kind` is a number of the system, or 0 if it
+/// doesn't say.
+pub struct Entry { pub name: Bytes, pub kind: Int }
+
+impl Facts {
+    pub fn is_dir(self) -> Bool => self.mode / 4096 == 4;
+
+    pub fn is_link(self) -> Bool => self.mode / 4096 == 10;
+
+    /// Whether nobody may write.
+    pub fn read_only(self) -> Bool {
+        val m = self.mode;
+        m / 128 % 2 == 0 && m / 16 % 2 == 0 && m / 2 % 2 == 0
+    }
+
+    /// Whether anybody may start it as a program.
+    pub fn starts(self) -> Bool => !self.is_dir() && self.mode & 73 != 0;
+}
+
+fn check(result: Int) -> Int fails Failed {
+    if result < 0 { fail Failed { number: -result }; }
+    result
+}
+
+/// `path` as the system expects it: with a 0 at the end.
+fn ended(path: Str) -> Str fails Failed {
+    if path.contains("\0") { fail Failed { number: ZERO_INSIDE }; }
+    if path.is_empty() { ".\0" } else { "{path}\0" }
+}
+
+/// Opens a file as `flags` say, and gives its number.
+pub fn open_path(path: Str, flags: Int) -> Int fails Failed {
+    // Safety: `p` ends with a 0, and lives until the call is over.
+    @system {
+        may_stop();
+        val p = try ended(path);
+        if !is_alone() {
+            val now = open_known(text_of(p).data, UInt(flags));
+            if now >= 0 { return now; }
+            if now == SOMETHING_ELSE {
+                return try check(call(
+                    HELPED,
+                    number: 2,
+                    needs: [text_of(p).data, UInt(flags), 438, 0, 0],
+                ));
+            }
+        }
+        // New files can be read and written, as far as the user allows.
+        try check(call(AT_ONCE, number: 2, needs: [text_of(p).data, UInt(flags), 438, 0, 0]))
+    }
+}
+
+/// Neither a file nor a directory.
+val SOMETHING_ELSE: Int = -4096;
+
+/// Opens a file or a directory that the system finds without the disk. The
+/// result is below 0 when it doesn't, and for everything else.
+///
+/// Safety: there is a text at `path` that ends with a 0.
+@system
+fn open_known(path: UInt, flags: UInt) -> Int {
+    // Safety: the caller answers for the path. The memory has room for what the
+    // system says, and is given back once.
+    @system {
+        // Not to create it, or to cut it off.
+        if flags & (64 + 512) != 0 { return -1; }
+        val at = zeros(256);
+        defer free(at, 256);
+        // Without waiting, and only what is in memory.
+        set(at, 0, flags | 2048);
+        set(at, 2, 32);
+        val file = syscall(437, [UInt.MAX - 99, path, at, 24]);
+        if file < 0 { return file; }
+        // Reading and writing wait as usual, except for what the caller wanted.
+        _ = syscall(72, [UInt(file), 4, flags]);
+        if syscall(5, [UInt(file), at]) == 0 {
+            val kind = short_at(at + 24) / 4096;
+            if kind == 8 || kind == 4 { return file; }
+        }
+        close_file(file);
+        SOMETHING_ELSE
+    }
+}
+
+/// Safety: `file` is open, and nobody uses it afterwards.
+@system
+pub fn close_file(file: Int) -> () {
+    // Safety: the caller answers for `file`.
+    @system { _ = syscall(3, [UInt(file)]); }
+}
+
+/// Up to `max` of the next bytes; none at the end.
+pub fn read_file(file: Int, max: Int) -> Bytes fails Failed {
+    // Safety: the clamped number is a right size.
+    @system {
+        loop {
+            may_stop();
+            val (data, n) = read_once(UInt(file), max.clamp(0, 16777216));
+            if n != INTERRUPTED {
+                _ = try check(n);
+                return data;
+            }
+        }
+    }
+}
+
+/// Safety: `room` isn't negative.
+@system
+fn read_once(file: UInt, room: Int) -> (Bytes, Int) {
+    // Safety: there is room for `room` bytes, and only `t` has them.
+    @system {
+        mut t = text_with(room);
+        // Often the data is there, and nobody has to wait.
+        mut n = if is_alone() { INTERRUPTED } else { read_ready(file, t.data, UInt(room)) };
+        if n < 0 { n = call(WHEN_READY, number: 0, needs: [file, t.data, UInt(room), 0, 0]); }
+        t.len = n.max(0);
+        (made(t), n)
+    }
+}
+
+/// Writes all of `t` to a file. The result is 0, or the number of the error.
+///
+/// Safety: `t` is valid.
+@system
+pub fn write_file(file: Int, t: Text) -> Int {
+    // Safety: the caller answers for `t`, and the rest of it is written each
+    // time.
+    @system {
+        may_stop();
+        mut done = 0;
+        while done < t.len {
+            val from = t.data + UInt(done);
+            val n = call(AT_ONCE, number: 1, needs: [UInt(file), from, UInt(t.len - done), 0, 0]);
+            if n >= 0 { done += n; } else if n != INTERRUPTED { return -n; }
+        }
+        0
+    }
+}
+
+/// Writes everything that is known about the file to the disk.
+pub fn sync_file(file: Int) -> () fails Failed {
+    // Safety: the system gets no address.
+    @system {
+        may_stop();
+        _ = try check(call(AT_ONCE, number: 74, needs: [UInt(file), 0, 0, 0, 0]));
+    }
+}
+
+/// What `path` names. A link at its end is followed if `follow` is true.
+pub fn facts_of(path: Str, follow: Bool) -> Facts fails Failed {
+    // Safety: as for `open_path`.
+    @system {
+        val p = try ended(path);
+        try facts(-100, text_of(p).data, if follow { 0 } else { 256 })
+    }
+}
+
+/// What an open file is.
+pub fn facts_of_file(file: Int) -> Facts fails Failed {
+    // Safety: `p` is an empty path that ends with a 0.
+    @system {
+        val p = "\0";
+        try facts(file, text_of(p).data, flags: 4096)
+    }
+}
+
+/// Safety: there is a text at `path` that ends with a 0.
+@system
+fn facts(dir: Int, path: UInt, flags: UInt) -> Facts fails Failed {
+    // Safety: the caller answers for the path. The memory has room for what the
+    // system says, and is given back once.
+    @system {
+        may_stop();
+        val at = allocate(256);
+        defer free(at, 256);
+        // Everything that every file system knows, and the time of creation.
+        val needs: [UInt; 5] = [bits_of<Int, UInt>(dir), path, flags, 4095, at];
+        // The system has everything about an open file in memory.
+        _ = try check(
+            if dir >= 0 { syscall(332, needs) } else { call(AT_ONCE, number: 332, needs: needs) },
+        );
+        val half: PtrMut<UInt16> = PtrMut.at(at + 28);
+        val size: PtrMut<Int> = PtrMut.at(at + 40);
+        val known: PtrMut<UInt32> = PtrMut.at(at);
+        Facts {
+            size: size.read(),
+            mode: Int(half.read()),
+            changed: moment(at + 112),
+            created: if known.read() / 2048 % 2 == 1 { some(moment(at + 80)) } else { none },
+        }
+    }
+}
+
+/// Safety: the 64 bits of the seconds and the 32 of the nanoseconds are at
+/// `at`.
+@system
+fn moment(at: UInt) -> Moment {
+    // Safety: the caller answers for `at`.
+    @system {
+        val (seconds, nanos): (PtrMut<Int>, PtrMut<UInt32>) = (PtrMut.at(at), PtrMut.at(at + 8));
+        Moment { seconds: seconds.read(), nanos: Int(nanos.read()) }
+    }
+}
+
+/// What is in a directory, in the order of the system.
+pub fn entries_of(path: Str) -> List<Entry> fails Failed {
+    // Safety: the memory has room for what the system writes, and each entry
+    // says where the next one starts. Both the memory and the directory are
+    // given back once.
+    @system {
+        // Only a directory, and closed in programs that this one starts.
+        val dir = try open_path(path, 65536 + 524288);
+        defer close_file(dir);
+        val at = allocate(32768);
+        defer free(at, 32768);
+        mut out: List<Entry> = [];
+        loop {
+            val n = try check(call(AT_ONCE, number: 217, needs: [UInt(dir), at, 32768, 0, 0]));
+            if n == 0 { return out; }
+            mut done: UInt = 0;
+            while done < UInt(n) {
+                // Two numbers of 64 bits, the size of the entry, its kind, and
+                // the name.
+                val here = at + done;
+                val size: PtrMut<UInt16> = PtrMut.at(here + 16);
+                val kind: PtrMut<Byte> = PtrMut.at(here + 18);
+                val name = bytes_until_zero(here + 19);
+                if name != b"." && name != b".." {
+                    out.push(Entry { name, kind: Int(kind.read()) });
+                }
+                done += UInt(size.read());
+            }
+        }
+    }
+}
+
+pub fn rename_path(from: Str, to: Str) -> () fails Failed {
+    // Safety: as for `open_path`.
+    @system {
+        may_stop();
+        // An empty path names nothing here.
+        val (p, q) = (try ended(from), try ended(to));
+        if from.is_empty() || to.is_empty() { fail Failed { number: 2 }; }
+        _ = try check(call(
+            AT_ONCE,
+            number: 82,
+            needs: [text_of(p).data, text_of(q).data, 0, 0, 0],
+        ));
+    }
+}
+
+/// Removes a file or a link, or a directory if `dir` is true.
+pub fn remove_path(path: Str, dir: Bool) -> () fails Failed {
+    // Safety: as for `open_path`.
+    @system {
+        may_stop();
+        val p = try ended(path);
+        val at = text_of(p).data;
+        _ = try check(
+            if dir {
+                call(AT_ONCE, number: 84, needs: [at, 0, 0, 0, 0])
+            } else {
+                call(AT_ONCE, number: 87, needs: [at, 0, 0, 0, 0])
+            },
+        );
+    }
+}
+
+pub fn make_dir(path: Str) -> () fails Failed {
+    // Safety: as for `open_path`.
+    @system {
+        may_stop();
+        val p = try ended(path);
+        _ = try check(call(AT_ONCE, number: 83, needs: [text_of(p).data, 511, 0, 0, 0]));
+    }
+}

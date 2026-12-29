@@ -1,0 +1,340 @@
+//! What structured text formats share: how a type maps to objects, lists and
+//! simple values (`https://github.com/tsootr/std-docs/blob/main/json.md`, the `Data` derive).
+//!
+//! A format implements `Encoder` and `Decoder`; a type implements `Data`,
+//! which `@derive(Data)` writes.
+
+/// A type that JSON and similar formats can hold.
+pub trait Data {
+    /// Writes the value.
+    fn encode(self, mut to: Encoder) -> ();
+
+    /// Reads a value.
+    fn decode(mut from: Decoder) -> Self fails DecodeError;
+
+    /// The value for a key that isn't there.
+    fn missing(from: Decoder, key: Str) -> Self fails DecodeError {
+        fail .MissingKey(path: below(from.path(), key))
+    }
+
+    /// Whether the values can be the keys of an object, as those of `Str`.
+    fn is_key() -> Bool => false;
+
+    /// The value as a key.
+    fn to_key(self) -> Str => panic("not a key");
+
+    /// The value of a key.
+    fn from_key(own key: Str) -> Self => panic("not a key");
+}
+
+/// Writes a format. The calls follow the structure of the value: between
+/// `begin_object` and `end_object`, a `key` comes before each value.
+pub trait Encoder {
+    fn null(mut self) -> ();
+    fn bool(mut self, b: Bool) -> ();
+
+    /// A number, written as in Tsootr.
+    fn number(mut self, text: Str) -> ();
+
+    fn str(mut self, s: Str) -> ();
+    fn begin_list(mut self) -> ();
+    fn end_list(mut self) -> ();
+    fn begin_object(mut self) -> ();
+    fn key(mut self, name: Str) -> ();
+    fn end_object(mut self) -> ();
+
+    /// The keys of the next object are written into this one.
+    fn flatten(mut self) -> ();
+
+    /// The text of the values written so far, which is taken.
+    fn finish(mut self) -> Str;
+}
+
+/// Reads a format, one value after the other.
+pub trait Decoder {
+    /// The kind of the next value, as the format calls it: `string`.
+    fn kind(mut self) -> Str fails DecodeError;
+
+    /// Whether the next value is null, which is then read.
+    fn null(mut self) -> Bool fails DecodeError;
+
+    fn bool(mut self) -> Bool fails DecodeError;
+
+    /// The digits of a number; `expected` is for the error.
+    fn number(mut self, expected: Str) -> Str fails DecodeError;
+
+    fn str(mut self) -> Str fails DecodeError;
+    fn begin_list(mut self) -> () fails DecodeError;
+
+    /// Whether another item follows; the list is read to its end otherwise.
+    fn next_item(mut self) -> Bool fails DecodeError;
+
+    fn begin_object(mut self) -> () fails DecodeError;
+
+    /// The next key, whose value follows; the object is read to its end
+    /// otherwise.
+    fn next_key(mut self) -> Option<Str> fails DecodeError;
+
+    /// Reads a value of any kind.
+    fn skip(mut self) -> () fails DecodeError;
+
+    /// Where the value is that is being read: `items[2].qty`.
+    fn path(self) -> Str;
+
+    /// This place, for `rewind`.
+    fn mark(self) -> Mark;
+
+    /// Goes back to the start of a value.
+    fn rewind(mut self, to: Mark) -> ();
+
+    /// Checks that nothing follows the value.
+    fn finish(mut self) -> () fails DecodeError;
+}
+
+/// A place in the text that a `Decoder` reads.
+@open
+@derive(Plain, Eq, Debug)
+pub struct Mark { at: Int, depth: Int }
+
+/// Why a text couldn't be decoded. A path names a value by its keys:
+/// `items[2].qty`, and `$` for the whole text.
+@derive(Error, Eq, Debug, Copy)
+pub enum DecodeError {
+    @{ msg: "invalid {format} at line {line}, column {column}: {reason}" }
+    Syntax(format: Str, line: Int, column: Int, reason: Str),
+
+    @{ msg: "expected {expected} at `{path}`, found {found}" }
+    WrongType(path: Str, expected: Str, found: Str),
+
+    @{ msg: "missing key `{path}`" }
+    MissingKey(path: Str),
+
+    @{ msg: "unknown key `{path}`" }
+    UnknownKey(path: Str),
+
+    @{ msg: "unknown variant {value:?} at `{path}`" }
+    UnknownVariant(path: Str, value: Str),
+}
+
+/// The path of `key` in the object at `path`.
+fn below(path: Str, key: Str) -> Str => if path == "$" { key } else { "{path}.{key}" };
+
+/// The error for the next value, which isn't what the type needs.
+pub fn wrong(mut from: Decoder, expected: Str) -> DecodeError fails DecodeError {
+    val found = try from.kind();
+    .WrongType(path: from.path(), expected: expected, found: found)
+}
+
+/// A number whose digits `N` can read.
+fn number<N: Parse>(mut from: Decoder, expected: Str) -> N fails DecodeError {
+    val text = try from.number(expected);
+    N.parse(text) catch { _ => fail .WrongType(path: from.path(), expected: expected, found: text) }
+}
+
+impl Data for Str {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str(self);
+    }
+    fn decode(mut from: Decoder) -> Str fails DecodeError => try from.str();
+    fn is_key() -> Bool => true;
+    fn to_key(self) -> Str => self;
+    fn from_key(own key: Str) -> Str => key;
+}
+
+impl Data for Bool {
+    fn encode(self, mut to: Encoder) -> () {
+        to.bool(self);
+    }
+    fn decode(mut from: Decoder) -> Bool fails DecodeError => try from.bool();
+}
+
+/// Without a fraction, `.0` is kept, as in Tsootr.
+impl Data for Float {
+    fn encode(self, mut to: Encoder) -> () {
+        if !self.is_finite() { panic("{self} has no form in a text format"); }
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> Float fails DecodeError => try number(&from, "number");
+}
+
+impl Data for Float32 {
+    fn encode(self, mut to: Encoder) -> () {
+        if !self.is_finite() { panic("{self} has no form in a text format"); }
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> Float32 fails DecodeError => try number(&from, "number");
+}
+
+impl Data for Int {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> Int fails DecodeError => try number(&from, "integer");
+}
+
+impl Data for Int8 {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> Int8 fails DecodeError => try number(
+        &from,
+        "integer from {Int8.MIN} to {Int8.MAX}",
+    );
+}
+
+impl Data for Int16 {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> Int16 fails DecodeError => try number(
+        &from,
+        "integer from {Int16.MIN} to {Int16.MAX}",
+    );
+}
+
+impl Data for Int32 {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> Int32 fails DecodeError => try number(
+        &from,
+        "integer from {Int32.MIN} to {Int32.MAX}",
+    );
+}
+
+impl Data for UInt {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> UInt fails DecodeError => try number(&from, "integer from 0");
+}
+
+impl Data for UInt8 {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> UInt8 fails DecodeError => try number(
+        &from,
+        "integer from {UInt8.MIN} to {UInt8.MAX}",
+    );
+}
+
+impl Data for UInt16 {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> UInt16 fails DecodeError => try number(
+        &from,
+        "integer from {UInt16.MIN} to {UInt16.MAX}",
+    );
+}
+
+impl Data for UInt32 {
+    fn encode(self, mut to: Encoder) -> () {
+        to.number("{self}");
+    }
+    fn decode(mut from: Decoder) -> UInt32 fails DecodeError => try number(
+        &from,
+        "integer from {UInt32.MIN} to {UInt32.MAX}",
+    );
+}
+
+impl<T: Data> Data for Option<T> {
+    fn encode(self, mut to: Encoder) -> () {
+        match self {
+            some(x) => x.encode(&to),
+            none => to.null(),
+        }
+    }
+    fn decode(mut from: Decoder) -> Option<T> fails DecodeError {
+        if try from.null() { none } else { some(try T.decode(&from)) }
+    }
+    fn missing(from: Decoder, key: Str) -> Option<T> fails DecodeError => none;
+}
+
+/// Writes a value whose type may have methods of the same names.
+fn encode_in<T: Data>(x: T, mut to: Encoder) -> () {
+    x.encode(&to);
+}
+
+fn decode_in<T: Data>(mut from: Decoder) -> T fails DecodeError => try T.decode(&from);
+
+fn missing_in<T: Data>(from: Decoder, key: Str) -> T fails DecodeError => try T.missing(from, key);
+
+impl<T: Data> Data for Box<T> {
+    fn encode(self, mut to: Encoder) -> () {
+        encode_in<T>(self, &to);
+    }
+    fn decode(mut from: Decoder) -> Box<T> fails DecodeError => Box.new(try T.decode(&from));
+}
+
+impl<T: Data> Data for List<T> {
+    fn encode(self, mut to: Encoder) -> () {
+        to.begin_list();
+        for x in self { x.encode(&to); }
+        to.end_list();
+    }
+    fn decode(mut from: Decoder) -> List<T> fails DecodeError {
+        mut out: List<T> = [];
+        try from.begin_list();
+        while try from.next_item() { out.push(try T.decode(&from)); }
+        out
+    }
+}
+
+impl<T: Data + Hash + Copy> Data for Set<T> {
+    fn encode(self, mut to: Encoder) -> () {
+        to.begin_list();
+        for x in self { x.encode(&to); }
+        to.end_list();
+    }
+    fn decode(mut from: Decoder) -> Set<T> fails DecodeError {
+        mut out: Set<T> = Set.new();
+        try from.begin_list();
+        while try from.next_item() { discard(out.insert(try T.decode(&from))); }
+        out
+    }
+}
+
+/// An object when the keys are texts, and a list of pairs otherwise.
+impl<K: Data + Hash, V: Data> Data for Map<K, V> {
+    fn encode(self, mut to: Encoder) -> () {
+        if K.is_key() {
+            to.begin_object();
+            for (k, v) in self {
+                to.key(k.to_key());
+                v.encode(&to);
+            }
+            to.end_object();
+            return;
+        }
+        to.begin_list();
+        for (k, v) in self {
+            to.begin_list();
+            k.encode(&to);
+            v.encode(&to);
+            to.end_list();
+        }
+        to.end_list();
+    }
+    fn decode(mut from: Decoder) -> Map<K, V> fails DecodeError {
+        mut out: Map<K, V> = Map.new();
+        if K.is_key() {
+            try from.begin_object();
+            while try from.next_key() is some(key) {
+                val v = try V.decode(&from);
+                discard(out.insert(K.from_key(key), v));
+            }
+            return out;
+        }
+        try from.begin_list();
+        while try from.next_item() {
+            try from.begin_list();
+            val k = try read_item<K>(&from);
+            val v = try read_item<V>(&from);
+            try end_items(&from);
+            discard(out.insert(k, v));
+        }
+        out
+    }
+}

@@ -1,0 +1,381 @@
+//! `--sys-check`: looks at each access of system code to an address before it
+//! happens (`https://github.com/tsootr/reference/blob/main/system-layer.md#testing-system-code`).
+//!
+//! A program without it has nothing of this file. With it, the compiler calls
+//! `checked_access` before each access, and `checked_allocate` instead of
+//! `allocate`. The accesses in this file aren't checked themselves. It knows
+//! them by the names of the functions, which all begin with `checked_`.
+//!
+//! Each 8 bytes of memory have one byte of notes. It is 0 when all of them may
+//! be used, and 1 to 7 when only as many may. The others say why none may.
+
+import std/sys.{
+    address_of,
+    atomic_compare_swap,
+    bits_of,
+    copy_bytes,
+    forget,
+    PtrMut,
+    read_at,
+    size_of,
+    stack_limit,
+    static_of,
+};
+import std/sys.{syscall, this_frame, write_at};
+
+/// Where the notes start: those for `at` are at `NOTES + at / 8`. The system
+/// gives a program nothing here by itself.
+val NOTES: UInt = 17592186044416;
+
+/// No program has an address from here on.
+val LAST_ADDRESS: UInt = 140737488355328;
+
+/// The bytes before a block, and those behind it.
+val IN_FRONT: UInt8 = 241;
+val IN_BACK: UInt8 = 242;
+
+/// A block that was given back, and one of `with_ptr` after its end.
+val RELEASED: UInt8 = 243;
+val AFTER_PTR: UInt8 = 244;
+
+/// Memory that a package marked as free.
+val MARKED: UInt8 = 245;
+
+/// The bytes behind the memory of `static_of`.
+val AFTER_STATIC: UInt8 = 246;
+
+/// The bytes before a block. The first 16 are for the lists of the allocator,
+/// and for the one of the blocks that wait. Then come the size and the address
+/// of the block.
+val IN_HEAD: UInt = 48;
+
+/// At least this many bytes behind a block belong to nobody.
+val MARGIN: Int = 32;
+
+/// Blocks that were given back wait until as many bytes came after them.
+val LONGEST_WAIT: Int = 16777216;
+
+/// The blocks that wait: the lock, the first and the last one, and how many
+/// bytes they have together.
+struct Waiting { lock: UInt, first: UInt, last: UInt, bytes: Int }
+
+/// The thread that reports a mistake, by the address of its stack limit.
+struct Reporting { thread: UInt }
+
+/// What an access does: it reads, writes, or both in one step. 4 is added when
+/// the address has to be a multiple of the size.
+val READS: Int = 0;
+val WRITES: Int = 1;
+val ALIGNED: Int = 4;
+/// What `lend_at` does, beside the numbers of the compiler.
+val LENDS: Int = 3;
+
+/// Makes room for the notes. They take up memory only where they are used.
+pub fn checked_start() -> () {
+    // Readable and writable, private, without a file, without a promise of
+    // memory, and only here.
+    // Safety: the system refuses when something is here already.
+    val at = @system { syscall(9, [NOTES, NOTES, 3, 1064994, 18446744073709551615, 0]) };
+    if at != Int(NOTES) {
+        stop(
+            "error: there is no room for the notes of `--sys-check`\n  help: `--no-sys-check` runs the program without it\n",
+        );
+    }
+}
+
+/// The note for the address `at`.
+fn checked_note(at: UInt) -> UInt8 {
+    if at >= LAST_ADDRESS { return MARKED; }
+    // Safety: there are notes for every address below `LAST_ADDRESS`.
+    @system { read_at<UInt8>(NOTES + at / 8) }
+}
+
+/// Writes the note `note` for `size` bytes from `at` on. Both are multiples
+/// of 8.
+fn checked_fill(at: UInt, size: Int, note: UInt8) -> () {
+    mut to = NOTES + at / 8;
+    mut left = size / 8;
+    val many = UInt(note) * 72340172838076673;
+    // Safety: there are notes for every address.
+    @system {
+        while left > 0 {
+            if left >= 8 {
+                write_at<UInt>(to, many);
+                to += 8;
+                left -= 8;
+            } else {
+                write_at<UInt8>(to, note);
+                to += 1;
+                left -= 1;
+            }
+        }
+    }
+}
+
+/// Allows the use of `size` bytes from `at` on, a multiple of 8.
+fn checked_allow(at: UInt, size: Int) -> () {
+    checked_fill(at, size, note: 0);
+    val rest = size % 8;
+    // Safety: there are notes for every address.
+    if rest != 0 { @system { write_at<UInt8>(NOTES + (at + UInt(size)) / 8, UInt8(rest)); } }
+}
+
+fn checked_round(size: Int, to: Int) -> Int => (size + to - 1) / to * to;
+
+/// Like `allocate`, with bytes around the block that nothing may use.
+pub fn checked_allocate(size: Int) -> UInt {
+    val whole = checked_round(size, 8);
+    val total = checked_total(size);
+    val start = allocate(total);
+    val at = start + IN_HEAD;
+    // Safety: the block is new, and has room for the numbers before it.
+    @system {
+        write_at<Int>(start + 16, size);
+        write_at<UInt>(start + 24, at);
+    }
+    checked_fill(start, size: 16, note: 0);
+    checked_fill(start + 16, Int(IN_HEAD) - 16, IN_FRONT);
+    checked_allow(at, size);
+    checked_fill(at + UInt(whole), total - Int(IN_HEAD) - whole, IN_BACK);
+    at
+}
+
+/// The bytes of a block together with those around it.
+fn checked_total(size: Int) -> Int => Int(IN_HEAD) + checked_round(size, 16) + MARGIN;
+
+/// No block moves: each one has bytes around it, and the old one has to wait.
+///
+/// Safety: as for `move_pages`.
+@system
+pub fn checked_move_pages(at: UInt, old: Int, new: Int) -> UInt {
+    _ = (at, old, new);
+    0
+}
+
+/// Like `free`, but the block waits before it is used again.
+///
+/// Safety: as for `free`. Mistakes are found here.
+@system
+pub fn checked_free(at: UInt, size: Int) -> () {
+    val note = checked_note(at);
+    val is_block = at >= 4096 && at % 16 == 0 && checked_note(at - 8) == IN_FRONT;
+    // Safety: the numbers are there if this is the start of a block.
+    @system {
+        if !is_block || read_at<UInt>(at - 24) != at {
+            checked_fail("gave back memory that isn't the start of a block");
+        }
+        val real = read_at<Int>(at - 32);
+        if note == RELEASED || note == AFTER_PTR {
+            checked_fail("gave back a block of {checked_bytes(real)} a second time");
+        }
+        if real != size {
+            checked_fail("gave back a block of {checked_bytes(real)} with the size {size}");
+        }
+    }
+    checked_retire(at, size, RELEASED);
+}
+
+/// Lets a block wait, and gives those that have waited for long enough to the
+/// allocator.
+fn checked_retire(at: UInt, size: Int, note: UInt8) -> () {
+    checked_fill(at, checked_round(size, 8), note);
+    val start = at - IN_HEAD;
+    // Safety: nothing uses the block any more, and the list is only used with
+    // its lock. The first number of each block leads to the next one.
+    @system {
+        val list = static_of<Waiting>();
+        write_at<UInt>(start, 0);
+        lock(list);
+        val last = read_at<UInt>(list + 16);
+        write_at<UInt>(if last == 0 { list + 8 } else { last }, start);
+        write_at<UInt>(list + 16, start);
+        write_at<Int>(list + 24, read_at<Int>(list + 24) + checked_total(size));
+        while read_at<Int>(list + 24) > LONGEST_WAIT {
+            val first = read_at<UInt>(list + 8);
+            val next = read_at<UInt>(first);
+            val total = checked_total(read_at<Int>(first + 16));
+            write_at<UInt>(list + 8, next);
+            if next == 0 { write_at<UInt>(list + 16, 0); }
+            write_at<Int>(list + 24, read_at<Int>(list + 24) - total);
+            // The system can use the pages of a large block for anything.
+            if total > LARGE { checked_fill(first, checked_round(total, 8), note: 0); }
+            free(first, total);
+        }
+        unlock(list);
+    }
+}
+
+/// Like `with_ptr` of `std/sys`. The value has a block of its own while `f`
+/// runs, so that a use of the address after it is found.
+fn checked_with_ptr<T, R, E: Error>(mut x: T, f: fn(PtrMut<T>) -> R fails E) -> R fails E {
+    val size = size_of<T>();
+    if size == 0 { return try f(PtrMut.at(4096)); }
+    val from = address_of(&x);
+    val at = checked_allocate(size);
+    // Safety: both places have room for a `T`. Nothing uses `x` while `f` runs,
+    // and then its bytes are those of the block.
+    @system { copy_bytes(at, from, size); }
+    defer {
+        // Safety: as above.
+        @system { copy_bytes(from, at, size); }
+        checked_retire(at, size, AFTER_PTR);
+    }
+    try f(PtrMut.at(at))
+}
+
+/// Like `lend_at` of `std/sys`. The accesses of `f` are those of ordinary code,
+/// so the whole value is looked at before.
+///
+/// Safety: as for `lend_at`.
+@system
+fn checked_lend_at<T, R, E: Error>(at: PtrMut<T>, f: fn(mut T) -> R fails E) -> R fails E {
+    checked_access(at.addr(), size_of<T>(), LENDS);
+    // Safety: as in `lend_at`.
+    @system {
+        mut lent = bits_of<UInt, Box<T>>(at.addr());
+        defer forget(lent);
+        try f(&lent)
+    }
+}
+
+/// Like `mark_free` of `std/sys`.
+fn checked_mark_free(p: PtrMut<Byte>, size: Int) -> () {
+    val start = (p.addr() + 7) / 8 * 8;
+    val end = (p.addr() + UInt(size)) / 8 * 8;
+    if end > start && end <= LAST_ADDRESS { checked_fill(start, Int(end - start), MARKED); }
+}
+
+/// Like `mark_used` of `std/sys`.
+fn checked_mark_used(p: PtrMut<Byte>, size: Int) -> () {
+    val start = p.addr() / 8 * 8;
+    val end = p.addr() + UInt(size);
+    if end <= start || end > LAST_ADDRESS { return; }
+    checked_fill(start, Int(end - start), note: 0);
+    // Of the last 8 bytes, those that were in use before stay so.
+    val (rest, note) = (UInt8(end % 8), checked_note(end));
+    if rest > 0 && note != 0 && (note > 7 || note < rest) {
+        // Safety: there are notes for every address.
+        @system { write_at<UInt8>(NOTES + end / 8, rest); }
+    }
+}
+
+/// Notes that nothing may use the bytes behind the memory of `static_of`,
+/// which has `size` bytes at `at`.
+pub fn checked_static(at: UInt, size: Int) -> () {
+    val behind = at + UInt(checked_round(size, 8));
+    if checked_note(behind) == AFTER_STATIC { return; }
+    checked_allow(at, size);
+    checked_fill(behind, MARGIN, AFTER_STATIC);
+}
+
+/// Called before each access to `size` bytes at `at`.
+pub fn checked_access(at: UInt, size: Int, how: Int) -> () {
+    // Most accesses are to 8 bytes that may all be used. This is written for
+    // speed: with numbers instead of names, and without a call.
+    if size == 8 && at & 7 == 0 && at >= 4096 && at < 140737488355328 {
+        // Safety: there are notes for every address below `LAST_ADDRESS`.
+        if @system { read_at<UInt8>(17592186044416 + (at >> 3)) } == 0 { return; }
+    }
+    if size > 0 { checked_all(at, size, how); }
+}
+
+fn checked_all(at: UInt, size: Int, how: Int) -> () {
+    if at < 4096 || at >= LAST_ADDRESS || at + UInt(size) > LAST_ADDRESS {
+        checked_fail(
+            "{checked_verb(how)} {checked_bytes(size)} at the address 0x{at:x}, where no memory is",
+        );
+    }
+    if how >= ALIGNED && at % UInt(size) != 0 {
+        checked_fail(
+            "{checked_verb(how)} {checked_bytes(size)} in one step at the address 0x{at:x}, which isn't a multiple of {size}",
+        );
+    }
+    val end = at + UInt(size);
+    mut now = at;
+    // Safety: there are notes for every address up to `LAST_ADDRESS`.
+    @system {
+        while now < end {
+            // The notes for 64 bytes at once.
+            if now % 64 == 0 && end - now >= 64 && read_at<UInt>(NOTES + now / 8) == 0 {
+                now += 64;
+                continue;
+            }
+            val note = checked_note(now);
+            val next = (now / 8 + 1) * 8;
+            // How many of these 8 bytes the access needs.
+            val needed = if next < end { 8 } else { end - (next - 8) };
+            if note != 0 && (note > 7 || UInt(note) < needed) {
+                val bad = if note > 7 { now } else { now.max(next - 8 + UInt(note)) };
+                checked_wrong(at, size, how, bad);
+            }
+            now = next;
+        }
+    }
+}
+
+/// Reports an access whose byte at `bad` is the first that may not be used.
+fn checked_wrong(at: UInt, size: Int, how: Int, bad: UInt) -> Never {
+    val what = "{checked_verb(how)} {checked_bytes(size)}";
+    // When only some of 8 bytes may be used, those behind them say why.
+    val first = checked_note(bad);
+    val note = if first > 7 { first } else { checked_note(bad + 8) };
+    if note == AFTER_STATIC {
+        mut end = bad / 8 * 8;
+        while checked_note(end) > 7 { end -= 8; }
+        val rest = checked_note(end);
+        end += if rest == 0 { 8 } else { UInt(rest) };
+        if at < end {
+            checked_fail("{what}, of which only {end - at} are in the memory of `static_of`");
+        }
+        checked_fail("{what}{checked_far(at - end)} behind the memory of `static_of`");
+    }
+    if note != IN_FRONT && note != IN_BACK && note != RELEASED && note != AFTER_PTR {
+        checked_fail("{what} of memory that is marked as free");
+    }
+    // The start of the block is behind the bytes in front of it.
+    mut start = bad / 8 * 8;
+    if note == IN_FRONT {
+        while checked_note(start) == IN_FRONT { start += 8; }
+    } else {
+        while checked_note(start - 8) != IN_FRONT { start -= 8; }
+    }
+    // Safety: the size of a block is before it.
+    val block = @system { read_at<Int>(start - 32) };
+    val shown = "a block of {checked_bytes(block)}";
+    if note == IN_FRONT { checked_fail("{what}{checked_far(start - at)} before {shown}"); }
+    if note == RELEASED { checked_fail("{what} in {shown} that was given back"); }
+    if note == AFTER_PTR { checked_fail("{what} at an address of `with_ptr` after its end"); }
+    val end = start + UInt(block);
+    if at < end { checked_fail("{what}, of which only {end - at} are in {shown}"); }
+    checked_fail("{what}{checked_far(at - end)} behind {shown}")
+}
+
+fn checked_verb(how: Int) -> Str => match how % ALIGNED {
+    0 => "read",
+    1 => "wrote",
+    // `LENDS`: a name here would match every number.
+    3 => "lent",
+    _ => "changed",
+};
+
+fn checked_bytes(n: Int) -> Str => if n == 1 { "1 byte" } else { "{n} bytes" };
+
+/// How far something is away, after what an access does.
+fn checked_far(n: UInt) -> Str => if n == 0 { " directly" } else { ", {checked_bytes(Int(n))}" };
+
+/// Writes what system code did wrong, and ends the program at once: nothing
+/// is destroyed, because memory may already be wrong.
+fn checked_fail(what: Str) -> Never {
+    // Safety: the frames are those of active functions. The system ends the
+    // program.
+    @system {
+        val reporting = static_of<Reporting>();
+        val before = atomic_compare_swap<UInt>(reporting, expected: 0, new: stack_limit());
+        if before == stack_limit() { stop("error: system code broke the memory of the runtime\n"); }
+        // Another thread reports a mistake, and ends the program.
+        while before != 0 { _ = syscall(34, []); }
+        write_at<UInt>(stack_limit(), 0);
+        end_with_lines("error: system code {what}\n", this_frame());
+    }
+    stop("")
+}
