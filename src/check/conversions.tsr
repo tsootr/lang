@@ -11,24 +11,28 @@ impl Checker {
     fn given(mut self, p: Program, e: Id<Expr>, context: Context) -> Id<Expr> {
         val wanted = match context.wanted {
             .Type(t) => self.solver.open.outer(self.solver.types, t),
-            .Any | .Nothing => return e,
+            .Any | .Nothing | .Likely(_) => return e,
         };
         val ty = self.type_of(e);
-        if self.fits(ty, wanted) {
-            // If nothing else says what is wanted, there is never a value.
-            val never = self.solver.types.known.never;
-            if ty == never && self.is_unknown(wanted) { self.here.defaults.push((wanted, never)); }
-            return e;
-        }
+        if self.fits_here(ty, wanted) { return e; }
         if context.reads && self.unwrapped_to(p, e, wanted) is some(i) { return i; }
         val read = if context.reads { self.unwrapped_before(p, e, wanted) } else { e };
         self.converted(p, read, wanted) ?? self.not_converted(p, e, wanted)
+    }
+
+    /// Whether a type is the one that is wanted. If it is `Never`, and nothing else says what is
+    /// wanted, there is never a value.
+    fn fits_here(mut self, ty: Id<Type>, wanted: Id<Type>) -> Bool {
+        val never = self.solver.types.known.never;
+        if ty == never && self.is_unknown(wanted) { self.here.defaults.push((wanted, never)); }
+        self.fits(ty, wanted)
     }
 
     /// The value as one of the wanted type, if it becomes one by itself.
     fn converted(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Option<Id<Expr>> {
         if self.as_function(p, e, wanted) is some(f) { return some(f); }
         if self.as_trait(p, e, wanted) is some(t) { return some(t); }
+        if self.as_errors(p, e, wanted) is some(set) { return some(set); }
         // R0702
         val inside = try self.inside_option(p, wanted);
         val found = self.type_of(e);
@@ -37,6 +41,18 @@ impl Checker {
         val i = try self.variants(p, wanted).position(fn(v) => v.name.text == "some");
         val at = self.here.exprs[e].at;
         some(self.here.exprs.add(Expr { kind: .Variant(i, [(0, value)]), ty: wanted, at }))
+    }
+
+    /// An error as one of an error set, if its type is in it (R0735).
+    fn as_errors(mut self, p: Program, e: Id<Expr>, wanted: Id<Type>) -> Option<Id<Expr>> {
+        val set = match self.solver.types[self.now(p, wanted)] {
+            .Errors(all) => all.copy(),
+            _ => return none,
+        };
+        val found = self.solver.types.members(self.now(p, self.type_of(e)));
+        if !found.all(fn(t) => set.contains(t)) { return none; }
+        val at = self.here.exprs[e].at;
+        some(self.here.exprs.add(Expr { kind: .AsErrors(e), ty: wanted, at }))
     }
 
     /// The type of the value in an `Option`, if a type is one.
@@ -158,7 +174,7 @@ impl Checker {
     > {
         val wanted = match context.wanted {
             .Type(t) => self.solver.open.outer(self.solver.types, t),
-            .Any | .Nothing => return none,
+            .Any | .Nothing | .Likely(_) => return none,
         };
         val target = self.inside_option(p, wanted) ?? wanted;
         val d = match self.solver.types[target] {

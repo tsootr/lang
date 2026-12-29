@@ -1,0 +1,295 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/syntax.{Arm as ArmForm, Handler, Name, Node, Pattern as Form};
+import ~/types.{Part, Program, Type};
+
+// `catch`, which gets the errors of the calls before it. Its arms are patterns, and each of them
+// also says for which of the errors it is (R0724).
+impl Checker {
+    /// `value catch …`: the handler gives a value of the same type, or leaves.
+    fn caught(
+        mut self,
+        p: Program,
+        value: Id<Node>,
+        handler: Handler,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val (e, calls) = self.with_failing(p, value, context.probably());
+        val errors = self.solver.types.errors(p.names, calls.map(fn(c) => c.errors));
+        val ty = self.type_of(e);
+        val inner = context.wants(.Type(ty));
+        val made: ErrorHandler = match handler {
+            .Value(n) => .Value(self.expr(p, n, inner)),
+            .Block(name, n) => {
+                val outside = self.here.visible.len();
+                val l = self.declare(name, self.type_of_rest(p, errors), .Part);
+                val body = self.expr(p, n, inner);
+                self.leave(outside);
+                .Named(l, body)
+            }
+            .Arms(arms) => .Arms(self.error_arms(p, arms, errors, inner)),
+        };
+        val new = self.here.exprs.add(Expr { kind: .Catch(e, errors, made), ty, at });
+        self.given(p, new, context)
+    }
+
+    /// The type of a name for every remaining error (R0722): the only one, or `Error` for
+    /// several.
+    fn type_of_rest(mut self, p: Program, errors: Id<Type>) -> Id<Type> {
+        if self.solver.types.members(errors).len() < 2 { return errors; }
+        val d = p.names.known.get(.Error) ?? return self.solver.types.known.wrong;
+        val trait_type = self.solver.types.add(.Trait(d, []));
+        self.solver.types.add(.Any([Part { trait_type, given: [] }]))
+    }
+
+    /// The arms of `catch { … }`
+    fn error_arms(
+        mut self,
+        p: Program,
+        arms: List<ArmForm>,
+        errors: Id<Type>,
+        inner: Context,
+    ) -> List<CatchArm> {
+        val bool = self.solver.types.known.bool;
+        mut found: List<CatchArm> = [];
+        for a in arms {
+            val outside = self.here.visible.len();
+            val patterns = self.error_patterns(p, a.pattern, errors);
+            val condition = a.condition.map(fn(c) => self.test(p, c, inner.wants(.Type(bool))));
+            if condition is some(c) { self.can_have_guard(p, patterns, errors, c); }
+            val body = self.expr(p, a.body, inner);
+            self.leave(outside);
+            found.push(CatchArm { patterns, condition, body });
+        }
+        found
+    }
+
+    /// Reports a condition after a name for errors of several types (R0728).
+    fn can_have_guard(
+        mut self,
+        p: Program,
+        patterns: List<ErrorPattern>,
+        errors: Id<Type>,
+        condition: Id<Expr>,
+    ) -> () {
+        if self.solver.types.members(errors).len() < 2 { return; }
+        val named = patterns.filter(fn(q) => q.is_rest).filter_map(
+            fn(q) => self.names_whole(q.pattern),
+        );
+        if named.first() is some(l) {
+            val at = self.here.exprs[condition].at;
+            val message = "a condition after `{self.here.locals[l].name}`, which names every error, isn't built yet";
+            self.problems.push(Diagnostic.error("E0003", "R0728", at, message).with_help(
+                "write an arm for each type of error, or an `if` in the arm",
+            ));
+        }
+    }
+
+    // ---- What an arm matches -------------------------------------------------------
+
+    /// The alternatives of an arm. Each can be for another error, and all have the same names.
+    fn error_patterns(mut self, p: Program, n: Id<Node>, errors: Id<Type>) -> List<ErrorPattern> {
+        val all = match p[self.here.file].pattern(n) {
+            .Either(all) => all,
+            _ => [n],
+        };
+        mut naming = Naming { kind: .Part, with_mut: .Mut, tests: true, before: [] };
+        val first = self.error_pattern(p, all[0], errors, naming);
+        val names = variables_in(self.here.patterns, first.pattern);
+        naming.before = names.copy();
+        mut found = [first];
+        for other in all.slice(1..all.len()) {
+            val next = self.error_pattern(p, other, errors, naming);
+            self.same_names(p, names, next.pattern, other);
+            found.push(next);
+        }
+        found
+    }
+
+    /// One alternative of an arm (R0724).
+    fn error_pattern(
+        mut self,
+        p: Program,
+        n: Id<Node>,
+        errors: Id<Type>,
+        naming: Naming,
+    ) -> ErrorPattern {
+        val at = p[self.here.file].at(n);
+        val form = p[self.here.file].pattern(n);
+        val set = self.solver.types.members(errors);
+        if self.takes_rest(p, form, set) {
+            val rest = self.type_of_rest(p, errors);
+            val pattern = match form {
+                .Name(name) => self.name_pattern(p, name, rest, naming, at),
+                _ => self.matches(.Any, rest, at),
+            };
+            return ErrorPattern { pattern, is_rest: true };
+        }
+        val before = self.problems.len();
+        val pattern = match self.error_of(p, n, form, set) {
+            some(t) => match form {
+                .Name(name) if self.named_error(p, name, set) is some(_) => {
+                    self.matches(.Any, t, at)
+                }
+                .Bound(name, of) if self.names_an_error(p, of, set) => {
+                    val part = self.matches(.Any, t, p[self.here.file].at(of));
+                    match self.pattern_name(p, name, t, naming) {
+                        some(l) => self.matches(.Bound(l, part), t, at),
+                        none => self.matches(.Wrong, t, at),
+                    }
+                }
+                _ => self.pattern(p, n, t, naming),
+            }
+            none => {
+                if self.problems.len() == before { self.no_such_error(p, form, set, at); }
+                for name in written_names(p[self.here.file], n) {
+                    if !starts_like_a_type(name.text) {
+                        _ = self.pattern_name(p, name, self.solver.types.known.wrong, naming);
+                    }
+                }
+                self.matches(.Wrong, self.solver.types.known.wrong, at)
+            }
+        };
+        ErrorPattern { pattern, is_rest: false }
+    }
+
+    /// Whether a pattern takes every remaining error: `_`, or a name that isn't the one of an
+    /// error or a variant. One that starts like a type is meant to be such a name.
+    fn takes_rest(mut self, p: Program, form: Form, set: List<Id<Type>>) -> Bool => match form {
+        .Any => true,
+        .Name(name) => !starts_like_a_type(name.text)
+            && self.named_error(p, name, set).is_none()
+            && self.with_variant(p, name.text, set).is_empty(),
+        _ => false,
+    };
+
+    /// The error of a set that a pattern is for. `none` if there isn't exactly one.
+    fn error_of(mut self, p: Program, n: Id<Node>, form: Form, set: List<Id<Type>>) -> Option<
+        Id<Type>,
+    > {
+        match form {
+            .Name(name) => self.named_error(p, name, set).or(self.error_with(p, name.text, n, set)),
+            .Variant(name, _) => self.error_with(p, name.text, n, set),
+            .Bound(_, of) => match p[self.here.file].pattern(of) {
+                .Any => none,
+                inner => self.error_of(p, of, inner, set),
+            }
+            .Path(path, _) | .Struct(path, _) => self.error_by_path(p, path, set),
+            _ => none,
+        }
+    }
+
+    /// Whether a pattern is the name of an error and nothing else.
+    fn names_an_error(mut self, p: Program, n: Id<Node>, set: List<Id<Type>>) -> Bool => match p[
+        self.here.file,
+    ].pattern(n) {
+        .Name(name) => self.named_error(p, name, set).is_some(),
+        _ => false,
+    };
+
+    /// The error of a set with this name.
+    fn named_error(self, p: Program, name: Name, set: List<Id<Type>>) -> Option<Id<Type>> {
+        // The name can be another one for it in this file.
+        val meant = match p.names.find(p.packages, self.here.file, name.text) {
+            some(.Item(d)) => some(d),
+            _ => none,
+        };
+        set.find(fn(t) => meant.is_some() && self.declaration_of(t) == meant).or(set.find(
+            fn(t) => self.declaration_of(t).map_or(
+                false,
+                fn(d) => p.names.declared[d].name.text == name.text,
+            ),
+        ))
+    }
+
+    /// The declaration of a struct or an enum.
+    fn declaration_of(self, t: Id<Type>) -> Option<Id<Declared>> => match self.solver.types[t] {
+        .Declared(d, _) => some(d),
+        _ => none,
+    };
+
+    /// The errors of a set that have a variant.
+    fn with_variant(mut self, p: Program, name: Str, set: List<Id<Type>>) -> List<Id<Type>> {
+        set.filter(fn(t) => self.variants(p, t).any(fn(v) => v.name.text == name))
+    }
+
+    /// The same if it is only one. Several are reported.
+    fn error_with(mut self, p: Program, name: Str, n: Id<Node>, set: List<Id<Type>>) -> Option<
+        Id<Type>,
+    > {
+        val owners = self.with_variant(p, name, set);
+        if owners.len() > 1 {
+            val at = p[self.here.file].at(n);
+            self.problems.push(self.ambiguous_variant(p, name, owners, at));
+            return none;
+        }
+        owners.first()
+    }
+
+    /// The error of a set that a path leads to: `Low`, `io.Low`, `Bad<Int>` or `Db.NotFound`.
+    fn error_by_path(mut self, p: Program, n: Id<Node>, set: List<Id<Type>>) -> Option<Id<Type>> {
+        val (path, written) = match p[self.here.file].type_form(n) {
+            .Named(path, written) => (path, written),
+            _ => return none,
+        };
+        // Its mistakes are reported when the pattern is checked.
+        val before = self.problems.len();
+        val meant = self.meant_by_path(p, path, written, p[self.here.file].at(n));
+        self.problems.truncate(before);
+        match meant {
+            .Type(t, _) | .Variant(t, _) => set.find(fn(other) => self.fits(t, other)),
+            _ => self.named_error(p, path[0], set),
+        }
+    }
+
+    /// Reports a pattern that is for none of the errors (R0724, R0725).
+    fn no_such_error(mut self, p: Program, form: Form, set: List<Id<Type>>, at: Span) -> () {
+        // If nothing fails, the lint for this `catch` says more.
+        if set.is_empty() || !set.all(fn(t) => self.type_is_right(t)) { return; }
+        if set.find(fn(t) => self.is_unknown(t)) is some(t) {
+            _ = self.unknown_value(p, t, at);
+            return;
+        }
+        if form is .Typed(name, _) {
+            val message = "an arm gives a name to an error with `@`, not with `:`";
+            self.problems.push(Diagnostic.error("E0201", "R0724", at, message).with_help(
+                "write `{name.text} @` and the name of the error",
+            ));
+            return;
+        }
+        val message = "`{p.text(at)}` isn't one of the errors here: {self.listed(p, set)}";
+        self.problems.push(
+            if set.any(fn(t) => self.is_any_error(p, t)) {
+                Diagnostic.error("E0201", "R0725", at, message).with_help(
+                    "an `Error` doesn't tell which type it holds: write `e => …`",
+                )
+            } else {
+                Diagnostic.error("E0201", "R0724", at, message).with_help(
+                    "write `e => …` for every remaining error",
+                )
+            },
+        );
+    }
+
+    /// The error for a variant that several errors have (R0712).
+    fn ambiguous_variant(
+        mut self,
+        p: Program,
+        name: Str,
+        owners: List<Id<Type>>,
+        at: Span,
+    ) -> Diagnostic {
+        val message = "`{name}` is a variant of both {self.listed(p, owners)}";
+        Diagnostic.error("E0703", "R0712", at, message).with_help(
+            "write the type before it: `{self.show(p, owners[0])}.{name}`",
+        )
+    }
+}
+
+/// Whether a name starts with a capital letter, as those of types and variants do.
+fn starts_like_a_type(name: Str) -> Bool => name.chars().first().map_or(
+    false,
+    fn(c) => c.is_uppercase(),
+);

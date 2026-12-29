@@ -1,0 +1,140 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/syntax.{Argument, Name, Node, TypeArgument};
+import ~/types.{Program, Type};
+
+/// What stands after the name in `a?.name(…)`.
+struct MaybeCall { types: Option<List<TypeArgument>>, arguments: List<Argument>, at: Span }
+
+// `??`, `?.` and `try` for a value that can be missing.
+impl Checker {
+    /// `left ?? right` (R0703). The right side is computed only if the left one is `none`.
+    fn or_else(
+        mut self,
+        p: Program,
+        left: Id<Node>,
+        right: Id<Node>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val hint: Wanted = match context.hint() {
+            some(t) if t != self.solver.types.known.unit => {
+                .Likely(self.known_with(p, .Option, [t]))
+            }
+            _ => .Any,
+        };
+        val l = self.expr(p, left, context.wants(hint));
+        val inside = self.value_of_option(p, l)
+            ?? {
+                _ = self.expr(p, right, context.wants(.Any));
+                return self.not_an_option(p, l, "`??`", self.here.exprs[l].at, at);
+            };
+        val r = self.expr(p, right, context.wants(.Type(inside)));
+        self.made(p, .OrElse(l, r), inside, at, context)
+    }
+
+    /// The type of the value in an `Option`. One that nothing is known about becomes an
+    /// `Option`. `none` for every other type.
+    fn value_of_option(mut self, p: Program, e: Id<Expr>) -> Option<Id<Type>> {
+        val ty = self.known_type(p, e);
+        if self.is_unknown(ty) {
+            val inside = self.solver.open.fresh(&self.solver.types, .Any);
+            _ = self.fits(ty, self.known_with(p, .Option, [inside]));
+            return some(inside);
+        }
+        self.inside_option(p, ty)
+    }
+
+    /// The error for a value that isn't an `Option`.
+    fn not_an_option(mut self, p: Program, e: Id<Expr>, what: Str, place: Span, at: Span) -> Id<
+        Expr,
+    > {
+        val ty = self.type_of(e);
+        if self.fits_everywhere(ty) { return self.silent(p, at); }
+        val message = "{what} needs an `Option`, found {self.shown(p, ty)}";
+        self.wrong(p, at, Diagnostic.error("E0201", "R0703", place, message))
+    }
+
+    /// `of?.name`, or `of?.name(…)` with a call (R0704).
+    fn maybe_member(
+        mut self,
+        p: Program,
+        of: Id<Node>,
+        name: Name,
+        call: Option<MaybeCall>,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
+        val e = self.place_of(p, of, context);
+        val ty = self.known_type(p, e);
+        val inside = self.inside_option(p, ty)
+            ?? {
+                if call is some(c) { self.only_check(p, c.arguments, context); }
+                if self.is_unknown(ty) {
+                    return self.not_known(p, ty, "the value before `?.{name.text}`", name.at, at);
+                }
+                return self.not_an_option(p, e, "`?.`", name.at, at);
+            };
+        val held = self.here.exprs.add(Expr {
+            kind: .Held(e),
+            ty: inside,
+            at: self.here.exprs[e].at,
+        });
+        val any = context.wants(.Any);
+        val value = match call {
+            some(c) => self.call_method(p, held, name, c.types, c.at, c.arguments, at, any),
+            none => self.field(p, held, name, at, any),
+        };
+        self.copies_entry(p, e, value);
+        val found = self.known_type(p, value);
+        if found == self.solver.types.known.wrong { return self.silent(p, at); }
+        // R0705
+        val wraps = self.inside_option(p, found).is_none();
+        val result = if wraps { self.known_with(p, .Option, [found]) } else { found };
+        self.made(p, .IfSome(of: e, value, wraps), result, at, context)
+    }
+
+    /// The entry of a map before `?.` is copied, if the value behind it needs that (R0352,
+    /// R0355): a method takes it, or it is a field that isn't copied implicitly.
+    fn copies_entry(mut self, p: Program, e: Id<Expr>, value: Id<Expr>) -> () {
+        if !(self.here.exprs[e].kind is .Entry(_, _)) { return; }
+        val copies = match self.here.exprs[value].kind {
+            .Call(f, _, _, _, _) => p.functions[f].receiver == some(.Own),
+            .Field(_, _) => !self.is_cheap(p, self.type_of(value)),
+            _ => false,
+        };
+        val inside = self.inside_option(p, self.type_of(e)) ?? return;
+        if copies { self.needs(p, inside, .Copy, self.here.exprs[e].at, "R0355"); }
+    }
+
+    /// Whether the values of a type are copied implicitly (R0309, R0315, R0316).
+    fn is_cheap(mut self, p: Program, t: Id<Type>) -> Bool {
+        val now = self.now(p, t);
+        if self.has(p, now, .Plain, []) != .No { return true; }
+        match self.solver.types[now].copy() {
+            .Tuple(parts) => parts.all(fn(part) => self.is_cheap(p, part)),
+            .Declared(_, inside) => {
+                [Known.Str, .Bytes, .Rc, .Arc].any(fn(k) => self.is_known_type(p, now, k))
+                    || self.is_known_type(p, now, .Option) && self.is_cheap(p, inside[0])
+            }
+            _ => false,
+        }
+    }
+
+    /// `try value`, where nothing fails and the value is an `Option` (R0706).
+    fn passed_none(mut self, p: Program, e: Id<Expr>, at: Span, context: Context) -> Id<Expr> {
+        val inside = self.inside_option(p, self.type_of(e)) ?? panic("the caller has looked");
+        if context.result is some(r) && self.inside_option(p, r).is_some() {
+            return self.made(p, .TryOption(e), inside, at, context);
+        }
+        val message = "`try` on an `Option` needs a function that returns an `Option`";
+        self.wrong(
+            p,
+            at,
+            Diagnostic.error("E0201", "R0706", at, message).with_help(
+                "use `??` or `match` for the case that there is no value",
+            ),
+        )
+    }
+}

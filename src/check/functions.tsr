@@ -105,6 +105,7 @@ impl Checker {
         if a == self.solver.types.known.never && !self.is_unknown(b) { return true; }
         if self.solver.open.unify(self.solver.types, a, b) { return true; }
         val all = self.solver.types.members(b);
+        if all.any(fn(t) => self.is_any_error(p, t)) { return true; }
         self.solver.types.members(a).all(fn(x) => all.contains(x))
     }
 
@@ -136,10 +137,6 @@ impl Checker {
                 val message = "`{text}` has type {self.shown(p, ty)}, not a function type";
                 return self.wrong(p, at, Diagnostic.error("E0205", "R0421", place, message));
             };
-        if self.now(p, f.errors) != self.solver.types.known.never {
-            self.only_check(p, arguments, context);
-            return self.wrong(p, at, Diagnostic.not_yet(place, "`fails`"));
-        }
         self.expect(f.result, context);
         mut slots: List<Slot> = [];
         for (i, (convention, t)) in f.params.enumerate() {
@@ -149,6 +146,7 @@ impl Checker {
             fn((i, x)) => (f.params[i].0, x),
         );
         self.ask_again(p);
+        self.may_fail(p, f.errors, text, at);
         if context.wanted is .Nothing { self.here.unused.push(f.result); }
         val kind: ExprKind = .CallValue(function: callee, arguments: given);
         self.made(p, kind, f.result, at, context)
@@ -159,7 +157,6 @@ impl Checker {
     /// `fn(params) => body` (R0428 to R0434). What is wanted gives the types that are left
     /// out.
     fn closure(mut self, p: Program, form: ClosureForm, at: Span, context: Context) -> Id<Expr> {
-        if !form.errors.is_empty() { return self.wrong(p, at, Diagnostic.not_yet(at, "`fails`")); }
         val wanted = self.wanted_function(p, form.params, context);
         val visible = self.here.visible.copy();
         val loops = self.here.loops.copy();
@@ -184,11 +181,20 @@ impl Checker {
             none => wanted.copy().map(fn(f) => f.result)
                 ?? self.solver.open.fresh(&self.solver.types, .Any),
         };
+        // The errors of a closure go to the code that calls it (R0718).
+        val marks = self.here.marks.copy();
+        val collected = self.here.collected.copy();
+        self.here.marks = [];
+        self.here.collected = [];
+        val exit = self.exit_of_closure(p, form.errors, wanted);
         val value = self.expr(
             p,
             form.body,
-            Context { wanted: .Type(result), result: some(result), reads: false },
+            Context { wanted: .Type(result), result: some(result), exit, reads: false },
         );
+        val leaving = self.solver.types.errors(p.names, self.here.collected);
+        self.here.collected = collected;
+        self.here.marks = marks;
         val gone = self.here.visible.filter(fn(l) => !visible.contains(l));
         self.here.gone.extend(gone);
         self.here.visible = visible;
@@ -196,14 +202,32 @@ impl Checker {
         self.here.left = left;
         self.here.hidden = hidden;
         self.here.lends = lends;
-        // A closure without `fails` fits every type that has them (R0459).
-        val errors = match wanted {
-            some(f) if !self.is_unknown(self.now(p, f.errors)) => f.errors,
-            _ => self.solver.types.known.never,
+        val errors = match exit {
+            .Closure(t) | .Function(t) => t,
+            .Collected | .Nowhere => leaving,
         };
         val ty = self.solver.types.add(.Function(FunctionType { params, result, errors }));
         val kind: ExprKind = .Closure(Closure { captures, params: patterns, value });
         self.made(p, kind, ty, at, context)
+    }
+
+    /// Where the errors of a closure go: to those that it lists, or those that the wanted type
+    /// has. Otherwise it can fail with everything that leaves it.
+    fn exit_of_closure(
+        mut self,
+        p: Program,
+        written: List<Id<Node>>,
+        wanted: Option<FunctionType>,
+    ) -> Exit {
+        if !written.is_empty() {
+            mut all: List<Id<Type>> = [];
+            for n in written { all.push(self.written(p, n)); }
+            return .Closure(self.solver.types.errors(p.names, all));
+        }
+        match wanted {
+            some(f) if !self.is_unknown(self.now(p, f.errors)) => .Closure(f.errors),
+            _ => .Collected,
+        }
     }
 
     /// The function type that is wanted, if it is known. For a closure that leaves out types,
@@ -214,10 +238,7 @@ impl Checker {
         params: List<ClosureParam>,
         context: Context,
     ) -> Option<FunctionType> {
-        val wanted = match context.wanted {
-            .Type(t) => self.solver.open.outer(self.solver.types, t),
-            .Any | .Nothing => return none,
-        };
+        val wanted = self.solver.open.outer(self.solver.types, try context.hint());
         if self.function_type(wanted) is some(f) { return some(f); }
         val wrong = self.solver.types.known.wrong;
         if wanted == wrong {

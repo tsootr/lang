@@ -157,6 +157,15 @@ struct Here {
     without_type: List<(Id<Type>, Name)>,
     /// The members of traits that were used: the type, the trait and the name.
     chosen: List<(Id<Type>, Id<Type>, Name)>,
+    /// The calls that can fail and that nothing has handled yet, for each `try` and `catch`
+    /// around the place, the innermost last.
+    marks: List<List<Failing>>,
+    /// Those with nothing around them that handles them.
+    unmarked: List<Failing>,
+    /// The errors that leave the closure around the place, if it has no `fails`.
+    collected: List<Id<Type>>,
+    /// Errors that leave a function, and that later code decides.
+    leaving: List<Leaving>,
     /// How many problems there were before this tree.
     problems_before: Int,
 }
@@ -186,6 +195,10 @@ impl Here {
         unused: [],
         without_type: [],
         chosen: [],
+        marks: [],
+        unmarked: [],
+        collected: [],
+        leaving: [],
         problems_before: 0,
     };
 
@@ -214,6 +227,10 @@ impl Here {
             unused: self.unused.copy(),
             without_type: self.without_type.copy(),
             chosen: self.chosen.copy(),
+            marks: self.marks.copy(),
+            unmarked: self.unmarked.copy(),
+            collected: self.collected.copy(),
+            leaving: self.leaving.copy(),
             problems_before: self.problems_before,
         };
         self.waiting.clear();
@@ -227,6 +244,8 @@ struct Context {
     wanted: Wanted,
     /// What the function gives, for `return`. `none` outside of a function.
     result: Option<Id<Type>>,
+    /// Where errors go, for `try` and `fail`.
+    exit: Exit,
     /// Whether the value is only read, so that it can also be in a `Box`, an `Rc` or an `Arc`
     /// (R2031).
     reads: Bool,
@@ -241,11 +260,27 @@ enum Wanted {
     Nothing,
     /// It needs this type.
     Type(Id<Type>),
+    /// The value of the whole form around it needs this type. That says what an open type is,
+    /// but nothing is converted here, and another type is no mistake yet.
+    Likely(Id<Type>),
 }
 
 impl Context {
     /// The same place, with something else wanted.
     fn wants(self, wanted: Wanted) -> Context => Context { wanted, reads: false, ..self };
+
+    /// The type that is wanted, or that the value probably has.
+    fn hint(self) -> Option<Id<Type>> => match self.wanted {
+        .Type(t) | .Likely(t) => some(t),
+        .Any | .Nothing => none,
+    };
+
+    /// The same place for a part whose value is the one of the whole form, which is converted
+    /// if that is needed.
+    fn probably(self) -> Context => match self.wanted {
+        .Type(t) => self.wants(.Likely(t)),
+        _ => self.wants(self.wanted.copy()),
+    };
 
     /// The same place, where a value of the type is only read.
     fn reads(self, t: Id<Type>) -> Context => Context { wanted: .Type(t), reads: true, ..self };
@@ -270,11 +305,22 @@ impl Checker {
             TypeArguments.of([]),
             p.functions[id].name.at,
         );
+        val errors = self.instance(
+            p,
+            p.functions[id].errors,
+            TypeArguments.of([]),
+            p.functions[id].name.at,
+        );
         val body = f.body ?? panic("`later` lets only functions with a body through");
         val value = self.expr(
             p,
             body,
-            Context { wanted: .Type(result), result: some(result), reads: false },
+            Context {
+                wanted: .Type(result),
+                result: some(result),
+                exit: .Function(errors),
+                reads: false,
+            },
         );
         _ = self.finish(p, .Function(id), value);
     }
@@ -338,6 +384,7 @@ impl Checker {
         for e in self.here.exprs.ids() {
             val ty = self.closed(p, self.here.exprs[e].ty);
             self.here.exprs[e].ty = ty;
+            self.close_errors(p, e);
         }
         for q in self.here.patterns.ids() {
             val ty = self.closed(p, self.here.patterns[q].ty);

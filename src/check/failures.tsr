@@ -1,0 +1,359 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/syntax.{Name, Node};
+import ~/traits.{lacks as lacks_trait};
+import ~/types.{Program, Type};
+
+/// Where the errors of a place go that nothing handles there.
+@derive(Plain)
+enum Exit {
+    /// There is no function around it: it is in the value of a constant.
+    Nowhere,
+    /// The function can fail with this error set.
+    Function(Id<Type>),
+    /// The same for a closure whose errors are known: it has a `fails`, or something wants a
+    /// function type.
+    Closure(Id<Type>),
+    /// A closure can fail with everything that leaves it.
+    Collected,
+}
+
+/// A call that can fail.
+@derive(Copy)
+struct Failing {
+    errors: Id<Type>,
+    at: Span,
+    /// What is called.
+    of: Str,
+}
+
+/// Errors that leave their function, but aren't known yet.
+@derive(Copy)
+struct Leaving { errors: Id<Type>, exit: Exit, of: Id<Expr>, at: Span }
+
+// Calls that fail, and what sends their errors out of the function.
+//
+// Each call that can fail goes to the innermost `try` or `catch` around it in the same
+// function (R0715). These wait in `Here.marks` until their expression is checked.
+impl Checker {
+    // ---- Calls that fail -----------------------------------------------------------
+
+    /// Notes that a call can fail with an error set.
+    fn may_fail(mut self, p: Program, errors: Id<Type>, of: Str, at: Span) -> () {
+        val now = self.now(p, errors);
+        if !self.is_unknown(now) && self.solver.types.members(now).is_empty() { return; }
+        // R0720: if nothing says what a function fails with, it can't.
+        if self.is_unknown(now) { self.here.defaults.push((now, self.solver.types.known.never)); }
+        val call = Failing { errors: now, at, of: of.copy() };
+        match self.here.marks.pop() {
+            some(calls) => {
+                mut all = calls;
+                all.push(call);
+                self.here.marks.push(all);
+            }
+            none => self.here.unmarked.push(call),
+        }
+    }
+
+    /// Checks an expression, and gives the calls in it that can fail and that nothing in it
+    /// handles.
+    fn with_failing(mut self, p: Program, n: Id<Node>, context: Context) -> (
+        Id<Expr>,
+        List<Failing>,
+    ) {
+        self.here.marks.push([]);
+        val e = self.expr(p, n, context);
+        self.ask_again(p);
+        (e, self.here.marks.pop() ?? [])
+    }
+
+    /// Reports the calls that nothing handles (R0715). By now, their errors are known.
+    fn report_unmarked(mut self, p: Program) -> () {
+        for call in self.here.unmarked.copy() {
+            val now = self.now(p, call.errors);
+            val members = self.solver.types.members(now);
+            if members.is_empty() || !self.type_is_right(now) || self.is_unknown(now) { continue; }
+            val message = "`{call.of}` can fail with {self.listed(p, members)}, and nothing handles it";
+            self.problems.push(Diagnostic.error("E0701", "R0715", call.at, message).with_help(
+                "write `try` before it, or `catch` behind it",
+            ));
+        }
+    }
+
+    /// The types for a message: `A`, `B` and `C`.
+    fn listed(mut self, p: Program, all: List<Id<Type>>) -> Str {
+        mut shown: List<Str> = [];
+        for t in all { shown.push(self.shown(p, t)); }
+        val last = shown.pop() ?? "nothing";
+        if shown.is_empty() { last } else { "{shown.join(", ")} and {last}" }
+    }
+
+    // ---- `try` and `fail` ----------------------------------------------------------
+
+    /// `try value` (R0716)
+    fn passed_on(mut self, p: Program, value: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        val (e, calls) = self.with_failing(p, value, self.context_of_tried(p, context));
+        val ty = self.type_of(e);
+        if calls.is_empty() && self.inside_option(p, ty).is_some() {
+            return self.passed_none(p, e, at, context);
+        }
+        val new = self.here.exprs.add(Expr { kind: .Try(e, []), ty, at });
+        self.leave_with(p, calls.map(fn(c) => c.errors), new, at, context.exit);
+        self.given(p, new, context)
+    }
+
+    /// What is wanted of the value after `try`. Where `none` can leave the function, too, the
+    /// value can be an `Option`, so nothing is said about it.
+    fn context_of_tried(self, p: Program, context: Context) -> Context {
+        val gives_option = context.result is some(r) && self.inside_option(p, r).is_some();
+        match context.hint() {
+            some(t) if gives_option || self.is_unknown(t) => context.wants(.Any),
+            _ => context.probably(),
+        }
+    }
+
+    /// `fail error` (R0709)
+    fn failed(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Id<Expr> {
+        val never = self.solver.types.known.never;
+        val place = p[self.here.file].at(n);
+        val wanted = match p[self.here.file].expr(n) {
+            .ShortVariant(name, _) => match self.error_set(p, context.exit) {
+                some(set) => self.owner_of_variant(p, name, set, place),
+                none => some(Wanted.Any),
+            }
+            _ => some(Wanted.Any),
+        };
+        val e = self.expr(p, n, context.wants(wanted ?? .Type(self.solver.types.known.wrong)));
+        val new = self.here.exprs.add(Expr { kind: .Fail(e, []), ty: never, at });
+        val ty = self.decided_type(p, e);
+        if ty != never && self.can_be_error(p, ty, context.exit, place) {
+            self.leave_with(p, [ty], new, place, context.exit);
+        }
+        self.given(p, new, context)
+    }
+
+    /// The types that a function can fail with. `none` for a closure that collects them.
+    fn error_set(mut self, p: Program, exit: Exit) -> Option<List<Id<Type>>> => match exit {
+        .Nowhere => some([]),
+        .Collected => none,
+        .Function(t) | .Closure(t) => some(self.solver.types.members(self.now(p, t))),
+    };
+
+    /// The one type of an error set that has a variant (R0712), as what is wanted of
+    /// `.name`. `none` after an error.
+    fn owner_of_variant(mut self, p: Program, name: Name, set: List<Id<Type>>, at: Span) -> Option<
+        Wanted,
+    > {
+        val owners = self.with_variant(p, name.text, set);
+        if owners.len() == 1 { return some(.Type(owners[0])); }
+        val message = "no error of this function has a variant `{name.text}`";
+        self.problems.push(
+            if owners.is_empty() {
+                Diagnostic.error("E0703", "R0712", at, message)
+            } else {
+                self.ambiguous_variant(p, name.text, owners, at)
+            },
+        );
+        none
+    }
+
+    /// Whether `fail` can take a value of this type (R0739). If not, that is reported.
+    fn can_be_error(mut self, p: Program, t: Id<Type>, exit: Exit, at: Span) -> Bool {
+        val set = self.error_set(p, exit) ?? [];
+        if self.solver.types[t] is .Param(_) || set.contains(t) || self.is_any_error(p, t) {
+            return true;
+        }
+        val d = p.names.known.get(.Error) ?? return false;
+        val error = self.solver.types.add(.Trait(d, []));
+        match self.solver.implements(p, self.implementations, t, error) {
+            .No => {
+                self.problems.push(lacks_trait(p, self.solver, self.now(p, t), error, at, "R0739"));
+                false
+            }
+            .Unknown => {
+                self.ask(p, Need { what: .Implements(t, error), at, of: "", rule: "R0739" });
+                true
+            }
+            .Yes => true,
+        }
+    }
+
+    /// Whether a type is `Error`, which can hold every error (R0749).
+    fn is_any_error(self, p: Program, t: Id<Type>) -> Bool {
+        val d = p.names.known.get(.Error) ?? return false;
+        val parts = self.trait_parts(t) ?? return false;
+        parts.any(fn(part) => self.solver.types[part.trait_type] is .Trait(other, _) && other == d)
+    }
+
+    // ---- Leaving the function ------------------------------------------------------
+
+    /// Sends errors out of the function, for the `try` or `fail` in the tree at `of`.
+    fn leave_with(
+        mut self,
+        p: Program,
+        errors: List<Id<Type>>,
+        of: Id<Expr>,
+        at: Span,
+        exit: Exit,
+    ) -> () {
+        if exit is .Collected {
+            self.here.collected.extend(errors.copy());
+            for t in errors { self.add_way(of, Way { from: t, to: t, by: .Same }); }
+            return;
+        }
+        mut wrong: List<Id<Type>> = [];
+        for set in errors {
+            if self.solver.open.is_open(self.solver.types, set) {
+                val fitting = self.fitting(set, self.error_set(p, exit) ?? []);
+                if fitting.is_empty() {
+                    self.here.leaving.push(Leaving { errors: set, exit, of, at });
+                    continue;
+                }
+                if fitting.len() > 1 {
+                    wrong.push(set);
+                    continue;
+                }
+                _ = self.fits(set, fitting[0]);
+            }
+            wrong.extend(self.ways_out(p, self.now(p, set), of, at, exit));
+        }
+        self.report_leaving(p, wrong, at, exit);
+    }
+
+    /// The same for the errors that weren't known before the end of the body.
+    fn finish_leaving(mut self, p: Program) -> () {
+        for l in self.here.leaving.copy() {
+            val wrong = self.ways_out(p, self.now(p, l.errors), l.of, l.at, l.exit);
+            self.report_leaving(p, wrong, l.at, l.exit);
+        }
+    }
+
+    /// Finds how each error of a set leaves the function. Those that can't are the result.
+    fn ways_out(mut self, p: Program, errors: Id<Type>, of: Id<Expr>, at: Span, exit: Exit) -> List<
+        Id<Type>,
+    > {
+        val set = self.error_set(p, exit) ?? [];
+        mut wrong: List<Id<Type>> = [];
+        for t in self.solver.types.members(errors) {
+            if self.fits_everywhere(t) { continue; }
+            match self.way(p, t, set, at) {
+                some(by) => self.add_way(of, by),
+                none => if !wrong.contains(t) { wrong.push(t); }
+            }
+        }
+        wrong
+    }
+
+    /// The errors of a set that a type with open parts can be. If it is one, these parts are
+    /// known by that (R0711).
+    fn fitting(mut self, t: Id<Type>, set: List<Id<Type>>) -> List<Id<Type>> {
+        if self.is_unknown(t) { return []; }
+        mut found: List<Id<Type>> = [];
+        for other in set {
+            val mark = self.solver.open.mark();
+            if self.fits(t, other) { found.push(other); }
+            self.solver.open.undo(mark);
+        }
+        found
+    }
+
+    /// How an error becomes one of an error set (R0710): it is in it, it is an `Error`, or it
+    /// converts to one type of it.
+    fn way(mut self, p: Program, t: Id<Type>, set: List<Id<Type>>, at: Span) -> Option<Way> {
+        if set.contains(t) { return some(Way { from: t, to: t, by: .Same }); }
+        if set.find(fn(x) => self.is_any_error(p, x)) is some(to) {
+            return some(Way { from: t, to, by: .AsTrait });
+        }
+        val targets = self.converted_to(p, t, set);
+        if targets.len() != 1 { return none; }
+        val (function, types) = try self.operator_function(p, targets[0], .From, [t], at);
+        some(Way { from: t, to: targets[0], by: .From(function, types) })
+    }
+
+    /// The types of an error set that an error converts to.
+    fn converted_to(mut self, p: Program, t: Id<Type>, set: List<Id<Type>>) -> List<Id<Type>> {
+        mut found: List<Id<Type>> = [];
+        for to in set { if self.takes(p, to, t) == .Yes { found.push(to); } }
+        found
+    }
+
+    /// Fills in the errors of a form that were open.
+    fn close_errors(mut self, p: Program, e: Id<Expr>) -> () {
+        val (old, errors) = match self.here.exprs[e].kind {
+            .Try(_, ways) | .Fail(_, ways) => (ways.copy(), self.solver.types.known.never),
+            .Catch(_, t, _) => ([], t),
+            _ => return,
+        };
+        val new = self.closed_ways(p, old);
+        val found = self.closed(p, errors);
+        match &self.here.exprs[e].kind {
+            .Try(_, mut ways) | .Fail(_, mut ways) => ways = new,
+            .Catch(_, mut t, _) => t = found,
+            _ => {}
+        }
+    }
+
+    /// The same for how errors leave. One that can't happen isn't among them.
+    fn closed_ways(mut self, p: Program, ways: List<Way>) -> List<Way> {
+        mut all: List<Way> = [];
+        for w in ways {
+            val from = self.closed(p, w.from);
+            if from == self.solver.types.known.never { continue; }
+            all.push(Way { from, to: self.closed(p, w.to), by: w.by });
+        }
+        all
+    }
+
+    /// Adds how an error leaves to its `try` or `fail` in the tree.
+    fn add_way(mut self, of: Id<Expr>, own new: Way) -> () {
+        match &self.here.exprs[of].kind {
+            .Try(_, mut ways) | .Fail(_, mut ways) => ways.push(new),
+            _ => panic("only these send errors out of a function"),
+        }
+    }
+
+    /// Reports errors that can't leave the function.
+    fn report_leaving(mut self, p: Program, all: List<Id<Type>>, at: Span, exit: Exit) -> () {
+        val first = all.first() ?? return;
+        val set = self.error_set(p, exit) ?? [];
+        val what = self.listed(p, all);
+        val place = match exit {
+            .Nowhere => {
+                val message = "{what} can't leave the value of a constant";
+                self.problems.push(Diagnostic.error("E0702", "R0716", at, message).with_help(
+                    "handle the error with `catch`",
+                ));
+                return;
+            }
+            .Closure(_) | .Collected => "the closure",
+            .Function(_) => match self.here.place {
+                .Function(f) => "`{p.functions[f].name.text}`",
+                _ => "the function",
+            }
+        };
+        if set.is_empty() {
+            val message = "{place} can't fail with {what}, because it has no `fails`";
+            self.problems.push(Diagnostic.error("E0702", "R0713", at, message).with_help(
+                "handle the error with `catch`, or add `fails {self.show(p, first)}`",
+            ));
+            return;
+        }
+        val fitting = self.fitting(first, set);
+        if fitting.len() > 1 {
+            val message = "the error can be {self.listed(p, fitting)}";
+            self.problems.push(Diagnostic.error("E0702", "R0711", at, message).with_help(
+                "write its type arguments",
+            ));
+            return;
+        }
+        val message = "{what} isn't among the errors of {place}";
+        val targets = self.converted_to(p, first, set);
+        self.problems.push(Diagnostic.error("E0702", "R0710", at, message).with_help(
+            if targets.len() > 1 {
+                "it converts to {self.listed(p, targets)}: write which one"
+            } else {
+                "add it to `fails`, or implement `From` for one of them"
+            },
+        ));
+    }
+}

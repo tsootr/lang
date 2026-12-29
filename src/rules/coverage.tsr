@@ -1,7 +1,7 @@
 import ~/base.{Id, Span};
-import ~/check.{Arm, Bodies, Body, Expr, Pattern};
+import ~/check.{Arm, Bodies, Body, CatchArm, Expr, Pattern};
 import ~/diag.{Diagnostic};
-import ~/types.{Program};
+import ~/types.{Program, Type};
 
 /// R0223, R0225 and R0238: a `match` has an arm for every value, no pattern is there for
 /// nothing, and a declaration has a pattern that every value matches.
@@ -23,6 +23,9 @@ fn wrong_coverage(p: Program, bodies: Bodies) -> List<Diagnostic> {
                         arms,
                         bodies.all[b].exprs[e].at,
                     ));
+                }
+                .Catch(_, errors, .Arms(arms)) => {
+                    out.extend(wrong_error_arms(p, bodies.all[b], errors, arms, e));
                 }
                 .For(l) => out.extend(can_fail(p, bodies.all[b], l.pattern)),
                 .Closure(c) => { for q in c.params { out.extend(can_fail(p, bodies.all[b], q)); } }
@@ -55,11 +58,7 @@ fn wrong_arms(p: Program, body: Body, value: Id<Expr>, arms: List<Arm>, at: Span
         // Nothing more is known about the arms after a mistake.
         val shape = shape_of(p, body, a.pattern) ?? return out;
         if out.is_empty() && only_in(p, rows, [shape.copy()], .Useless).is_none() {
-            val message = "this arm can never run";
-            val problem = Diagnostic.error("E0220", "R0225", body.patterns[a.pattern].at, message);
-            out.push(problem.with_help(
-                "the arms before it match all of its values: remove it or move it up",
-            ));
+            out.push(never_runs(body.patterns[a.pattern].at, "R0225"));
         }
         if a.condition.is_none() { rows.push([shape]); }
     }
@@ -67,6 +66,74 @@ fn wrong_arms(p: Program, body: Body, value: Id<Expr>, arms: List<Arm>, at: Span
         out.push(not_covered(word, missing[0]));
     }
     out
+}
+
+/// The same for the arms of the `catch` at `e`, which get errors of several types (R0726,
+/// R0727).
+fn wrong_error_arms(
+    p: Program,
+    body: Body,
+    errors: Id<Type>,
+    arms: List<CatchArm>,
+    e: Id<Expr>,
+) -> List<Diagnostic> {
+    val set = p.types.members(errors);
+    // If nothing fails, there is a lint for this `catch`. R0730: `{}` ignores the errors.
+    if set.is_empty() || arms.is_empty() && body.exprs[e].ty == p.types.known.unit { return []; }
+    mut out: List<Diagnostic> = [];
+    // What the arms without a condition match, for each type of the errors.
+    mut rows: List<List<List<Shape>>> = set.map(fn(_) => []);
+    for a in arms {
+        mut dead: List<Id<Pattern>> = [];
+        mut before = rows.copy();
+        for q in a.patterns {
+            // Nothing more is known about the arms after a mistake.
+            val shape = shape_of(p, body, q.pattern) ?? return out;
+            val ty = body.patterns[q.pattern].ty;
+            val own_types = set.enumerate().filter(fn((_, t)) => q.is_rest || t == ty).map(
+                fn((i, _)) => i,
+            );
+            if own_types.all(fn(i) => only_in(p, before[i], [shape.copy()], .Useless).is_none()) {
+                dead.push(q.pattern);
+            }
+            for i in own_types { before[i].push([shape.copy()]); }
+        }
+        if out.is_empty() && dead.first() is some(q) {
+            out.push(
+                if dead.len() == a.patterns.len() {
+                    never_runs(body.patterns[a.patterns[0].pattern].at, "R0727")
+                } else {
+                    never_matches(body.patterns[q].at, "R0727")
+                },
+            );
+        }
+        if a.condition.is_none() { rows = before; }
+    }
+    for i, t in set.enumerate() {
+        if only_in(p, rows[i], [.All], .Missing) is some(missing) {
+            val what = if rows[i].is_empty() { p.show(t) } else { missing[0] };
+            val message = "this `catch` doesn't cover `{what}`";
+            out.push(Diagnostic.error("E0202", "R0726", body.exprs[e].at, message).with_help(
+                "add an arm for it, or `e => …` for every remaining error",
+            ));
+            return out;
+        }
+    }
+    out
+}
+
+/// The error for an arm that is there for nothing.
+fn never_runs(at: Span, rule: Str) -> Diagnostic {
+    Diagnostic.error("E0220", rule, at, "this arm can never run").with_help(
+        "the arms before it match all of its values: remove it or move it up",
+    )
+}
+
+/// The error for such an alternative.
+fn never_matches(at: Span, rule: Str) -> Diagnostic {
+    Diagnostic.error("E0220", rule, at, "this alternative can never match").with_help(
+        "the ones before it match all of its values: remove it",
+    )
 }
 
 /// Whether the type of a `match` without arms has no values, or was reported.
@@ -110,9 +177,7 @@ fn unused_alternatives(p: Program, body: Body, q: Id<Pattern>) -> List<Diagnosti
     for part in all {
         val shape = shape_of(p, body, part) ?? return [];
         if only_in(p, rows, [shape.copy()], .Useless).is_none() {
-            val message = "this alternative can never match";
-            val problem = Diagnostic.error("E0220", "R0225", body.patterns[part].at, message);
-            return [problem.with_help("the ones before it match all of its values: remove it")];
+            return [never_matches(body.patterns[part].at, "R0225")];
         }
         rows.push([shape]);
     }
