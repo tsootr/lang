@@ -136,6 +136,18 @@ They don't combine with `+` or `-`.
 
 ### R2129 An integer times a `Duration` scales it
 
+### R2161 What can be computed with a `Duration`
+
+| Expression | Type |
+|---|---|
+| `d + d`, `d - d`, `-d`, `d % d` | `Duration` |
+| `d / d` | `Float` |
+| `d * n`, `d / n`, where `n` is an integer or a float | `Duration` |
+
+On the left of `*`, only an integer can stand before a `Duration` (R2129).
+
+- Error: E0201
+
 ### R2130 `Float` follows IEEE 754
 
 So `NaN` isn't equal to itself, and a division by zero gives an infinity or `NaN`.
