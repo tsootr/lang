@@ -29,11 +29,11 @@
 
 import ~/base.{Id, Span, Table};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, DeclaredFunction};
+import ~/names.{Declared, DeclaredFunction, Place};
 import ~/package.{File};
 import ~/syntax.{Convention, FunctionItem, Name, Node};
 import ~/traits.{Implementations, OpenTypes, Solver};
-import ~/types.{already_declared, Parameter, Place, Program, Type, Types};
+import ~/types.{already_declared, Parameter, Program, Type, Types};
 
 /// Checks the bodies of a program. The types are those of the program and the new ones
 /// that only bodies have.
@@ -56,11 +56,9 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
     for id in p.names.functions.ids() {
         // Bodies of the library are its own matter, and a trait can leave one out.
         if !p.is_own(id) || p.is_required(id) { continue; }
-        if later(p, p.names.functions[id]) is some((at, what)) {
-            c.problems.push(Diagnostic.not_yet(at, what));
-            continue;
-        }
-        c.body(p, id, p.names.functions[id].item);
+        // One in another body is checked there: it depends on what is declared before it.
+        if p.names.functions[id].owner == .Inside { continue; }
+        c.function(p, id, [], []);
     }
     for b in p.names.blocks.ids() {
         if p.packages.package_of(p.names.blocks[b].file) == p.packages.library { continue; }
@@ -128,8 +126,11 @@ struct Here {
     /// The variables that can be used at this place. The last one is the
     /// newest.
     visible: List<Id<Local>>,
-    /// The variables whose block has ended.
-    gone: List<Id<Local>>,
+    /// The functions that are declared in the bodies around the place, and that can be used
+    /// here (R0406).
+    functions: List<Id<DeclaredFunction>>,
+    /// The variables and functions whose block has ended.
+    gone: List<Name>,
     /// The variables that the open blocks declare later, the next one last. A
     /// variable is still among them while its own value is computed.
     coming: List<Name>,
@@ -147,6 +148,8 @@ struct Here {
     lends: Option<Id<Type>>,
     /// The labels of the loops around the closures that the place is in (R0261).
     left: List<Str>,
+    /// Those of the loops around the `defer` that the place is in, which are in the same function.
+    around_defer: List<Name>,
     /// What `return` ends at this place.
     body: OwnBody,
     /// The scopes around the place, the innermost last.
@@ -195,6 +198,7 @@ impl Here {
         patterns: Table.new(),
         all_loops: Table.new(),
         visible: [],
+        functions: [],
         gone: [],
         coming: [],
         loops: [],
@@ -204,6 +208,7 @@ impl Here {
         defaults: [],
         lends: none,
         left: [],
+        around_defer: [],
         body: .Function,
         scopes: [],
         scopes_outside: 0,
@@ -233,6 +238,7 @@ impl Here {
             patterns: self.patterns.take(),
             all_loops: self.all_loops.take(),
             visible: self.visible.copy(),
+            functions: self.functions.copy(),
             gone: self.gone.copy(),
             coming: self.coming.copy(),
             loops: self.loops.copy(),
@@ -242,6 +248,7 @@ impl Here {
             defaults: self.defaults.copy(),
             lends: self.lends,
             left: self.left.copy(),
+            around_defer: self.around_defer.copy(),
             body: self.body,
             scopes: self.scopes.copy(),
             scopes_outside: self.scopes_outside,
@@ -318,9 +325,35 @@ impl Context {
 }
 
 impl Checker {
-    /// Checks one body on its own. `self` and the parameters are its first variables.
-    fn body(mut self, p: Program, id: Id<DeclaredFunction>, f: FunctionItem) -> () {
+    /// Checks a function: its body, and the default values of its parameters. `known` are the
+    /// functions that are declared around it, and `left` the labels of the loops there.
+    fn function(
+        mut self,
+        p: Program,
+        id: Id<DeclaredFunction>,
+        known: List<Id<DeclaredFunction>>,
+        left: List<Str>,
+    ) -> () {
+        match later(p, p.names.functions[id]) {
+            some((at, what)) => self.problems.push(Diagnostic.not_yet(at, what)),
+            none => self.body(p, id, p.names.functions[id].item, known, left),
+        }
+        self.default_values(p, id, known);
+    }
+
+    /// Checks the body of a function on its own. `self` and the parameters are its first
+    /// variables.
+    fn body(
+        mut self,
+        p: Program,
+        id: Id<DeclaredFunction>,
+        f: FunctionItem,
+        known: List<Id<DeclaredFunction>>,
+        left: List<Str>,
+    ) -> () {
         self.begin(p, p.functions[id].file, .Function(id));
+        self.here.left = left.copy();
+        self.here.functions = known.copy();
         if f.params.find(fn(q) => q.name.text == "self") is some(q) {
             // One at a wrong place is reported there (R0530).
             val ty = self.here.self_type ?? self.solver.types.known.wrong;
@@ -328,6 +361,8 @@ impl Checker {
         }
         for param in p.functions[id].params {
             val ty = self.instance(p, param.ty, TypeArguments.of([]), param.name.at);
+            // Two parameters with one name were reported with the signature.
+            if self.variable(param.name.text).is_none() { self.is_new_name(p, param.name); }
             self.add_param(param.name.text, param.name.at, ty, param.convention);
         }
         val result = self.instance(
@@ -366,7 +401,7 @@ impl Checker {
             .Function(f) => match p.names.functions[f].owner {
                 .Block(b) => some(p.blocks[b].for_type),
                 .Trait(_) => some(self.solver.types.add(.SelfType)),
-                .Module => none,
+                .Module | .Inside => none,
             }
         };
         self.here.params = self.params_at(p, place);
@@ -555,21 +590,37 @@ impl Checker {
     /// Where a variable with this name was declared whose block has ended.
     fn ended(self, name: Str) -> Option<Span> {
         if self.variable(name).is_some() { return none; }
-        val l = try self.here.gone.reversed().find(fn(l) => self.here.locals[l].name == name);
-        some(self.here.locals[l].at)
+        self.here.gone.reversed().find(fn(x) => x.text == name).map(fn(x) => x.at)
     }
 
     /// Ends the variables that were declared since `outside` of them were visible.
     fn leave(mut self, outside: Int) -> () {
-        self.here.gone.extend(self.here.visible.slice(outside..self.here.visible.len()));
+        val ended = self.here.visible.slice(outside..self.here.visible.len());
+        self.here.gone.extend(ended.map(fn(l) => self.name_of(l)));
         self.here.visible.truncate(outside);
     }
 
+    /// Reports a name that a variable or a function of the bodies around the place has already.
+    fn is_new_name(mut self, p: Program, name: Name) -> () {
+        val other = self.variable(name.text).map(
+            fn(l) => self.here.locals[l].at,
+        ).or(self.function_here(p, name.text).map(fn(f) => p.functions[f].name.at));
+        if other is some(at) { self.problems.push(already_declared(name, at)); }
+    }
+
+    /// The function with this name that is declared in a body around the place.
+    fn function_here(self, p: Program, name: Str) -> Option<Id<DeclaredFunction>> {
+        self.here.functions.find(fn(f) => p.functions[f].name.text == name)
+    }
+
+    /// The name of a variable, with its place.
+    fn name_of(self, l: Id<Local>) -> Name {
+        Name { text: self.here.locals[l].name.copy(), at: self.here.locals[l].at }
+    }
+
     /// Declares a variable for the rest of the block.
-    fn declare(mut self, name: Name, ty: Id<Type>, kind: LocalKind) -> Id<Local> {
-        if self.variable(name.text) is some(other) {
-            self.problems.push(already_declared(name, self.here.locals[other].at));
-        }
+    fn declare(mut self, p: Program, name: Name, ty: Id<Type>, kind: LocalKind) -> Id<Local> {
+        self.is_new_name(p, name);
         val new = self.here.locals.add(Local {
             name: name.text.copy(),
             at: name.at,

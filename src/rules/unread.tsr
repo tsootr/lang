@@ -1,30 +1,45 @@
 import ~/base.{Id};
-import ~/check.{Bodies, Body, Expr, Local};
+import ~/check.{Bodies, Body, Expr, Local, variables_in};
 import ~/diag.{Diagnostic};
+import ~/traits.{Solver};
 import ~/types.{Program};
 
-/// R2946, the lint `unread-variable`: a variable that nothing reads is there for
-/// nothing, or something else was meant.
-fn unread_variables(_p: Program, bodies: Bodies) -> List<Diagnostic> {
-    bodies.all.ids().flat_map(fn(f) => unread_in(bodies.all[f]))
+/// R2946, the lint `unread-variable`: a variable of a `val` or `mut` that nothing reads is there
+/// for nothing, or something else was meant. One whose type has a `drop` is there for that.
+fn unread_variables(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut solver = Solver.new(p);
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        val read = variables_read(bodies.all[b]);
+        solver.at(p, bodies.all[b].place);
+        for l in declared_in(bodies.all[b]) {
+            val name = bodies.all[b].locals[l].name.copy();
+            if name.starts_with("_") || read.contains(l) { continue; }
+            val ty = bodies.all[b].locals[l].ty;
+            if solver.has_drop(p, bodies.implementations, ty) { continue; }
+            val message = "nothing reads the variable `{name}`";
+            val at = bodies.all[b].locals[l].at;
+            out.push(Diagnostic.lint("unread-variable", "R2946", at, message).with_help(
+                "remove it, or call it `_{name}` if it is there on purpose",
+            ));
+        }
+    }
+    out
 }
 
-/// Those of one tree.
-fn unread_in(body: Body) -> List<Diagnostic> {
-    val read = variables_read(body);
-    val unread = body.locals.ids().filter(
-        fn(l) => body.locals[l].kind.is_variable()
-            && !body.locals[l].name.starts_with("_")
-            && !read.contains(l),
-    );
-    unread.map(fn(l) {
-        val name = body.locals[l].name.copy();
-        val message = "nothing reads the variable `{name}`";
-        Diagnostic.lint("unread-variable", "R2946", body.locals[l].at, message).with_help(
-            "remove it, or call it `_{name}` if it is there on purpose",
-        )
-    })
-}
+/// The variables that the `val` and `mut` statements of a body declare.
+fn declared_in(body: Body) -> List<Id<Local>> => body.exprs.ids().flat_map(
+    fn(e) => match body.exprs[e].kind {
+        .Block(statements, _) => statements.flat_map(
+            fn(s) => match s {
+                .Let(q, _) => variables_in(body.patterns, q),
+                .Later(l) => [l],
+                _ => [],
+            },
+        ),
+        _ => [],
+    },
+);
 
 /// The variables that a body reads. `a = 1` and `a.x = 1` don't read `a`, but
 /// `a += 1` does (R0208).
@@ -34,8 +49,10 @@ fn variables_read(body: Body) -> List<Id<Local>> {
             .Block(statements, _) => statements.filter_map(
                 fn(s) => match s {
                     .Assign(to, _) => some(root(body, to)),
-                    .Put(map, _, _) => some(root(body, map)),
                     .Let(_, _)
+                        | .Later(_)
+                        | .Put(_, _, _)
+                        | .Defer(_, _, _)
                         | .Guard(_, _)
                         | .Change(_, _, _)
                         | .ChangeBy(_, _, _, _)

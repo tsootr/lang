@@ -21,7 +21,16 @@
 
 import ~/base.{Along, Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{Block, collect_names, Declared, DeclaredFunction, Meaning, Names};
+import ~/names.{
+    Block,
+    collect_names,
+    Declared,
+    DeclaredFunction,
+    Meaning,
+    Names,
+    OuterValue,
+    Place,
+};
 import ~/package.{File, load_texts, Packages};
 import ~/syntax.{Name, Node, Tree};
 
@@ -136,36 +145,36 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
         around[id] = inside;
         block
     });
-    val scopes = Along.new(
-        names.functions,
-        fn(_, f) => match f.owner {
-            .Module => Scope.of_file(f.file),
-            .Block(b) => around.get(b) ?? panic("every block has a scope"),
-            .Trait(d) => w.scope_of_trait(names, items[d], d),
-        },
-    );
-    val functions = Along.new(names.functions, fn(id, f) {
-        w.place = .Function(id);
-        w.signature(packages, names, scopes[id], f.item, is_method: f.owner != .Module)
-    });
-    mut in_bodies: Map<(Id<File>, Id<Node>), Id<Type>> = [:];
-    for id in names.functions.ids() {
-        val f = names.functions[id].file;
-        val body = names.functions[id].item.body ?? continue;
-        if packages.package_of(f) == packages.library { continue; }
-        w.place = .Function(id);
-        val inside = scopes[id].in_function(functions[id]);
-        for (n, t) in w.types_inside(packages, names, inside, body) { in_bodies[(f, n)] = t; }
-    }
     mut of_traits: Map<Id<Declared>, Scope> = [:];
     for d in names.declared.ids() {
         if names.declared[d].item is .Trait(_, _) {
             of_traits[d] = w.scope_of_trait(names, items[d], d);
         }
     }
-    for (f, value, place, inside) in outer_values(packages, names, scopes, around, of_traits) {
-        w.place = place;
-        for (n, t) in w.types_inside(packages, names, inside, value) { in_bodies[(f, n)] = t; }
+    val scopes = Scopes { of_blocks: around, of_traits };
+    val functions = Along.new(names.functions, fn(id, f) {
+        w.place = .Function(id);
+        val is_method = f.owner is .Block(_) | .Trait(_);
+        w.signature(packages, names, scopes.around(names, f), f.item, is_method: is_method)
+    });
+    mut code = names.outer_values(packages).map(fn(v) => (v.copy(), scopes.at(names, v.place)));
+    for id in names.functions.ids() {
+        val file = names.functions[id].file;
+        if packages.package_of(file) == packages.library { continue; }
+        val (place, outside) = (Place.Function(id), scopes.around(names, names.functions[id]));
+        for q in names.functions[id].item.params {
+            val node = q.default ?? continue;
+            code.push((OuterValue { file, node, place }, outside.copy()));
+        }
+        val node = names.functions[id].item.body ?? continue;
+        code.push((OuterValue { file, node, place }, outside.in_function(functions[id])));
+    }
+    mut in_bodies: Map<(Id<File>, Id<Node>), Id<Type>> = [:];
+    for (v, inside) in code {
+        w.place = v.place;
+        for (n, t) in w.types_inside(packages, names, inside, v.node) {
+            in_bodies[(v.file, n)] = t;
+        }
     }
     mut problems = w.problems;
     val kept = kept_by_types(names, w.types, blocks);
@@ -207,56 +216,24 @@ fn kept_by_types(names: Names, types: Types, blocks: Along<Block, BlockType>) ->
     all
 }
 
-/// The values of the program that stand outside of functions: those of constants, and the
-/// default values of fields and parameters. The body of a `subscript` is among them, because
-/// it is no function. Each with its declaration, and what the names in it can mean.
-fn outer_values(
-    p: Packages,
-    names: Names,
-    scopes: Along<DeclaredFunction, Scope>,
-    around: Map<Id<Block>, Scope>,
-    of_traits: Map<Id<Declared>, Scope>,
-) -> List<(Id<File>, Id<Node>, Place, Scope)> {
-    mut found: List<(Id<File>, Id<Node>, Place, Scope)> = [];
-    for d in names.declared.ids() {
-        val f = names.declared[d].file;
-        if p.package_of(f) == p.library { continue; }
-        val values = match names.declared[d].item {
-            .Constant(c) => [c.value],
-            .Struct(s) => s.fields.map(fn(x) => x.default),
-            .Trait(_, members) => members.map(
-                fn(m) => match m.item {
-                    .Constant(c) => c.value,
-                    _ => none,
-                },
-            ),
-            _ => [],
-        };
-        val inside = of_traits.get(d) ?? Scope.of_file(f);
-        for v in values { if v is some(n) { found.push((f, n, .Declared(d), inside.copy())); } }
-    }
-    for b in names.blocks.ids() {
-        val f = names.blocks[b].file;
-        if p.package_of(f) == p.library { continue; }
-        for m in names.blocks[b].members {
-            val value = match m.item {
-                .Constant(c) => c.value,
-                .Subscript(s) => some(s.body),
-                _ => none,
-            };
-            if value is some(n) && around.get(b) is some(inside) {
-                found.push((f, n, .Block(b), inside));
-            }
-        }
-    }
-    for id in names.functions.ids() {
-        val f = names.functions[id].file;
-        if p.package_of(f) == p.library { continue; }
-        for q in names.functions[id].item.params {
-            if q.default is some(n) { found.push((f, n, .Function(id), scopes[id].copy())); }
-        }
-    }
-    found
+/// What the names in a type can mean in each trait and `impl` block.
+struct Scopes { of_blocks: Map<Id<Block>, Scope>, of_traits: Map<Id<Declared>, Scope> }
+
+impl Scopes {
+    /// The scope of the code in a declaration that isn't a function.
+    fn at(self, names: Names, place: Place) -> Scope => match place {
+        .Declared(d) => self.of_traits.get(d) ?? Scope.of_file(names.declared[d].file),
+        .Block(b) => self.of_blocks.get(b) ?? panic("every block has a scope"),
+        .Function(f) => self.around(names, names.functions[f]),
+    };
+
+    /// The scope that a function is declared in, where its own type parameters mean nothing.
+    /// One in another function sees only the file (R0407).
+    fn around(self, names: Names, f: DeclaredFunction) -> Scope => match f.owner {
+        .Module | .Inside => Scope.of_file(f.file),
+        .Block(b) => self.at(names, .Block(b)),
+        .Trait(d) => self.at(names, .Declared(d)),
+    };
 }
 
 /// The error for a name that can't stand where a `wanted` has to be: a "value", a "type"

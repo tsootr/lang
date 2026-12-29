@@ -38,9 +38,9 @@ There is no overloading.
 
 ### R0406 Functions can be declared inside functions
 
-Such a function is visible in the block that declares it.
+Such a function is visible from its declaration to the end of the block.
 
-- Error: E0124
+- Error: E0121, E0124
 
 ### R0464 No other declaration can be inside a function
 
@@ -50,7 +50,7 @@ This means types, traits, `impl`, constants, contracts, derives and tests.
 
 ### R0407 A nested function doesn't see the variables around it
 
-It sees the names of the file. Values come in as arguments, or a closure is used.
+It sees the names of the file and the functions declared before it, but not the type parameters of the function around it, nor its `Self`. Values come in as arguments, or a closure is used.
 
 - Error: E0124
 

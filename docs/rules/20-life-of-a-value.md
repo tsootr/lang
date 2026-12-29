@@ -117,7 +117,9 @@ It contains no `return`, and no `break` or `continue` of a loop around it. An er
 
 ### R2023 `errdefer` runs only after an error
 
-It runs when `fail`, or an error that `try` passes on, leaves the scope.
+It runs when `fail` leaves the scope, or `try` with an error or a `none`. Where neither can happen, it never runs.
+
+- Lint: `needless-errdefer`
 
 ### R2024 Deferred actions run in reverse order
 

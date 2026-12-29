@@ -1,4 +1,4 @@
-import ~/base.{Id};
+import ~/base.{Id, Span};
 import ~/check.{Bodies, Body, Expr};
 import ~/diag.{Diagnostic};
 import ~/types.{Program};
@@ -27,3 +27,65 @@ fn needless(p: Program, body: Body, e: Id<Expr>) -> Option<Diagnostic> => match 
     }
     _ => none,
 };
+
+/// R2023, the lint `needless-errdefer`: nothing can leave the function with an error, so what
+/// waits for one never runs.
+fn needless_defers(_p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() { look_alone(bodies.all[b], bodies.all[b].value, &out); }
+    out
+}
+
+/// Looks at code whose errors leave only this code: that of a function, a closure or a task.
+fn look_alone(body: Body, e: Id<Expr>, mut out: List<Diagnostic>) -> () {
+    mut waiting: List<Span> = [];
+    if anything_leaves(body, e, &waiting, &out) { return; }
+    for at in waiting {
+        val message = "nothing here can fail, so this `errdefer` never runs";
+        out.push(Diagnostic.lint("needless-errdefer", "R2023", at, message).with_help(
+            "remove it, or write `defer`",
+        ));
+    }
+}
+
+/// Whether an error or a missing value can leave an expression. `waiting` gets every `errdefer`
+/// that would run then.
+fn anything_leaves(
+    body: Body,
+    e: Id<Expr>,
+    mut waiting: List<Span>,
+    mut out: List<Diagnostic>,
+) -> Bool {
+    mut found = false;
+    mut alone: List<Id<Expr>> = [];
+    match body.exprs[e].kind {
+        .Try(_, ways, _) if !ways.is_empty() => { found = true; }
+        .Fail(_, _) | .TryOption(_) => { found = true; }
+        .Closure(c) => alone.push(c.value),
+        .Spawn(task) => alone.push(task.value),
+        .Race(tasks) => alone.extend(tasks.copy()),
+        .Timeout(_, value) => alone.push(value),
+        .For(l) if l.parallel.is_some() => alone.push(l.body),
+        .Block(statements, _) => {
+            for s in statements {
+                match s {
+                    // Nothing leaves it (R2022).
+                    .Defer(on_error, value, at) => {
+                        if on_error { waiting.push(at); }
+                        alone.push(value);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    for part in body.exprs[e].parts() {
+        if alone.contains(part) {
+            look_alone(body, part, &out);
+        } else if anything_leaves(body, part, &waiting, &out) {
+            found = true;
+        }
+    }
+    found
+}

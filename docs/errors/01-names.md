@@ -18,7 +18,7 @@ Declare the variable with `mut`.
 
 ### E0121
 
-A variable is used outside the block that declares it, or before the end of its declaration, as in `val b = b + 1;`.
+A variable, or a function in a function, is used outside the block that declares it, or before the end of its declaration, as in `val b = b + 1;`.
 
 ```text
 error[E0121]: `msg` is not in scope here
@@ -26,7 +26,7 @@ error[E0121]: `msg` is not in scope here
 
 Declare it in the enclosing block, before its first use.
 
-- Rules: R0135, R0216, R0222
+- Rules: R0135, R0216, R0222, R0406
 - Example: [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#scoping-rules)
 
 ### E0122

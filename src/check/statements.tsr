@@ -7,9 +7,11 @@ impl Checker {
     /// `{ … }`: its variables disappear at the end.
     fn block(mut self, p: Program, b: Block, at: Span, context: Context) -> Id<Expr> {
         val outside = self.here.visible.len();
+        val functions = self.here.functions.copy();
         val declared = b.statements.flat_map(
             fn(n) => match p[self.here.file].statement(n) {
                 .Let(pattern, _, _, _) => written_names(p[self.here.file], pattern),
+                .Declaration(d) if d.item is .Function(f) => [f.name.copy()],
                 .Expression(_) | .Defer(_, _) | .Guard(_, _) | .Declaration(_) | .Wrong => [],
             },
         );
@@ -29,6 +31,9 @@ impl Checker {
         val inner = if unused { context.wants(.Nothing) } else { context };
         val value = b.value.map(fn(v) => self.expr(p, v, inner));
         self.leave(outside);
+        val ended = self.here.functions.slice(functions.len()..self.here.functions.len());
+        self.here.gone.extend(ended.map(fn(f) => p.functions[f].name.copy()));
+        self.here.functions = functions;
         val ty = match value {
             some(v) if unused
                 && self.type_of(v) != self.solver.types.known.never => self.solver.types.known.unit,
@@ -47,30 +52,91 @@ impl Checker {
     /// One statement. `none` if so much is wrong that nothing of it is left.
     fn statement(mut self, p: Program, n: Id<Node>, context: Context) -> Option<Statement> {
         match p[self.here.file].statement(n) {
-            .Let(pattern, changes, form, value) => {
-                val v = value
-                    ?? {
-                        val what = "variables without a value";
-                        self.problems.push(Diagnostic.not_yet(p[self.here.file].at(n), what));
-                        return none;
-                    };
+            .Let(pattern, changes, form, some(v)) => {
                 some(self.declaration(p, pattern, changes, form, v, context))
             }
+            .Let(pattern, changes, form, none) => self.without_value(p, pattern, changes, form),
             .Expression(e) => match p[self.here.file].expr(e) {
                 .Assign(to, operator, value) => { self.assignment(p, to, operator, value, context) }
                 _ => some(.Expression(self.expr(p, e, context.wants(.Nothing)))),
             }
-            .Defer(_, _) => self.later_statement(p, n, "`defer`"),
+            .Defer(on_error, body) => {
+                val at = p[self.here.file].at(n);
+                some(.Defer(on_error, self.deferred(p, body), at: at))
+            }
             .Guard(condition, other) => some(self.guard_statement(p, condition, other, context)),
-            .Declaration(_) => self.later_statement(p, n, "declarations in a function"),
+            .Declaration(d) => {
+                if d.item is .Function(f) { self.function_inside(p, n, f.name); }
+                none
+            }
             .Wrong => none,
         }
     }
 
-    /// A statement that the compiler can't do yet.
-    fn later_statement(mut self, p: Program, n: Id<Node>, what: Str) -> Option<Statement> {
-        val at = p[self.here.file].at(n);
-        some(.Expression(self.wrong(p, at, Diagnostic.not_yet(at, what))))
+    /// A function that is declared here. It sees those before it, and itself, but no variables
+    /// (R0406, R0407).
+    fn function_inside(mut self, p: Program, n: Id<Node>, name: Name) -> () {
+        val f = p.names.declared_by(self.here.file, n);
+        _ = self.here.coming.pop();
+        self.is_new_name(p, name);
+        // The name means the function from now on.
+        if self.variable(name.text) is some(l) {
+            self.here.locals[l].ty = self.solver.types.known.wrong;
+        }
+        self.here.functions.push(f);
+        mut left = self.here.left.copy();
+        left.extend(self.here.loops.filter_map(fn(l) => l.label.copy()).map(fn(x) => x.text));
+        val outside = self.here.take();
+        val open = self.solver.open.copy();
+        self.function(p, f, outside.functions, left);
+        self.here = outside;
+        self.solver.at(p, self.here.place);
+        self.solver.open = open;
+    }
+
+    /// `defer body` or `errdefer body`. Nothing in it leaves it (R2022).
+    fn deferred(mut self, p: Program, body: Id<Node>) -> Id<Expr> {
+        val scopes_outside = self.here.scopes_outside;
+        val unit = self.solver.types.known.unit;
+        val (value, _) = self.own_body(p, .Defer, unit, .Defer, fn(mut c, inside) {
+            // The scope around it still waits for the tasks that it starts.
+            c.here.scopes_outside = scopes_outside;
+            c.expr(p, body, inside.wants(.Nothing))
+        });
+        value
+    }
+
+    /// `val x: T;`. It gets its value later (R0121, R0122).
+    fn without_value(
+        mut self,
+        p: Program,
+        pattern: Id<Node>,
+        changes: Bool,
+        form: Option<Id<Node>>,
+    ) -> Option<Statement> {
+        val at = p[self.here.file].at(pattern);
+        val written = form.map(fn(f) => self.written(p, f));
+        val names = written_names(p[self.here.file], pattern);
+        for _ in names { _ = self.here.coming.pop(); }
+        val name = match p[self.here.file].pattern(pattern) {
+            .Name(name) => name,
+            _ => {
+                val message = "a declaration without a value has a name, not the pattern `{p.text(at)}`";
+                self.problems.push(Diagnostic.error("E0208", "R0122", at, message));
+                // Its names are declared, so nothing else is reported about them.
+                for x in names { _ = self.declare(p, x, self.solver.types.known.wrong, .Mut); }
+                return none;
+            }
+        };
+        val ty = written
+            ?? {
+                val message = "`{name.text}` has no value and no type";
+                self.problems.push(Diagnostic.error("E0218", "R0121", at, message).with_help(
+                    "write its type, as in `val {name.text}: Int;`",
+                ));
+                self.solver.types.known.wrong
+            };
+        some(.Later(self.declare(p, name, ty, if changes { .Mut } else { .Once })))
     }
 
     /// `val` or `mut`. The variables exist only after the value (R0135).
@@ -166,10 +232,12 @@ impl Checker {
     fn place(mut self, p: Program, n: Id<Node>, context: Context) -> Id<Expr> {
         val at = p[self.here.file].at(n);
         if p[self.here.file].expr(n) is .Name(name) && self.variable(name.text).is_none() {
+            if self.function_here(p, name.text).is_some() {
+                return self.wrong(p, at, assigned_function(name.text, at));
+            }
             match p.names.find(p.packages, self.here.file, name.text) {
                 some(.Item(d)) if p.names.declared[d].item is .Function(_) => {
-                    val message = "`{name.text}` is a function, so it can't be assigned";
-                    return self.wrong(p, at, Diagnostic.error("E0120", "R0123", at, message));
+                    return self.wrong(p, at, assigned_function(name.text, at));
                 }
                 none if self.ended(name.text).is_none() => {
                     val message = "`{name.text}` is not declared";
@@ -251,9 +319,11 @@ impl Checker {
         };
         val kind = self.here.locals[l].kind;
         if kind.can_change() { return true; }
+        // R0377: that this happens only once is checked with the moves.
+        if kind == .Once && root == e && rule == "R0123" { return true; }
         val shown = self.here.locals[l].name.copy();
         val message = match kind {
-            .Val => "`{shown}` is a `val`",
+            .Val | .Once => "`{shown}` is a `val`",
             .Each => "`{shown}` is the variable of a `for` without `mut`",
             .Key => "`{shown}` is the key of an entry, which can't change",
             .Part => "`{shown}` is only read: its pattern has no `mut`",
@@ -269,4 +339,10 @@ impl Checker {
         self.problems.push(problem.note(self.here.locals[l].at, "declared here"));
         false
     }
+}
+
+/// The error for the name of a function on the left side of an assignment.
+fn assigned_function(name: Str, at: Span) -> Diagnostic {
+    val message = "`{name}` is a function, so it can't be assigned";
+    Diagnostic.error("E0120", "R0123", at, message)
 }
