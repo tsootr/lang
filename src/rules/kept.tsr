@@ -1,0 +1,346 @@
+import ~/base.{Id, Span};
+import ~/check.{Body, Closure, Expr, Local, Pattern};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/syntax.{Convention};
+import ~/traits.{Implementations, NotSend, Solver};
+import ~/types.{Program, Type};
+
+/// The methods of `Iterator` that give another iterator, which keeps what they get (R0447).
+val ADAPTERS: List<Str> = [
+    "map",
+    "filter",
+    "filter_map",
+    "flat_map",
+    "take",
+    "skip",
+    "take_while",
+    "skip_while",
+    "step_by",
+    "enumerate",
+    "zip",
+    "chain",
+    "chunks",
+    "inspect",
+    "peekable",
+    "rev",
+];
+
+/// Why a function value may hold something that isn't `Send`.
+@derive(Copy)
+enum Doubt {
+    /// A closure captured the variable, whose name stands at `at` in it.
+    Captured(name: Str, ty: Id<Type>, why: NotSend, at: Span),
+    /// It was lent to the parameter with this name, and the caller may give any closure.
+    Lent(Str),
+}
+
+/// R0445, R0931: a function type doesn't say what a closure captured, so only a closure whose
+/// captures are `Send` can be stored, returned or given away. This follows the closures through
+/// the variables of a body.
+fn kept_closures(p: Program, all: Implementations, mut s: Solver, body: Body) -> List<Diagnostic> {
+    val has_any = body.exprs.ids().any(fn(e) => body.exprs[e].kind is .Closure(_))
+        || body.locals.ids().any(fn(l) => p.types[body.locals[l].ty] is .Function(_));
+    if !has_any { return []; }
+    mut f = Follower { doubts: [:], chained: chained(p, body), closures: [:], problems: [] };
+    f.lent_parameters(p, body);
+    f.capture(p, all, &s, body);
+    // A variable can get a closure from one that is declared later, in a loop.
+    while f.pass(body) {}
+    f.check(p, s, body);
+    f.problems
+}
+
+/// The closures in chains that are used up in place, which keep nothing (R0450).
+fn chained(p: Program, body: Body) -> Set<Id<Expr>> {
+    mut found: Set<Id<Expr>> = Set.new();
+    for e in body.exprs.ids() {
+        match body.exprs[e].kind {
+            .Call(f, _, _, some(of), _) => {
+                val name = iterator_method(p, f) ?? continue;
+                if !ADAPTERS.contains(name) { in_chain(p, body, of, &found); }
+            }
+            .For(l) => in_chain(p, body, l.values, &found),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Collects the closures of the chain that ends with `last`.
+fn in_chain(p: Program, body: Body, last: Id<Expr>, mut found: Set<Id<Expr>>) -> () {
+    val (f, of, arguments) = match body.exprs[last].kind {
+        .Call(f, _, _, some(of), arguments) => (f, of, arguments.copy()),
+        _ => return,
+    };
+    val name = iterator_method(p, f) ?? return;
+    if !ADAPTERS.contains(name) { return; }
+    for (_, a) in arguments {
+        // `zip` and `chain` take another iterator (R0449).
+        if body.exprs[a].kind is .Closure(_) {
+            _ = found.insert(a);
+        } else {
+            in_chain(p, body, a, &found);
+        }
+    }
+    in_chain(p, body, of, &found);
+}
+
+/// The name of a method of the trait `Iterator`.
+fn iterator_method(p: Program, f: Id<DeclaredFunction>) -> Option<Str> => match p.names.functions[
+    f,
+].owner {
+    .Trait(d) if p.names.known.get(.Iterator) == some(d) => some(p.functions[f].name.text.copy()),
+    _ => none,
+};
+
+/// What is known about the function values of a body.
+struct Follower {
+    /// The variables that may hold a closure that isn't `Send`.
+    doubts: Map<Id<Local>, Doubt>,
+    chained: Set<Id<Expr>>,
+    /// The closures that captured something that isn't `Send`, and all variables that each uses.
+    closures: Map<Id<Expr>, (Option<Doubt>, List<Id<Local>>)>,
+    problems: List<Diagnostic>,
+}
+
+impl Follower {
+    /// A parameter that only borrows a function may have got any closure (R0932).
+    fn lent_parameters(mut self, p: Program, body: Body) -> () {
+        for l in body.locals.ids() {
+            val is_lent = body.locals[l].kind == .Borrowed || body.locals[l].kind == .Lent;
+            if is_lent && p.types[body.locals[l].ty] is .Function(_) {
+                self.doubts[l] = .Lent(body.locals[l].name.copy());
+            }
+        }
+    }
+
+    /// Finds out what each closure captures.
+    fn capture(mut self, p: Program, all: Implementations, mut s: Solver, body: Body) -> () {
+        for e in body.exprs.ids() {
+            val c = match body.exprs[e].kind {
+                .Closure(c) => c.copy(),
+                _ => continue,
+            };
+            if self.chained.contains(e) { continue; }
+            val used = captured_by(body, e, c);
+            mut found: Option<Doubt> = none;
+            for (l, at) in used {
+                val why = s.not_send(p, all, body.locals[l].ty) ?? continue;
+                found = some(
+                    .Captured(name: body.locals[l].name.copy(), ty: body.locals[l].ty, why, at),
+                );
+                break;
+            }
+            self.closures[e] = (found, used.map(fn(x) => x.0));
+        }
+    }
+
+    /// Passes on what is known through the variables. The result says whether something is new.
+    fn pass(mut self, body: Body) -> Bool {
+        val before = self.doubts.len();
+        for e in body.exprs.ids() {
+            match body.exprs[e].kind {
+                .Block(statements, _) => {
+                    for x in statements {
+                        match x {
+                            .Let(q, v) => self.give(body, whole(body, q), v),
+                            .Assign(to, v) => if body.exprs[to].kind is .Local(l) {
+                                self.give(body, some(l), v);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                .Match(v, arms, _) => {
+                    for a in arms { self.give(body, whole(body, a.pattern), v); }
+                }
+                .Is(v, q, _) => self.give(body, whole(body, q), v),
+                .Closure(c) => { for (l, v) in c.captures { self.give(body, some(l), v); } }
+                _ => {}
+            }
+        }
+        self.doubts.len() > before
+    }
+
+    /// The variable gets the value.
+    fn give(mut self, body: Body, to: Option<Id<Local>>, v: Id<Expr>) -> () {
+        val l = to ?? return;
+        if self.doubts.contains(l) { return; }
+        if self.doubt(body, v) is some(d) { self.doubts[l] = d; }
+    }
+
+    /// What is known about the value of an expression.
+    fn doubt(self, body: Body, e: Id<Expr>) -> Option<Doubt> => match body.exprs[e].kind {
+        .Local(l) => self.doubts.get(l),
+        .Closure(_) => match self.closures.get(e) {
+            some((some(d), _)) => some(d),
+            some((none, used)) => used.filter_map(fn(l) => self.doubts.get(l)).first(),
+            none => none,
+        }
+        .AsFunction(v) => self.doubt(body, v),
+        .Block(_, some(v)) => self.doubt(body, v),
+        .Using(_, v) => self.doubt(body, v),
+        .If(_, a, b) => self.doubt(body, a).or(b.map_or(none, fn(x) => self.doubt(body, x))),
+        .Match(_, arms, _) => arms.filter_map(fn(a) => self.doubt(body, a.body)).first(),
+        .Loop(id, _) => body.exprs
+            .ids()
+            .filter_map(
+                fn(x) => match body.exprs[x].kind {
+                    .Break(other, some(v)) if other == id => self.doubt(body, v),
+                    _ => none,
+                },
+            )
+            .first(),
+        .Catch(v, _, handler) => {
+            val others = handler.parts().filter_map(fn(x) => self.doubt(body, x));
+            self.doubt(body, v).or(others.first())
+        }
+        _ => none,
+    };
+
+    /// Reports every place that keeps a function value which may not be kept.
+    fn check(mut self, p: Program, s: Solver, body: Body) -> () {
+        self.moved(p, s, body, body.value);
+        for e in body.exprs.ids() {
+            match body.exprs[e].kind {
+                .Tuple(all) | .List(all) => { for v in all { self.moved(p, s, body, v); } }
+                .Repeated(v) | .AsTrait(v) => self.moved(p, s, body, v),
+                .Map(all) => {
+                    for (k, v) in all {
+                        self.moved(p, s, body, k);
+                        self.moved(p, s, body, v);
+                    }
+                }
+                .Struct(all, _) | .Variant(_, all) => {
+                    for (_, v) in all { self.moved(p, s, body, v); }
+                }
+                .Call(f, _, _, receiver, arguments) => {
+                    if receiver is some(r) {
+                        self.given(p, s, body, r, p.functions[f].receiver ?? .Borrow, takes: false);
+                    }
+                    for (i, a) in arguments {
+                        val q = p.functions[f].params[i].copy();
+                        self.given(
+                            p,
+                            s,
+                            body,
+                            a,
+                            q.convention,
+                            takes: p.types[q.ty] is .Function(_),
+                        );
+                    }
+                }
+                .CallValue(_, arguments) => {
+                    for (convention, a) in arguments {
+                        self.given(p, s, body, a, convention, takes: true);
+                    }
+                }
+                .Return(some(v)) | .Yield(v) => self.moved(p, s, body, v),
+                .Closure(c) => self.moved(p, s, body, c.value),
+                .Block(statements, _) => {
+                    for x in statements {
+                        match x {
+                            .Assign(to, v) if !is_own_variable(body, to) => {
+                                self.moved(p, s, body, v);
+                            }
+                            .Put(_, k, v) => {
+                                self.moved(p, s, body, k);
+                                self.moved(p, s, body, v);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The value goes to a parameter, which `takes` a function or something else. Only one of a
+    /// function type that borrows keeps nothing (R0931).
+    fn given(
+        mut self,
+        p: Program,
+        s: Solver,
+        body: Body,
+        v: Id<Expr>,
+        convention: Convention,
+        takes: Bool,
+    ) -> () {
+        if convention == .Own {
+            self.moved(p, s, body, v);
+        } else if !takes {
+            match self.doubt(body, v) {
+                some(.Lent(name)) => {
+                    val at = body.exprs[v].at;
+                    val message = "`{name}` can't be given to a parameter that isn't a function";
+                    val why = "`{name}` is borrowed, and may have captured something that isn't `Send`";
+                    self.report(Diagnostic.error("E0902", "R0931", at, message).note(
+                        at,
+                        why,
+                    ).with_help("declare the parameter as `own {name}`"));
+                }
+                some(_) => self.moved(p, s, body, v),
+                none => {}
+            }
+        }
+    }
+
+    /// The value is kept. A borrowed one that is moved is another error already (R0303).
+    fn moved(mut self, p: Program, s: Solver, body: Body, v: Id<Expr>) -> () {
+        val (name, ty, why, at) = match self.doubt(body, v) {
+            some(.Captured(name, ty, why, at)) => (name, ty, why, at),
+            _ => return,
+        };
+        val (note, help) = blocked(p, s, ty, why);
+        val shown = s.types.show(p.names, ty);
+        val message = "this closure can't be kept: it captured `{name}` of type `{shown}`";
+        val kept = body.exprs[v].at;
+        self.report(Diagnostic.error("E0902", "R0931", at, message)
+            .note(kept, "kept here, and a function value can cross into another task")
+            .note(at, note)
+            .with_help(help));
+    }
+
+    /// One error for each place.
+    fn report(mut self, own problem: Diagnostic) -> () {
+        if !self.problems.any(fn(o) => o.at == problem.at) { self.problems.push(problem); }
+    }
+}
+
+/// The variable that a pattern gives the whole value.
+fn whole(body: Body, q: Id<Pattern>) -> Option<Id<Local>> => match body.patterns[q].kind {
+    .Name(l) | .Bound(l, _) => some(l),
+    _ => none,
+};
+
+/// Whether a place is a variable of the function, and not one of its caller.
+fn is_own_variable(body: Body, place: Id<Expr>) -> Bool => match body.exprs[place].kind {
+    .Local(l) => body.locals[l].kind != .Lent,
+    _ => false,
+};
+
+/// The variables that a closure captures, each with where its body names it first. Without a
+/// capture list, they are those that are declared outside.
+fn captured_by(body: Body, e: Id<Expr>, c: Closure) -> List<(Id<Local>, Span)> {
+    val used = variables_used(body, c.value);
+    if c.captures.is_empty() {
+        val around = body.exprs[e].at;
+        return used.filter(fn(u) => !around.contains(body.locals[u.0].at));
+    }
+    c.captures.map(fn((l, _)) => used.find(fn(u) => u.0 == l) ?? (l, body.locals[l].at))
+}
+
+/// The variables that an expression uses, each with where it stands first.
+fn variables_used(body: Body, e: Id<Expr>) -> List<(Id<Local>, Span)> {
+    mut found: List<(Id<Local>, Span)> = [];
+    mut open = [e];
+    while open.pop() is some(x) {
+        if body.exprs[x].kind is .Local(l) && !found.any(fn(f) => f.0 == l) {
+            found.push((l, body.exprs[x].at));
+        }
+        open.extend(body.exprs[x].parts().reversed());
+    }
+    found
+}

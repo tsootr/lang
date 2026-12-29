@@ -1,0 +1,102 @@
+import ~/check.{check_bodies};
+import ~/traits.{check_traits};
+import ~/types.{program_of};
+
+/// What the tests of this file use.
+val CROSSING = """
+    struct S \{ f: fn() -> Int \}
+    struct R \{ r: Rc<Int> \}
+    impl R \{ fn len(self) -> Int => 1; \}
+    fn r() -> R => R \{ r: Rc.new(1) \};
+    fn keep(own f: fn() -> Int) -> () \{\}
+    fn call(f: fn() -> Int) -> Int => f();
+    fn any<T>(x: T) -> () \{\}
+    fn send<T: Send>(x: T) -> () \{\}
+    @derive(Error, Debug) @\{ msg: "" \} struct E \{ r: Rc<Int> \}
+    @derive(Error, Debug) @\{ msg: "" \} struct F \{ n: Int \}
+    fn e() -> Int fails E => 1;
+
+    """;
+
+/// What can't cross into another task in these declarations, as `code rule part of the source`.
+fn found_about_crossing(text: Str) -> Str {
+    val (program, first) = program_of("{CROSSING}{text} fn main() -> () \{\}");
+    val (all, _, _) = check_traits(program, with_library: false);
+    mut (bodies, types, others) = check_bodies(program, all);
+    mut p = program;
+    p.types = types;
+    mut problems = first.copy();
+    problems.extend(others);
+    problems.extend(crosses_wrongly(p, bodies));
+    problems.map(fn(d) => "{d.code} {d.rule} {p.text(d.at)}").join(", ")
+}
+
+test "which types are `Send`" for (text, error) in [
+    ("fn f(x: Int, y: Str, z: (Int, List<Str>)) -> () \{ send(x); send(y); send(z); \}", ""),
+    ("fn f(x: Rc<Int>) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("fn f(x: R) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("fn f(x: Option<List<R>>) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("struct N \{ n: Option<Box<N>> \} fn f(x: N) -> () \{ send(x); \}", ""),
+    ("struct N \{ n: Option<Box<N>>, r: R \} fn f(x: N) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("enum N \{ A, B(R) \} fn f(x: N) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("fn f<T>(x: T) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("fn f<T: Send>(x: T) -> () \{ send(x); send(some(1)); \}", ""),
+    (
+        "struct G<T> \{ x: T \} fn f(x: G<Int>, y: G<R>) -> () \{ send(x); send(y); \}",
+        "E0604 R2322 send",
+    ),
+    ("trait A \{\} fn f(x: A) -> () \{ send(x); \}", "E0604 R2322 send"),
+    ("trait A: Send \{\} fn f(x: A) -> () \{ send(x); \}", ""),
+    ("fn f(x: Error) -> () \{ send(x); \}", ""),
+    ("fn f(x: fn() -> R) -> () \{ send(call); \}", ""),
+] {
+    expect((text, found_about_crossing(text)) == (text, error));
+}
+
+test "a closure that captured something else isn't kept" for (text, error) in [
+    (
+        "fn f() -> Int \{ val a = r(); val g = fn() => a.len(); g() + call(g) + call(fn() => a.len()) \}",
+        "",
+    ),
+    ("fn f() -> () \{ val a = r(); keep(fn() => a.len()); \}", "E0902 R0931 a"),
+    ("fn f() -> () \{ val a = r(); val g = fn() => a.len(); keep(g); \}", "E0902 R0931 a"),
+    ("fn f() -> () \{ val a = r(); val g = fn() => a.len(); any(g); \}", "E0902 R0931 a"),
+    (
+        "fn f() -> () \{ val a = r(); val g = fn() => a.len(); val h = fn() => g(); keep(h); \}",
+        "E0902 R0931 a",
+    ),
+    ("fn f() -> S \{ val a = r(); S \{ f: fn() => a.len() \} \}", "E0902 R0931 a"),
+    ("fn f() -> () \{ val a = r(); val b = [fn() => a.len()]; \}", "E0902 R0931 a"),
+    ("fn f() -> () \{ val a = r(); val b = some(fn() => a.len()); \}", "E0902 R0931 a"),
+    ("fn f(own a: R) -> fn() -> Int => fn() => a.len();", "E0902 R0931 a"),
+    ("fn f(own a: R) -> fn() -> Int => fn[b = a]() => b.len();", "E0902 R0931 b"),
+    ("fn f(own a: R) -> fn() -> Int => fn[b = a.len()]() => b;", ""),
+    (
+        "fn f(own a: R, c: Bool) -> fn() -> Int => if c \{ fn() => 1 \} else \{ fn() => a.len() \};",
+        "E0902 R0931 a",
+    ),
+    ("fn f(own a: R, mut s: S) -> () \{ s.f = fn() => a.len(); \}", "E0902 R0931 a"),
+    (
+        "fn f(own a: R) -> () \{ mut g = fn() => 1; g = fn() => a.len(); keep(g); \}",
+        "E0902 R0931 a",
+    ),
+    ("fn f(own a: Str) -> fn() -> Str => fn() => a.copy();", ""),
+    ("fn f(g: fn() -> Int) -> Int => call(g);", ""),
+    ("fn f(g: fn() -> Int) -> () \{ any(g); \}", "E0902 R0931 g"),
+    ("fn f(own g: fn() -> Int) -> () \{ any(g); keep(g); \}", ""),
+] {
+    expect((text, found_about_crossing(text)) == (text, error));
+}
+
+test "only an error that is `Send` becomes an `Error`" for (text, error) in [
+    ("fn f(own x: F) -> Error => x;", ""),
+    ("fn f(own x: E) -> Error => x;", "E0902 R0934 x"),
+    ("fn f(own x: E) -> Option<Error> => some(x);", "E0902 R0934 x"),
+    ("fn f(own x: E) -> () fails Error \{ fail x; \}", "E0902 R0934 fail x"),
+    ("fn f() -> Int fails Error => 1 + try e();", "E0902 R0934 e()"),
+    ("fn f() -> Int fails E => try e();", ""),
+    ("fn f<T: Error>(own x: T) -> Error => x;", "E0902 R0934 x"),
+    ("fn f<T: Error + Send>(own x: T) -> Error => x;", ""),
+] {
+    expect((text, found_about_crossing(text)) == (text, error));
+}

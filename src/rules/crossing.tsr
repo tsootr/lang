@@ -1,0 +1,134 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies, Body, Expr};
+import ~/diag.{Diagnostic};
+import ~/names.{Known};
+import ~/traits.{Implementations, NotSend, Solver};
+import ~/types.{Program, Type};
+
+/// R0926: only a `Send` value goes to another task. An error that becomes an `Error` can go
+/// there without saying so, and so can a function value (R0931).
+fn crosses_wrongly(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut solver = Solver.new(p);
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        solver.at(p, bodies.all[b].place);
+        out.extend(kept_closures(p, bodies.implementations, &solver, bodies.all[b]));
+        for e in bodies.all[b].exprs.ids() {
+            for (from, at) in become_errors(solver, bodies.implementations, bodies.all[b], e) {
+                val why = solver.not_send(p, bodies.implementations, from) ?? continue;
+                val how = "converted to `Error`, which can cross into another task";
+                out.push(cant_cross(p, solver, from, why, how, "R0934", at));
+            }
+        }
+    }
+    out
+}
+
+/// The types of the errors that an expression turns into an `Error`, and where. For another trait
+/// that requires `Send`, the `impl` is wrong already.
+fn become_errors(s: Solver, all: Implementations, body: Body, e: Id<Expr>) -> List<
+    (Id<Type>, Span),
+> {
+    val at = body.exprs[e].at;
+    match body.exprs[e].kind {
+        .AsTrait(v) => match s.types[body.exprs[e].ty] {
+            .Any(parts) if s.is_among(all, parts.map(fn(x) => x.trait_type), .Error) => {
+                [(body.exprs[v].ty, at)]
+            }
+            _ => [],
+        }
+        .Try(v, ways, _) => ways.filter(fn(w) => w.by is .AsTrait).map(
+            fn(w) => (w.from, body.exprs[v].at),
+        ),
+        .Fail(_, ways) => ways.filter(fn(w) => w.by is .AsTrait).map(fn(w) => (w.from, at)),
+        _ => [],
+    }
+}
+
+/// The error for a value of the type `t` that can't go where another task may get it. `how` says
+/// what happens to it.
+fn cant_cross(
+    p: Program,
+    s: Solver,
+    t: Id<Type>,
+    why: NotSend,
+    how: Str,
+    rule: Str,
+    at: Span,
+) -> Diagnostic {
+    val (note, help) = blocked(p, s, t, why);
+    val message = "`{s.types.show(p.names, t)}` can't be {how}";
+    Diagnostic.error("E0902", rule, at, message).note(at, note).with_help(help)
+}
+
+/// Why the type `t` isn't `Send`, and what to do about it.
+fn blocked(p: Program, s: Solver, t: Id<Type>, why: NotSend) -> (Str, Str) {
+    val shown = s.types.show(p.names, why.ty);
+    val (reason, help) = match why_not(p, s, why.ty) {
+        (reason, some(instead)) => (
+            reason,
+            if why.field.is_some() {
+                "change the field to `{instead}`"
+            } else {
+                "use `{instead}` to share it between tasks"
+            },
+        ),
+        (reason, none) => (reason, help_without(p, s, why.ty)),
+    };
+    val note = match why.field {
+        some(f) => "field `{f}` has type `{shown}`, which is not `Send`",
+        none if why.ty != t => "`{shown}` is not `Send`: {reason}",
+        none => reason,
+    };
+    (note, help)
+}
+
+/// Why a type isn't `Send` itself, and the type to use instead.
+fn why_not(p: Program, s: Solver, t: Id<Type>) -> (Str, Option<Str>) {
+    val shown = s.types.show(p.names, t);
+    match declared_as(p, s, t) {
+        some((.Rc, inside)) => (
+            "`Rc` counts its owners without synchronisation",
+            some("Arc<{shared(p, s, inside)}>"),
+        ),
+        some((.Weak, _)) => ("`Weak` counts its handles without synchronisation", none),
+        some((.Cell, _)) => ("a `Cell` is changed without synchronisation", some(shared(p, s, t))),
+        some(_) => ("an address doesn't say who may use the memory behind it", none),
+        none if s.types[t] is .Any(_) => ("`{shown}` doesn't show what is inside", none),
+        none => ("`{shown}` can be a type that isn't `Send`", none),
+    }
+}
+
+/// What to do if no other type does the same between tasks.
+fn help_without(p: Program, s: Solver, t: Id<Type>) -> Str {
+    val shown = s.types.show(p.names, t);
+    match s.types[t] {
+        .Param(_) | .SelfType | .Associated(_, _) => "add the bound `{shown}: Send`",
+        _ => match declared_as(p, s, t) {
+            some((.Ptr, _)) | some((.PtrMut, _)) => {
+                "keep the address in a type of its own, and promise with `@system impl Send` that another task can use it"
+            }
+            _ => "use a type that is `Send`, or create the value in the task",
+        }
+    }
+}
+
+/// The type that several tasks can share instead of `t`: an `Atomic` or a `Mutex` for a `Cell`.
+fn shared(p: Program, s: Solver, t: Id<Type>) -> Str => match declared_as(p, s, t) {
+    some((.Cell, inside)) => {
+        val shown = s.types.show(p.names, inside);
+        val is_whole = s.types[inside] is .Simple(n) && n.is_whole();
+        if is_whole { "Atomic<{shown}>" } else { "Mutex<{shown}>" }
+    }
+    _ => s.types.show(p.names, t),
+};
+
+/// Which type of the library `t` is that isn't `Send`, and its argument.
+fn declared_as(p: Program, s: Solver, t: Id<Type>) -> Option<(Known, Id<Type>)> {
+    val (d, inside) = match s.types[t] {
+        .Declared(d, arguments) => (d, try arguments.first()),
+        _ => return none,
+    };
+    val those = [Known.Rc, .Weak, .Cell, .Ptr, .PtrMut];
+    those.find(fn(k) => p.names.known.get(k) == some(d)).map(fn(k) => (k, inside))
+}
