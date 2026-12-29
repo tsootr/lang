@@ -28,6 +28,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - A function without a body, or with `@extern`, in a test group is an error ([R2503](docs/rules/25-calling-c.md#r2503-a-function-of-c-is-declared-in-a-module), [R2505](docs/rules/25-calling-c.md#r2505-extern-and-a-body-exclude-each-other)). It was accepted before.
 - An address in the bounds of a public function is an error, as in its parameters, and `@system impl Send` for only one length of a type is one, too ([R1913](docs/rules/19-system-layer.md#r1913-a-pub-function-with-an-address-is-system), [R1928](docs/rules/19-system-layer.md#r1928-an-impl-of-send-has-no-other-bounds)). `@{ system }` is accepted before a function with a `Safety:` text.
 - An import with an empty list, `import ~/users.{};`, is an unused import ([R1216](docs/rules/12-modules.md#r1216-an-import-that-the-file-doesnt-use-is-an-error)).
+- An import is unused also when its word is in the file only as the name of something else, such as a field or a variable ([R1216](docs/rules/12-modules.md#r1216-an-import-that-the-file-doesnt-use-is-an-error)). It was accepted before.
 - A mistake in `tsootr.toml` is one error, and doesn't lead to others.
 - A loop in the action of a `defer` works also when a panic runs the action, and the loop declares a value that is dropped.
 - `../lib` can be a member of a workspace.
