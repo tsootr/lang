@@ -12,7 +12,7 @@ error[E0201]: expected `Float`, found an integer literal
 
 Write the value in the expected type (`3.0`) or convert it (`Float(n)`, `Path.from(name)`). Only a literal takes its type from context.
 
-- Rules: R0107, R0139, R0152, R0209, R0211, R0213, R0229, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R0702, R0703, R0706, R0721, R0722, R0724, R0725, R0752, R0956, R0978, R1308, R1330, R1363, R1701, R1948, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2161, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335, R2416, R2422
+- Rules: R0107, R0139, R0152, R0209, R0211, R0213, R0229, R0230, R0235, R0254, R0255, R0265, R0276, R0341, R0368, R0429, R0431, R0458, R0459, R0461, R0512, R0640, R0643, R0644, R0702, R0703, R0706, R0721, R0722, R0724, R0725, R0752, R0956, R0978, R1308, R1330, R1363, R1701, R1948, R2038, R2103, R2113, R2114, R2115, R2128, R2144, R2147, R2148, R2149, R2160, R2161, R2306, R2310, R2317, R2318, R2319, R2331, R2333, R2335, R2416, R2422
 - Example: [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#bindings), [chapter 5](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#newtypes)
 
 ### E0202
@@ -103,7 +103,7 @@ error[E0209]: `r` is bound in one alternative of the pattern but not in the othe
 
 ### E0210
 
-A struct literal leaves out a field that has no default, or gives a field twice. Or a struct or variant pattern without `..` leaves out a field, or has a different number of positional fields than the variant. Or a value of a struct whose fields [share their place](../rules/19-system-layer.md#layout) isn't written with exactly one field.
+A struct literal leaves out a field that has no default, or gives a field twice. Or a struct or variant pattern without `..` leaves out a field, has a different number of positional fields than the variant, or names a field twice. Or a value of a struct whose fields [share their place](../rules/19-system-layer.md#layout) isn't written with exactly one field.
 
 ```text
 error[E0210]: missing field `email` in the literal of `User`
@@ -206,7 +206,7 @@ Choose a type that holds the number. The argument of a conversion has no context
 
 ### E0220
 
-An arm of a `match` or a `catch` can never run, because the arms before it match all of its values. For a literal or a range, those are the ranges of the earlier arms.
+An arm of a `match` or a `catch` can never run, because the arms before it match all of its values. For a literal or a range, those are the ranges of the earlier arms. Or an alternative of a pattern can never match, because the ones before it match all of its values. Or a range has no values, such as `5..1`.
 
 ```text
 error[E0220]: this arm can never run

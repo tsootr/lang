@@ -34,6 +34,13 @@ What changed in the language, the standard library and the compiler, for each [v
 - `build`, `run` and `test` show what the [lints](docs/rules/29-tool.md#lints) found, like `check`.
 - An operator whose left side leaves, as in `{ return; } == 1`, and a sum that begins with a block, as in `(if c { 1 } else { 2 }) + 3;`, are accepted.
 - A use after a move is also found where the value is never needed, as in `[a.x, panic("b")]`.
+- Some patterns that had no meaning are errors:
+  - an alternative or a range that never matches, as in `1 | 1` and `5..1` ([R0225](docs/rules/02-expressions.md#r0225-an-arm-that-can-never-run-is-an-error));
+  - two `..` in a list, `Cash()` for a variant without fields, and `Coin.Cash` for a value of another enum ([R0230](docs/rules/02-expressions.md#r0230-what-a-pattern-matches));
+  - a field that a pattern names twice, and a `..` before other fields ([R0231](docs/rules/02-expressions.md#r0231-a-pattern-names-every-field-or-ends-with-)).
+- Two texts in a `match` that are written differently, such as `"a"` and `"\u{61}"`, are the same pattern.
+- A `match` with a range for every value of a type, such as `0..=99` and `100..=255` for `UInt8`, needs no `_`.
+- A `match` on a list, whose arms look at the start and at the end, could be accepted although a longer list had no arm.
 
 ## 0.0.1
 

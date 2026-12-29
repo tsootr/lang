@@ -131,7 +131,9 @@ So it doesn't count for R0223, whatever its condition is.
 
 ### R0225 An arm that can never run is an error
 
-This is an arm whose values are all matched by the arms before it. For a literal or a range, the ranges of the earlier arms are taken together.
+This is an arm whose values are all matched by the arms before it. For a literal or a range, the ranges of the earlier arms are taken together. The same holds within one pattern, for an alternative (`p1 | p2`) whose values are all matched by the ones before it, and for a range without values, such as `5..1`.
+
+An arm `_` at the end is allowed when the arms before it match all numbers or characters of the type.
 
 - Error: E0220
 
@@ -175,13 +177,15 @@ This holds when the `match` is used as a value.
 | guard: `p if cond` | what `p` matches, when `cond` is true |
 | name with a pattern: `name @ p` | what `p` matches, and `name` stands for the whole value |
 
-- Error: E0002, for a range without one of its ends
+The pattern of a list has at most one `..`. A variant without fields is written without parentheses: `Cash`, not `Cash()`.
+
+- Error: E0002, for a range without one of its ends and for a second `..`; E0201, for a pattern of another type and for `Cash()`
 
 ### R0231 A pattern names every field or ends with `..`
 
-`..` skips the other fields of a struct or a variant. Without it, every field has a pattern.
+`..` skips the other fields of a struct or a variant, and stands after the fields that the pattern names. Without it, every field has a pattern. No field has two patterns.
 
-- Error: E0210
+- Error: E0210; E0002, for a `..` before other fields
 - Why: a new field shows every place that takes the value apart.
 
 ### R0232 The fields in a pattern are visible
