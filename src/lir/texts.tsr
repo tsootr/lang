@@ -1,0 +1,215 @@
+import ~/base.{Id, Span};
+import ~/check.{Comparison};
+import ~/collect.{Code, Collected, Helper};
+import ~/sir;
+import ~/types.{Type};
+
+// Texts. A `Str` and a `Bytes` lie in memory as a `Text` of `std/runtime`: the address of the
+// bytes, their number, and the memory that owns them. This is 0 for a text of the program itself.
+// Most of the work is done by functions of the runtime.
+
+/// The size of a `Text`.
+val TEXT: Int = 24;
+
+/// A part of a text that is joined.
+@derive(Copy)
+enum TextPart {
+    /// A text of the program. An empty one is left out.
+    Literal(Str),
+    /// The text here, which is gone afterwards.
+    Value(Address),
+}
+
+/// Whether it is `Str` or `Bytes`.
+fn is_text(all: Collected, t: Id<Type>) -> Bool => match all.program.types[t] {
+    .Declared(d, _) => match all.program.names.known_as(d) {
+        some(.Str) | some(.Bytes) => true,
+        _ => false,
+    }
+    _ => false,
+};
+
+impl Translator {
+    /// Writes a text of the program to an address.
+    fn write_text(mut self, to: Address, text: Bytes) -> () {
+        val start = if text.is_empty() {
+            self.number(0)
+        } else {
+            self.address_word(Address { base: .Data(self.text(text)), offset: 0 })
+        };
+        val (count, owner) = (self.number(text.len()), self.number(0));
+        self.push(.Store(to, from: start, width: .Eight));
+        self.push(.Store(to: to.plus(8), from: count, width: .Eight));
+        self.push(.Store(to: to.plus(16), from: owner, width: .Eight));
+    }
+
+    /// The value of a literal.
+    fn literal_text(mut self, text: Bytes) -> Address {
+        val to = self.new_memory(size: TEXT, align: 8);
+        self.write_text(to, text);
+        to
+    }
+
+    /// Where the text is that a value has become.
+    fn address_of_text(self, v: Id<sir.Value>) -> Address => match self.held(v) {
+        .At(a) => a,
+        _ => panic("a text lies in memory"),
+    };
+
+    /// Calls a function of the runtime that gives a text.
+    fn text_from(
+        mut self,
+        all: Collected,
+        h: Helper,
+        arguments: List<Id<Word>>,
+        at: Span,
+    ) -> Option<Address> {
+        val to = self.new_memory(size: TEXT, align: 8);
+        mut given = [self.address_word(to)];
+        given.extend(arguments.copy());
+        try self.run(all, h, given, some(at));
+        some(to)
+    }
+
+    /// Calls one that gives nothing. Without a place, no stack trace shows the call, and nothing is
+    /// destroyed after a panic.
+    fn run(
+        mut self,
+        all: Collected,
+        h: Helper,
+        arguments: List<Id<Word>>,
+        at: Option<Span>,
+    ) -> Option<()> {
+        val id = all.helpers.get(h) ?? panic("`collect` finds each function of the runtime");
+        val site = match at {
+            some(place) => self.site(place),
+            none => CallSite { at: none, after: none },
+        };
+        self.push(.Call(to: none, callee: .Instance(id), arguments: arguments.copy(), site));
+        some(())
+    }
+
+    /// The text of the value `x`, which is lent. `v` is the step that asks for it.
+    fn shown(
+        mut self,
+        all: Collected,
+        code: Code,
+        v: Id<sir.Value>,
+        x: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Address> {
+        val t = code.function.values[x].ty;
+        if is_text(all, t) { return self.copied(all, self.address_of_text(x), t, at); }
+        match code.targets.get(v) ?? panic("`collect` knows what shows a value") {
+            .Instance(id) => {
+                val to = self.new_memory(size: TEXT, align: 8);
+                mut given = [self.address_word(to)];
+                if self.argument(x) is some(w) { given.push(w); }
+                val site = self.site(at);
+                self.push(.Call(to: none, callee: .Instance(id), arguments: given, site));
+                some(to)
+            }
+            .Later(what) => self.refuse(at, what),
+            .OfValue => panic("a function has no text"),
+            .Builtin(_, _, _) => self.refuse(at, "the text of a `{all.program.show(t)}`"),
+        }
+    }
+
+    /// One text of all pieces.
+    fn joined(mut self, all: Collected, pieces: List<TextPart>, at: Span) -> Option<Address> {
+        val those = pieces.filter(
+            fn(x) => match x {
+                .Literal(s) => !s.is_empty(),
+                .Value(_) => true,
+            },
+        );
+        val first = self.new_memory(size: TEXT * those.len().max(1), align: 8);
+        for i, x in those.enumerate() {
+            val to = first.plus(i * TEXT);
+            match x {
+                .Literal(s) => self.write_text(to, s.to_bytes()),
+                .Value(from) => self.push(.Copy(to, from, size: TEXT)),
+            }
+        }
+        val (start, count) = (self.address_word(first), self.number(those.len()));
+        self.text_from(all, .JoinTexts, [start, count], at)
+    }
+
+    /// Writes a text and a new line to the output. The text is gone afterwards. As in `println`, an
+    /// error of the system changes nothing.
+    fn print(mut self, all: Collected, text: Address, at: Span) -> Option<()> {
+        val line = try self.joined(all, [.Value(text), .Literal("\n")], at);
+        val (output, start) = (self.number(1), self.address_word(line));
+        _ = try self.help(all, .WriteOut, [output, start], .Whole, at);
+        self.run(all, .EndText, [start], some(at))
+    }
+
+    /// Whether a comparison of two texts holds.
+    fn compare_texts(
+        mut self,
+        all: Collected,
+        l: Id<sir.Value>,
+        comparison: Comparison,
+        r: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        val left = self.address_word(self.address_of_text(l));
+        val right = self.address_word(self.address_of_text(r));
+        val order = try self.help(all, .CompareTexts, [left, right], .Whole, at);
+        val zero = self.number(0);
+        some(self.compare(order, comparison, zero, signed: true))
+    }
+
+    // ---- Shared values -----------------------------------------------------------
+
+    /// A copy of the value at an address. What it shares has one more owner then.
+    fn copied(mut self, all: Collected, from: Address, t: Id<Type>, at: Span) -> Option<Address> {
+        val layout = self.layouts.of(all, t);
+        val to = self.new_slot(layout);
+        self.push(.Copy(to, from, size: layout.size));
+        try self.keep(all, to, t, at);
+        some(to)
+    }
+
+    /// Counts one more owner of everything that the value at an address shares.
+    fn keep(mut self, all: Collected, place: Address, t: Id<Type>, at: Span) -> Option<()> {
+        val facts = all.facts_of(t);
+        if facts.kind == .Plain { return some(()); }
+        if is_text(all, t) {
+            val text = self.address_word(place);
+            return self.run(all, .KeepText, [text], some(at));
+        }
+        val layout = self.layouts.of(all, t);
+        if layout.same_as is some(inside) { return self.keep(all, place, inside, at); }
+        if facts.inside.is_some() || facts.key.is_some() || facts.has_drop {
+            return self.refuse(at, "shared values");
+        }
+        if facts.variants.is_empty() {
+            if facts.fields.is_empty() { return self.refuse(at, "shared values"); }
+            for i, part in facts.fields.enumerate() {
+                try self.keep(all, place.plus(layout.fields[i]), part, at);
+            }
+            return some(());
+        }
+        val (tag, done) = (
+            self.load(place, layout.tag, signed: false, kind: .Whole),
+            self.new_block(),
+        );
+        val before = self.now.current;
+        mut cases: List<(Int, Id<Block>)> = [];
+        for n, types in facts.variants.enumerate() {
+            if types.all(fn(part) => all.facts_of(part).kind == .Plain) { continue; }
+            val b = self.new_block();
+            cases.push((n, b));
+            self.now.current = b;
+            for i, part in types.enumerate() {
+                try self.keep(all, place.plus(layout.variants[n][i]), part, at);
+            }
+            self.finish(.Goto(done));
+        }
+        self.now.current = before;
+        self.finish(.Switch(tag, cases, other: done));
+        self.now.current = done;
+        some(())
+    }
+}

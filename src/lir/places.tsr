@@ -1,8 +1,22 @@
 import ~/base.{Id, Span};
-import ~/collect.{Collected};
+import ~/collect.{Collected, Instance};
 import ~/sir;
 import ~/sir.{Place};
 import ~/types.{Type};
+
+/// How many elements there are.
+@derive(Plain)
+enum Count {
+    Known(Int),
+    /// The word has the number.
+    In(Id<Word>),
+}
+
+/// The type of the elements, if it is a list.
+fn item_of(all: Collected, t: Id<Type>) -> Option<Id<Type>> => match all.program.types[t] {
+    .Declared(d, arguments) if all.program.names.known_as(d) == some(.List) => some(arguments[0]),
+    _ => none,
+};
 
 // Where values and places lie, and what is read and written there.
 impl Translator {
@@ -33,16 +47,26 @@ impl Translator {
                 }
                 .Variant(_) => {}
                 .Element(_) | .At(_) | .First(_) | .Last(_) => {
-                    val count = match all.program.types[ty] {
-                        .Array(_, n) => length_of(all, n),
-                        _ => return self.refuse(at, "lists"),
+                    val count: Count = match all.program.types[ty] {
+                        .Array(_, n) => .Known(length_of(all, n)),
+                        _ if item_of(all, ty).is_some() => {
+                            // The list has the address of its elements, and their number.
+                            val n = self.load(now.plus(8), .Eight, signed: true, kind: .Whole);
+                            val first = self.load(now, .Eight, signed: false, kind: .Whole);
+                            now = Address { base: .Word(first), offset: 0 };
+                            .In(n)
+                        }
+                        _ => return self.refuse(at, "these elements"),
                     };
                     val size = self.layouts.of(all, next).size;
                     now = match part {
                         .First(i) => now.plus(i * size),
-                        .Last(i) => now.plus((count - i) * size),
+                        .Last(i) => match count {
+                            .Known(n) => now.plus((n - i) * size),
+                            .In(n) => self.element(now, n, size).plus(-i * size),
+                        }
                         .Element(v) => {
-                            self.check_index(self.word(v), count, at);
+                            self.check_index(all, self.word(v), count, at);
                             self.element(now, self.word(v), size)
                         }
                         .At(v) => self.element(now, self.word(v), size),
@@ -63,16 +87,21 @@ impl Translator {
     }
 
     /// Panics if there is no element with this index.
-    fn check_index(mut self, i: Id<Word>, count: Int, at: Span) -> () {
-        val end = self.number(count);
+    fn check_index(mut self, all: Collected, i: Id<Word>, count: Count, at: Span) -> () {
+        val end = match count {
+            .Known(n) => self.number(n),
+            .In(w) => w,
+        };
         // An index below 0 is a large number without its sign.
         val wrong = self.compare(i, .GreaterEqual, end, signed: false);
         val message: List<Said> = [
             .Text("index "),
             .Number(i, .Int),
-            .Text(" is out of bounds for length {count}"),
+            .Text(" is out of bounds for length "),
+            .Number(end, .Int),
+            .Text(""),
         ];
-        self.panic_if(wrong, message, at);
+        self.panic_if(all, wrong, message, at);
     }
 
     /// The address of the element with this index, behind the first one.
@@ -141,6 +170,30 @@ impl Translator {
         val to = self.new_slot(layout);
         for i, v in values.enumerate() { self.store(all, to.plus(starts[i]), v, types[i]); }
         .At(to)
+    }
+
+    /// A new list with these values. `items_with` of the runtime makes room for them.
+    fn new_list(
+        mut self,
+        all: Collected,
+        items_with: Id<Instance>,
+        values: List<Id<sir.Value>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Address {
+        val item = item_of(all, ty) ?? panic("only a list has elements here");
+        val size = self.layouts.of(all, item).size;
+        val count = self.number(values.len());
+        val to = self.new_slot(self.layouts.of(all, ty));
+        val start = self.address_word(to);
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(items_with), arguments: [start, count], site));
+        val first = self.load(to, .Eight, signed: false, kind: .Whole);
+        for i, v in values.enumerate() {
+            self.store(all, Address { base: .Word(first), offset: i * size }, v, item);
+        }
+        self.push(.Store(to: to.plus(8), from: count, width: .Eight));
+        to
     }
 
     /// What a value has become.

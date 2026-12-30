@@ -1,4 +1,5 @@
 import ~/base.{Along, Id, Span, Table};
+import ~/check.{Format};
 import ~/collect.{Code, Collected, Helper, Instance, Target};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
@@ -32,11 +33,14 @@ struct Translator {
     layouts: Layouts,
     data: Table<Data>,
     /// The texts that the program can write, each once.
-    texts: Map<Str, Id<Data>>,
+    texts: Map<Bytes, Id<Data>>,
     /// The values of the constants of modules.
     constants: Map<Id<Declared>, Id<Data>>,
     /// The memory of `static_of` for each type.
     statics: Map<Id<Type>, Id<Data>>,
+    /// Where the memory of `local_of` begins for each type, and where the last one ends.
+    locals: Map<Id<Type>, Int>,
+    locals_end: Int,
     /// What can't become machine code yet, at most once for each function.
     later: List<Diagnostic>,
     now: Now,
@@ -93,22 +97,27 @@ impl Translator {
         texts: [:],
         constants: [:],
         statics: [:],
+        locals: [:],
+        locals_end: FIRST_LOCALS,
         later: [],
         now: Now.new(all.copies[all.instances.ids()[0]].function),
     };
 
-    /// One function, which stack traces show or not. If something of it can't become machine code yet, it stays unfinished.
-    fn function(mut self, all: Collected, code: Code, is_shown: Bool) -> Function
+    /// One function. If something of it can't become machine code yet, it stays unfinished.
+    fn function(mut self, all: Collected, id: Id<Instance>) -> Function
         ensures !self.later.is_empty() || is_right(all, result)
     {
-        self.now = Now.new(code.function);
-        self.now.is_shown = is_shown;
-        _ = self.body(all, code);
+        val module = all.library_module(id);
+        self.now = Now.new(all.copies[id].function);
+        // A stack trace shows only what the program itself has written.
+        self.now.is_shown = module.is_none() && all.instances[id].of is .Body(_);
+        _ = self.body(all, all.copies[id]);
         Function {
-            name: code.function.name.copy(),
+            name: all.copies[id].function.name.copy(),
             slots: self.now.slots.take(),
             words: self.now.words.take(),
             blocks: self.now.blocks.take(),
+            is_checked: module != some("runtime"),
         }
     }
 
@@ -203,9 +212,9 @@ impl Translator {
     }
 
     /// The memory with this text.
-    fn text(mut self, text: Str) -> Id<Data> {
+    fn text(mut self, text: Bytes) -> Id<Data> {
         if self.texts.get(text) is some(d) { return d; }
-        val d = self.data.add(Data { align: 1, content: .Bytes(text.to_bytes()) });
+        val d = self.data.add(Data { align: 1, content: .Bytes(text.copy(), []) });
         self.texts[text.copy()] = d;
         d
     }
@@ -295,8 +304,7 @@ impl Translator {
         .Return(v) => some(.Return(self.give_back(all, f, v))),
         .Nowhere => some(.Nowhere),
         .Panicking(_, _) => {
-            val site = CallSite { at: none, after: none };
-            self.push(.Call(to: none, callee: .GoOn, arguments: [], site));
+            try self.run(all, .GoOn, [], none);
             some(.Nowhere)
         }
         .OrPanic(_, _) => panic("`own` puts these blocks together"),
@@ -347,7 +355,7 @@ impl Translator {
                 val to = try self.address(all, code.function, place, s.at);
                 self.store(all, to, v, code.function.type_of(place));
             }
-            .Open(l, .Name(_)) => {
+            .Open(l, .Name(_)) | .Open(l, .Loop(_)) => {
                 val place = code.function.locals[l].stands_for.copy()
                     ?? panic("`sir` checks that it has a place");
                 val there = try self.address(all, code.function, place, s.at);
@@ -361,6 +369,9 @@ impl Translator {
                         try self.destroy(all, code.function, id, place, conditions, s.at);
                     }
                     some(.Later(what)) => return self.refuse(s.at, what),
+                    some(.OfValue) => {
+                        try self.destroy_function(all, code.function, place, conditions, s.at);
+                    }
                     some(.Builtin(_, _, _)) => panic("`collect` writes what destroys a value"),
                     none => {}
                 }
@@ -394,6 +405,40 @@ impl Translator {
             self.now.current = next;
         }
         some(())
+    }
+
+    /// Destroys what a function value captured, if the conditions hold. The memory begins with the
+    /// address of the function that does it. Either address can be 0.
+    fn destroy_function(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        place: Place,
+        conditions: List<Condition>,
+        at: Span,
+    ) -> Option<()> {
+        val done = self.new_block();
+        for c in conditions { try self.only_if(all, f, c, done, at); }
+        val from = try self.address(all, f, place, at);
+        val captured = self.load(from.plus(8), .Eight, signed: false, kind: .Whole);
+        self.unless_zero(captured, done);
+        val memory = Address { base: .Word(captured), offset: 0 };
+        val code = self.load(memory, .Eight, signed: false, kind: .Whole);
+        self.unless_zero(code, done);
+        // The second argument is a list of what is left to destroy, if the stack is short.
+        val none_left = self.number(0);
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .At(code), arguments: [captured, none_left], site));
+        self.finish(.Goto(done));
+        self.now.current = done;
+        some(())
+    }
+
+    /// Goes on in a new block, or at `other` if the word is 0.
+    fn unless_zero(mut self, w: Id<Word>, other: Id<Block>) -> () {
+        val next = self.new_block();
+        self.finish(.If(w, then: next, other));
+        self.now.current = next;
     }
 
     /// Goes on in a new block if the condition holds, and at `other` if it doesn't.
@@ -441,12 +486,8 @@ impl Translator {
                     .At(a) => a,
                     _ => return some(held),
                 };
-                if all.facts_of(ty).kind != .Plain { return self.refuse(at, "shared values"); }
                 // The place can change before the copy is used.
-                val layout = self.layouts.of(all, ty);
-                val to = self.new_slot(layout);
-                self.push(.Copy(to, from, size: layout.size));
-                some(.At(to))
+                some(.At(try self.copied(all, from, ty, at)))
             }
             .Move(place) | .Borrow(place) => self.read(all, code.function, place, at),
             .Lend(place) => {
@@ -494,7 +535,15 @@ impl Translator {
             .Single(operator, x) => {
                 val s = simple(all.program, ty);
                 if s.size() > 8 { return self.refuse(at, "128-bit numbers"); }
-                some(.Word(self.single(operator, self.word(x), s, at)))
+                some(.Word(self.single(all, operator, self.word(x), s, at)))
+            }
+            // The two texts are lent, and the result owns a new one.
+            .Arithmetic(l, _, r) if is_text(all, ty) => {
+                mut texts: List<TextPart> = [];
+                for x in [l, r] {
+                    texts.push(.Value(try self.copied(all, self.address_of_text(x), ty, at)));
+                }
+                some(.At(try self.joined(all, texts, at)))
             }
             .Arithmetic(l, operator, r) => {
                 val s = simple(all.program, ty);
@@ -505,6 +554,9 @@ impl Translator {
             .Compare(l, comparison, r) => {
                 val s = match all.program.types[code.function.values[l].ty] {
                     .Simple(s) if s.size() <= 8 => s,
+                    _ if is_text(all, code.function.values[l].ty) => {
+                        return some(.Word(try self.compare_texts(all, l, comparison, r, at)));
+                    }
                     _ => return self.refuse(at, "this comparison"),
                 };
                 val (left, right) = (self.word(l), self.word(r));
@@ -536,25 +588,48 @@ impl Translator {
                 }
                 _ => self.refuse(at, "this constant"),
             }
+            .Show(x, format) => {
+                if format != Format.plain() { return self.refuse(at, "this format"); }
+                some(.At(try self.shown(all, code, v, x, at)))
+            }
+            .Join(parts, values) => {
+                mut texts: List<TextPart> = [.Literal(parts[0].copy())];
+                for i, x in values.enumerate() {
+                    texts.push(.Value(self.address_of_text(x)));
+                    texts.push(.Literal(parts[i + 1].copy()));
+                }
+                some(.At(try self.joined(all, texts, at)))
+            }
             .Print(x) => {
-                val callee: Callee = match all.program.types[code.function.values[x].ty] {
-                    .Simple(.Bool) => .PrintBool,
-                    .Simple(s) if s.is_whole() && s.size() <= 8 => {
-                        .PrintNumber(signed: s.is_signed())
-                    }
-                    _ => return self.refuse(at, "texts"),
-                };
-                val site = self.site(at);
-                self.push(.Call(to: none, callee, arguments: [self.word(x)], site));
+                val text = try self.shown(all, code, v, x, at);
+                try self.print(all, text, at);
                 some(.Nothing)
+            }
+            .CallValue(g, values) => {
+                val from = match self.held(g) {
+                    .At(a) => a,
+                    _ => panic("a function lies in memory"),
+                };
+                val to = self.load(from, .Eight, signed: false, kind: .Whole);
+                val captured = self.load(from.plus(8), .Eight, signed: false, kind: .Whole);
+                mut arguments = [captured];
+                arguments.extend(values.filter_map(fn(x) => self.argument(x)));
+                some(self.call(all, .At(to), arguments, ty, at))
             }
             .Collection(.List, values) if all.program.types[ty] is .Array(item, _) => {
                 val (layout, one) = (self.layouts.of(all, ty), self.layouts.of(all, item));
                 val fields = List.from_fn(values.len(), fn(i) => i * one.size);
                 some(self.made(all, layout, fields, values.map(fn(_) => item), values))
             }
+            .Collection(.List, values) if code.targets.get(v) is some(.Instance(id)) => {
+                some(.At(self.new_list(all, id, values, ty, at)))
+            }
             .Length(place) if all.program.types[code.function.type_of(place)] is .Array(_, n) => {
                 some(.Word(self.number(length_of(all, n))))
+            }
+            .Length(place) if item_of(all, code.function.type_of(place)).is_some() => {
+                val from = try self.address(all, code.function, place, at);
+                some(.Word(self.load(from.plus(8), .Eight, signed: true, kind: .Whole)))
             }
             _ => self.refuse(at, what_is_missing(op)),
         }
@@ -577,6 +652,7 @@ impl Translator {
         .Builtin(g, types, on) => {
             self.builtin(all, f, Builtin { of: g, types: types.copy(), on }, values, ty, at)
         }
+        .OfValue => panic("a call has a function"),
         .Later(what) => self.refuse(at, what),
     };
 
@@ -598,10 +674,9 @@ impl Translator {
             .Number(_) if simple(all.program, ty).is_fraction() => {
                 self.refuse(at, "a whole number as a float")
             }
-            _ => match number_of(l) {
-                some(n) => some(.Word(self.number(n))),
-                none => self.refuse(at, "texts"),
-            }
+            .Text(s) => some(.At(self.literal_text(s.to_bytes()))),
+            .Bytes(b) => some(.At(self.literal_text(b))),
+            _ => some(.Word(self.number(number_of(l) ?? panic("only a text isn't a number")))),
         }
     }
 
@@ -643,7 +718,7 @@ impl Translator {
         kind: Kind,
         at: Span,
     ) -> Option<Id<Word>> {
-        val id = all.helpers.get(h) ?? return self.refuse(at, "this kind of float");
+        val id = all.helpers.get(h) ?? panic("`collect` finds each function of the runtime");
         val to = self.new_word(kind);
         val site = self.site(at);
         self.push(.Call(to: some(to), callee: .Instance(id), arguments: arguments.copy(), site));
@@ -660,7 +735,7 @@ fn somewhere(f: sir.Function) -> Span {
 /// The simple type of a value.
 fn simple(p: Program, t: Id<Type>) -> Simple => match p.types[t] {
     .Simple(s) => s,
-    _ => panic("`check` allows this only for simple types"),
+    _ => panic("`check` allows this only for simple types, not `{p.show(t)}`"),
 };
 
 /// The word that a literal is. `none` if it isn't one.

@@ -1,4 +1,4 @@
-import ~/base.{Id, Span};
+import ~/base.{Id, round_up, Span};
 import ~/check.{Arithmetic};
 import ~/collect.{Collected};
 import ~/names.{DeclaredFunction};
@@ -15,6 +15,13 @@ struct Builtin {
     /// The type of a method that a trait declares.
     on: Option<Id<Type>>,
 }
+
+/// The size of the memory that each thread has for itself, as `std/sys` says it.
+val LOCALS: Int = 4096;
+
+/// What it begins with: the limit of the stack, its own address, and a number for programs without
+/// a system.
+val FIRST_LOCALS: Int = 24;
 
 impl Translator {
     /// The call of a function that the compiler implements, which gives a value of the type `ty`.
@@ -61,7 +68,7 @@ impl Translator {
             ("eq", [.Word(a), .Word(b)]) => {
                 some(.Word(try self.comparison(all, a, .Equal, b, s, at)))
             }
-            ("neg", [.Word(a)]) => some(.Word(self.single(.Negate, a, s, at))),
+            ("neg", [.Word(a)]) => some(.Word(self.single(all, .Negate, a, s, at))),
             ("copy", [one]) | ("as_nanos", [one]) => some(one),
             ("default", []) => {
                 val zero = self.number(0);
@@ -191,6 +198,7 @@ impl Translator {
                     val align = layout.align.max(lengths.first() ?? 1);
                     return some(.Word(self.static_of(t, layout.size, align)));
                 }
+                ("local_of", _) => return some(.Word(self.local_of(t, layout))),
                 ("read_at" | "volatile_read_at", [.Word(from)]) => {
                     val found = self.read_at(all, Address { base: .Word(from), offset: 0 }, ty);
                     // The memory can change before the value is used.
@@ -239,6 +247,23 @@ impl Translator {
                 self.push(.Frame(to));
                 some(.Word(to))
             }
+            // What the memory of a thread begins with.
+            ("stack_limit", _) => some(.Word(self.local_at(0))),
+            ("call_table", _) => {
+                some(.Word(self.address_word(Address { base: .Calls, offset: 0 })))
+            }
+            ("land_at", [.Word(frame), .Word(to)]) => {
+                self.push(.Land(frame, to));
+                some(.Nothing)
+            }
+            ("has_c", _) => some(.Word(self.number(0))),
+            // Without a C library, nothing gets here.
+            ("call_c", _) | ("c_names", _) | ("c_table", _) => some(.Word(self.number(0))),
+            ("panic", [.At(message)]) => {
+                val text = self.address_word(message);
+                try self.run(all, .StartPanic, [text], some(at));
+                some(.Nothing)
+            }
             ("syscall", [.., arguments]) => self.system_call(lengths, arguments, at),
             // The processor keeps the order, except for a read after a write. The strongest
             // order is always right.
@@ -250,6 +275,23 @@ impl Translator {
             ("compiler_fence", _) => some(.Nothing),
             _ => self.refuse(at, missing),
         }
+    }
+
+    /// The address in the memory of a thread.
+    fn local_at(mut self, offset: Int) -> Id<Word> {
+        val to = self.new_word(.Whole);
+        self.push(.Local(to, offset));
+        to
+    }
+
+    /// The memory that a type has once in each thread.
+    fn local_of(mut self, t: Id<Type>, layout: Layout) -> Id<Word> {
+        if self.locals.get(t) is some(known) { return self.local_at(known); }
+        val start = round_up(self.locals_end, layout.align);
+        assert(start + layout.size <= LOCALS, "the threads need more memory");
+        self.locals_end = start + layout.size;
+        self.locals[t] = start;
+        self.local_at(start)
     }
 
     /// The memory that a type has once in the program.

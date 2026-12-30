@@ -1,6 +1,6 @@
 import ~/base.{Id, Span};
 import ~/check.{Arithmetic, Comparison};
-import ~/collect.{Collected};
+import ~/collect.{Collected, Helper};
 import ~/sir.{Single};
 import ~/types.{Simple, WholeNumber};
 
@@ -8,6 +8,7 @@ import ~/types.{Simple, WholeNumber};
 // for (R2123, R2130).
 
 /// A part of the message of a panic.
+@derive(Copy)
 enum Said {
     Text(Str),
     /// The number of this type that is in the word.
@@ -96,38 +97,44 @@ impl Translator {
     }
 
     /// Goes to a block of its own if the word is 1, and panics there.
-    fn panic_if(mut self, wrong: Id<Word>, message: List<Said>, at: Span) -> () {
+    fn panic_if(mut self, all: Collected, wrong: Id<Word>, message: List<Said>, at: Span) -> () {
         val (rare, next) = (self.new_block(), self.new_block());
         self.finish(.If(wrong, then: rare, other: next));
         self.now.current = rare;
-        self.panic_with(message, at);
+        self.panic_with(all, message, at);
         self.now.current = next;
     }
 
-    /// The steps that write the message of a panic, and end the block.
-    fn panic_with(mut self, message: List<Said>, at: Span) -> () {
-        self.say("panic: ", at);
+    /// The call for a panic with this message, which ends the block. Texts and numbers follow each
+    /// other in it, and a text begins and ends it.
+    fn panic_with(mut self, all: Collected, message: List<Said>, at: Span) -> () {
+        mut (arguments, numbers, signed): (List<Id<Word>>, Int, Bool) = ([], 0, true);
+        if message.first() is some(.Number(_, _)) {
+            val to = self.literal_text(b"");
+            arguments.push(self.address_word(to));
+        }
         for part in message {
             match part {
-                .Text(text) => self.say(text, at),
+                .Text(text) => {
+                    val to = self.literal_text(text.to_bytes());
+                    arguments.push(self.address_word(to));
+                }
                 .Number(w, s) => {
-                    val site = self.site(at);
-                    val callee: Callee = .SayNumber(signed: s.has_sign());
-                    self.push(.Call(to: none, callee, arguments: [w], site));
+                    arguments.push(w);
+                    numbers += 1;
+                    signed = s.has_sign();
                 }
             }
         }
-        val site = self.site(at);
-        self.push(.Call(to: none, callee: .Panic, arguments: [], site));
+        val h: Helper = match (numbers, signed) {
+            (0, _) => .StartPanic,
+            (1, true) => .PanicInt,
+            (1, false) => .PanicUInt,
+            (_, true) => .PanicInts,
+            (_, false) => .PanicUInts,
+        };
+        _ = self.run(all, h, arguments, some(at));
         self.finish(.Nowhere);
-    }
-
-    /// Writes a part of the message of a panic.
-    fn say(mut self, text: Str, at: Span) -> () {
-        val start = self.address_word(Address { base: .Data(self.text(text)), offset: 0 });
-        val count = self.number(text.len());
-        val site = self.site(at);
-        self.push(.Call(to: none, callee: .Say, arguments: [start, count], site));
     }
 
     // ---- Operators ---------------------------------------------------------------
@@ -144,17 +151,17 @@ impl Translator {
     ) -> Option<Id<Word>> {
         if s.is_fraction() { return self.of_floats(all, left, operator, right, s, at); }
         match operator {
-            .Add => some(self.checked(left, .Add, right, "+", s, at)),
-            .Subtract => some(self.checked(left, .Subtract, right, "-", s, at)),
-            .Multiply => some(self.checked(left, .Multiply, right, "*", s, at)),
-            .Divide | .Remainder => some(self.division(left, operator, right, s, at)),
+            .Add => some(self.checked(all, left, .Add, right, "+", s, at)),
+            .Subtract => some(self.checked(all, left, .Subtract, right, "-", s, at)),
+            .Multiply => some(self.checked(all, left, .Multiply, right, "*", s, at)),
+            .Divide | .Remainder => some(self.division(all, left, operator, right, s, at)),
             .WrapAdd => some(self.wrapped(left, .Add, right, s)),
             .WrapSubtract => some(self.wrapped(left, .Subtract, right, s)),
             .WrapMultiply => some(self.wrapped(left, .Multiply, right, s)),
             .And => some(self.compute(left, .And, right)),
             .Or => some(self.compute(left, .Or, right)),
             .Xor => some(self.compute(left, .Xor, right)),
-            .ShiftLeft | .ShiftRight => some(self.shift(left, operator, right, s, at)),
+            .ShiftLeft | .ShiftRight => some(self.shift(all, left, operator, right, s, at)),
         }
     }
 
@@ -188,6 +195,7 @@ impl Translator {
     /// The same, with a panic if it doesn't fit.
     fn checked(
         mut self,
+        all: Collected,
         left: Id<Word>,
         operation: Operation,
         right: Id<Word>,
@@ -196,13 +204,14 @@ impl Translator {
         at: Span,
     ) -> Id<Word> {
         val (to, failed) = self.result_and_failed(left, operation, right, s);
-        self.panic_if(failed, too_large(sign, s), at);
+        self.panic_if(all, failed, too_large(sign, s), at);
         to
     }
 
     /// `/` or `%`. The processor can't divide by 0, nor the smallest number by -1.
     fn division(
         mut self,
+        all: Collected,
         left: Id<Word>,
         operator: Arithmetic,
         right: Id<Word>,
@@ -211,14 +220,14 @@ impl Translator {
     ) -> Id<Word> {
         val zero = self.number(0);
         val by_zero = self.compare(right, .Equal, zero, signed: false);
-        self.panic_if(by_zero, [.Text("division by zero")], at);
+        self.panic_if(all, by_zero, [.Text("division by zero")], at);
         val signed = s.has_sign();
         if signed {
             val (least, minus) = (self.number(least_of(s)), self.number(-1));
             val a = self.compare(left, .Equal, least, signed: false);
             val b = self.compare(right, .Equal, minus, signed: false);
             val both = self.compute(a, .And, b);
-            self.panic_if(both, too_large(operator.symbol(), s), at);
+            self.panic_if(all, both, too_large(operator.symbol(), s), at);
         }
         val operation: Operation = if operator == .Divide {
             .Divide(signed: signed)
@@ -231,6 +240,7 @@ impl Translator {
     /// `<<` or `>>` by an `Int`.
     fn shift(
         mut self,
+        all: Collected,
         left: Id<Word>,
         operator: Arithmetic,
         by: Id<Word>,
@@ -241,7 +251,7 @@ impl Translator {
         val bits = self.number(s.size() * 8);
         val wrong = self.compare(by, .GreaterEqual, bits, signed: false);
         val end = " bits of an `{s:?}`";
-        self.panic_if(wrong, [.Text("a shift by "), .Number(by, .Int), .Text(end)], at);
+        self.panic_if(all, wrong, [.Text("a shift by "), .Number(by, .Int), .Text(end)], at);
         if operator == .ShiftLeft { return self.wrapped(left, .ShiftLeft, by, s); }
         self.compute(left, .ShiftRight(signed: s.has_sign()), by)
     }
@@ -298,7 +308,9 @@ impl Translator {
     }
 
     /// `-x`, `!x` or `~x`.
-    fn single(mut self, operator: Single, of: Id<Word>, s: Simple, at: Span) -> Id<Word> {
+    fn single(mut self, all: Collected, operator: Single, of: Id<Word>, s: Simple, at: Span) -> Id<
+        Word,
+    > {
         match operator {
             .Not => {
                 val one = self.number(1);
@@ -319,7 +331,7 @@ impl Translator {
             }
             .Negate => {
                 val zero = self.number(0);
-                self.checked(zero, .Subtract, of, "-", s, at)
+                self.checked(all, zero, .Subtract, of, "-", s, at)
             }
             .Convert => panic("`converted` does this"),
         }
@@ -370,12 +382,12 @@ impl Translator {
                 if least < least_wanted {
                     val low = self.number(least_wanted);
                     val wrong = self.compare(x, .Less, low, signed: true);
-                    self.panic_if(wrong, [.Number(x, from), .Text(end)], at);
+                    self.panic_if(all, wrong, [.Number(x, from), .Text(end)], at);
                 }
                 if largest_of(from) > largest_of(to) {
                     val high = self.number(Int(largest_of(to)));
                     val wrong = self.compare(x, .Greater, high, signed: from.has_sign());
-                    self.panic_if(wrong, [.Number(x, from), .Text(end)], at);
+                    self.panic_if(all, wrong, [.Number(x, from), .Text(end)], at);
                 }
                 some(x)
             }

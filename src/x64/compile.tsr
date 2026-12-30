@@ -3,7 +3,6 @@ import ~/check.{Comparison};
 import ~/lir.{
     Address,
     Block,
-    Callee,
     Conversion,
     End,
     Function,
@@ -22,6 +21,9 @@ val ARGUMENTS: List<Register> = [.Rdi, .Rsi, .Rdx, .Rcx, .R8, .R9];
 val FLOAT_ARGUMENTS: Int = 8;
 /// Those for a system call, with its number.
 val SYSTEM: List<Register> = [.Rax, .Rdi, .Rsi, .Rdx, .R10, .R8, .R9];
+
+/// The largest frame of a function that needs no stack check if it calls nothing.
+val SMALL: Int = 4096;
 
 /// The registers in which a step computes floats.
 val X0 = FloatRegister(0);
@@ -68,7 +70,10 @@ pub fn compile(f: Function) -> Piece {
     // `rsp` is a multiple of 16 at each call.
     val size = round_up(below + most_on_stack(f) * 8, 16);
     mut c = Compiler { a, slots, blocks, kinds };
-    c.a.enter(size);
+    c.a.push(.Rbp);
+    c.a.move(to: .Rbp, from: .Rsp);
+    val rare = if f.is_checked && (size > SMALL || calls(f)) { some(c.check(size)) } else { none };
+    c.a.address(to: .Rsp, base: .Rsp, offset: -size);
     val cleaning = f.blocks
         .ids()
         .flat_map(fn(b) => f.blocks[b].steps.filter_map(fn(s) => s.after()))
@@ -80,7 +85,17 @@ pub fn compile(f: Function) -> Piece {
         for s in f.blocks[b].steps { c.step(s); }
         c.end(f.blocks[b].end);
     }
+    if rare is some((full, again)) {
+        c.a.place(full);
+        c.a.call(.Limit);
+        c.a.jump(again);
+    }
     c.a.finish()
+}
+
+/// Whether the function calls another one.
+fn calls(f: Function) -> Bool {
+    f.blocks.ids().any(fn(b) => f.blocks[b].steps.any(fn(s) => s is .Call(_, _, _, _)))
 }
 
 /// How many arguments the function passes on the stack at most. Their memory is part of the
@@ -110,6 +125,19 @@ struct Compiler {
 fn place_of(w: Id<Word>) -> Int => -8 * (w.index() + 1);
 
 impl Compiler {
+    /// The stack check for a frame with so many bytes. It gives the label for a stack that is used
+    /// up, and the one where the check begins.
+    fn check(mut self, size: Int) -> (Id<Label>, Id<Label>) {
+        val (full, again) = (self.a.label(), self.a.label());
+        self.a.place(again);
+        // Below the limit is room for a small frame.
+        val end: Register = if size > SMALL { .Rax } else { .Rsp };
+        if size > SMALL { self.a.address(to: .Rax, base: .Rsp, offset: -size); }
+        self.a.compare_local(end, offset: 0);
+        self.a.jump_if(.Below, full);
+        (full, again)
+    }
+
     /// Loads a word from its place on the stack. Of a float, these are the bits.
     fn get(mut self, to: Register, w: Id<Word>) -> () {
         val width: Width = if self.kinds[w] == .Float32 { .Four } else { .Eight };
@@ -141,6 +169,10 @@ impl Compiler {
             .Slot(s) => (.Rbp, self.slots[s] + address.offset),
             .Data(d) => {
                 self.a.address_of(through, .Data(d));
+                (through, address.offset)
+            }
+            .Calls => {
+                self.a.address_of(through, .Sites);
                 (through, address.offset)
             }
             .Word(w) => {
@@ -214,7 +246,14 @@ impl Compiler {
             .Convert(to, of, how) => self.convert(to, of, how),
             .Call(to, callee, arguments, site) => {
                 self.pass(arguments);
-                self.a.call_from(symbol(callee), site.at, site.after.map(fn(b) => self.blocks[b]));
+                val cleanup = site.after.map(fn(b) => self.blocks[b]);
+                match callee {
+                    .Instance(id) => self.a.call_from(.Instance(id), site.at, cleanup),
+                    .At(w) => {
+                        self.get(.Rax, w);
+                        self.a.call_at(.Rax, site.at, cleanup);
+                    }
+                }
                 if to is some(w) {
                     if self.kinds[w] == .Whole {
                         self.set(w, .Rax);
@@ -229,6 +268,17 @@ impl Compiler {
             }
             .Fence => self.a.fence(),
             .Frame(to) => self.set(to, .Rbp),
+            .Local(to, offset) => {
+                // The second word there is its own address.
+                self.a.load_local(.Rax, offset: 8);
+                self.a.address(to: .Rax, base: .Rax, offset);
+                self.set(to, .Rax);
+            }
+            .Land(frame, to) => {
+                self.get(.Rax, to);
+                self.get(.Rbp, frame);
+                self.a.jump_at(.Rax);
+            }
             .System(to, arguments) => {
                 for (r, w) in SYSTEM.zip(arguments) { self.get(r, w); }
                 self.a.system_call();
@@ -480,17 +530,6 @@ impl Compiler {
         self.a.place(done);
     }
 }
-
-/// The piece that a call leads to.
-fn symbol(c: Callee) -> Symbol => match c {
-    .Instance(id) => .Instance(id),
-    .PrintNumber(signed) => .PrintNumber(signed),
-    .PrintBool => .PrintBool,
-    .Say => .Say,
-    .SayNumber(signed) => .SayNumber(signed),
-    .Panic => .Panic,
-    .GoOn => .GoOn,
-};
 
 /// What the processor calls a comparison.
 fn condition(c: Comparison, signed: Bool) -> Condition => match c {

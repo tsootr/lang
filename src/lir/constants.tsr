@@ -18,6 +18,8 @@ enum Computed {
     /// The fields of a struct or a tuple, or the elements of an array.
     Parts(List<Computed>),
     Variant(Int, List<Computed>),
+    /// The bytes of a `Str` or a `Bytes`.
+    Text(Bytes),
 }
 
 /// How many steps the value of a constant may take.
@@ -39,10 +41,14 @@ impl Translator {
         val result = all.facts_of(all.copies[id].function.result).variants[0][0];
         val layout = self.layouts.of(all, result);
         mut memory: List<Byte> = List.from_fn(layout.size, fn(_) => 0);
-        if !self.lay_out(all, value, result, start: 0, memory: &memory) {
+        mut links: List<(Int, Id<Data>)> = [];
+        if !self.lay_out(all, value, result, start: 0, memory: &memory, links: &links) {
             return self.refuse(at, "the value of this constant");
         }
-        some(self.data.add(Data { align: layout.align, content: .Bytes(Bytes.from(memory)) }))
+        some(self.data.add(Data {
+            align: layout.align,
+            content: .Bytes(Bytes.from(memory), links),
+        }))
     }
 
     /// Writes a value of this type into memory, from `start` on. It gives `false` if it can't.
@@ -53,6 +59,7 @@ impl Translator {
         t: Id<Type>,
         start: Int,
         mut memory: List<Byte>,
+        mut links: List<(Int, Id<Data>)>,
     ) -> Bool {
         val layout = self.layouts.of(all, t);
         val facts = all.facts_of(t);
@@ -60,6 +67,12 @@ impl Translator {
             .Whole(n) => {
                 val s = simple(all.program, t);
                 put(&memory, start, s.size(), n);
+                true
+            }
+            .Text(b) => {
+                // The address of the bytes and their number. There is no owner.
+                if !b.is_empty() { links.push((start, self.text(b))); }
+                put(&memory, start + 8, size: 8, n: Int128(b.len()));
                 true
             }
             .Fraction(x) => match all.program.types[t] {
@@ -82,23 +95,23 @@ impl Translator {
                     fn((i, part)) => match item {
                         some(one) => {
                             val size = self.layouts.of(all, one).size;
-                            self.lay_out(all, part, one, start + i * size, &memory)
+                            self.lay_out(all, part, one, start + i * size, &memory, &links)
                         }
                         none => {
                             val at = start + layout.fields[i];
-                            self.lay_out(all, part, facts.fields[i], at, &memory)
+                            self.lay_out(all, part, facts.fields[i], at, &memory, &links)
                         }
                     },
                 )
             }
             .Variant(n, parts) => {
                 if layout.same_as is some(inside) {
-                    return n == 0 && self.lay_out(all, parts[0], inside, start, &memory);
+                    return n == 0 && self.lay_out(all, parts[0], inside, start, &memory, &links);
                 }
                 put(&memory, start, layout.tag.size(), Int128(n));
                 parts.enumerate().all(fn((i, part)) {
                     val at = start + layout.variants[n][i];
-                    self.lay_out(all, part, facts.variants[n][i], at, &memory)
+                    self.lay_out(all, part, facts.variants[n][i], at, &memory, &links)
                 })
             }
         }
@@ -207,6 +220,8 @@ impl Running {
         match op {
             .Literal(.Unit) => some(.Parts([])),
             .Literal(.Fraction(x)) => some(.Fraction(x)),
+            .Literal(.Text(s)) => some(.Text(s.to_bytes())),
+            .Literal(.Bytes(b)) => some(.Text(b.copy())),
             .Literal(l) => some(.Whole(try whole_of(l))),
             .Copy(place) | .Move(place) | .Borrow(place) => self.read(all, code.function, place),
             .Make(values) | .Collection(.List, values) => {

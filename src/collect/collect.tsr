@@ -22,7 +22,7 @@
 //! program itself. What a program uses of it goes through the stages here, all functions
 //! that are missing at a time.
 
-import ~/base.{Along, Id, Table};
+import ~/base.{Along, Id, Span, Table};
 import ~/check.{Bodies, BodyOf, check_bodies, check_places};
 import ~/diag.{Diagnostic};
 import ~/lower.{Functions, Learned, lower_bodies};
@@ -71,10 +71,28 @@ impl Collected {
         self.destroyers.get(t).map(fn(d) => d.copy()) ?? panic("`collect` asks for each type")
     }
 
+    /// The module of the library in which some code stands. `none` for that of another package, and
+    /// for what the compiler writes.
+    pub fn library_module(self, id: Id<Instance>) -> Option<Str> {
+        if self.instances[id].of is .Destroy(_) { return none; }
+        val at = try first_place(self.copies[id].function);
+        val m = self.program.packages.files[self.program.packages.file_at(at)].module;
+        if self.program.packages.modules[m].package != self.program.packages.library {
+            return none;
+        }
+        some(self.program.packages.modules[m].path.copy())
+    }
+
     /// What is known about a type of the program.
     pub fn facts_of(self, t: Id<Type>) -> Arc<Facts> {
         self.facts.get(t) ?? panic("`collect` finds every type")
     }
+}
+
+/// The place of the first step of a function.
+fn first_place(f: sir.Function) -> Option<Span> {
+    for b in f.blocks.ids() { if f.blocks[b].steps.first() is some(s) { return some(s.at); } }
+    none
 }
 
 /// Some code, and the types that it is for.
@@ -110,6 +128,8 @@ pub enum Target {
     /// A function that the compiler implements, for these types. A method of a trait that a
     /// derive or the language gives has the type that it is called on.
     Builtin(Id<DeclaredFunction>, List<Id<Type>>, on: Option<Id<Type>>),
+    /// The function that a value brings along: it destroys what a closure captured.
+    OfValue,
     /// Something that can't become machine code yet, and what it is.
     Later(Str),
 }
@@ -117,7 +137,52 @@ pub enum Target {
 /// A function of `std/runtime` that no program calls itself. `lir` does it where a step needs
 /// more than the processor can do.
 @derive(Plain, Eq, Hash, Debug)
-pub enum Helper { GrowFloat, ShrinkFloat, FloatRest }
+pub enum Helper {
+    GrowFloat,
+    ShrinkFloat,
+    FloatRest,
+    /// Joins texts that lie one after the other.
+    JoinTexts,
+    /// One more value has a text.
+    KeepText,
+    /// A value with a text is destroyed.
+    EndText,
+    /// Compares two texts.
+    CompareTexts,
+    ShowInt,
+    ShowUInt,
+    ShowBool,
+    ShowChar,
+    ShowDuration,
+    /// Writes a text to the output.
+    WriteOut,
+    /// The first function that a program calls.
+    StartProgram,
+    /// A panic with this message.
+    StartPanic,
+    /// The same with a number between two texts.
+    PanicInt,
+    PanicUInt,
+    /// With two numbers between three texts.
+    PanicInts,
+    PanicUInts,
+    /// A panic goes on in the caller.
+    GoOn,
+    /// The stack is used up.
+    AtLimit,
+}
+
+/// Those that every program needs.
+val ALWAYS: List<Helper> = [
+    .StartProgram,
+    .StartPanic,
+    .PanicInt,
+    .PanicUInt,
+    .PanicInts,
+    .PanicUInts,
+    .GoOn,
+    .AtLimit,
+];
 
 impl Helper {
     /// How it is declared there.
@@ -125,6 +190,24 @@ impl Helper {
         .GrowFloat => "grow_float",
         .ShrinkFloat => "shrink_float",
         .FloatRest => "float_rest",
+        .JoinTexts => "join",
+        .KeepText => "keep_text",
+        .EndText => "end_text",
+        .CompareTexts => "compare",
+        .ShowInt => "show_int",
+        .ShowUInt => "show_uint",
+        .ShowBool => "show_bool",
+        .ShowChar => "show_char",
+        .ShowDuration => "show_duration",
+        .WriteOut => "write_out",
+        .StartProgram => "start_program",
+        .StartPanic => "start_panic",
+        .PanicInt => "panic_int",
+        .PanicUInt => "panic_uint",
+        .PanicInts => "panic_ints",
+        .PanicUInts => "panic_uints",
+        .GoOn => "go_on",
+        .AtLimit => "at_limit",
     };
 }
 
@@ -136,6 +219,8 @@ struct Collector {
     helpers: Map<Helper, Id<Instance>>,
     destroyers: Map<Id<Type>, Option<Target>>,
     learned: Learned,
+    /// The types of which everything is found that a program needs for them.
+    known: Set<Id<Type>>,
     /// What can't be done yet.
     later: List<Diagnostic>,
 }
@@ -143,6 +228,14 @@ struct Collector {
 /// Everything that `main` can reach. If a function of the library can't go through all stages
 /// yet, this says so.
 pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, List<Diagnostic>) {
+    collect_with(checked, main, ALWAYS)
+}
+
+/// The same with these functions of the runtime, for tests that don't need them.
+fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<Helper>) -> (
+    Collected,
+    List<Diagnostic>,
+) {
     val Checked { program, bodies: known, functions: lowered } = checked;
     mut (p, bodies, functions) = (program, known, lowered);
     mut c = Collector {
@@ -152,9 +245,11 @@ pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, 
         helpers: [:],
         destroyers: [:],
         learned: Learned.new(p, bodies.implementations),
+        known: Set.new(),
         later: [],
     };
     _ = c.instance(Instance { of: .Body(.Function(main)), types: [], of_trait: none });
+    for h in needed { _ = c.help(p, h); }
     mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
         Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
         [],
@@ -218,16 +313,23 @@ impl Collector {
     }
 
     /// A function of `std/runtime` is needed.
-    fn help(mut self, p: Program, h: Helper) -> () {
-        if self.helpers.contains_key(h) { return; }
+    fn help(mut self, p: Program, h: Helper) -> Id<Instance> {
+        if self.helpers.get(h) is some(known) { return known; }
         val m = p.packages.module(p.packages.library, "runtime")
             ?? panic("the library has the module `std/runtime`");
         val f = p.names.function_in(m, h.name()) ?? panic("`std/runtime` has `{h.name()}`");
-        self.helpers[h] = self.instance(Instance {
-            of: .Body(.Function(f)),
-            types: [],
-            of_trait: none,
-        });
+        val id = self.instance(Instance { of: .Body(.Function(f)), types: [], of_trait: none });
+        self.helpers[h] = id;
+        id
+    }
+
+    /// A function of `std/runtime` for values of the type `t`.
+    fn help_with(mut self, p: Program, name: Str, t: Id<Type>) -> Id<Instance> {
+        val m = p.packages.module(p.packages.library, "runtime")
+            ?? panic("the library has the module `std/runtime`");
+        val f = p.names.function_in(m, name) ?? panic("`std/runtime` has `{name}`");
+        val types = named(p.functions[f].generics).zip([t]);
+        self.instance(Instance { of: .Body(.Function(f)), types, of_trait: none })
     }
 
     /// The declarations of the instances behind the first `done` ones that have no SIR yet.
@@ -273,5 +375,5 @@ pub fn collected_of(text: Str) -> Collected {
     val (functions, _) = check_ownership(p, bodies, steps);
     val main = p.names.functions.ids().find(fn(f) => p.functions[f].name.text == "main")
         ?? panic("the text has a `main`");
-    collect(Checked { program: p, bodies, functions }, main).0
+    collect_with(Checked { program: p, bodies, functions }, main, []).0
 }

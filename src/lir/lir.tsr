@@ -48,7 +48,7 @@
 //!
 //! So only a call can lead to a panic. If something has to be destroyed then, the call names the
 //! block that does it. The runtime goes on there, with the frame of the function as it was. At its
-//! end, the block calls `GoOn`, and the panic goes on in the caller.
+//! end, the block calls the runtime again, and the panic goes on in the caller.
 //!
 //! # Files
 //!
@@ -63,7 +63,7 @@
 
 import ~/base.{Id, Span, Table};
 import ~/check.{Comparison};
-import ~/collect.{Collected, Instance};
+import ~/collect.{Collected, Helper, Instance};
 import ~/diag.{Diagnostic};
 
 /// Everything that a program is made of.
@@ -80,6 +80,9 @@ pub struct Function {
     pub words: Table<Word>,
     /// The first one is where the function begins.
     pub blocks: Table<Block>,
+    /// Whether it asks at its start if there is room on the stack. The runtime needs the room that
+    /// is left then, so its functions don't ask.
+    pub is_checked: Bool,
 }
 
 /// Memory with a size and an alignment, in the frame of a function.
@@ -90,8 +93,9 @@ pub struct Data { pub align: Int, pub content: Content }
 
 /// What is in such memory at first.
 pub enum Content {
-    /// These bytes, which never change.
-    Bytes(Bytes),
+    /// These bytes, which never change. The addresses of other data are missing at the places in
+    /// the list.
+    Bytes(Bytes, List<(Int, Id<Data>)>),
     /// So many zeros, which the program can change.
     Zeros(Int),
 }
@@ -146,6 +150,11 @@ pub enum Step {
     Fence,
     /// The address of the frame of the function.
     Frame(to: Id<Word>),
+    /// The address of the memory that each thread has for itself, so many bytes from its start.
+    Local(to: Id<Word>, offset: Int),
+    /// Leaves the function, and goes on at an address in the one whose frame this is. Nothing
+    /// follows.
+    Land(frame: Id<Word>, to: Id<Word>),
     /// Calls the system. The first argument is the number of the call.
     System(to: Id<Word>, arguments: List<Id<Word>>),
 }
@@ -205,18 +214,9 @@ pub enum Shared {
 @derive(Plain, Eq, Debug)
 pub enum Callee {
     Instance(Id<Instance>),
-    /// Prints a number, and a new line.
-    PrintNumber(signed: Bool),
-    /// Prints `true` or `false`, and a new line.
-    PrintBool,
-    /// Writes so many bytes from an address on, as a part of the message of a panic.
-    Say,
-    /// The same for a number.
-    SayNumber(signed: Bool),
-    /// Writes the last part of the message, and where the program was. It doesn't come back.
-    Panic,
-    /// The panic goes on in the caller. It doesn't come back either.
-    GoOn,
+    /// The code at this address, of a function that is a value. Before its arguments, it gets the
+    /// address of what it captured, or 0.
+    At(Id<Word>),
 }
 
 /// Where a block leads.
@@ -246,6 +246,8 @@ pub struct Address { pub base: Base, pub offset: Int }
 pub enum Base {
     Slot(Id<Slot>),
     Data(Id<Data>),
+    /// The table of all calls, which `link` makes.
+    Calls,
     /// The word is an address.
     Word(Id<Word>),
 }
@@ -256,7 +258,7 @@ impl Address {
 
     /// The words that it needs.
     fn uses(self) -> List<Id<Word>> => match self.base {
-        .Slot(_) | .Data(_) => [],
+        .Slot(_) | .Data(_) | .Calls => [],
         .Word(w) => [w],
     };
 }
@@ -283,7 +285,7 @@ impl Width {
 impl Content {
     /// How many bytes it has.
     pub fn len(self) -> Int => match self {
-        .Bytes(all) => all.len(),
+        .Bytes(all, _) => all.len(),
         .Zeros(count) => count,
     };
 }
@@ -330,14 +332,16 @@ impl Step {
             | .Convert(to, _, _)
             | .Shared(to, _, _, _)
             | .Frame(to)
+            | .Local(to, _)
             | .System(to, _) => [to],
         .Call(to, _, _, _) => to.map_or([], fn(w) => [w]),
-        .Store(_, _, _) | .Copy(_, _, _) | .Move(_, _, _) | .Fence => [],
+        .Store(_, _, _) | .Copy(_, _, _) | .Move(_, _, _) | .Fence | .Land(_, _) => [],
     };
 
     /// The words that it needs.
     pub fn uses(self) -> List<Id<Word>> => match self {
-        .Arguments(_) | .Number(_, _) | .Fence | .Frame(_) => [],
+        .Arguments(_) | .Number(_, _) | .Fence | .Frame(_) | .Local(_, _) => [],
+        .Land(frame, to) => [frame, to],
         .AddressOf(_, address) | .Load(_, address, _, _) => address.uses(),
         .Store(to, from, _) => {
             mut all = to.uses();
@@ -354,6 +358,11 @@ impl Step {
         .Compute(_, left, _, right)
             | .Checked(_, _, left, _, right, _)
             | .Compare(_, left, _, right, _) => [left, right],
+        .Call(_, .At(code), arguments, _) => {
+            mut all = arguments.copy();
+            all.push(code);
+            all
+        }
         .Call(_, _, arguments, _) | .System(_, arguments) => arguments.copy(),
         .Shared(_, at, how, _) => match how {
             .Swap(w) | .Add(w) => [at, w],
@@ -387,12 +396,16 @@ impl End {
 pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
     mut t = Translator.new(all);
     t.check_main(all);
+    // The program itself calls `main`, and these two.
     mut called = [all.instances.ids()[0]];
+    for h in [Helper.StartProgram, .AtLimit] {
+        if all.helpers.get(h) is some(id) { called.push(id); }
+    }
     mut seen = Set.of(called.copy());
     mut functions: List<(Id<Instance>, Function)> = [];
     while functions.len() < called.len() {
         val id = called[functions.len()];
-        val f = t.function(all, all.copies[id], is_shown: all.instances[id].of is .Body(_));
+        val f = t.function(all, id);
         for other in f.calls() { if seen.insert(other) { called.push(other); } }
         functions.push((id, f));
     }

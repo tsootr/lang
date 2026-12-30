@@ -3,8 +3,7 @@
 //! ```text
 //! header of the file          64 bytes
 //! three entries               56 bytes each, for the system
-//! Start                       the runtime
-//! PrintBool …
+//! Start, Limit                the start of the program, and the end of its stack
 //! main                        the functions
 //! f …
 //! data                        texts and constants
@@ -23,13 +22,13 @@
 //! # The table of sites
 //!
 //! A panic knows only addresses, and has to show places in the source. So the
-//! table has an entry for each call. It begins with the number of entries, and
-//! each entry has four numbers of four bytes: the distance from the entry to
-//! where the call returns, the distance to where the function cleans up after a
-//! panic, the distance to its line of text, and the length of this line. Without
-//! a place to clean up, or without a line, the numbers are 0. The lines follow.
+//! table has an entry for each call, and `std/runtime/panics.tsr` reads it. It begins with the
+//! number of entries, in eight bytes. Each entry has three numbers of four bytes: the address
+//! where the call returns, the one where the function cleans up after a panic, and that of its
+//! line of text. Without a place to clean up, or without a line, the number is 0. The entries are
+//! sorted, so that one is found quickly. A line begins with its length, in eight bytes.
 
-import ~/base.{round_up, Sources, Table};
+import ~/base.{Id, round_up, Sources, Table};
 import ~/lir.{Data};
 import ~/x64.{Piece, Symbol, with_distances};
 
@@ -60,15 +59,17 @@ pub fn link(
         end += piece.bytes.len();
     }
     // Where the bytes of each constant begin, and how many zeros are before them.
-    mut constants: List<(Int, Bytes)> = [];
+    mut constants: List<(Int, Id<Data>)> = [];
     for d in data.ids() {
-        if data[d].content is .Bytes(all) {
+        if data[d].content is .Bytes(all, _) {
             val start = round_up(end, data[d].align);
-            constants.push((start - end, all.copy()));
+            constants.push((start - end, d));
             starts[.Data(d)] = start;
             end = start + all.len();
         }
     }
+    val before_table = round_up(end, 8) - end;
+    end += before_table;
     starts[.Sites] = end;
     val table = sites(pieces, starts, end, sources, name_of);
 
@@ -84,9 +85,6 @@ pub fn link(
             last += count;
         }
     }
-    last = round_up(last, 8);
-    starts[.State] = last;
-    last += 8;
     out.write(headers(size, start: first, changing, zeros: last - changing));
     for (symbol, piece) in pieces {
         val here = start_of(starts, symbol);
@@ -95,10 +93,19 @@ pub fn link(
             piece.links.map(fn(l) => (l.at, start_of(starts, l.to) - (here + l.at + 4))),
         ));
     }
-    for (gap, all) in constants {
+    for (gap, d) in constants {
         for _ in 0..gap { out.write_byte(0); }
-        out.write(all);
+        if data[d].content is .Bytes(all, links) {
+            mut written = 0;
+            for (at, to) in links {
+                out.write(all.slice(written..at));
+                out.put_i64_le(BASE + start_of(starts, .Data(to)));
+                written = at + 8;
+            }
+            out.write(all.slice(written..all.len()));
+        }
     }
+    for _ in 0..before_table { out.write_byte(0); }
     out.write(table);
     out.finish()
 }
@@ -116,31 +123,35 @@ fn sites(
     sources: Sources,
     name_of: fn(Symbol) -> Str,
 ) -> Bytes {
-    mut lines: List<(Int, Option<Int>, Str)> = [];
+    mut entries: List<(Int, Int, Option<Str>)> = [];
     for (symbol, piece) in pieces {
+        val here = BASE + start_of(starts, symbol);
         for s in piece.sites {
-            val line = match s.source {
-                some(source) => {
-                    val at = sources.start(source);
-                    "  at {sources[source.file].name}:{at.line}:{at.column} in `{name_of(symbol)}`\n"
-                }
-                none => "",
-            };
-            val here = start_of(starts, symbol);
-            lines.push((here + s.after, s.cleanup.map(fn(n) => here + n), line));
+            val line = s.source.map(fn(source) {
+                val at = sources.start(source);
+                "at {sources[source.file].name}:{at.line}:{at.column} in `{name_of(symbol)}`"
+            });
+            entries.push((here + s.after, s.cleanup.map_or(0, fn(n) => here + n), line));
         }
     }
-    mut table = BytesBuilder.new();
-    mut texts = BytesBuilder.new();
-    table.put_i32_le(Int32(lines.len()));
-    val first_text = start + 4 + 16 * lines.len();
-    for (after, cleanup, line) in lines {
-        val entry = start + table.len();
-        table.put_i32_le(Int32(after - entry));
-        table.put_i32_le(Int32(cleanup.map_or(0, fn(n) => n - entry)));
-        table.put_i32_le(Int32(first_text + texts.len() - entry));
-        table.put_i32_le(Int32(line.len()));
-        texts.write(line.to_bytes());
+    mut (table, texts) = (BytesBuilder.new(), BytesBuilder.new());
+    table.put_i64_le(entries.len());
+    val first_text = BASE + start + 8 + 12 * entries.len();
+    // Calls at the same place share their line.
+    mut known: Map<Str, Int> = [:];
+    for (after, cleanup, line) in entries.sorted_by_key(fn(e) => e.0) {
+        val text = match line {
+            some(s) => known.get(s)
+                ?? {
+                    val at = first_text + texts.len();
+                    texts.put_i64_le(s.len());
+                    texts.write(s.to_bytes());
+                    known[s.copy()] = at;
+                    at
+                },
+            none => 0,
+        };
+        for n in [after, cleanup, text] { table.put_i32_le(Int32(n)); }
     }
     table.write(texts.finish());
     table.finish()
