@@ -158,17 +158,13 @@ pub enum Owner {
 }
 
 /// The declaration that something is written in. Its bounds hold there.
-@derive(Plain, Eq, Debug)
+@derive(Plain, Eq, Hash, Debug)
 pub enum Place {
     Declared(Id<Declared>),
     Block(Id<Block>),
     Function(Id<DeclaredFunction>),
     Test(Id<DeclaredTest>),
 }
-
-/// Code that isn't the body of a function, with the declaration that it is in.
-@derive(Copy)
-pub struct OuterValue { pub file: Id<File>, pub node: Id<Node>, pub place: Place }
 
 /// An `impl` block.
 pub struct Block {
@@ -258,7 +254,12 @@ impl Names {
 
     /// The function `main` of a module, with which a program starts (R0145).
     pub fn main(self, m: Id<Module>) -> Option<Id<DeclaredFunction>> {
-        val d = try self.modules[m].get("main");
+        self.function_in(m, "main")
+    }
+
+    /// The function of a module with this name.
+    pub fn function_in(self, m: Id<Module>, name: Str) -> Option<Id<DeclaredFunction>> {
+        val d = try self.modules[m].get(name);
         match self.declared[d].item {
             .Function(f) if !self.functions[f].item.is_contract() => some(f),
             _ => none,
@@ -345,14 +346,95 @@ impl Names {
         fn((path, name)) => self.modules[try p.module(p.library, path)].get(name),
     );
 
-    /// The code of the program that is neither the body of a function nor the default value of a
-    /// parameter.
-    pub fn outer_values(self, p: Packages) -> List<OuterValue> => outer_values(
-        p,
-        self.declared,
-        self.blocks,
-        self.tests,
-    );
+    /// The code of a declaration that isn't a function: the value of a constant, the default
+    /// values of fields, invariants, the body of each `subscript`, and a test.
+    pub fn code_at(self, place: Place) -> List<Id<Node>> => match place {
+        .Declared(d) => match self.declared[d].item {
+            .Constant(c) => c.value.map_or([], fn(n) => [n]),
+            .Struct(s) => {
+                mut code = s.fields.filter_map(fn(x) => x.default);
+                code.extend(s.invariants.flat_map(fn(c) => c.code()));
+                code
+            }
+            .Trait(_, members) => members.filter_map(code_of_member),
+            .Function(_) | .Enum(_) | .Alias(_) | .Derive(_) => [],
+        }
+        .Block(b) => self.blocks[b].members.filter_map(code_of_member),
+        .Function(_) => [],
+        .Test(t) => {
+            mut code = [self.tests[t].item.body];
+            if self.tests[t].item.cases is some(c) {
+                // The pattern of a property test has types (R2422).
+                code.extend([c.pattern, c.values]);
+                if c.condition is some(n) { code.push(n); }
+            }
+            code
+        }
+    };
+
+    /// The file of a declaration.
+    pub fn file_of(self, place: Place) -> Id<File> => match place {
+        .Declared(d) => self.declared[d].file,
+        .Block(b) => self.blocks[b].file,
+        .Function(f) => self.functions[f].file,
+        .Test(t) => self.tests[t].file,
+    };
+
+    /// All declarations that can have code, in the files for which this holds.
+    fn places(self, holds: fn(Id<File>) -> Bool) -> List<Place> {
+        mut all: List<Place> = self.functions.ids().map(fn(f) => Place.Function(f));
+        all.extend(self.blocks.ids().map(fn(b) => Place.Block(b)));
+        all.extend(self.tests.ids().map(fn(t) => Place.Test(t)));
+        all.extend(self.declared.ids().map(fn(d) => Place.Declared(d)));
+        all.filter(fn(place) => holds(self.file_of(place)))
+    }
+
+    /// Those that are checked.
+    pub fn checked_places(self, p: Packages) -> List<Place> {
+        self.places(fn(file) => p.is_checked(file))
+    }
+
+    /// The functions that are declared inside functions and values, however deep.
+    fn functions_inside(mut self, p: Packages) -> () {
+        for place in self.places(fn(file) => p.has_bodies(file)) {
+            for n in self.code_at(place) {
+                self.inside(p, self.file_of(place), n, in_test: place is .Test(_));
+            }
+        }
+        mut done = 0;
+        // Each of them can have more, which are added behind it.
+        while done < self.functions.len() {
+            val id = self.functions.id(done);
+            done += 1;
+            val file = self.functions[id].file;
+            if !p.has_bodies(file) { continue; }
+            mut code = self.functions[id].item.params.filter_map(fn(q) => q.default);
+            code.extend(self.functions[id].item.code());
+            val in_test = self.functions[id].in_test;
+            for n in code { self.inside(p, file, n, in_test: in_test); }
+        }
+    }
+
+    /// The functions that are declared in some code, without those in one of them.
+    fn inside(mut self, p: Packages, file: Id<File>, code: Id<Node>, in_test: Bool) -> () {
+        for n in p.files[file].tree.declarations_inside(code) {
+            val d = p.files[file].tree.declaration(n);
+            val f = match d.item {
+                .Function(f) => f,
+                // The parser reports all others (R0464).
+                _ => continue,
+            };
+            self.functions_in_code[(file, n)] = self.functions.add(DeclaredFunction {
+                item: f,
+                file,
+                owner: .Inside,
+                visibility: d.visibility,
+                attributes: d.attributes,
+                at: d.at,
+                in_test,
+            });
+        }
+    }
 
     /// The names of the associated types that a trait declares itself.
     pub fn associated(self, d: Id<Declared>) -> List<Str> => match self.declared[d].item {
@@ -422,55 +504,6 @@ impl DeclaredItem {
     fn is_derive(self) -> Bool => self is .Derive(_);
 }
 
-/// The code of the program that is neither the body of a function nor the default value of a
-/// parameter: the values of constants, the default values of fields, invariants, the body of
-/// each `subscript`, and tests.
-fn outer_values(
-    p: Packages,
-    declared: Table<Declared>,
-    blocks: Table<Block>,
-    tests: Table<DeclaredTest>,
-) -> List<OuterValue> {
-    mut found: List<OuterValue> = [];
-    for d in declared.ids() {
-        val file = declared[d].file;
-        if !p.is_checked(file) { continue; }
-        val values = match declared[d].item {
-            .Constant(c) => [c.value],
-            .Struct(s) => {
-                mut code = s.fields.map(fn(x) => x.default);
-                code.extend(s.invariants.flat_map(fn(c) => c.code().map(fn(n) => some(n))));
-                code
-            }
-            .Trait(_, members) => members.map(code_of_member),
-            _ => continue,
-        };
-        for v in values {
-            if v is some(node) { found.push(OuterValue { file, node, place: .Declared(d) }); }
-        }
-    }
-    for b in blocks.ids() {
-        val file = blocks[b].file;
-        if !p.is_checked(file) { continue; }
-        for m in blocks[b].members {
-            if code_of_member(m) is some(node) {
-                found.push(OuterValue { file, node, place: .Block(b) });
-            }
-        }
-    }
-    for t in tests.ids() {
-        val file = tests[t].file;
-        mut code = [tests[t].item.body];
-        if tests[t].item.cases is some(c) {
-            // The pattern of a property test has types (R2422).
-            code.extend([c.pattern, c.values]);
-            if c.condition is some(n) { code.push(n); }
-        }
-        for node in code { found.push(OuterValue { file, node, place: .Test(t) }); }
-    }
-    found
-}
-
 /// The code of a member that isn't a function.
 fn code_of_member(m: Member) -> Option<Id<Node>> => match m.item {
     .Constant(c) => c.value,
@@ -486,12 +519,10 @@ pub fn collect_names(p: Packages) -> (Names, List<Diagnostic>) {
         blocks: Table.new(),
         tests: Table.new(),
         groups: Table.new(),
-        functions_in_code: [:],
         derives: [:],
         problems: [],
     };
     val modules = Along.new(p.modules, fn(m, _) => c.module(p, m));
-    c.functions_inside(p);
     val derives = Along.new(p.modules, fn(m, _) => c.derives.remove(m) ?? [:]);
     mut problems = c.problems;
     mut names = Names {
@@ -500,13 +531,14 @@ pub fn collect_names(p: Packages) -> (Names, List<Diagnostic>) {
         blocks: c.blocks,
         tests: c.tests,
         groups: c.groups,
-        functions_in_code: c.functions_in_code,
+        functions_in_code: [:],
         known: [:],
         modules,
         derives,
         scopes: Along.new(p.files, fn(_, _) => [:]),
         prelude: [:],
     };
+    names.functions_inside(p);
     names.known = known(p, names);
     names.prelude = prelude(p, names);
     names.scopes = Along.new(p.files, fn(file, _) {
@@ -527,7 +559,6 @@ struct Collector {
     blocks: Table<Block>,
     tests: Table<DeclaredTest>,
     groups: Table<Group>,
-    functions_in_code: Map<(Id<File>, Id<Node>), Id<DeclaredFunction>>,
     derives: Map<Id<Module>, Map<Str, Id<Declared>>>,
     problems: List<Diagnostic>,
 }
@@ -706,46 +737,6 @@ impl Collector {
         some(g) => "{self.groups[g].full_name} / {name}",
         none => name.copy(),
     };
-
-    /// The functions that are declared inside functions and values, however deep.
-    fn functions_inside(mut self, p: Packages) -> () {
-        for v in outer_values(p, self.declared, self.blocks, self.tests) {
-            self.inside(p, v.file, v.node, in_test: v.place is .Test(_));
-        }
-        mut done = 0;
-        // Each of them can have more, which are added behind it.
-        while done < self.functions.len() {
-            val id = self.functions.id(done);
-            done += 1;
-            val file = self.functions[id].file;
-            if !p.is_checked(file) { continue; }
-            mut code = self.functions[id].item.params.filter_map(fn(q) => q.default);
-            code.extend(self.functions[id].item.code());
-            val in_test = self.functions[id].in_test;
-            for n in code { self.inside(p, file, n, in_test: in_test); }
-        }
-    }
-
-    /// The functions that are declared in some code, without those in one of them.
-    fn inside(mut self, p: Packages, file: Id<File>, code: Id<Node>, in_test: Bool) -> () {
-        for n in p.files[file].tree.declarations_inside(code) {
-            val d = p.files[file].tree.declaration(n);
-            val f = match d.item {
-                .Function(f) => f,
-                // The parser reports all others (R0464).
-                _ => continue,
-            };
-            self.functions_in_code[(file, n)] = self.functions.add(DeclaredFunction {
-                item: f,
-                file,
-                owner: .Inside,
-                visibility: d.visibility,
-                attributes: d.attributes,
-                at: d.at,
-                in_test,
-            });
-        }
-    }
 
     /// The declarations in a trait or an `impl`.
     fn members(mut self, file: Id<File>, owner: Owner, own all: List<Declaration>) -> List<Member> {

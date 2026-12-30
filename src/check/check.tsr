@@ -35,14 +35,32 @@ import ~/syntax.{Convention, Name, Node};
 import ~/traits.{Implementations, OpenTypes, Solver};
 import ~/types.{already_declared, Parameter, Program, Type, Types};
 
-/// Checks the bodies of a program. The types are those of the program and the new ones
+/// Checks the code of a program. The types are those of the program and the new ones
 /// that only bodies have.
 pub fn check_bodies(p: Program, own implementations: Implementations) -> (
     Bodies,
     Types,
     List<Diagnostic>,
 ) {
-    val not_yet = later_declarations(p);
+    val bodies = Bodies {
+        all: Table.new(),
+        numbers: [:],
+        deprecated: [],
+        used: Set.new(),
+        implementations,
+    };
+    val (checked, types, found) = check_places(p, bodies, p.names.checked_places(p.packages));
+    mut problems = later_declarations(p);
+    problems.extend(found);
+    (checked, types, problems)
+}
+
+/// Checks the code of these declarations, and adds its trees to the others.
+pub fn check_places(p: Program, own bodies: Bodies, places: List<Place>) -> (
+    Bodies,
+    Types,
+    List<Diagnostic>,
+) {
     mut c = Checker {
         solver: Solver.new(p),
         of_traits: names_in_traits(p),
@@ -50,40 +68,10 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
         bounds: bounds_of_all(p),
         here: Here.new(p.packages.files.ids()[0], .Declared(p.names.declared.id(0))),
         constants: [:],
-        bodies: Bodies {
-            all: Table.new(),
-            of_functions: [:],
-            deprecated: [],
-            used: Set.new(),
-            implementations,
-        },
-        problems: not_yet,
+        bodies,
+        problems: [],
     };
-    for id in p.names.functions.ids() {
-        // Bodies of the library are its own matter, and a trait can leave one out.
-        if !p.is_checked(id) { continue; }
-        // One in another body is checked there: it depends on what is declared before it.
-        if p.names.functions[id].owner == .Inside { continue; }
-        val known = match p.names.functions[id].owner {
-            .Group(g) => p.names.functions_of_group(g),
-            _ => [],
-        };
-        c.function(p, id, known, []);
-    }
-    for b in p.names.blocks.ids() {
-        if !p.packages.is_checked(p.names.blocks[b].file) { continue; }
-        val bodies = p.names.blocks[b].members.filter_map(
-            fn(m) => match m.item {
-                .Subscript(s) => some(s.body),
-                _ => none,
-            },
-        );
-        for i, body in bodies.enumerate() { c.subscript_body(p, b, i, body); }
-    }
-    c.invariants(p);
-    for t in p.names.tests.ids() { c.test_body(p, t); }
-    c.values(p);
-    c.messages(p);
+    for place in places { c.code_at(p, place); }
     (c.bodies, c.solver.types, c.problems)
 }
 
@@ -366,6 +354,32 @@ impl Context {
 }
 
 impl Checker {
+    /// Checks all code of a declaration.
+    fn code_at(mut self, p: Program, place: Place) -> () {
+        match place {
+            .Function(f) => {
+                val known = match p.names.functions[f].owner {
+                    // One in another body is checked there: it depends on what is declared
+                    // before it.
+                    .Inside => return,
+                    .Group(g) => p.names.functions_of_group(g),
+                    .Module | .Block(_) | .Trait(_) => [],
+                };
+                self.function(p, f, known, []);
+            }
+            .Block(b) => {
+                self.subscripts(p, b);
+                self.constants_of_block(p, b);
+            }
+            .Declared(d) => {
+                self.values(p, d);
+                self.invariants(p, d);
+                self.messages(p, d);
+            }
+            .Test(t) => self.test_body(p, t),
+        }
+    }
+
     /// Checks a function: its body, its conditions, and the default values of its parameters.
     /// `known` are the functions that are declared around it, and `left` the labels of the loops
     /// there.
@@ -499,7 +513,7 @@ impl Checker {
             short_fields: self.here.short_fields.copy(),
             value,
         });
-        if of is .Function(f) { self.bodies.of_functions[f] = id; }
+        self.bodies.numbers[of] = id;
         ty
     }
 

@@ -1,0 +1,394 @@
+import ~/base.{Id, Span};
+import ~/check.{Arithmetic, Comparison};
+import ~/collect.{Collected};
+import ~/sir.{Single};
+import ~/types.{Simple, WholeNumber};
+
+// The operators of numbers and conversions between them, with the panics that the language asks
+// for (R2123, R2130).
+
+/// A part of the message of a panic.
+enum Said {
+    Text(Str),
+    /// The number of this type that is in the word.
+    Number(Id<Word>, Simple),
+}
+
+/// How the numbers of a type are words.
+trait InWords {
+    /// The kind of the words.
+    fn kind(self) -> Kind;
+
+    /// Whether a word below 0 is a number below 0.
+    fn has_sign(self) -> Bool;
+
+    /// The number that the runtime has for a float of 8 or 16 bits.
+    fn small(self) -> Option<Int>;
+}
+
+impl InWords for Simple {
+    /// The kind of its words. A float of 8 or 16 bits is kept as its bits, and becomes a `Float`
+    /// for each operator.
+    fn kind(self) -> Kind => match self {
+        .Float32 => .Float32,
+        .Float => .Float64,
+        _ => .Whole,
+    };
+
+    /// `Duration` has one, too.
+    fn has_sign(self) -> Bool => self.is_signed() || self == .Duration;
+
+    /// They have a row in `SMALL`.
+    fn small(self) -> Option<Int> => SMALL.find(fn(row) => row.0 == self).map(fn(row) => row.1);
+}
+
+/// The floats without operators of their own, with their numbers in `std/runtime`.
+val SMALL: List<(Simple, Int)> = [(.Float16, 0), (.BFloat16, 1), (.F8E4M3, 2), (.F8E5M2, 3)];
+
+/// The 64 bits of a whole number of at most so many.
+fn bits_of(n: WholeNumber) -> Int {
+    val size = Int128(n.size);
+    val whole = if n.negative { -size } else { size };
+    // What is above the largest `Int` has the bits of a number below 0.
+    Int(if whole > Int128(Int.MAX) { whole - TWICE } else { whole })
+}
+
+/// How many numbers there are with 64 bits.
+val TWICE: Int128 = 18446744073709551616;
+
+/// These 64 bits as an `Int`, which can be below 0.
+fn bits_as_int(bits: UInt) -> Int => bits_of(WholeNumber { negative: false, size: UInt128(bits) });
+
+impl Translator {
+    /// The step for two words of one kind.
+    fn compute(mut self, left: Id<Word>, operation: Operation, right: Id<Word>) -> Id<Word> {
+        val to = self.new_word(self.now.words[left].kind);
+        self.push(.Compute(to, left, operation, right));
+        to
+    }
+
+    /// Whether a comparison of two numbers of this type holds.
+    fn compare(
+        mut self,
+        left: Id<Word>,
+        comparison: Comparison,
+        right: Id<Word>,
+        signed: Bool,
+    ) -> Id<Word> {
+        val to = self.new_word(.Whole);
+        self.push(.Compare(to, left, comparison, right, signed));
+        to
+    }
+
+    /// The word as one of another kind.
+    fn convert(mut self, of: Id<Word>, how: Conversion, kind: Kind) -> Id<Word> {
+        val to = self.new_word(kind);
+        self.push(.Convert(to, of, how));
+        to
+    }
+
+    /// The number that the bits of this type are.
+    fn extend(mut self, of: Id<Word>, s: Simple) -> Id<Word> {
+        if s.size() == 8 { return of; }
+        val to = self.new_word(.Whole);
+        self.push(.Extend(to, of, width: Width.of(s.size()), signed: s.has_sign()));
+        to
+    }
+
+    /// Goes to a block of its own if the word is 1, and panics there.
+    fn panic_if(mut self, wrong: Id<Word>, message: List<Said>, at: Span) -> () {
+        val (rare, next) = (self.new_block(), self.new_block());
+        self.finish(.If(wrong, then: rare, other: next));
+        self.now.current = rare;
+        self.panic_with(message, at);
+        self.now.current = next;
+    }
+
+    /// The steps that write the message of a panic, and end the block.
+    fn panic_with(mut self, message: List<Said>, at: Span) -> () {
+        self.say("panic: ", at);
+        for part in message {
+            match part {
+                .Text(text) => self.say(text, at),
+                .Number(w, s) => self.push(
+                    .Call(to: none, callee: .SayNumber(signed: s.has_sign()), arguments: [w], at),
+                ),
+            }
+        }
+        self.push(.Call(to: none, callee: .Panic, arguments: [], at));
+        self.finish(.Nowhere);
+    }
+
+    /// Writes a part of the message of a panic.
+    fn say(mut self, text: Str, at: Span) -> () {
+        val start = self.address_word(Address { base: .Data(self.text(text)), offset: 0 });
+        val count = self.number(text.len());
+        self.push(.Call(to: none, callee: .Say, arguments: [start, count], at));
+    }
+
+    // ---- Operators ---------------------------------------------------------------
+
+    /// An operator that computes.
+    fn arithmetic(
+        mut self,
+        all: Collected,
+        left: Id<Word>,
+        operator: Arithmetic,
+        right: Id<Word>,
+        s: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        if s.is_fraction() { return self.of_floats(all, left, operator, right, s, at); }
+        match operator {
+            .Add => some(self.checked(left, .Add, right, "+", s, at)),
+            .Subtract => some(self.checked(left, .Subtract, right, "-", s, at)),
+            .Multiply => some(self.checked(left, .Multiply, right, "*", s, at)),
+            .Divide | .Remainder => some(self.division(left, operator, right, s, at)),
+            .WrapAdd => some(self.wrapped(left, .Add, right, s)),
+            .WrapSubtract => some(self.wrapped(left, .Subtract, right, s)),
+            .WrapMultiply => some(self.wrapped(left, .Multiply, right, s)),
+            .And => some(self.compute(left, .And, right)),
+            .Or => some(self.compute(left, .Or, right)),
+            .Xor => some(self.compute(left, .Xor, right)),
+            .ShiftLeft | .ShiftRight => some(self.shift(left, operator, right, s, at)),
+        }
+    }
+
+    /// The result without the bits that the type doesn't have.
+    fn wrapped(mut self, left: Id<Word>, operation: Operation, right: Id<Word>, s: Simple) -> Id<
+        Word,
+    > {
+        val whole = self.compute(left, operation, right);
+        self.extend(whole, s)
+    }
+
+    /// The result, and whether it isn't a number of the type.
+    fn result_and_failed(
+        mut self,
+        left: Id<Word>,
+        operation: Operation,
+        right: Id<Word>,
+        s: Simple,
+    ) -> (Id<Word>, Id<Word>) {
+        if s.size() == 8 {
+            val (to, failed) = (self.new_word(.Whole), self.new_word(.Whole));
+            self.push(.Checked(to, failed, left, operation, right, signed: s.has_sign()));
+            return (to, failed);
+        }
+        // The result of two numbers with 32 bits has at most 64.
+        val whole = self.compute(left, operation, right);
+        val to = self.extend(whole, s);
+        (to, self.compare(whole, .NotEqual, to, signed: false))
+    }
+
+    /// The same, with a panic if it doesn't fit.
+    fn checked(
+        mut self,
+        left: Id<Word>,
+        operation: Operation,
+        right: Id<Word>,
+        sign: Str,
+        s: Simple,
+        at: Span,
+    ) -> Id<Word> {
+        val (to, failed) = self.result_and_failed(left, operation, right, s);
+        self.panic_if(failed, too_large(sign, s), at);
+        to
+    }
+
+    /// `/` or `%`. The processor can't divide by 0, nor the smallest number by -1.
+    fn division(
+        mut self,
+        left: Id<Word>,
+        operator: Arithmetic,
+        right: Id<Word>,
+        s: Simple,
+        at: Span,
+    ) -> Id<Word> {
+        val zero = self.number(0);
+        val by_zero = self.compare(right, .Equal, zero, signed: false);
+        self.panic_if(by_zero, [.Text("division by zero")], at);
+        val signed = s.has_sign();
+        if signed {
+            val (least, minus) = (self.number(least_of(s)), self.number(-1));
+            val a = self.compare(left, .Equal, least, signed: false);
+            val b = self.compare(right, .Equal, minus, signed: false);
+            val both = self.compute(a, .And, b);
+            self.panic_if(both, too_large(operator.symbol(), s), at);
+        }
+        val operation: Operation = if operator == .Divide {
+            .Divide(signed: signed)
+        } else {
+            .Remainder(signed: signed)
+        };
+        self.compute(left, operation, right)
+    }
+
+    /// `<<` or `>>` by an `Int`.
+    fn shift(
+        mut self,
+        left: Id<Word>,
+        operator: Arithmetic,
+        by: Id<Word>,
+        s: Simple,
+        at: Span,
+    ) -> Id<Word> {
+        // A number below 0 is a large one without its sign.
+        val bits = self.number(s.size() * 8);
+        val wrong = self.compare(by, .GreaterEqual, bits, signed: false);
+        val end = " bits of an `{s:?}`";
+        self.panic_if(wrong, [.Text("a shift by "), .Number(by, .Int), .Text(end)], at);
+        if operator == .ShiftLeft { return self.wrapped(left, .ShiftLeft, by, s); }
+        self.compute(left, .ShiftRight(signed: s.has_sign()), by)
+    }
+
+    /// An operator of floats. The small ones do it as a `Float`, which is then rounded.
+    fn of_floats(
+        mut self,
+        all: Collected,
+        left: Id<Word>,
+        operator: Arithmetic,
+        right: Id<Word>,
+        s: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        val operation: Operation = match operator {
+            .Add => .Add,
+            .Subtract => .Subtract,
+            .Multiply => .Multiply,
+            .Divide => .Divide(signed: true),
+            // The result of two `Float32` fits a `Float32`.
+            .Remainder => {
+                val sides = [
+                    try self.as_float(all, left, s, at),
+                    try self.as_float(all, right, s, at),
+                ];
+                val rest = try self.help(all, .FloatRest, sides, .Float64, at);
+                return self.rounded(all, rest, s, at);
+            }
+            _ => panic("floats don't have this operator"),
+        };
+        if s.small().is_none() { return some(self.compute(left, operation, right)); }
+        val a = try self.as_float(all, left, s, at);
+        val b = try self.as_float(all, right, s, at);
+        val exact = self.compute(a, operation, b);
+        self.rounded(all, exact, s, at)
+    }
+
+    /// A comparison of two numbers of this type.
+    fn comparison(
+        mut self,
+        all: Collected,
+        left: Id<Word>,
+        comparison: Comparison,
+        right: Id<Word>,
+        s: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        val (a, b) = if s.small().is_some() {
+            (try self.as_float(all, left, s, at), try self.as_float(all, right, s, at))
+        } else {
+            (left, right)
+        };
+        some(self.compare(a, comparison, b, signed: s.has_sign()))
+    }
+
+    /// `-x`, `!x` or `~x`.
+    fn single(mut self, operator: Single, of: Id<Word>, s: Simple, at: Span) -> Id<Word> {
+        match operator {
+            .Not => {
+                val one = self.number(1);
+                self.compute(of, .Xor, one)
+            }
+            .Invert => {
+                val ones = self.number(-1);
+                val all_bits = self.compute(of, .Xor, ones);
+                self.extend(all_bits, s)
+            }
+            .Negate if s.is_fraction() => {
+                // Only the sign changes, also that of a zero.
+                val sign = self.number(if s.size() == 8 { Int.MIN } else { 1 << s.size() * 8 - 1 });
+                if s.kind() == .Whole { return self.compute(of, .Xor, sign); }
+                val bits = self.convert(of, .Bits, .Whole);
+                val other = self.compute(bits, .Xor, sign);
+                self.convert(other, .Bits, s.kind())
+            }
+            .Negate => {
+                val zero = self.number(0);
+                self.checked(zero, .Subtract, of, "-", s, at)
+            }
+            .Convert => panic("`converted` does this"),
+        }
+    }
+
+    // ---- Conversions -------------------------------------------------------------
+
+    /// A float of any size as a `Float`. It is exact.
+    fn as_float(mut self, all: Collected, x: Id<Word>, s: Simple, at: Span) -> Option<Id<Word>> {
+        if s == .Float { return some(x); }
+        if s == .Float32 { return some(self.convert(x, .Resize, .Float64)); }
+        val which = self.number(s.small() ?? panic("only a float becomes one"));
+        self.help(all, .GrowFloat, [x, which], .Float64, at)
+    }
+
+    /// The nearest float of the type for a `Float`.
+    fn rounded(mut self, all: Collected, x: Id<Word>, s: Simple, at: Span) -> Option<Id<Word>> {
+        if s == .Float { return some(x); }
+        if s == .Float32 { return some(self.convert(x, .Resize, .Float32)); }
+        val which = self.number(s.small() ?? panic("only a float is rounded"));
+        self.help(all, .ShrinkFloat, [x, which], .Whole, at)
+    }
+
+    /// `Int32(x)`: a number as one of another type.
+    fn converted(
+        mut self,
+        all: Collected,
+        x: Id<Word>,
+        from: Simple,
+        to: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        if from == to || from == .Bool { return some(x); }
+        match (from.is_fraction(), to.is_fraction()) {
+            (true, true) => {
+                val exact = try self.as_float(all, x, from, at);
+                self.rounded(all, exact, to, at)
+            }
+            (false, true) => {
+                val near = self.convert(x, .ToFloat(signed: from.has_sign()), .Float64);
+                self.rounded(all, near, to, at)
+            }
+            // The message has the float in it.
+            (true, false) => self.refuse(at, "a float as a whole number"),
+            (false, false) => {
+                val end = " doesn't fit `{to:?}`";
+                val (least, least_wanted) = (least_of(from), least_of(to));
+                if least < least_wanted {
+                    val low = self.number(least_wanted);
+                    val wrong = self.compare(x, .Less, low, signed: true);
+                    self.panic_if(wrong, [.Number(x, from), .Text(end)], at);
+                }
+                if largest_of(from) > largest_of(to) {
+                    val high = self.number(Int(largest_of(to)));
+                    val wrong = self.compare(x, .Greater, high, signed: from.has_sign());
+                    self.panic_if(wrong, [.Number(x, from), .Text(end)], at);
+                }
+                some(x)
+            }
+        }
+    }
+}
+
+/// The message about a result that the type doesn't have.
+fn too_large(sign: Str, s: Simple) -> List<Said> {
+    [.Text("overflow: the result of `{sign}` doesn't fit `{s:?}`")]
+}
+
+/// The smallest number of a type with at most 64 bits.
+fn least_of(s: Simple) -> Int => if s.has_sign() { Int.MIN >> 64 - s.size() * 8 } else { 0 };
+
+/// The largest one.
+fn largest_of(s: Simple) -> UInt {
+    val bits = if s.has_sign() { s.size() * 8 - 1 } else { s.size() * 8 };
+    UInt.MAX >> 64 - bits
+}

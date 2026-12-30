@@ -1,0 +1,345 @@
+import ~/base.{Id, Span};
+import ~/check.{Arithmetic};
+import ~/collect.{Collected};
+import ~/names.{DeclaredFunction};
+import ~/sir;
+import ~/types.{Simple, Type};
+
+// The functions of the library that have no body, because the compiler implements them: the
+// methods of the simple types, and `std/sys`.
+
+/// Such a function, for these types.
+struct Builtin {
+    of: Id<DeclaredFunction>,
+    types: List<Id<Type>>,
+    /// The type of a method that a trait declares.
+    on: Option<Id<Type>>,
+}
+
+impl Translator {
+    /// The call of a function that the compiler implements, which gives a value of the type `ty`.
+    fn builtin(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        b: Builtin,
+        values: List<Id<sir.Value>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        val name = all.program.functions[b.of].name.text.copy();
+        val held = values.map(fn(v) => self.held(v));
+        // The type of `self`, or of the block that the function stands in.
+        val on = match all.program.names.functions[b.of].owner {
+            .Block(block) if b.on.is_none() => some(all.program.blocks[block].for_type),
+            _ => b.on,
+        };
+        if on is some(t) {
+            if all.program.types[t] is .Simple(s) {
+                if s.size() > 8 { return self.refuse(at, "128-bit numbers"); }
+                return self.of_simple(all, name, s, held, ty, at);
+            }
+            return self.refuse(at, "`{name}` of a `{all.program.show(t)}`");
+        }
+        self.of_system(all, name, b.types, held, ty, at)
+    }
+
+    /// A method of a simple type.
+    fn of_simple(
+        mut self,
+        all: Collected,
+        name: Str,
+        s: Simple,
+        held: List<Held>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        if OPERATORS.get(name) is some(operator) && held is [.Word(a), .Word(b)] {
+            return some(.Word(try self.arithmetic(all, a, operator, b, s, at)));
+        }
+        match (name, held.copy()) {
+            ("eq", [.Word(a), .Word(b)]) => {
+                some(.Word(try self.comparison(all, a, .Equal, b, s, at)))
+            }
+            ("neg", [.Word(a)]) => some(.Word(self.single(.Negate, a, s, at))),
+            ("copy", [one]) | ("as_nanos", [one]) => some(one),
+            ("default", []) => {
+                val zero = self.number(0);
+                some(
+                    .Word(
+                        if s.kind() == .Whole { zero } else { self.convert(zero, .Bits, s.kind()) },
+                    ),
+                )
+            }
+            ("cmp", [.Word(a), .Word(b)]) => {
+                val tag = try self.order(all, a, b, s, at);
+                val to = self.new_slot(self.layouts.of(all, ty));
+                self.push(.Store(to, from: tag, width: .One));
+                some(.At(to))
+            }
+            ("checked_add", [.Word(a), .Word(b)]) => some(self.if_it_fits(all, a, .Add, b, s, ty)),
+            ("checked_sub", [.Word(a), .Word(b)]) => {
+                some(self.if_it_fits(all, a, .Subtract, b, s, ty))
+            }
+            ("checked_mul", [.Word(a), .Word(b)]) => {
+                some(self.if_it_fits(all, a, .Multiply, b, s, ty))
+            }
+            ("rotate_left", [.Word(a), .Word(n)]) => some(
+                .Word(self.rotate(a, n, left: true, s: s)),
+            ),
+            ("rotate_right", [.Word(a), .Word(n)]) => some(
+                .Word(self.rotate(a, n, left: false, s: s)),
+            ),
+            _ => self.refuse(at, "the built-in function `{name}` of a `{s:?}`"),
+        }
+    }
+
+    /// The number of the variant of `Ordering` for two numbers: 0 for less, 1 for equal, and 2
+    /// for greater. A `NaN` comes after every number, and is equal to itself.
+    fn order(mut self, all: Collected, a: Id<Word>, b: Id<Word>, s: Simple, at: Span) -> Option<
+        Id<Word>,
+    > {
+        mut (not_less, greater) = (
+            try self.comparison(all, a, .GreaterEqual, b, s, at),
+            try self.comparison(all, a, .Greater, b, s, at),
+        );
+        if s.is_fraction() {
+            val nan = try self.comparison(all, a, .NotEqual, a, s, at);
+            val is_number = try self.comparison(all, b, .Equal, b, s, at);
+            val after = self.compute(nan, .And, is_number);
+            not_less = self.compute(not_less, .Or, nan);
+            greater = self.compute(greater, .Or, after);
+        }
+        some(self.compute(not_less, .Add, greater))
+    }
+
+    /// An `Option` with the result of an operator, or `none` if it doesn't fit.
+    fn if_it_fits(
+        mut self,
+        all: Collected,
+        a: Id<Word>,
+        operation: Operation,
+        b: Id<Word>,
+        s: Simple,
+        ty: Id<Type>,
+    ) -> Held {
+        val (result, failed) = self.result_and_failed(a, operation, b, s);
+        val layout = self.layouts.of(all, ty);
+        val to = self.new_slot(layout);
+        // `some` is the first variant, and `none` the second one.
+        self.push(.Store(to, from: failed, width: layout.tag));
+        val inside = to.plus(layout.variants[0][0]);
+        self.push(.Store(to: inside, from: result, width: Width.of(s.size())));
+        .At(to)
+    }
+
+    /// The bits of a number, moved around by so many.
+    fn rotate(mut self, a: Id<Word>, by: Id<Word>, left: Bool, s: Simple) -> Id<Word> {
+        val (zero, mask) = (self.number(0), self.number(s.size() * 8 - 1));
+        val back = self.compute(zero, .Subtract, by);
+        val up = self.compute(if left { by } else { back }, .And, mask);
+        val down = self.compute(if left { back } else { by }, .And, mask);
+        // Zeros come in from above.
+        val bits = if s.size() == 8 {
+            a
+        } else {
+            val to = self.new_word(.Whole);
+            self.push(.Extend(to, of: a, width: Width.of(s.size()), signed: false));
+            to
+        };
+        val high = self.compute(bits, .ShiftLeft, up);
+        val low = self.compute(bits, .ShiftRight(signed: false), down);
+        val both = self.compute(high, .Or, low);
+        self.extend(both, s)
+    }
+
+    // ---- `std/sys` ---------------------------------------------------------------
+
+    /// A function that isn't a method.
+    fn of_system(
+        mut self,
+        all: Collected,
+        name: Str,
+        types: List<Id<Type>>,
+        held: List<Held>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        // The parameters that are known during compilation come before the types.
+        mut lengths: List<Int> = [];
+        mut of: List<Id<Type>> = [];
+        for t in types {
+            match all.program.types[t] {
+                .Length(n) => lengths.push(n),
+                .Constant(_) | .Later => {}
+                _ => of.push(t),
+            }
+        }
+        val first = of.first().map(fn(t) => (t, self.layouts.of(all, t)));
+        val missing = "the built-in function `{name}`";
+        // Those about a type, whatever it is.
+        if first is some((t, layout)) {
+            match (name, held.copy()) {
+                ("size_of", _) => return some(.Word(self.number(layout.size))),
+                ("align_of", _) => return some(.Word(self.number(layout.align))),
+                ("forget", _) => return some(.Nothing),
+                ("destroys", _) => {
+                    val any = self.is_destroyed(all, t);
+                    return some(.Word(self.number(if any { 1 } else { 0 })));
+                }
+                ("static_of", _) => {
+                    val align = layout.align.max(lengths.first() ?? 1);
+                    return some(.Word(self.static_of(t, layout.size, align)));
+                }
+                ("read_at" | "volatile_read_at", [.Word(from)]) => {
+                    val found = self.read_at(all, Address { base: .Word(from), offset: 0 }, ty);
+                    // The memory can change before the value is used.
+                    val source = match found {
+                        .At(a) => a,
+                        _ => return some(found),
+                    };
+                    val to = self.new_slot(layout);
+                    self.push(.Copy(to, from: source, size: layout.size));
+                    return some(.At(to));
+                }
+                ("write_at" | "volatile_write_at", [.Word(to), value]) => {
+                    self.write(all, Address { base: .Word(to), offset: 0 }, value, t);
+                    return some(.Nothing);
+                }
+                ("address_of", [.Word(place)]) => return some(.Word(place)),
+                // No access uses the address of a value without bytes.
+                ("address_of", [_]) => return some(.Word(self.number(0))),
+                ("bits_of", [value]) => {
+                    val from = self.in_memory(all, value, t);
+                    return some(self.read_at(all, from, ty));
+                }
+                ("set_bits", [.Word(to), value]) => {
+                    self.write(all, Address { base: .Word(to), offset: 0 }, value, of[1]);
+                    return some(.Nothing);
+                }
+                ("scalar_less", [.Word(a), .Word(b)]) => {
+                    val s = simple(all.program, t);
+                    return some(.Word(try self.comparison(all, a, .Less, b, s, at)));
+                }
+                ("scalar_next", [.Word(x), .Word(up)]) => {
+                    return some(.Word(self.next(x, up, simple(all.program, t))));
+                }
+                _ if name.starts_with("atomic_") => { return self.atomic(name, layout, held, at); }
+                _ => {}
+            }
+        }
+        match (name, held.copy()) {
+            ("copy_bytes", [.Word(to), .Word(from), .Word(count)]) => {
+                self.push(.Move(to, from, count));
+                some(.Nothing)
+            }
+            ("square_root", [.Word(x)]) => some(.Word(self.convert(x, .Root, .Float64))),
+            ("this_frame", _) => {
+                val to = self.new_word(.Whole);
+                self.push(.Frame(to));
+                some(.Word(to))
+            }
+            ("syscall", [.., arguments]) => self.system_call(lengths, arguments, at),
+            // The processor keeps the order, except for a read after a write. The strongest
+            // order is always right.
+            ("fence", _) => {
+                self.push(.Fence);
+                some(.Nothing)
+            }
+            // Nothing here changes the order of the steps.
+            ("compiler_fence", _) => some(.Nothing),
+            _ => self.refuse(at, missing),
+        }
+    }
+
+    /// The memory that a type has once in the program.
+    fn static_of(mut self, t: Id<Type>, size: Int, align: Int) -> Id<Word> {
+        val data = self.statics[t] ?? self.data.add(Data { align, content: .Zeros(size) });
+        self.statics[t] = data;
+        self.address_word(Address { base: .Data(data), offset: 0 })
+    }
+
+    /// Where the bytes of a value are. A word is written to memory for this.
+    fn in_memory(mut self, all: Collected, value: Held, t: Id<Type>) -> Address {
+        if value is .At(a) { return a; }
+        val to = self.new_slot(self.layouts.of(all, t));
+        self.write(all, to, value, t);
+        to
+    }
+
+    /// The next number if `up` is 1, and otherwise the one before it. There are no characters
+    /// from D800 to DFFF.
+    fn next(mut self, x: Id<Word>, up: Id<Word>, s: Simple) -> Id<Word> {
+        val one = self.number(1);
+        val twice = self.compute(up, .Add, up);
+        val step = self.compute(twice, .Subtract, one);
+        val next = self.compute(x, .Add, step);
+        if s != .Char { return self.extend(next, s); }
+        mut out = next;
+        for (gap, further) in [(0xD800, 0x800), (0xDFFF, -0x800)] {
+            val start = self.number(gap);
+            val is_there = self.compare(next, .Equal, start, signed: false);
+            val distance = self.number(further);
+            val by = self.compute(is_there, .Multiply, distance);
+            out = self.compute(out, .Add, by);
+        }
+        out
+    }
+
+    /// An operation on memory that several threads can use.
+    fn atomic(mut self, name: Str, layout: Layout, held: List<Held>, at: Span) -> Option<Held> {
+        val s = layout.scalar ?? return self.refuse(at, "atomic operations on 16 bytes");
+        val width = Width.of(s.size());
+        val words = held.filter_map(
+            fn(h) => match h {
+                .Word(w) => some(w),
+                _ => none,
+            },
+        );
+        val how: Shared = match (name, words.copy()) {
+            // Each load of the processor is one step.
+            ("atomic_load", [from, ..]) => {
+                val address = Address { base: .Word(from), offset: 0 };
+                return some(.Word(self.load(address, width, signed: s.has_sign(), kind: s.kind())));
+            }
+            ("atomic_store", [_, x, ..]) | ("atomic_swap", [_, x, ..]) => .Swap(x),
+            ("atomic_add", [_, x, ..]) => .Add(x),
+            ("atomic_compare_swap", [_, expected, new, ..]) => .CompareSwap(expected, new),
+            _ => return self.refuse(at, "the built-in function `{name}`"),
+        };
+        val before = self.new_word(.Whole);
+        self.push(.Shared(to: before, at: words[0], how, width));
+        if name == "atomic_store" { return some(.Nothing); }
+        some(.Word(self.extend(before, s)))
+    }
+
+    /// `syscall`: the number of the call and how many arguments it has are `lengths`, and the
+    /// arguments are an array.
+    fn system_call(mut self, lengths: List<Int>, arguments: Held, at: Span) -> Option<Held> {
+        val (call, count) = match lengths {
+            [n, k] => (n, k),
+            _ => return self.refuse(at, "a system call without a number"),
+        };
+        mut words = [self.number(call)];
+        if arguments is .At(a) {
+            for i in 0..count {
+                words.push(self.load(a.plus(i * 8), .Eight, signed: false, kind: .Whole));
+            }
+        }
+        val to = self.new_word(.Whole);
+        self.push(.System(to, arguments: words));
+        some(.Word(to))
+    }
+}
+
+/// The methods that are operators.
+val OPERATORS: Map<Str, Arithmetic> = [
+    "add": .Add,
+    "sub": .Subtract,
+    "mul": .Multiply,
+    "div": .Divide,
+    "rem": .Remainder,
+    "wrapping_add": .WrapAdd,
+    "wrapping_sub": .WrapSubtract,
+    "wrapping_mul": .WrapMultiply,
+];

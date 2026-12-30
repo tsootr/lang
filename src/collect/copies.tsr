@@ -1,0 +1,131 @@
+import ~/base.{Id, Table};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/sir;
+import ~/sir.{Facts, Local, Op, Step, Value};
+import ~/types.{Program, Type, Types, WholeNumber};
+
+impl Collector {
+    /// The SIR of an instance: that of its function, with the types of the instance.
+    fn copy_of(mut self, p: Program, f: sir.Function, bodies: Bodies, i: Instance) -> Code {
+        mut types: Map<Id<Type>, Id<Type>> = [:];
+        for t in f.facts.keys() { types[t] = self.concrete(p, t, i); }
+        types[f.result] = self.concrete(p, f.result, i);
+        for (_, t) in types {
+            if self.learned.solver.types.contents(t).associated { self.unclear(p, f, t); }
+            self.learn(p, t);
+        }
+        mut (targets, blocks): (Map<Id<Value>, Target>, Table<sir.Block>) = ([:], Table.new());
+        for b in f.blocks.ids() {
+            mut steps: List<Step> = [];
+            for s in f.blocks[b].steps {
+                mut kind = s.kind.copy();
+                match s.kind {
+                    .Let(v, op) => {
+                        if self.target(p, f, bodies.all[f.body], op, i) is some(target) {
+                            // A type can be there without a value, as in `size_of<T>()`.
+                            if target is .Builtin(_, arguments, _) {
+                                for t in arguments { self.learn(p, t); }
+                            }
+                            targets[v] = target;
+                        }
+                        if op is .Arithmetic(_, .Remainder, _)
+                            && self.is_float(types[f.values[v].ty] ?? f.values[v].ty) {
+                            self.help(p, .FloatRest);
+                        }
+                        if op is .Constant(.Length(q)) {
+                            val param = self.learned.solver.types.add(.Param(q));
+                            val n = self.concrete(p, param, i);
+                            kind = .Let(v, length(self.learned.solver.types, n));
+                        }
+                    }
+                    _ => {}
+                }
+                steps.push(Step { kind, at: s.at, of: s.of });
+            }
+            _ = blocks.add(sir.Block { steps, end: f.blocks[b].end.copy() });
+        }
+        mut locals: Table<Local> = Table.new();
+        for l in f.locals.ids() {
+            if f.locals[l].owner is .Program(d) { self.constant(d); }
+            _ = locals.add(Local {
+                ty: types[f.locals[l].ty] ?? f.locals[l].ty,
+                ..f.locals[l].copy(),
+            });
+        }
+        mut values: Table<Value> = Table.new();
+        for v in f.values.ids() {
+            _ = values.add(Value { ty: types[f.values[v].ty] ?? f.values[v].ty });
+        }
+        mut facts: Map<Id<Type>, Arc<Facts>> = [:];
+        for (_, t) in types { facts[t] = self.learned.of(p, t); }
+        val function = sir.Function {
+            name: f.name.copy(),
+            body: f.body,
+            kept: f.kept,
+            params: f.params.copy(),
+            result: types[f.result] ?? f.result,
+            locals,
+            values,
+            blocks,
+            facts,
+            closures: f.closures.copy(),
+        };
+        Code { function, targets }
+    }
+
+    /// Refuses an associated type that two traits of a type give, as `Add` and `Sub` can.
+    fn unclear(mut self, p: Program, f: sir.Function, t: Id<Type>) -> () {
+        for b in f.blocks.ids() {
+            if f.blocks[b].steps.first() is some(s) {
+                val what = "`{self.learned.solver.types.show(p.names, t)}`, which two traits give";
+                self.later.push(Diagnostic.not_yet(s.at, what));
+                return;
+            }
+        }
+    }
+
+    /// A type that the code of an instance has, as it is there.
+    fn concrete(mut self, p: Program, t: Id<Type>, i: Instance) -> Id<Type> {
+        val self_type = i.of_trait.map(fn(of) => of.0) ?? p.types.known.wrong;
+        val now = self.learned.solver.put(p, t, i.types, self_type);
+        self.learned.settled(p, now)
+    }
+
+    /// Finds out everything about a type, and about those that lie in its values.
+    fn learn(mut self, p: Program, t: Id<Type>) -> () {
+        if self.learned.knows(t) { return; }
+        val facts = self.learned.of(p, t);
+        match self.learned.solver.types[t] {
+            .Simple(.Float16) | .Simple(.BFloat16) | .Simple(.F8E4M3) | .Simple(.F8E5M2) => {
+                self.help(p, .GrowFloat);
+                self.help(p, .ShrinkFloat);
+            }
+            _ => {}
+        }
+        for part in facts.fields { self.learn(p, part); }
+        for v in facts.variants { for part in v { self.learn(p, part); } }
+        for part in [facts.inside, facts.key] { if part is some(x) { self.learn(p, x); } }
+    }
+
+    /// Whether a type has numbers with a fraction.
+    fn is_float(self, t: Id<Type>) -> Bool => match self.learned.solver.types[t] {
+        .Simple(s) => s.is_fraction(),
+        _ => false,
+    };
+
+    /// The constant of a module is used.
+    fn constant(mut self, d: Id<Declared>) -> () {
+        if self.constants.contains_key(d) { return; }
+        self.constants[d] = self.instance(Instance { of: .Constant(d), types: [], of_trait: none });
+    }
+}
+
+/// The literal for a length.
+fn length(types: Types, t: Id<Type>) -> Op => match types[t] {
+    .Length(n) => .Literal(
+        .Number(WholeNumber { negative: n < 0, size: UInt128(Int128(n).abs()) }),
+    ),
+    _ => panic("the length of an instance is known"),
+};

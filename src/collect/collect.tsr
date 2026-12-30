@@ -1,34 +1,245 @@
-//! Finds the functions that a program uses.
+//! Finds the functions that a program uses, and makes a copy of each for the types that it is
+//! used with.
 //!
-//! It begins at `main`, and follows the calls. What nobody calls is checked, but
-//! gets no machine code.
+//! ```text
+//! fn first<T>(own a: T, own b: T) -> T => a;
 //!
-//! Later, this is also where a generic function gets one copy for each list of
-//! type arguments that it is used with (H6).
+//! first(1, 2)          the copy of `first` for `T = Int`
+//! first("a", "b")      the one for `T = Str`
+//! ```
+//!
+//! It begins at `main` and follows the calls. What nobody calls is checked, but gets no machine
+//! code. After this stage nothing has a type parameter: each type is known, and so is the
+//! function that each call runs.
+//!
+//! 1. `resolve.tsr` finds what a call runs. For a method of a trait, the type decides it.
+//! 2. `copies.tsr` puts the types into the SIR of a function.
+//!
+//! # The standard library
+//!
+//! The bodies of the library aren't checked with a program: that would take longer than the
+//! program itself. What a program uses of it goes through the stages here, all functions
+//! that are missing at a time.
 
-import ~/base.{Id};
-import ~/lower.{Functions};
-import ~/names.{DeclaredFunction};
+import ~/base.{Along, Id, Table};
+import ~/check.{Bodies, BodyOf, check_bodies, check_places};
+import ~/diag.{Diagnostic};
+import ~/lower.{Functions, Learned, lower_bodies};
+import ~/names.{collect_names, Declared, DeclaredFunction, Place};
+import ~/own.{check_ownership};
+import ~/package.{load_texts};
+import ~/sir;
+import ~/sir.{Facts, Value};
+import ~/traits.{check_traits};
+import ~/types.{declare_types, Parameter, Program, Type};
 
-/// `main` and all functions that it can reach, in the order in which they are
-/// found.
-pub fn collect_functions(functions: Functions, main: Id<DeclaredFunction>) -> List<
-    Id<DeclaredFunction>,
-> {
-    mut found = [main];
-    mut next = 0;
-    while next < found.len() {
-        // A function that has no SIR yet is reported by whoever asked.
-        if !functions.has(found[next]) {
-            next += 1;
-            continue;
-        }
-        for b in functions[found[next]].blocks.ids() {
-            for s in functions[found[next]].blocks[b].steps {
-                if s.kind is .Let(_, .Call(f, _, _)) && !found.contains(f) { found.push(f); }
-            }
-        }
-        next += 1;
+/// A program without errors, and what the stages have made of it.
+pub struct Checked { pub program: Program, pub bodies: Bodies, pub functions: Functions }
+
+/// A program in which each type is known.
+pub struct Collected {
+    pub program: Program,
+    /// What the stages have made, now also for the library as far as it is used.
+    bodies: Bodies,
+    functions: Functions,
+    /// All code that it uses, `main` first.
+    pub instances: Table<Instance>,
+    pub copies: Along<Instance, Code>,
+    /// The code that gives the value of each constant of a module.
+    pub constants: Map<Id<Declared>, Id<Instance>>,
+    /// The functions of `std/runtime` that machine code needs.
+    pub helpers: Map<Helper, Id<Instance>>,
+    /// What is known about the types, and about all types that lie in their values.
+    pub facts: Map<Id<Type>, Arc<Facts>>,
+}
+
+impl Collected {
+    /// Gives everything back that another program of the same package can use.
+    pub fn checked(own self) -> Checked {
+        val Collected { program, bodies, functions, .. } = self;
+        Checked { program, bodies, functions }
     }
-    found
+
+    /// How a stack trace names some code (R1214).
+    pub fn name(self, id: Id<Instance>) -> Str => self.copies[id].function.name.copy();
+
+    /// What is known about a type of the program.
+    pub fn facts_of(self, t: Id<Type>) -> Arc<Facts> {
+        self.facts.get(t) ?? panic("`collect` finds every type")
+    }
+}
+
+/// Some code, and the types that it is for.
+@derive(Copy, Eq, Hash)
+pub struct Instance {
+    pub of: BodyOf,
+    /// What each type parameter is, those of an `impl` block or a trait first.
+    pub types: List<(Id<Parameter>, Id<Type>)>,
+    /// For the code of a trait, what `Self` is, and the trait with its arguments.
+    pub of_trait: Option<(Id<Type>, Id<Type>)>,
+}
+
+/// The SIR of an instance.
+pub struct Code {
+    pub function: sir.Function,
+    /// What runs for each value that a call or a default value makes.
+    pub targets: Map<Id<Value>, Target>,
+}
+
+/// What a call runs.
+@derive(Copy)
+pub enum Target {
+    Instance(Id<Instance>),
+    /// A function that the compiler implements, for these types. A method of a trait that a
+    /// derive or the language gives has the type that it is called on.
+    Builtin(Id<DeclaredFunction>, List<Id<Type>>, on: Option<Id<Type>>),
+    /// Something that can't become machine code yet, and what it is.
+    Later(Str),
+}
+
+/// A function of `std/runtime` that no program calls itself. `lir` does it where a step needs
+/// more than the processor can do.
+@derive(Plain, Eq, Hash, Debug)
+pub enum Helper { GrowFloat, ShrinkFloat, FloatRest }
+
+impl Helper {
+    /// How it is declared there.
+    fn name(self) -> Str => match self {
+        .GrowFloat => "grow_float",
+        .ShrinkFloat => "shrink_float",
+        .FloatRest => "float_rest",
+    };
+}
+
+/// What is found so far.
+struct Collector {
+    instances: Table<Instance>,
+    numbers: Map<Instance, Id<Instance>>,
+    constants: Map<Id<Declared>, Id<Instance>>,
+    helpers: Map<Helper, Id<Instance>>,
+    learned: Learned,
+    /// What can't be done yet.
+    later: List<Diagnostic>,
+}
+
+/// Everything that `main` can reach. If a function of the library can't go through all stages
+/// yet, this says so.
+pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, List<Diagnostic>) {
+    val Checked { program, bodies: known, functions: lowered } = checked;
+    mut (p, bodies, functions) = (program, known, lowered);
+    mut c = Collector {
+        instances: Table.new(),
+        numbers: [:],
+        constants: [:],
+        helpers: [:],
+        learned: Learned.new(p, bodies.implementations),
+        later: [],
+    };
+    _ = c.instance(Instance { of: .Function(main), types: [], of_trait: none });
+    mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
+        Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
+        [],
+    );
+    while copies.len() < c.instances.len() {
+        val id = c.instances.id(copies.len());
+        if !functions.has(c.instances[id].of) {
+            val first = bodies.all.len();
+            p.types = c.learned.solver.types.copy();
+            val places = c.missing(functions, copies.len());
+            p = p.with_types_in(places);
+            val (more, types, wrong) = check_places(p, bodies, places);
+            bodies = more;
+            p.types = types;
+            problems.extend(wrong);
+            val (new, all_types) = lower_bodies(p, bodies, bodies.all.ids_after(first));
+            p.types = all_types;
+            val (owned, moves) = check_ownership(p, bodies, new);
+            problems.extend(moves);
+            functions.extend(owned);
+            c.learned.solver.types = p.types.copy();
+        }
+        // The checks say what they can't do yet.
+        if !functions.has(c.instances[id].of) || !problems.is_empty() { break; }
+        val i = c.instances[id].copy();
+        copies.push(c.copy_of(p, functions[i.of], bodies, i));
+    }
+    problems.extend(c.later);
+    val Collector { instances, constants, helpers, learned, .. } = c;
+    p.types = learned.solver.types.copy();
+    (
+        Collected {
+            program: p,
+            bodies,
+            functions,
+            instances,
+            copies,
+            constants,
+            helpers,
+            facts: learned.everywhere(),
+        },
+        problems,
+    )
+}
+
+impl Collector {
+    /// The number of an instance, a new one if it wasn't used yet.
+    fn instance(mut self, own i: Instance) -> Id<Instance> {
+        if self.numbers.get(i) is some(id) { return id; }
+        val id = self.instances.add(i.copy());
+        self.numbers[i] = id;
+        id
+    }
+
+    /// A function of `std/runtime` is needed.
+    fn help(mut self, p: Program, h: Helper) -> () {
+        if self.helpers.contains_key(h) { return; }
+        val m = p.packages.module(p.packages.library, "runtime")
+            ?? panic("the library has the module `std/runtime`");
+        val f = p.names.function_in(m, h.name()) ?? panic("`std/runtime` has `{h.name()}`");
+        self.helpers[h] = self.instance(Instance { of: .Function(f), types: [], of_trait: none });
+    }
+
+    /// The declarations of the instances behind the first `done` ones that have no SIR yet.
+    fn missing(self, functions: Functions, done: Int) -> List<Place> {
+        mut places: List<Place> = [];
+        for id in self.instances.ids_after(done) {
+            val of = self.instances[id].of;
+            if functions.has(of) { continue; }
+            val place = place_of(of);
+            if !places.contains(place) { places.push(place); }
+        }
+        places
+    }
+}
+
+/// The declaration that has some code in it.
+fn place_of(of: BodyOf) -> Place => match of {
+    .Function(f) | .Before(f) | .After(f) | .Default(f, _) => .Function(f),
+    .Invariants(d)
+        | .Constant(d)
+        | .TraitConstant(d, _)
+        | .Field(d, _)
+        | .Message(d, _) => .Declared(d),
+    .BlockConstant(b, _) | .Subscript(b, _) => .Block(b),
+    .Test(t) => .Test(t),
+};
+
+/// Everything that a program of one file uses, for the tests of the stages. It has no error.
+pub fn collected_of(text: Str) -> Collected {
+    val (packages, wrong) = load_texts(["a.tsr": text], .Run);
+    assert(wrong.is_empty(), "the text has an error of syntax");
+    val (names, twice) = collect_names(packages);
+    mut (p, wrong_types) = declare_types(packages, names);
+    assert(twice.is_empty() && wrong_types.is_empty(), "the text has a wrong declaration");
+    val (implementations, known, _) = check_traits(p);
+    p.types = known;
+    val (bodies, types, problems) = check_bodies(p, implementations);
+    assert(problems.is_empty(), "the text has an error of types");
+    p.types = types;
+    val (steps, all_types) = lower_bodies(p, bodies, bodies.all.ids());
+    p.types = all_types;
+    val (functions, _) = check_ownership(p, bodies, steps);
+    val main = p.names.functions.ids().find(fn(f) => p.functions[f].name.text == "main")
+        ?? panic("the text has a `main`");
+    collect(Checked { program: p, bodies, functions }, main).0
 }

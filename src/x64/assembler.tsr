@@ -1,14 +1,36 @@
 import ~/base.{Id, Span, Table};
+import ~/lir.{Width};
 
-/// The registers that the compiler uses.
-///
-/// Why not all sixteen: nothing needs more so far.
+/// The registers for whole numbers that the compiler uses.
 @derive(Plain, Eq)
-enum Register { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R12 }
+enum Register { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R12 }
+
+/// One of the registers for floats, by its number.
+@derive(Plain, Eq)
+struct FloatRegister(Int);
 
 /// What a comparison or a computation has found out.
 @derive(Plain, Eq)
-enum Condition { Overflow, Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual }
+enum Condition {
+    /// The result has too many bits for a number with a sign.
+    Overflow,
+    /// The same without a sign.
+    Carry,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    // These four are for numbers without a sign, and for floats.
+    Below,
+    BelowEqual,
+    Above,
+    AboveEqual,
+    /// One of two floats is a `NaN`.
+    Unordered,
+    Ordered,
+}
 
 /// A place in the code of a piece that a jump can lead to.
 struct Label {
@@ -77,7 +99,12 @@ impl Assembler {
     fn memory(mut self, opcode: List<Int>, reg: Register, base: Register, offset: Int) -> () {
         self.bytes([0x48 | reg.number() / 8 * 4 | base.number() / 8]);
         self.bytes(opcode);
-        self.bytes([0x80 | reg.number() % 8 * 8 | base.number() % 8]);
+        self.place_in(reg.number(), base, offset);
+    }
+
+    /// The end of an instruction with memory: the number of the register, and the address.
+    fn place_in(mut self, reg: Int, base: Register, offset: Int) -> () {
+        self.bytes([0x80 | reg % 8 * 8 | base.number() % 8]);
         // `rsp` and `r12` need one more byte here, which says that no other
         // register is added.
         if base.number() % 8 == 4 { self.bytes([0x24]); }
@@ -109,6 +136,41 @@ impl Assembler {
     /// Stores the lowest byte.
     fn store_byte(mut self, base: Register, offset: Int, from: Register) -> () {
         self.memory([0x88], from, base, offset);
+    }
+
+    /// Loads a number of this width. Without a sign, the rest of the register is 0.
+    fn load_number(
+        mut self,
+        to: Register,
+        base: Register,
+        offset: Int,
+        width: Width,
+        signed: Bool,
+    ) -> () {
+        match (width, signed) {
+            (.One, false) => self.load_byte(to, base, offset),
+            (.One, true) => self.memory([0x0F, 0xBE], to, base, offset),
+            (.Two, false) => self.memory([0x0F, 0xB7], to, base, offset),
+            (.Two, true) => self.memory([0x0F, 0xBF], to, base, offset),
+            (.Four, false) => {
+                // For 32 bits, the processor sets the rest to 0 itself.
+                self.bytes([0x40 | to.number() / 8 * 4 | base.number() / 8, 0x8B]);
+                self.place_in(to.number(), base, offset);
+            }
+            (.Four, true) => self.load_four(to, base, offset),
+            (.Eight, _) => self.load(to, base, offset),
+        }
+    }
+
+    /// Stores the lowest bytes.
+    fn store_number(mut self, base: Register, offset: Int, from: Register, width: Width) -> () {
+        if width == .Two { self.bytes([0x66]); }
+        val wide = if width == .Eight { 0x48 } else { 0x40 };
+        self.bytes([
+            wide | from.number() / 8 * 4 | base.number() / 8,
+            if width == .One { 0x88 } else { 0x89 },
+        ]);
+        self.place_in(from.number(), base, offset);
     }
 
     /// `to = base + offset`, which never overflows.
@@ -165,6 +227,114 @@ impl Assembler {
     /// The same without signs. The caller sets `rdx` to 0.
     fn divide_unsigned(mut self, by: Register) -> () {
         self.registers([0xF7], reg: 6, rm: by);
+    }
+
+    /// Multiplies `rax` by `by` without signs. The upper half of the result is in `rdx`.
+    fn multiply_unsigned(mut self, by: Register) -> () {
+        self.registers([0xF7], reg: 4, rm: by);
+    }
+
+    /// Keeps the bits that both have.
+    fn and(mut self, to: Register, r: Register) -> () {
+        self.registers([0x21], r.number(), to);
+    }
+
+    /// Adds the bits of `r`.
+    fn or(mut self, to: Register, r: Register) -> () {
+        self.registers([0x09], r.number(), to);
+    }
+
+    /// Keeps the bits that only one of them has.
+    fn xor(mut self, to: Register, r: Register) -> () {
+        self.registers([0x31], r.number(), to);
+    }
+
+    /// Moves the bits of a register to the left, by as many as `rcx` says.
+    fn shift_left(mut self, r: Register) -> () {
+        self.registers([0xD3], reg: 4, rm: r);
+    }
+
+    /// The same to the right. With a sign, copies of the highest bit come in.
+    fn shift_right(mut self, r: Register, signed: Bool) -> () {
+        self.registers([0xD3], reg: if signed { 7 } else { 5 }, rm: r);
+    }
+
+    /// The number that the lowest bits of a register are.
+    fn extend(mut self, r: Register, width: Width, signed: Bool) -> () {
+        match (width, signed) {
+            (.One, false) => self.registers([0x0F, 0xB6], r.number(), r),
+            (.One, true) => self.registers([0x0F, 0xBE], r.number(), r),
+            (.Two, false) => self.registers([0x0F, 0xB7], r.number(), r),
+            (.Two, true) => self.registers([0x0F, 0xBF], r.number(), r),
+            (.Four, true) => self.registers([0x63], r.number(), r),
+            (.Four, false) => {
+                self.bytes([0x40 | r.number() / 8 * 5, 0x89, 0xC0 | r.number() % 8 * 9]);
+            }
+            (.Eight, _) => {}
+        }
+    }
+
+    // ---- Floats ------------------------------------------------------------------
+
+    /// An instruction for two float registers. `wide` is for 64 bits.
+    fn floats(mut self, opcode: Int, to: FloatRegister, from: FloatRegister, wide: Bool) -> () {
+        self.bytes([if wide { 0xF2 } else { 0xF3 }, 0x0F, opcode, 0xC0 | to.0 * 8 | from.0]);
+    }
+
+    /// Loads a float.
+    fn load_float(mut self, to: FloatRegister, base: Register, offset: Int, wide: Bool) -> () {
+        self.bytes([if wide { 0xF2 } else { 0xF3 }, 0x40 | base.number() / 8, 0x0F, 0x10]);
+        self.place_in(to.0, base, offset);
+    }
+
+    /// Stores a float.
+    fn store_float(mut self, base: Register, offset: Int, from: FloatRegister, wide: Bool) -> () {
+        self.bytes([if wide { 0xF2 } else { 0xF3 }, 0x40 | base.number() / 8, 0x0F, 0x11]);
+        self.place_in(from.0, base, offset);
+    }
+
+    /// Compares two floats. The conditions for numbers without a sign say how they are.
+    fn compare_floats(mut self, left: FloatRegister, right: FloatRegister, wide: Bool) -> () {
+        if wide { self.bytes([0x66]); }
+        self.bytes([0x0F, 0x2E, 0xC0 | left.0 * 8 | right.0]);
+    }
+
+    /// The nearest `Float` of a number with a sign.
+    fn to_float(mut self, to: FloatRegister, from: Register) -> () {
+        self.bytes([0xF2]);
+        self.registers([0x0F, 0x2A], to.0, from);
+    }
+
+    /// The whole number without the fraction of a `Float`.
+    fn to_whole(mut self, to: Register, from: FloatRegister) -> () {
+        self.bytes([0xF2, 0x48 | to.number() / 8 * 4, 0x0F, 0x2C]);
+        self.bytes([0xC0 | to.number() % 8 * 8 | from.0]);
+    }
+
+    // ---- Memory that threads share -----------------------------------------------
+
+    /// An instruction for a register and the memory at `[base]` that no other thread sees half
+    /// done.
+    fn at_once(mut self, opcode: List<Int>, reg: Register, base: Register, width: Width) -> () {
+        if width == .Two { self.bytes([0x66]); }
+        val wide = if width == .Eight { 0x48 } else { 0x40 };
+        self.bytes([0xF0, wide | reg.number() / 8 * 4 | base.number() / 8]);
+        // The instruction for one byte is the one before the others.
+        val last = opcode.len() - 1;
+        for i, b in opcode.enumerate() {
+            self.bytes([if i == last && width == .One { b - 1 } else { b }]);
+        }
+        self.place_in(reg.number(), base, offset: 0);
+    }
+
+    /// Nothing that is read later is read before all writes are seen.
+    fn fence(mut self) -> () {
+        self.bytes([0x0F, 0xAE, 0xF0]);
+    }
+
+    /// Copies `rcx` bytes from `rsi` to `rdi`.
+    fn copy_bytes(mut self) -> () {
+        self.bytes([0xF3, 0xA4]);
     }
 
     /// Compares two registers for a `Condition`.
@@ -262,6 +432,9 @@ impl Register {
         .Rbp => 5,
         .Rsi => 6,
         .Rdi => 7,
+        .R8 => 8,
+        .R9 => 9,
+        .R10 => 10,
         .R12 => 12,
     };
 }
@@ -270,6 +443,12 @@ impl Condition {
     /// The number in the encoding.
     fn number(self) -> Int => match self {
         .Overflow => 0x0,
+        .Carry | .Below => 0x2,
+        .AboveEqual => 0x3,
+        .BelowEqual => 0x6,
+        .Above => 0x7,
+        .Unordered => 0xA,
+        .Ordered => 0xB,
         .Equal => 0x4,
         .NotEqual => 0x5,
         .Less => 0xC,

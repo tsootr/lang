@@ -1,98 +1,207 @@
 //! LIR: a function that knows only words and memory.
 //!
 //! ```text
-//! v3 = O { v2, v0 }        →   [slot 4] = 16 bytes of [slot 2]
-//!                              [slot 4 + 16] = w0
+//! v3 = a + b        →   w3, w4 = w1 + w2, whether it doesn't fit
+//!                       if w4 block 1 else block 2
+//!                   block 1:
+//!                       panic(…)
 //! ```
 //!
-//! Structs, borrows and moves are gone. What is left is what a processor can do:
-//! numbers of 64 bits, addresses, and steps between them. Which processor it is
-//! doesn't matter yet.
+//! Structs, enums, borrows and moves are gone. What is left is what a processor can do: numbers,
+//! addresses, and steps between them. Which processor it is doesn't matter yet.
 //!
 //! # The data
 //!
-//! - A **word** is a number of 64 bits, made by one step. `Bool` is 0 or 1, and
-//!   `()` is 0. A word can also be an address.
+//! - A **word** is a number that one step makes: 64 bits, or a float. An address is a word, too.
 //! - A **slot** is memory in the frame of the function, with a size.
-//! - An **address** is a slot or a word, and a number of bytes to add.
+//! - **Data** is memory that the program begins with, such as a text or a constant.
+//! - An **address** is a slot, data or a word, and a number of bytes to add.
 //!
-//! # Where a struct is
+//! # Small numbers
 //!
-//! A struct is never a word. A value of SIR that is one becomes the address
-//! where it already lies, and nothing is copied until it is stored. This is
-//! right because SIR uses such a value directly (see `sir`): nothing can have
-//! changed the memory in between.
+//! A word has the number itself, whatever its type is: an `Int8` of -1 is 64 bits of 1, and a
+//! `UInt8` of 255 has zeros above its 8 bits. So one step compares or divides the numbers of all
+//! types. Only a step whose result can be too large needs an `Extend`, which keeps the bits of
+//! the type and makes a right number of them again. `Bool` is 0 or 1.
 //!
-//! - An **argument** that is a struct is its address, borrowed or not. The
-//!   caller doesn't look at an owned one again, so the function can change it
-//!   there.
-//! - A **result** that is a struct is written by the called function. The
-//!   address for it is an additional argument, before the others.
+//! # Where a value is
+//!
+//! `layout.tsr` says how the values of each type lie in memory. Those of the simple types are
+//! words. Any other value is never a word: it becomes the address where it already lies, and
+//! nothing is copied until it is stored. This is right because SIR uses such a value directly
+//! (see `sir`): nothing can have changed the memory in between. A value without bytes, such as
+//! `()`, is nowhere.
+//!
+//! # Calls
+//!
+//! - An argument that is a word is passed as it is. Any other is its address, borrowed or not.
+//!   The caller doesn't look at an owned one again, so the function can change it there.
+//! - For a `mut` parameter, it is always the address.
+//! - What has no bytes isn't passed.
+//! - A result that isn't a word is written by the called function. The address for it is an
+//!   additional argument, before the others.
+//!
+//! # Panics
+//!
+//! No step panics. What can go wrong is a word that says so, and a block of its own that calls
+//! the runtime.
+//!
+//! # Files
+//!
+//! `translate.tsr` goes through a function of SIR, and `places.tsr` knows where everything is.
+//! `numbers.tsr` has the operators, `sys.tsr` the functions that the compiler implements, and
+//! `constants.tsr` the values that are known now. `later.tsr` says what isn't there yet.
 //!
 //! # What always holds
 //!
-//! `check.tsr` checks it after the translation, in every debug build: a word is
-//! made once, before all its uses, and nothing is read or written outside a
-//! slot.
+//! `check.tsr` checks it after the translation, in every debug build: a word is made once, before
+//! all its uses, and nothing is read or written outside a slot.
 
 import ~/base.{Id, Span, Table};
-import ~/check.{Arithmetic, Comparison};
-import ~/lower.{Functions};
-import ~/names.{DeclaredFunction};
-import ~/types.{Program};
+import ~/check.{Comparison};
+import ~/collect.{Collected, Instance};
+import ~/diag.{Diagnostic};
+
+/// Everything that a program is made of.
+pub struct Lowered {
+    /// Those that can run, `main` first. The code of a constant isn't one of them.
+    pub functions: List<(Id<Instance>, Function)>,
+    pub data: Table<Data>,
+}
 
 /// A function. Its words and slots are its own.
 pub struct Function {
     pub name: Str,
-    /// How many arguments it gets, with the address for the result.
-    pub arguments: Int,
-    /// The size of each slot, in bytes.
     pub slots: Table<Slot>,
     pub words: Table<Word>,
     /// The first one is where the function begins.
     pub blocks: Table<Block>,
 }
 
-/// A part of the memory of a function, for one variable.
-pub struct Slot { pub size: Int }
+/// Memory with a size and an alignment, in the frame of a function.
+pub struct Slot { pub size: Int, pub align: Int }
 
-/// A word has no properties. It has a table so that its number has a type.
-pub struct Word {}
+/// Memory that the program begins with.
+pub struct Data { pub align: Int, pub content: Content }
+
+/// What is in such memory at first.
+pub enum Content {
+    /// These bytes, which never change.
+    Bytes(Bytes),
+    /// So many zeros, which the program can change.
+    Zeros(Int),
+}
+
+/// What a step makes.
+pub struct Word { pub kind: Kind }
+
+/// What kind of number a word is.
+@derive(Plain, Eq, Debug)
+pub enum Kind { Whole, Float32, Float64 }
 
 /// Steps that run one after the other, without a way in or out between them.
 pub struct Block { pub steps: List<Step>, pub end: End }
 
-/// What a function does. A step makes at most one word.
+/// What a function does.
 pub enum Step {
+    /// The arguments of the function, in their order. It is its first step.
+    Arguments(List<Id<Word>>),
+    /// For a float, these are its bits.
     Number(to: Id<Word>, value: Int),
-    /// The argument with this position.
-    Argument(to: Id<Word>, position: Int),
     /// The address itself, as a word.
     AddressOf(to: Id<Word>, address: Address),
-    Load(to: Id<Word>, from: Address, width: Width),
+    /// A small number is one with a sign or without.
+    Load(to: Id<Word>, from: Address, width: Width, signed: Bool),
     Store(to: Address, from: Id<Word>, width: Width),
     /// The two places are the same, or have nothing in common.
     Copy(to: Address, from: Address, size: Int),
-    /// 1 becomes 0, and 0 becomes 1.
-    Flip(to: Id<Word>, of: Id<Word>),
-    /// Panics at `at` if the result doesn't fit.
-    Negate(to: Id<Word>, of: Id<Word>, at: Span),
-    /// Panics at `at` if the result doesn't fit, or with a division by 0.
-    Arithmetic(to: Id<Word>, left: Id<Word>, operator: Arithmetic, right: Id<Word>, at: Span),
-    /// Compares two numbers with a sign.
-    Compare(to: Id<Word>, left: Id<Word>, comparison: Comparison, right: Id<Word>),
-    /// `to` has no meaning if the function writes its result into memory.
-    Call(to: Id<Word>, callee: Callee, arguments: List<Id<Word>>, at: Span),
+    /// The same for so many bytes as the word says. If the places overlap, `to` is the
+    /// lower one.
+    Move(to: Id<Word>, from: Id<Word>, count: Id<Word>),
+    /// Keeps the 64 bits of the result, or rounds the float.
+    Compute(to: Id<Word>, left: Id<Word>, operation: Operation, right: Id<Word>),
+    /// `Add`, `Subtract` or `Multiply`. `failed` is 1 if the result has more than 64 bits.
+    Checked(
+        to: Id<Word>,
+        failed: Id<Word>,
+        left: Id<Word>,
+        operation: Operation,
+        right: Id<Word>,
+        signed: Bool,
+    ),
+    /// A comparison with a `NaN` is 0, except for `!=`.
+    Compare(to: Id<Word>, left: Id<Word>, comparison: Comparison, right: Id<Word>, signed: Bool),
+    /// The number that the lowest bits are.
+    Extend(to: Id<Word>, of: Id<Word>, width: Width, signed: Bool),
+    Convert(to: Id<Word>, of: Id<Word>, how: Conversion),
+    /// `to` is `none` if the function gives nothing, or writes it into memory.
+    Call(to: Option<Id<Word>>, callee: Callee, arguments: List<Id<Word>>, at: Span),
+    /// A step for several threads. No other one can come between its parts.
+    Shared(to: Id<Word>, at: Id<Word>, how: Shared, width: Width),
+    /// What was written before is seen by all threads before what is read after.
+    Fence,
+    /// The address of the frame of the function.
+    Frame(to: Id<Word>),
+    /// Calls the system. The first argument is the number of the call.
+    System(to: Id<Word>, arguments: List<Id<Word>>),
+}
+
+/// What two words can become.
+@derive(Plain, Eq, Debug)
+pub enum Operation {
+    Add,
+    Subtract,
+    Multiply,
+    /// The right side isn't 0, and the result fits.
+    Divide(signed: Bool),
+    Remainder(signed: Bool),
+    And,
+    Or,
+    Xor,
+    /// By less than 64 bits.
+    ShiftLeft,
+    /// With a sign, copies of the highest bit come in.
+    ShiftRight(signed: Bool),
+}
+
+/// How a word becomes one of another kind.
+@derive(Plain, Eq, Debug)
+pub enum Conversion {
+    /// The nearest `Float` of a whole number.
+    ToFloat(signed: Bool),
+    /// The whole number without the fraction of a `Float`, which has to fit.
+    ToWhole(signed: Bool),
+    /// Between the two sizes of floats.
+    Resize,
+    /// The bits of a float as a number, or the other way round.
+    Bits,
+    /// The square root of a `Float`.
+    Root,
+}
+
+/// What a step for several threads does with the memory. All give the number that was there.
+@derive(Plain, Eq, Debug)
+pub enum Shared {
+    Swap(Id<Word>),
+    Add(Id<Word>),
+    /// Writes `new` if `expected` is there.
+    CompareSwap(expected: Id<Word>, new: Id<Word>),
 }
 
 /// What a call goes to.
 @derive(Plain, Eq, Debug)
 pub enum Callee {
-    Function(Id<DeclaredFunction>),
+    Instance(Id<Instance>),
     /// Prints a number, and a new line.
-    PrintInt,
+    PrintNumber(signed: Bool),
     /// Prints `true` or `false`, and a new line.
     PrintBool,
+    /// Writes so many bytes from an address on, as a part of the message of a panic.
+    Say,
+    /// The same for a number.
+    SayNumber(signed: Bool),
+    /// Writes the last part of the message, and where the program was. It doesn't come back.
+    Panic,
 }
 
 /// Where a block leads.
@@ -100,16 +209,18 @@ pub enum End {
     Goto(Id<Block>),
     /// Goes to `then` unless the word is 0.
     If(Id<Word>, then: Id<Block>, other: Id<Block>),
-    Return(Id<Word>),
+    /// Goes to the block of the number that the word is.
+    Switch(Id<Word>, List<(Int, Id<Block>)>, other: Id<Block>),
+    Return(Option<Id<Word>>),
     /// Never reached, because the call before it doesn't come back.
     Nowhere,
     /// The block isn't finished. Only while it is made.
     Missing,
 }
 
-/// How much of a word is in memory. What is missing is 0.
+/// How much of a word is in memory.
 @derive(Plain, Eq, Debug)
-pub enum Width { Byte, Word }
+pub enum Width { One, Two, Four, Eight }
 
 /// A place in memory: so many bytes after a base.
 @derive(Plain)
@@ -119,6 +230,7 @@ pub struct Address { pub base: Base, pub offset: Int }
 @derive(Plain)
 pub enum Base {
     Slot(Id<Slot>),
+    Data(Id<Data>),
     /// The word is an address.
     Word(Id<Word>),
 }
@@ -126,56 +238,105 @@ pub enum Base {
 impl Address {
     /// The address some bytes further.
     pub fn plus(self, bytes: Int) -> Address => Address { offset: self.offset + bytes, ..self };
+
+    /// The words that it needs.
+    fn uses(self) -> List<Id<Word>> => match self.base {
+        .Slot(_) | .Data(_) => [],
+        .Word(w) => [w],
+    };
 }
 
 impl Width {
     /// In bytes.
     pub fn size(self) -> Int => match self {
-        .Byte => 1,
-        .Word => 8,
+        .One => 1,
+        .Two => 2,
+        .Four => 4,
+        .Eight => 8,
+    };
+
+    /// The width of a number with so many bytes.
+    pub fn of(size: Int) -> Width => match size {
+        1 => .One,
+        2 => .Two,
+        4 => .Four,
+        8 => .Eight,
+        _ => panic("no word has {size} bytes"),
     };
 }
 
+impl Content {
+    /// How many bytes it has.
+    pub fn len(self) -> Int => match self {
+        .Bytes(all) => all.len(),
+        .Zeros(count) => count,
+    };
+}
+
+impl Function {
+    /// What its calls can run.
+    fn calls(self) -> List<Id<Instance>> {
+        mut found: List<Id<Instance>> = [];
+        for b in self.blocks.ids() {
+            for s in self.blocks[b].steps {
+                if s is .Call(_, .Instance(id), _, _) { found.push(id); }
+            }
+        }
+        found
+    }
+}
+
 impl Step {
-    /// The word that it makes.
-    pub fn makes(self) -> Option<Id<Word>> => match self {
+    /// The words that it makes.
+    pub fn makes(self) -> List<Id<Word>> => match self {
+        .Arguments(all) => all.copy(),
+        .Checked(to, failed, _, _, _, _) => [to, failed],
         .Number(to, _)
-            | .Argument(to, _)
             | .AddressOf(to, _)
-            | .Load(to, _, _)
-            | .Flip(to, _)
-            | .Negate(to, _, _)
-            | .Arithmetic(to, _, _, _, _)
-            | .Compare(to, _, _, _)
-            | .Call(to, _, _, _) => some(to),
-        .Store(_, _, _) | .Copy(_, _, _) => none,
+            | .Load(to, _, _, _)
+            | .Compute(to, _, _, _)
+            | .Compare(to, _, _, _, _)
+            | .Extend(to, _, _, _)
+            | .Convert(to, _, _)
+            | .Shared(to, _, _, _)
+            | .Frame(to)
+            | .System(to, _) => [to],
+        .Call(to, _, _, _) => to.map_or([], fn(w) => [w]),
+        .Store(_, _, _) | .Copy(_, _, _) | .Move(_, _, _) | .Fence => [],
     };
 
     /// The words that it needs.
     pub fn uses(self) -> List<Id<Word>> => match self {
-        .Number(_, _) | .Argument(_, _) => [],
-        .AddressOf(_, address) | .Load(_, address, _) => address.uses(),
-        .Store(to, from, _) => [to.uses(), [from]].flat_map(fn(x) => x.copy()),
-        .Copy(to, from, _) => [to.uses(), from.uses()].flat_map(fn(x) => x.copy()),
-        .Flip(_, of) | .Negate(_, of, _) => [of],
-        .Arithmetic(_, left, _, right, _) => [left, right],
-        .Compare(_, left, _, right) => [left, right],
-        .Call(_, _, arguments, _) => arguments.copy(),
-    };
-}
-
-impl Address {
-    /// The words that it needs.
-    fn uses(self) -> List<Id<Word>> => match self.base {
-        .Slot(_) => [],
-        .Word(w) => [w],
+        .Arguments(_) | .Number(_, _) | .Fence | .Frame(_) => [],
+        .AddressOf(_, address) | .Load(_, address, _, _) => address.uses(),
+        .Store(to, from, _) => {
+            mut all = to.uses();
+            all.push(from);
+            all
+        }
+        .Copy(to, from, _) => {
+            mut all = to.uses();
+            all.extend(from.uses());
+            all
+        }
+        .Move(to, from, count) => [to, from, count],
+        .Extend(_, of, _, _) | .Convert(_, of, _) => [of],
+        .Compute(_, left, _, right)
+            | .Checked(_, _, left, _, right, _)
+            | .Compare(_, left, _, right, _) => [left, right],
+        .Call(_, _, arguments, _) | .System(_, arguments) => arguments.copy(),
+        .Shared(_, at, how, _) => match how {
+            .Swap(w) | .Add(w) => [at, w],
+            .CompareSwap(expected, new) => [at, expected, new],
+        }
     };
 }
 
 impl End {
     /// The words that it needs.
     pub fn uses(self) -> List<Id<Word>> => match self {
-        .If(w, _, _) | .Return(w) => [w],
+        .If(w, _, _) | .Switch(w, _, _) => [w],
+        .Return(w) => w.map_or([], fn(one) => [one]),
         .Goto(_) | .Nowhere | .Missing => [],
     };
 
@@ -183,13 +344,27 @@ impl End {
     pub fn next(self) -> List<Id<Block>> => match self {
         .Goto(b) => [b],
         .If(_, then, other) => [then, other],
+        .Switch(_, cases, other) => {
+            mut all = cases.map(fn(c) => c.1);
+            all.push(other);
+            all
+        }
         .Return(_) | .Nowhere | .Missing => [],
     };
 }
 
-/// Translates the functions that the program uses.
-pub fn translate(p: Program, functions: Functions, used: List<Id<DeclaredFunction>>) -> List<
-    (Id<DeclaredFunction>, Function),
-> {
-    used.map(fn(id) => (id, translate_function(p, functions[id])))
+/// Translates everything that the program uses, or says what of it can't become machine code yet.
+pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
+    mut t = Translator.new(all);
+    t.check_main(all);
+    mut called = [all.instances.ids()[0]];
+    mut seen = Set.of(called.copy());
+    mut functions: List<(Id<Instance>, Function)> = [];
+    while functions.len() < called.len() {
+        val id = called[functions.len()];
+        val f = t.function(all, all.copies[id]);
+        for other in f.calls() { if seen.insert(other) { called.push(other); } }
+        functions.push((id, f));
+    }
+    (Lowered { functions, data: t.data }, t.later)
 }

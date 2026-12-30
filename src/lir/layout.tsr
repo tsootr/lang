@@ -1,43 +1,181 @@
 import ~/base.{Id, round_up};
-import ~/types.{Program, Type};
+import ~/collect.{Collected};
+import ~/traits.{fixed_by};
+import ~/types.{Simple, Type};
 
-/// How a value lies in memory, in bytes.
-struct Layout {
-    size: Int,
-    /// The address of the value is a multiple of this.
-    align: Int,
-    /// Where each field begins, if it is a struct.
-    fields: List<Int>,
+/// How the values of a type lie in memory. All numbers are bytes.
+@derive(Copy)
+pub struct Layout {
+    pub size: Int,
+    /// The address of a value is a multiple of this.
+    pub align: Int,
+    /// For a type whose values are words: how they are read.
+    pub scalar: Option<Simple>,
+    /// Where each field of a struct or a tuple begins.
+    pub fields: List<Int>,
+    /// Where the fields of each variant of an enum begin.
+    pub variants: List<List<Int>>,
+    /// The size of the number of the variant, which is the first thing in an enum.
+    pub tag: Width,
+    /// The type whose layout this really is: `T` for a `Result<T, Never>`, which has no number of
+    /// a variant because it is never an error.
+    pub same_as: Option<Id<Type>>,
 }
 
-/// The fields of a struct lie in the order of their declaration, each at the
-/// next address that its type allows.
+/// The layouts of a program, each found once.
 ///
-/// Why: this is simple and right. The language doesn't promise an order, so a
-/// later version can save space here.
-fn layout(p: Program, ty: Id<Type>) -> Layout => match p.types[ty] {
-    // A variable of the type `Never` is never filled.
-    .Never => Layout { size: 0, align: 1, fields: [] },
-    .Simple(.Bool) => Layout { size: 1, align: 1, fields: [] },
-    .Simple(.Int) => Layout { size: 8, align: 8, fields: [] },
-    .Tuple(parts) => in_order(p, parts),
-    .Declared(_, _) => match p.fields(ty) {
-        some(fields) => in_order(p, fields.map(fn(f) => f.ty)),
-        none => panic("`{p.show(ty)}` has no layout yet"),
-    }
-    _ => panic("`{p.show(ty)}` has no layout yet"),
-};
+/// The compiler chooses the order of the fields: those with the largest alignment come first, so
+/// that few bytes are lost between them. `@repr` keeps the order that is written.
+struct Layouts { known: Map<Id<Type>, Arc<Layout>> }
 
-/// Parts that lie behind each other.
-fn in_order(p: Program, parts: List<Id<Type>>) -> Layout {
-    mut out = Layout { size: 0, align: 1, fields: [] };
-    for t in parts {
-        val part = layout(p, t);
-        val start = round_up(out.size, part.align);
-        out.fields.push(start);
-        out.size = start + part.size;
-        out.align = out.align.max(part.align);
-    }
-    out.size = round_up(out.size, out.align);
-    out
+/// The largest number of variants that a number of one byte, or of two, can tell apart.
+val IN_ONE: Int = 256;
+/// The same for two bytes.
+val IN_TWO: Int = 65536;
+
+impl Layout {
+    /// A layout without parts.
+    fn plain(size: Int, align: Int) -> Layout => Layout {
+        size,
+        align,
+        scalar: none,
+        fields: [],
+        variants: [],
+        tag: .One,
+        same_as: none,
+    };
+
+    /// The layout of a word.
+    fn word(s: Simple) -> Layout => Layout {
+        scalar: some(s),
+        ..Layout.plain(size: s.size(), align: s.size()),
+    };
 }
+
+impl Layouts {
+    /// The layout of a type.
+    fn of(mut self, all: Collected, t: Id<Type>) -> Arc<Layout> {
+        if self.known[t] is some(found) { return found.copy(); }
+        val found = Arc.new(self.find(all, t));
+        self.known[t] = found.copy();
+        found
+    }
+
+    /// The same for a type that nothing asked for before.
+    fn find(mut self, all: Collected, t: Id<Type>) -> Layout {
+        match all.program.types[t] {
+            .Never => return Layout.plain(size: 0, align: 1),
+            .Simple(.Int128) | .Simple(.UInt128) => return Layout.plain(size: 16, align: 16),
+            .Simple(s) => return Layout.word(s),
+            // The address of the value and that of its table, or of the code and what it
+            // captured.
+            .Any(_) | .Function(_) => return Layout.plain(size: 16, align: 8),
+            .Array(item, n) => {
+                val one = self.of(all, item);
+                return Layout.plain(size: one.size * length_of(all, n), align: one.align);
+            }
+            .Declared(d, arguments) => {
+                match all.program.names.known_as(d) {
+                    some(.Box) | some(.Rc) | some(.Arc) | some(.Weak) | some(.Cell) => {
+                        return Layout.plain(size: 8, align: 8);
+                    }
+                    // The address of what the runtime knows about it.
+                    some(.Task) | some(.Spawner) => return Layout.word(.UInt),
+                    some(.Str) | some(.Bytes) | some(.List) => {
+                        return Layout.plain(size: 24, align: 8);
+                    }
+                    some(.OwnItems) => return Layout.plain(size: 32, align: 8),
+                    some(.Result) if all.program.types[arguments[1]] == .Never => {
+                        val inside = self.of(all, arguments[0]);
+                        return Layout {
+                            size: inside.size,
+                            align: inside.align,
+                            scalar: inside.scalar,
+                            fields: inside.fields.copy(),
+                            variants: inside.variants.copy(),
+                            tag: inside.tag,
+                            same_as: some(arguments[0]),
+                        };
+                    }
+                    _ => {}
+                }
+                if fixed_by(all.program, d) is some((words, _)) {
+                    return self.fixed(all, t, words);
+                }
+            }
+            _ => {}
+        }
+        val facts = all.facts_of(t);
+        if facts.variants.is_empty() { return self.chosen(all, facts.fields); }
+        self.of_enum(all, facts.variants)
+    }
+
+    /// Fields in the order that the compiler chooses.
+    fn chosen(mut self, all: Collected, types: List<Id<Type>>) -> Layout {
+        val (fields, end, align) = self.behind(all, types, start: 0);
+        Layout { fields, ..Layout.plain(size: round_up(end, align), align) }
+    }
+
+    /// Lays out fields from `start` on. It gives where each one begins, the end of the last one,
+    /// and the largest alignment.
+    fn behind(mut self, all: Collected, types: List<Id<Type>>, start: Int) -> (
+        List<Int>,
+        Int,
+        Int,
+    ) {
+        val parts = types.map(fn(t) => self.of(all, t));
+        val order = List.from_fn(parts.len(), fn(i) => i).sorted_by_key(fn(i) => -parts[i].align);
+        mut fields = List.from_fn(parts.len(), fn(_) => 0);
+        mut (end, align) = (start, 1);
+        for i in order {
+            fields[i] = round_up(end, parts[i].align);
+            end = fields[i] + parts[i].size;
+            align = align.max(parts[i].align);
+        }
+        (fields, end, align)
+    }
+
+    /// An enum: the number of the variant, and then its fields. They begin where it suits every
+    /// variant.
+    fn of_enum(mut self, all: Collected, variants: List<List<Id<Type>>>) -> Layout {
+        val tag: Width = if variants.len() <= IN_ONE {
+            .One
+        } else if variants.len() <= IN_TWO {
+            .Two
+        } else {
+            .Four
+        };
+        mut align = tag.size();
+        for types in variants { align = align.max(self.behind(all, types, start: 0).2); }
+        val start = round_up(tag.size(), align);
+        mut size = tag.size();
+        mut places: List<List<Int>> = [];
+        for types in variants {
+            val (fields, end, _) = self.behind(all, types, start);
+            size = size.max(end);
+            places.push(fields);
+        }
+        Layout { variants: places, tag, ..Layout.plain(size: round_up(size, align), align) }
+    }
+
+    /// A struct with `@repr`: its fields in their order (R0541).
+    fn fixed(mut self, all: Collected, t: Id<Type>, words: Str) -> Layout {
+        mut fields: List<Int> = [];
+        mut (end, align) = (0, 1);
+        for part in all.facts_of(t).fields {
+            val one = self.of(all, part);
+            val needed = if words == "packed" { 1 } else { one.align };
+            val at = if words == "C, overlay" { 0 } else { round_up(end, needed) };
+            fields.push(at);
+            end = end.max(at + one.size);
+            align = align.max(needed);
+        }
+        Layout { fields, ..Layout.plain(size: round_up(end, align), align) }
+    }
+}
+
+/// The number of elements that the type of an array says.
+fn length_of(all: Collected, t: Id<Type>) -> Int => match all.program.types[t] {
+    .Length(n) => n,
+    _ => panic("the length of an array is known"),
+};

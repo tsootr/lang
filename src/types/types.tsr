@@ -29,7 +29,6 @@ import ~/names.{
     DeclaredTest,
     Meaning,
     Names,
-    OuterValue,
     Place,
 };
 import ~/package.{File, load_texts, Packages};
@@ -54,6 +53,8 @@ pub struct Program {
     pub simple: Map<Id<Declared>, Id<Type>>,
     /// The types that are written in the bodies of the program.
     in_bodies: Map<(Id<File>, Id<Node>), Id<Type>>,
+    /// What the names in a body mean, for those that are looked at later.
+    scopes: Scopes,
     /// What is written in the program and depends on traits.
     pub written: List<Written>,
     /// The deprecated declarations that its types name (R1350).
@@ -66,13 +67,39 @@ pub struct Program {
 
 impl Program {
     /// How a stack trace names a function (R1214): `users.find`, or `main` in the root
-    /// module.
+    /// module. A method has its type or its trait before it: `users.User.show`, or
+    /// `users.<Show for User>.show`.
     pub fn function_name(self, f: Id<DeclaredFunction>) -> Str {
-        val name = self.functions[f].name.text.copy();
-        val m = self.packages.files[self.functions[f].file].module;
+        val name = self.functions[f].name.text;
+        val file = self.functions[f].file;
+        match self.names.functions[f].owner {
+            .Block(b) => "{self.block_name(b)}.{name}",
+            .Trait(d) => "{self.declared_name(d)}.{name}",
+            .Module | .Group(_) | .Inside => self.in_module(file, name),
+        }
+    }
+
+    /// The same for a struct, an enum, a trait or a constant.
+    pub fn declared_name(self, d: Id<Declared>) -> Str {
+        self.in_module(self.names.declared[d].file, self.names.declared[d].name.text)
+    }
+
+    /// The same for an `impl` block.
+    pub fn block_name(self, b: Id<Block>) -> Str {
+        val ty = self.show(self.blocks[b].for_type);
+        val name = match self.blocks[b].of {
+            some(t) => "<{self.show(t)} for {ty}>",
+            none => ty,
+        };
+        self.in_module(self.names.blocks[b].file, name)
+    }
+
+    /// A name with the last part of the module where it is declared.
+    fn in_module(self, file: Id<File>, name: Str) -> Str {
+        val m = self.packages.files[file].module;
         match self.packages.modules[m].path.split("/").last() {
             some(part) if !part.is_empty() => "{part}.{name}",
-            _ => name,
+            _ => name.copy(),
         }
     }
 
@@ -178,25 +205,9 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
         w.place = .Test(id);
         w.needs(packages, names, Scope.of_file(t.file), t.item.needs)
     });
-    mut code = names.outer_values(packages).map(fn(v) => (v.copy(), scopes.at(names, v.place)));
-    for id in names.functions.ids() {
-        val file = names.functions[id].file;
-        if !packages.is_checked(file) { continue; }
-        val (place, outside) = (Place.Function(id), scopes.around(names, names.functions[id]));
-        for q in names.functions[id].item.params {
-            val node = q.default ?? continue;
-            code.push((OuterValue { file, node, place }, outside.copy()));
-        }
-        for node in names.functions[id].item.code() {
-            code.push((OuterValue { file, node, place }, outside.in_function(functions[id])));
-        }
-    }
     mut in_bodies: Map<(Id<File>, Id<Node>), Id<Type>> = [:];
-    for (v, inside) in code {
-        w.place = v.place;
-        for (n, t) in w.types_inside(packages, names, inside, v.node) {
-            in_bodies[(v.file, n)] = t;
-        }
+    for place in names.checked_places(packages) {
+        w.types_at_place(packages, names, functions, scopes, place, &in_bodies);
     }
     mut problems = w.problems;
     val kept = kept_by_types(names, w.types, blocks);
@@ -212,6 +223,7 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
         params: w.params,
         simple: w.simple,
         in_bodies,
+        scopes,
         written: w.written,
         deprecated: w.deprecated,
         used: w.used,
@@ -220,6 +232,51 @@ pub fn declare_types(own packages: Packages, own names: Names) -> (Program, List
     problems.extend(endless(&program));
     problems.extend(program.names.functions.ids().filter_map(fn(f) => wrong_main(program, f)));
     (program, problems)
+}
+
+impl Program {
+    /// The program with the types that are written in the code of these declarations of the
+    /// library, which weren't looked at with it. They have no mistake.
+    pub fn with_types_in(own self, places: List<Place>) -> Program {
+        mut p = self;
+        mut w = Writer.again(p.types, p.params, p.simple);
+        for place in places {
+            w.types_at_place(p.packages, p.names, p.functions, p.scopes, place, &p.in_bodies);
+        }
+        p.types = w.types;
+        p.params = w.params;
+        p.simple = w.simple;
+        p
+    }
+}
+
+impl Writer {
+    /// Finds the types that are written in the code of one declaration.
+    fn types_at_place(
+        mut self,
+        p: Packages,
+        names: Names,
+        functions: Along<DeclaredFunction, Signature>,
+        scopes: Scopes,
+        place: Place,
+        mut found: Map<(Id<File>, Id<Node>), Id<Type>>,
+    ) -> () {
+        self.place = place;
+        val file = names.file_of(place);
+        val outside = scopes.at(names, place);
+        mut code = names.code_at(place).map(fn(n) => (n, outside.copy()));
+        if place is .Function(f) {
+            // A default value sees no type parameters of the function.
+            for q in names.functions[f].item.params {
+                if q.default is some(n) { code.push((n, outside.copy())); }
+            }
+            val inside = outside.in_function(functions[f]);
+            for n in names.functions[f].item.code() { code.push((n, inside.copy())); }
+        }
+        for (node, around) in code {
+            for (n, t) in self.types_inside(p, names, around, node) { found[(file, n)] = t; }
+        }
+    }
 }
 
 /// The capabilities after the `with` of the `impl` blocks of each type.

@@ -1,35 +1,89 @@
-import ~/base.{Along, Id, round_up, Span};
-import ~/check.{Arithmetic, Comparison};
-import ~/lir.{Address, Block, Callee, End, Function, Slot, Step, Width, Word};
+import ~/base.{Along, Id, round_up};
+import ~/check.{Comparison};
+import ~/lir.{
+    Address,
+    Block,
+    Callee,
+    Conversion,
+    End,
+    Function,
+    Kind,
+    Operation,
+    Shared,
+    Slot,
+    Step,
+    Width,
+    Word,
+};
+
+/// The registers for the first arguments that are whole numbers.
+val ARGUMENTS: List<Register> = [.Rdi, .Rsi, .Rdx, .Rcx, .R8, .R9];
+/// How many registers there are for floats.
+val FLOAT_ARGUMENTS: Int = 8;
+/// Those for a system call, with its number.
+val SYSTEM: List<Register> = [.Rax, .Rdi, .Rsi, .Rdx, .R10, .R8, .R9];
+
+/// The registers in which a step computes floats.
+val X0 = FloatRegister(0);
+/// The second one.
+val X1 = FloatRegister(1);
+
+/// Where an argument is during a call.
+@derive(Plain)
+enum Passed {
+    In(Register),
+    InFloat(FloatRegister),
+    /// The one with this position on the stack.
+    OnStack(Int),
+}
+
+/// Where arguments of these kinds are, and how many of them are on the stack.
+fn passed(kinds: List<Kind>) -> (List<Passed>, Int) {
+    mut (whole, floats, stack) = (0, 0, 0);
+    val all = kinds.map(fn(k) {
+        if k == .Whole && whole < ARGUMENTS.len() {
+            whole += 1;
+            return Passed.In(ARGUMENTS[whole - 1]);
+        }
+        if k != .Whole && floats < FLOAT_ARGUMENTS {
+            floats += 1;
+            return Passed.InFloat(FloatRegister(floats - 1));
+        }
+        stack += 1;
+        Passed.OnStack(stack - 1)
+    });
+    (all, stack)
+}
 
 /// The machine code of one function.
 pub fn compile(f: Function) -> Piece {
-    val words = f.words.len() * 8;
-    mut below = words;
+    mut below = f.words.len() * 8;
     val slots = Along.new(f.slots, fn(_, s) {
-        below += round_up(s.size, 8);
+        below = round_up(below + s.size, s.align);
         -below
     });
     mut a = Assembler.new();
     val blocks = Along.new(f.blocks, fn(_, _) => a.label());
-    mut c = Compiler { a, slots, blocks, failures: [] };
-    c.a.enter(size: below + most_arguments(f) * 8);
+    val kinds = Along.new(f.words, fn(_, w) => w.kind);
+    // `rsp` is a multiple of 16 at each call.
+    val size = round_up(below + most_on_stack(f) * 8, 16);
+    mut c = Compiler { a, slots, blocks, kinds };
+    c.a.enter(size);
     for b in f.blocks.ids() {
         c.a.place(c.blocks[b]);
         for s in f.blocks[b].steps { c.step(s); }
         c.end(f.blocks[b].end);
     }
-    c.panics();
     c.a.finish()
 }
 
-/// How many arguments the function passes at most. Their memory is part of the
+/// How many arguments the function passes on the stack at most. Their memory is part of the
 /// frame.
-fn most_arguments(f: Function) -> Int {
+fn most_on_stack(f: Function) -> Int {
     val counts = f.blocks.ids().flat_map(
         fn(b) => f.blocks[b].steps.map(
             fn(s) => match s {
-                .Call(_, _, arguments, _) => arguments.len(),
+                .Call(_, _, arguments, _) => passed(arguments.map(fn(w) => f.words[w].kind)).1,
                 _ => 0,
             },
         ),
@@ -43,18 +97,17 @@ struct Compiler {
     /// Where each slot begins, counted from `rbp`.
     slots: Along<Slot, Int>,
     blocks: Along<Block, Id<Label>>,
-    /// The panics of this function. Their code stands at its end, so that the
-    /// normal way has no jumps.
-    failures: List<(Id<Label>, Failure, Span)>,
+    kinds: Along<Word, Kind>,
 }
 
 /// Where a word lies, counted from `rbp`.
 fn place_of(w: Id<Word>) -> Int => -8 * (w.index() + 1);
 
 impl Compiler {
-    /// Loads a word from its place on the stack.
+    /// Loads a word from its place on the stack. Of a float, these are the bits.
     fn get(mut self, to: Register, w: Id<Word>) -> () {
-        self.a.load(to, .Rbp, place_of(w));
+        val width: Width = if self.kinds[w] == .Float32 { .Four } else { .Eight };
+        self.a.load_number(to, .Rbp, place_of(w), width, signed: false);
     }
 
     /// Puts a word into its place on the stack.
@@ -62,11 +115,28 @@ impl Compiler {
         self.a.store(.Rbp, place_of(w), from);
     }
 
+    /// Loads a float from its place on the stack.
+    fn get_float(mut self, to: FloatRegister, w: Id<Word>) -> () {
+        self.a.load_float(to, .Rbp, place_of(w), self.is_wide(w));
+    }
+
+    /// Puts a float into its place on the stack.
+    fn set_float(mut self, w: Id<Word>, from: FloatRegister) -> () {
+        self.a.store_float(.Rbp, place_of(w), from, self.is_wide(w));
+    }
+
+    /// Whether a word is a float of 64 bits.
+    fn is_wide(self, w: Id<Word>) -> Bool => self.kinds[w] == .Float64;
+
     /// The register and the offset with which an address is reached. It uses
-    /// `through` if the address is in a word.
+    /// `through` if the address isn't in the frame.
     fn reach(mut self, address: Address, through: Register) -> (Register, Int) {
         match address.base {
             .Slot(s) => (.Rbp, self.slots[s] + address.offset),
+            .Data(d) => {
+                self.a.address_of(through, .Data(d));
+                (through, address.offset)
+            }
             .Word(w) => {
                 self.get(through, w);
                 (through, address.offset)
@@ -77,12 +147,9 @@ impl Compiler {
     /// The instructions of one step.
     fn step(mut self, s: Step) -> () {
         match s {
+            .Arguments(those) => self.take(those),
             .Number(to, value) => {
                 self.a.number(.Rax, value);
-                self.set(to, .Rax);
-            }
-            .Argument(to, position) => {
-                self.a.load(.Rax, base: .Rbp, offset: 16 + 8 * position);
                 self.set(to, .Rax);
             }
             .AddressOf(to, address) => {
@@ -90,48 +157,75 @@ impl Compiler {
                 self.a.address(.Rax, base, offset);
                 self.set(to, .Rax);
             }
-            .Load(to, from, width) => {
+            .Load(to, from, width, signed) => {
                 val (base, offset) = self.reach(from, .Rcx);
-                self.load(.Rax, base, offset, width);
+                self.a.load_number(.Rax, base, offset, width, signed);
                 self.set(to, .Rax);
             }
             .Store(to, from, width) => {
                 val (base, offset) = self.reach(to, .Rcx);
                 self.get(.Rax, from);
-                self.store(base, offset, .Rax, width);
+                self.a.store_number(base, offset, .Rax, width);
             }
-            .Copy(to, from, size) => self.copy_bytes(to, from, size),
-            .Flip(to, of) => {
-                self.get(.Rcx, of);
-                self.a.number(.Rax, 1);
-                self.a.subtract(.Rax, .Rcx);
-                self.set(to, .Rax);
-            }
-            .Negate(to, of, at) => {
-                self.get(.Rax, of);
-                self.a.negate(.Rax);
-                self.fail_if(.Overflow, .Overflow(.Subtract), at);
-                self.set(to, .Rax);
-            }
-            .Arithmetic(to, left, operator, right, at) => {
-                self.get(.Rax, left);
-                self.get(.Rcx, right);
-                self.arithmetic(operator, at);
-                self.set(to, .Rax);
-            }
-            .Compare(to, left, comparison, right) => {
-                self.get(.Rax, left);
-                self.get(.Rcx, right);
-                self.a.compare(.Rax, .Rcx);
-                self.a.set(.Rax, condition(comparison));
-                self.set(to, .Rax);
-            }
-            .Call(to, callee, arguments, at) => {
-                for i, w in arguments.enumerate() {
-                    self.get(.Rax, w);
-                    self.a.store(base: .Rsp, offset: 8 * i, from: .Rax);
+            .Copy(to, from, size) => self.copy_known(to, from, size),
+            .Move(to, from, count) => self.move_bytes(to, from, count),
+            .Compute(to, left, operation, right) => {
+                if self.kinds[to] != .Whole {
+                    return self.compute_floats(to, left, operation, right);
                 }
+                self.get(.Rax, left);
+                self.get(.Rcx, right);
+                self.compute(operation);
+                self.set(to, .Rax);
+            }
+            .Checked(to, failed, left, operation, right, signed) => {
+                self.get(.Rax, left);
+                self.get(.Rcx, right);
+                match operation {
+                    .Multiply if !signed => self.a.multiply_unsigned(by: .Rcx),
+                    _ => self.compute(operation),
+                }
+                self.a.set(.Rcx, if signed { .Overflow } else { .Carry });
+                self.set(to, .Rax);
+                self.set(failed, .Rcx);
+            }
+            .Compare(to, left, comparison, right, signed) => {
+                if self.kinds[left] != .Whole {
+                    self.compare_floats(left, comparison, right);
+                } else {
+                    self.get(.Rax, left);
+                    self.get(.Rcx, right);
+                    self.a.compare(.Rax, .Rcx);
+                    self.a.set(.Rax, condition(comparison, signed));
+                }
+                self.set(to, .Rax);
+            }
+            .Extend(to, of, width, signed) => {
+                self.get(.Rax, of);
+                self.a.extend(.Rax, width, signed);
+                self.set(to, .Rax);
+            }
+            .Convert(to, of, how) => self.convert(to, of, how),
+            .Call(to, callee, arguments, at) => {
+                self.pass(arguments);
                 self.a.call_from(symbol(callee), at);
+                if to is some(w) {
+                    if self.kinds[w] == .Whole {
+                        self.set(w, .Rax);
+                    } else {
+                        self.set_float(w, X0);
+                    }
+                }
+            }
+            .Shared(to, at, how, width) => {
+                self.shared(at, how, width);
+                self.set(to, .Rax);
+            }
+            .Fence => self.a.fence(),
+            .Frame(to) => self.set(to, .Rbp),
+            .System(to, arguments) => {
+                for (r, w) in SYSTEM.zip(arguments) { self.get(r, w); }
+                self.a.system_call();
                 self.set(to, .Rax);
             }
         }
@@ -148,8 +242,23 @@ impl Compiler {
                 self.a.jump_if(.NotEqual, self.blocks[then]);
                 self.a.jump(self.blocks[other]);
             }
-            .Return(w) => {
+            .Switch(w, cases, other) => {
                 self.get(.Rax, w);
+                for (n, b) in cases {
+                    self.a.number(.Rcx, n);
+                    self.a.compare(.Rax, .Rcx);
+                    self.a.jump_if(.Equal, self.blocks[b]);
+                }
+                self.a.jump(self.blocks[other]);
+            }
+            .Return(result) => {
+                if result is some(w) {
+                    if self.kinds[w] == .Whole {
+                        self.get(.Rax, w);
+                    } else {
+                        self.get_float(X0, w);
+                    }
+                }
                 self.a.leave();
             }
             // Nothing runs here.
@@ -158,102 +267,230 @@ impl Compiler {
         }
     }
 
-    /// Loads a word or a byte from the address `base + offset`.
-    fn load(mut self, to: Register, base: Register, offset: Int, width: Width) -> () {
-        match width {
-            .Word => self.a.load(to, base, offset),
-            .Byte => self.a.load_byte(to, base, offset),
+    // ---- Calls -------------------------------------------------------------------
+
+    /// Puts the arguments of this function into the places of their words.
+    fn take(mut self, those: List<Id<Word>>) -> () {
+        val (all, _) = passed(those.map(fn(w) => self.kinds[w]));
+        for (w, from) in those.zip(all) {
+            match from {
+                .In(r) => self.set(w, r),
+                .InFloat(x) => self.set_float(w, x),
+                .OnStack(n) => {
+                    self.a.load(.Rax, base: .Rbp, offset: 16 + 8 * n);
+                    self.set(w, .Rax);
+                }
+            }
         }
     }
 
-    /// Stores a word or a byte there.
-    fn store(mut self, base: Register, offset: Int, from: Register, width: Width) -> () {
-        match width {
-            .Word => self.a.store(base, offset, from),
-            .Byte => self.a.store_byte(base, offset, from),
+    /// Puts the arguments for another function where it expects them.
+    fn pass(mut self, arguments: List<Id<Word>>) -> () {
+        val (all, _) = passed(arguments.map(fn(w) => self.kinds[w]));
+        for (w, to) in arguments.zip(all) {
+            match to {
+                .In(r) => self.get(r, w),
+                .InFloat(x) => self.get_float(x, w),
+                .OnStack(n) => {
+                    self.get(.Rax, w);
+                    self.a.store(base: .Rsp, offset: 8 * n, from: .Rax);
+                }
+            }
         }
     }
 
-    /// Copies memory, eight bytes at a time as long as there are so many.
-    fn copy_bytes(mut self, to: Address, from: Address, size: Int) -> () {
+    // ---- Memory ------------------------------------------------------------------
+
+    /// Copies memory of a known size, as many bytes at a time as there are.
+    fn copy_known(mut self, to: Address, from: Address, size: Int) -> () {
         val (to_base, to_offset) = self.reach(to, .Rdx);
         val (from_base, from_offset) = self.reach(from, .Rcx);
         mut done = 0;
         while done < size {
-            val width: Width = if size - done >= 8 { .Word } else { .Byte };
-            self.load(.Rax, from_base, from_offset + done, width);
-            self.store(to_base, to_offset + done, .Rax, width);
+            val left = size - done;
+            val width: Width = if left >= 8 {
+                .Eight
+            } else if left >= 4 {
+                .Four
+            } else if left >= 2 {
+                .Two
+            } else {
+                .One
+            };
+            self.a.load_number(.Rax, from_base, from_offset + done, width, signed: false);
+            self.a.store_number(to_base, to_offset + done, .Rax, width);
             done += width.size();
         }
     }
 
+    /// Copies as many bytes as a word says, from the first one on.
+    fn move_bytes(mut self, to: Id<Word>, from: Id<Word>, count: Id<Word>) -> () {
+        self.get(.Rdi, to);
+        self.get(.Rsi, from);
+        self.get(.Rcx, count);
+        self.a.copy_bytes();
+    }
+
+    /// Changes the memory at an address in one step, and leaves in `rax` what was there.
+    fn shared(mut self, at: Id<Word>, how: Shared, width: Width) -> () {
+        self.get(.Rdx, at);
+        match how {
+            .Swap(w) => {
+                self.get(.Rax, w);
+                self.a.at_once([0x87], .Rax, .Rdx, width);
+            }
+            .Add(w) => {
+                self.get(.Rax, w);
+                self.a.at_once([0x0F, 0xC1], .Rax, .Rdx, width);
+            }
+            .CompareSwap(expected, new) => {
+                self.get(.Rax, expected);
+                self.get(.Rcx, new);
+                self.a.at_once([0x0F, 0xB1], .Rcx, .Rdx, width);
+            }
+        }
+    }
+
+    // ---- Numbers -----------------------------------------------------------------
+
     /// Computes `rax` with `rcx`, and leaves the result in `rax`.
-    fn arithmetic(mut self, operator: Arithmetic, at: Span) -> () {
-        match operator {
+    fn compute(mut self, operation: Operation) -> () {
+        match operation {
             .Add => self.a.add(.Rax, .Rcx),
             .Subtract => self.a.subtract(.Rax, .Rcx),
             .Multiply => self.a.multiply(.Rax, .Rcx),
-            .Divide | .Remainder => return self.division(operator, at),
-            .WrapAdd | .WrapSubtract | .WrapMultiply | .And | .Or => {
-                panic("`lower` says that this comes later")
+            .Divide(signed) => self.divide(signed),
+            .Remainder(signed) => {
+                self.divide(signed);
+                self.a.move(to: .Rax, from: .Rdx);
             }
-            .Xor | .ShiftLeft | .ShiftRight => panic("`lower` says that this comes later"),
+            .And => self.a.and(.Rax, .Rcx),
+            .Or => self.a.or(.Rax, .Rcx),
+            .Xor => self.a.xor(.Rax, .Rcx),
+            .ShiftLeft => self.a.shift_left(.Rax),
+            .ShiftRight(signed) => self.a.shift_right(.Rax, signed),
         }
-        self.fail_if(.Overflow, .Overflow(operator), at);
     }
 
-    /// The processor stops the program when it divides by 0, or the smallest
-    /// `Int` by -1. So both are looked for before.
-    fn division(mut self, operator: Arithmetic, at: Span) -> () {
+    /// Divides `rax` by `rcx`.
+    fn divide(mut self, signed: Bool) -> () {
+        if signed { return self.a.divide(by: .Rcx); }
         self.a.number(.Rdx, 0);
-        self.a.compare(.Rcx, .Rdx);
-        self.fail_if(.Equal, .DivisionByZero, at);
-        val fits = self.a.label();
-        self.a.number(.Rdx, -1);
-        self.a.compare(.Rcx, .Rdx);
-        self.a.jump_if(.NotEqual, fits);
-        self.a.number(.Rdx, Int.MIN);
-        self.a.compare(.Rax, .Rdx);
-        self.fail_if(.Equal, .Overflow(operator), at);
-        self.a.place(fits);
-        self.a.divide(by: .Rcx);
-        if operator == .Remainder { self.a.move(to: .Rax, from: .Rdx); }
+        self.a.divide_unsigned(by: .Rcx);
     }
 
-    // ---- Panics ------------------------------------------------------------------
-
-    /// Leaves for a panic if the condition holds. The code of the panic stands
-    /// behind the function, so that nothing is jumped over when all is well.
-    fn fail_if(mut self, c: Condition, failure: Failure, at: Span) -> () {
-        val label = self.a.label();
-        self.a.jump_if(c, label);
-        self.failures.push((label, failure, at));
+    /// The same for floats.
+    fn compute_floats(
+        mut self,
+        to: Id<Word>,
+        left: Id<Word>,
+        operation: Operation,
+        right: Id<Word>,
+    ) -> () {
+        self.get_float(X0, left);
+        self.get_float(X1, right);
+        val opcode = match operation {
+            .Add => 0x58,
+            .Multiply => 0x59,
+            .Subtract => 0x5C,
+            .Divide(_) => 0x5E,
+            _ => panic("floats don't have this operation"),
+        };
+        self.a.floats(opcode, X0, X1, self.is_wide(to));
+        self.set_float(to, X0);
     }
 
-    /// The code that `fail_if` jumps to. `Panic` doesn't come back.
-    fn panics(mut self) -> () {
-        for (label, failure, at) in self.failures.copy() {
-            self.a.place(label);
-            self.a.address_of(.Rsi, .Message(failure));
-            self.a.number(.Rdx, failure.message().len());
-            self.a.call_from(.Panic, at);
+    /// Leaves in `rax` whether a comparison of floats holds. One with a `NaN` holds only for
+    /// `!=`.
+    fn compare_floats(mut self, left: Id<Word>, comparison: Comparison, right: Id<Word>) -> () {
+        // The processor says "below" for a `NaN` too, but "above" only for numbers.
+        val (a, b, c): (Id<Word>, Id<Word>, Condition) = match comparison {
+            .Less => (right, left, .Above),
+            .LessEqual => (right, left, .AboveEqual),
+            .Greater => (left, right, .Above),
+            .GreaterEqual => (left, right, .AboveEqual),
+            .Equal => (left, right, .Equal),
+            .NotEqual => (left, right, .NotEqual),
+        };
+        self.get_float(X0, a);
+        self.get_float(X1, b);
+        self.a.compare_floats(X0, X1, self.is_wide(left));
+        self.a.set(.Rax, c);
+        if comparison != .Equal && comparison != .NotEqual { return; }
+        // `set` has changed no flag.
+        self.a.set(.Rcx, if comparison == .Equal { .Ordered } else { .Unordered });
+        if comparison == .Equal { self.a.and(.Rax, .Rcx); } else { self.a.or(.Rax, .Rcx); }
+    }
+
+    /// Makes a word of another kind.
+    fn convert(mut self, to: Id<Word>, of: Id<Word>, how: Conversion) -> () {
+        match how {
+            .Bits => {
+                self.get(.Rax, of);
+                self.set(to, .Rax);
+            }
+            .Root => {
+                self.get_float(X0, of);
+                self.a.floats(0x51, X0, X0, wide: true);
+                self.set_float(to, X0);
+            }
+            // Which instruction it is depends on the size before.
+            .Resize => {
+                self.get_float(X0, of);
+                self.a.floats(0x5A, X0, X0, self.is_wide(of));
+                self.set_float(to, X0);
+            }
+            .ToFloat(signed) => {
+                self.get(.Rax, of);
+                if signed { self.a.to_float(X0, .Rax); } else { self.large_to_float(); }
+                self.set_float(to, X0);
+            }
+            .ToWhole(_) => {
+                self.get_float(X0, of);
+                self.a.to_whole(.Rax, X0);
+                self.set(to, .Rax);
+            }
         }
+    }
+
+    /// The nearest `Float` of `rax` without a sign, in the first register for floats. The
+    /// processor only knows numbers with a sign. So a number with the highest bit is halved, and
+    /// its float is doubled. The lowest bit stays, because it can decide how it is rounded.
+    fn large_to_float(mut self) -> () {
+        val (small, done) = (self.a.label(), self.a.label());
+        self.a.number(.Rcx, 0);
+        self.a.compare(.Rax, .Rcx);
+        self.a.jump_if(.GreaterEqual, small);
+        self.a.move(to: .Rdx, from: .Rax);
+        self.a.number(.Rcx, 1);
+        self.a.and(.Rdx, .Rcx);
+        self.a.shift_right(.Rax, signed: false);
+        self.a.or(.Rax, .Rdx);
+        self.a.to_float(X0, .Rax);
+        self.a.floats(0x58, X0, X0, wide: true);
+        self.a.jump(done);
+        self.a.place(small);
+        self.a.to_float(X0, .Rax);
+        self.a.place(done);
     }
 }
 
 /// The piece that a call leads to.
 fn symbol(c: Callee) -> Symbol => match c {
-    .Function(f) => .Function(f),
-    .PrintInt => .PrintInt,
+    .Instance(id) => .Instance(id),
+    .PrintNumber(signed) => .PrintNumber(signed),
     .PrintBool => .PrintBool,
+    .Say => .Say,
+    .SayNumber(signed) => .SayNumber(signed),
+    .Panic => .Panic,
 };
 
 /// What the processor calls a comparison.
-fn condition(c: Comparison) -> Condition => match c {
+fn condition(c: Comparison, signed: Bool) -> Condition => match c {
     .Equal => .Equal,
     .NotEqual => .NotEqual,
-    .Less => .Less,
-    .LessEqual => .LessEqual,
-    .Greater => .Greater,
-    .GreaterEqual => .GreaterEqual,
+    .Less => if signed { .Less } else { .Below }
+    .LessEqual => if signed { .LessEqual } else { .BelowEqual }
+    .Greater => if signed { .Greater } else { .Above }
+    .GreaterEqual => if signed { .GreaterEqual } else { .AboveEqual }
 };

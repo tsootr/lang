@@ -1,115 +1,20 @@
-import ~/base.{Id, Span};
-import ~/diag.{Diagnostic};
-import ~/lower.{Functions};
-import ~/names.{DeclaredFunction};
-import ~/sir;
-import ~/traits.{has_attribute};
-import ~/types.{Program, Type};
+import ~/sir.{Op};
 
-/// What can't become machine code yet in these functions, at most once for each.
-pub fn not_built(p: Program, functions: Functions, used: List<Id<DeclaredFunction>>) -> List<
-    Diagnostic,
-> {
-    // The call of another one is reported where it stands.
-    used.filter(fn(id) => is_simple(p, id)).filter_map(fn(id) {
-        if functions.has(id) {
-            val (at, what) = try later(p, id, functions[id]);
-            return some(Diagnostic.not_yet(at, what));
-        }
-        some(Diagnostic.not_yet(p.functions[id].name.at, "machine code for this function"))
-    })
-}
-
-/// What a function has in it that can't become machine code yet, and where it is. The stages
-/// before this one understand more of the language. Each part that this one learns goes away
-/// here.
-fn later(p: Program, id: Id<DeclaredFunction>, f: sir.Function) -> Option<(Span, Str)> {
-    val at = p.functions[id].name.at;
-    if p.names.functions[id].item.has_conditions() {
-        return some((at, "machine code for contracts"));
-    }
-    if has_attribute(p.names.functions[id].attributes, "tailrec") {
-        return some((at, "machine code for `@tailrec`"));
-    }
-    if f.params.any(fn(l) => f.locals[l].owner == .Returned) {
-        return some((at, "machine code for `mut` parameters"));
-    }
-    for l in f.locals.ids() {
-        if f.locals[l].owner == .Program { return some((at, "machine code for constants")); }
-        if f.locals[l].stands_for.is_some() { return some((at, "machine code for patterns")); }
-        if !has_layout(p, f.locals[l].ty) {
-            return some((at, "machine code for values of the type `{p.show(f.locals[l].ty)}`"));
-        }
-        if f.facts_of(f.locals[l].ty).has_invariant {
-            return some((at, "machine code for invariants"));
-        }
-        if f.facts_of(f.locals[l].ty).has_drop {
-            return some((at, "machine code for the end of a `{p.show(f.locals[l].ty)}`"));
-        }
-    }
-    for b in f.blocks.ids() {
-        for s in f.blocks[b].steps {
-            val (v, op) = match s.kind {
-                .Let(v, op) => (v, op.copy()),
-                _ => continue,
-            };
-            val ty = f.values[v].ty;
-            if !has_layout(p, ty) {
-                return some((s.at, "machine code for values of the type `{p.show(ty)}`"));
-            }
-            if later_op(p, op) is some(what) { return some((s.at, "machine code for {what}")); }
-        }
-        if f.blocks[b].end is .OrPanic(_, _) { return some((at, "machine code for `defer`")); }
-        if f.blocks[b].end is .Switch(_, _, _) { return some((at, "machine code for patterns")); }
-    }
-    none
-}
-
-/// Whether a function is an ordinary one: no method, and without type parameters.
-fn is_simple(p: Program, id: Id<DeclaredFunction>) -> Bool => p.functions[id].receiver.is_none()
-    && p.functions[id].generics.params.is_empty()
-    && !p.names.functions[id].item.has_conditions();
-
-/// What makes a value, if there is no machine code for it yet.
-fn later_op(p: Program, op: sir.Op) -> Option<Str> => match op {
-    .Literal(.Unit) | .Literal(.Bool(_)) | .Literal(.Number(_)) => none,
-    .Literal(_) => some("this literal"),
-    .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Make(_) | .Compare(_, _, _) | .Print(_) => none,
-    .Lend(_) => some("`mut` arguments"),
-    .Variant(_, _) => some("enums"),
-    .LeftOut(_) => some("default values"),
-    .Constant(_) => some("constants"),
-    .Single(.Negate, _) | .Single(.Not, _) => none,
-    .Single(_, _) => some("this operator"),
-    .Arithmetic(_, operator, _) => match operator {
-        .Add | .Subtract | .Multiply | .Divide | .Remainder => none,
-        _ => some("the operator `{operator.symbol()}`"),
-    }
-    .Order(_, _) => some("this comparison"),
-    .Run(_, _) | .IsReported | .Report(_, _) => some("contracts"),
-    .Closure(_, _) => some("closures"),
-    .Compiled(_) | .Quote(_) => some("code that runs during compilation"),
-    .Provided(_) => some("capabilities"),
-    .Expect(_) => some("tests"),
-    .Tasks(_, _) => some("tasks"),
-    .Template(_) => some("texts of other formats"),
-    .Function(_) | .AsFunction(_) | .CallValue(_, _) => some("functions as values"),
-    .Call(f, _, _) => if is_simple(p, f) { none } else { some("this function") }
-    .Show(_, _) | .Join(_, _) => some("texts"),
-    .Which(_) => some("enums"),
-    .Widen(_) | .Explain(_, _) => some("errors"),
-    .LentAsOption(_) => some("enums"),
-    .AsTrait(_) | .LentAsTrait(_) => some("trait types"),
-    .Length(_) | .Find(_, _) | .Collection(_, _) => some("lists"),
-};
-
-/// Whether values of a type can lie in memory already.
-fn has_layout(p: Program, t: Id<Type>) -> Bool => match p.types[t] {
-    .Simple(.Int) | .Simple(.Bool) | .Never => true,
-    .Tuple(parts) => parts.all(fn(part) => has_layout(p, part)),
-    .Declared(d, arguments) => arguments.is_empty()
-        && !p.names.is_library(p.packages, d)
-        && p.fields(t) is some(fields)
-        && fields.all(fn(f) => has_layout(p, f.ty)),
-    _ => false,
+/// What an operation needs that can't become machine code yet. Each part that `translate` learns
+/// goes away here.
+fn what_is_missing(op: Op) -> Str => match op {
+    .Run(_, _) | .IsReported | .Report(_, _) => "contracts",
+    .Closure(_, _) => "closures",
+    .Compiled(_) | .Quote(_) => "code that runs during compilation",
+    .Provided(_) => "capabilities",
+    .Expect(_) => "tests",
+    .Tasks(_, _) => "tasks",
+    .Template(_) => "texts of other formats",
+    .Function(_) | .AsFunction(_) | .CallValue(_, _) => "functions as values",
+    .Show(_, _) | .Join(_, _) => "texts",
+    .Widen(_) | .Explain(_, _) => "errors",
+    .LentAsOption(_) => "this pattern",
+    .AsTrait(_) | .LentAsTrait(_) => "trait types",
+    .Length(_) | .Find(_, _) | .Collection(_, _) => "lists",
+    _ => "this",
 };

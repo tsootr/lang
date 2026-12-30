@@ -1,0 +1,171 @@
+import ~/base.{Id};
+import ~/check.{Body, BodyOf, TypeArguments};
+import ~/names.{Declared, DeclaredFunction, Known};
+import ~/sir.{Function, Op};
+import ~/types.{Generics, Parameter, Program, Type};
+
+impl Collector {
+    /// What runs for a step of the code of an instance. `none` if the step runs nothing else.
+    fn target(mut self, p: Program, f: Function, body: Body, op: Op, i: Instance) -> Option<
+        Target,
+    > => match op {
+        .Call(g, types, _) => some(self.called(p, g, body.arguments[types], i)),
+        .Collection(.Next, values) => {
+            val on = self.concrete(p, f.values[values[0]].ty, i);
+            some(self.method_of(p, .Iterator, "next", on))
+        }
+        .LeftOut(.Parameter(g, n, types)) => {
+            val those = body.arguments[types].copy();
+            some(self.code(p, .Default(g, n), those, i))
+        }
+        .LeftOut(.Field(t, n)) => match self.learned.solver.types[self.concrete(p, t, i)].copy() {
+            .Declared(d, arguments) => {
+                val types = match p.items[d] {
+                    .Struct(g, _) => named(g).zip(arguments),
+                    _ => [],
+                };
+                some(.Instance(self.instance(Instance { of: .Field(d, n), types, of_trait: none })))
+            }
+            _ => none,
+        }
+        .Constant(.OfBlock(b, n, types)) => {
+            val those = body.arguments[types].copy();
+            some(self.code(p, .BlockConstant(b, n), those, i))
+        }
+        .Constant(.OfTrait(d, n, types)) => {
+            val those = body.arguments[types].copy();
+            some(self.constant_of_trait(p, d, n, those, i))
+        }
+        _ => none,
+    };
+
+    /// Some code that isn't a method of a trait, for these types of the instance around it.
+    fn code(mut self, p: Program, of: BodyOf, those: TypeArguments, i: Instance) -> Target {
+        val types = those.all.map(fn((q, t)) => (q, self.concrete(p, t, i)));
+        val of_trait = match those.of_trait {
+            some((t, trait_type)) => {
+                some((self.concrete(p, t, i), self.concrete(p, trait_type, i)))
+            }
+            none => none,
+        };
+        .Instance(self.instance(Instance { of, types, of_trait }))
+    }
+
+    /// The value that a type gives constant `n` of the trait `d`, or that of the trait.
+    fn constant_of_trait(
+        mut self,
+        p: Program,
+        d: Id<Declared>,
+        n: Int,
+        those: TypeArguments,
+        i: Instance,
+    ) -> Target {
+        val name = match p.items[d] {
+            .Trait(t) => t.members.constants[n].name.text.copy(),
+            _ => panic("only a trait has constants of a trait"),
+        };
+        val on = those.of_trait ?? panic("a constant of a trait is that of a type");
+        val (ty, trait_type) = (self.concrete(p, on.0, i), self.concrete(p, on.1, i));
+        val found = self.learned.solver.block_for(p, self.learned.all, ty, trait_type);
+        if found is some((b, types)) {
+            val position = p.blocks[b].members.constants.position(fn(c) => c.name.text == name);
+            if position is some(m) {
+                val of: BodyOf = .BlockConstant(b, m);
+                return .Instance(self.instance(Instance {
+                    of,
+                    types: types.copy(),
+                    of_trait: none,
+                }));
+            }
+        }
+        self.code(p, .TraitConstant(d, n), those, i)
+    }
+
+    /// The function that a call runs.
+    fn called(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        those: TypeArguments,
+        i: Instance,
+    ) -> Target {
+        val (on, trait_type) = match those.of_trait {
+            some((t, of)) => (self.concrete(p, t, i), self.concrete(p, of, i)),
+            none => {
+                if p.functions[f].has_body { return self.code(p, .Function(f), those, i); }
+                val types = those.all.map(fn((_, t)) => self.concrete(p, t, i));
+                return .Builtin(f, types, on: none);
+            }
+        };
+        val all = those.all.map(fn((q, t)) => (q, self.concrete(p, t, i)));
+        self.method(p, f, on, trait_type, all)
+    }
+
+    /// The method of a trait of the library with this name, for a type.
+    fn method_of(mut self, p: Program, k: Known, name: Str, on: Id<Type>) -> Target {
+        val trait_type = self.learned.solver.known_traits(p, [k])[0];
+        val d = p.names.known.get(k) ?? panic("the library declares the trait of `{name}`");
+        val f = match p.items[d] {
+            .Trait(t) => t.members.functions.find(fn(g) => p.functions[g].name.text == name),
+            _ => none,
+        };
+        self.method(p, f ?? panic("the library declares `{name}`"), on, trait_type, [])
+    }
+
+    /// What the function `f` of a trait is for the type `on`. `all` are the arguments of the trait
+    /// and those of the method.
+    fn method(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        on: Id<Type>,
+        trait_type: Id<Type>,
+        all: List<(Id<Parameter>, Id<Type>)>,
+    ) -> Target {
+        match self.learned.solver.types[on] {
+            .Any(_) => return .Later("trait types"),
+            .Errors(_) => return .Later("sets of errors"),
+            _ => {}
+        }
+        // The parameters of the trait come before those of the method.
+        val of_trait = self.learned.solver.arguments_of(p, trait_type).len();
+        val of_method = all.slice(of_trait..all.len());
+        val found = self.learned.solver.block_for(p, self.learned.all, on, trait_type);
+        val (b, of_block) = found ?? return self.of_the_trait(p, f, on, trait_type, all, of_method);
+        val name = p.functions[f].name.text.copy();
+        val g = p.blocks[b].members.functions.find(fn(g) => p.functions[g].name.text == name)
+            ?? return self.of_the_trait(p, f, on, trait_type, all, of_method);
+        mut types = of_block;
+        types.extend(all_parameters(p, g).zip(of_method.map(fn(a) => a.1)));
+        if !p.functions[g].has_body { return .Builtin(g, types.map(fn(a) => a.1), on: some(on)); }
+        .Instance(self.instance(Instance { of: .Function(g), types, of_trait: none }))
+    }
+
+    /// The same if the type doesn't declare the method: the body in the trait, or something that
+    /// the compiler writes.
+    fn of_the_trait(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        on: Id<Type>,
+        trait_type: Id<Type>,
+        all: List<(Id<Parameter>, Id<Type>)>,
+        of_method: List<(Id<Parameter>, Id<Type>)>,
+    ) -> Target {
+        if !p.functions[f].has_body {
+            return .Builtin(f, of_method.map(fn(a) => a.1), on: some(on));
+        }
+        val of_trait = some((on, trait_type));
+        .Instance(self.instance(Instance { of: .Function(f), types: all.copy(), of_trait }))
+    }
+}
+
+/// The parameters of a declaration.
+fn named(g: Generics) -> List<Id<Parameter>> => g.params.map(fn(q) => q.0);
+
+/// Those of a function: the lengths among its parameters, and then the types.
+fn all_parameters(p: Program, f: Id<DeclaredFunction>) -> List<Id<Parameter>> {
+    mut all = p.functions[f].params.filter_map(fn(q) => q.length);
+    all.extend(named(p.functions[f].generics));
+    all
+}

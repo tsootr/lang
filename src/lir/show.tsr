@@ -1,16 +1,16 @@
 import ~/base.{Id};
-import ~/types.{Program};
+import ~/collect.{Collected};
 
 impl Function {
     /// The function as text, for tests and for whoever works on the compiler.
-    pub fn show(self, p: Program) -> Str {
-        mut out = "fn {self.name}, {self.arguments} arguments\n";
+    pub fn show(self, all: Collected) -> Str {
+        mut out = "fn {self.name}\n";
         for id in self.slots.ids() {
             out.push_str("    slot {id.index()}: {self.slots[id].size} bytes\n");
         }
         for id in self.blocks.ids() {
             out.push_str("block {id.index()}:\n");
-            for s in self.blocks[id].steps { out.push_str("    {s.show(p)}\n"); }
+            for s in self.blocks[id].steps { out.push_str("    {s.show(all)}\n"); }
             out.push_str("    {self.blocks[id].end.show()}\n");
         }
         out
@@ -19,29 +19,47 @@ impl Function {
 
 impl Step {
     /// A step in one line.
-    fn show(self, p: Program) -> Str => match self {
+    fn show(self, all: Collected) -> Str => match self {
+        .Arguments(those) if those.is_empty() => "no arguments",
+        .Arguments(those) => "{words(those)} = the arguments",
         .Number(to, n) => "{word(to)} = {n}",
-        .Argument(to, position) => "{word(to)} = argument {position}",
         .AddressOf(to, address) => "{word(to)} = address {address.show()}",
-        .Load(to, from, width) => "{word(to)} = {width.show()} {from.show()}",
-        .Store(to, from, width) => "{width.show()} {to.show()} = {word(from)}",
+        .Load(to, from, width, signed) => "{word(to)} = {width.show(signed)} {from.show()}",
+        .Store(to, from, width) => "{width.show(false)} {to.show()} = {word(from)}",
         .Copy(to, from, size) => "{size} bytes {to.show()} = {from.show()}",
-        .Flip(to, of) => "{word(to)} = !{word(of)}",
-        .Negate(to, of, _) => "{word(to)} = -{word(of)}",
-        .Arithmetic(to, left, operator, right, _) => {
-            "{word(to)} = {word(left)} {operator.symbol()} {word(right)}"
+        .Move(to, from, count) => "{word(count)} bytes [{word(to)}] = [{word(from)}]",
+        .Compute(to, left, operation, right) => {
+            "{word(to)} = {word(left)} {operation.symbol()} {word(right)}"
         }
-        .Compare(to, left, comparison, right) => {
-            "{word(to)} = {word(left)} {comparison.symbol()} {word(right)}"
+        .Checked(to, failed, left, operation, right, signed) => {
+            val which = if signed { "" } else { " without a sign" };
+            "{word(to)}, {word(failed)} = {word(left)} {operation.symbol()} {word(right)}{which}"
         }
+        .Compare(to, left, comparison, right, signed) => {
+            val which = if signed { "" } else { " without a sign" };
+            "{word(to)} = {word(left)} {comparison.symbol()} {word(right)}{which}"
+        }
+        .Extend(to, of, width, signed) => "{word(to)} = {width.show(signed)} {word(of)}",
+        .Convert(to, of, how) => "{word(to)} = {how:?} {word(of)}",
         .Call(to, callee, arguments, _) => {
             val name = match callee {
-                .Function(f) => p.functions[f].name.text.copy(),
-                .PrintInt => "print Int",
-                .PrintBool => "print Bool",
+                .Instance(id) => all.copies[id].function.name.copy(),
+                _ => "{callee:?}",
             };
-            "{word(to)} = {name}({arguments.map(fn(a) => word(a)).join(", ")})"
+            val result = to.map_or("", fn(w) => "{word(w)} = ");
+            "{result}{name}({words(arguments)})"
         }
+        .Shared(to, at, how, width) => {
+            val what = match how {
+                .Swap(w) => "swap {word(w)}",
+                .Add(w) => "add {word(w)}",
+                .CompareSwap(expected, new) => "swap {word(new)} if {word(expected)}",
+            };
+            "{word(to)} = {width.show(false)} [{word(at)}], {what}"
+        }
+        .Fence => "fence",
+        .Frame(to) => "{word(to)} = the frame",
+        .System(to, arguments) => "{word(to)} = system({words(arguments)})",
     };
 }
 
@@ -50,25 +68,46 @@ impl End {
     fn show(self) -> Str => match self {
         .Goto(b) => "goto block {b.index()}",
         .If(w, then, other) => "if {word(w)} block {then.index()} else block {other.index()}",
-        .Return(w) => "return {word(w)}",
+        .Switch(w, cases, other) => {
+            val all = cases.map(fn((n, b)) => "{n}: block {b.index()}, ").join("");
+            "switch {word(w)} {all}else block {other.index()}"
+        }
+        .Return(w) => w.map_or("return", fn(one) => "return {word(one)}"),
         .Nowhere => "nowhere",
         .Missing => "missing",
     };
 }
 
-impl Width {
-    /// The size of what is loaded or stored.
-    fn show(self) -> Str => match self {
-        .Byte => "byte",
-        .Word => "word",
+impl Operation {
+    /// The sign for it.
+    fn symbol(self) -> Str => match self {
+        .Add => "+",
+        .Subtract => "-",
+        .Multiply => "*",
+        .Divide(signed) => if signed { "/" } else { "/ without a sign" }
+        .Remainder(signed) => if signed { "%" } else { "% without a sign" }
+        .And => "&",
+        .Or => "|",
+        .Xor => "^",
+        .ShiftLeft => "<<",
+        .ShiftRight(signed) => if signed { ">>" } else { ">> without a sign" }
     };
 }
 
+impl Width {
+    /// The size of what is loaded or stored, and whether it has a sign.
+    fn show(self, signed: Bool) -> Str {
+        if self == .Eight { return "64 bits"; }
+        "{self.size() * 8} bits{if signed { " with a sign" } else { "" }}"
+    }
+}
+
 impl Address {
-    /// An address, such as `[slot 1 + 8]`.
+    /// In brackets, as in assembly.
     fn show(self) -> Str {
         val base = match self.base {
             .Slot(s) => "slot {s.index()}",
+            .Data(d) => "data {d.index()}",
             .Word(w) => word(w),
         };
         if self.offset == 0 { "[{base}]" } else { "[{base} + {self.offset}]" }
@@ -77,3 +116,6 @@ impl Address {
 
 /// The name of a word.
 fn word(w: Id<Word>) -> Str => "w{w.index()}";
+
+/// Those of several.
+fn words(those: List<Id<Word>>) -> Str => those.map(fn(w) => word(w)).join(", ");

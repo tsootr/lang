@@ -1,0 +1,171 @@
+import ~/base.{Id, Span};
+import ~/collect.{Collected};
+import ~/sir;
+import ~/sir.{Place};
+import ~/types.{Type};
+
+// Where values and places lie, and what is read and written there.
+impl Translator {
+    /// Where a place lies. This also checks its indexes, so it is needed for a value without
+    /// bytes too.
+    fn address(mut self, all: Collected, f: sir.Function, place: Place, at: Span) -> Option<
+        Address,
+    > {
+        mut now = match self.now.homes[place.local] {
+            .At(a) => a,
+            .Behind(slot) => Address { base: .Word(self.load_address(slot)), offset: 0 },
+            .Nowhere => panic("`{f.locals[place.local].name}` has no place"),
+        };
+        mut ty = f.locals[place.local].ty;
+        mut variant: Option<Int> = none;
+        for part in place.parts {
+            val layout = self.layouts.of(all, ty);
+            val next = f.type_of_part(ty, variant, part);
+            match part {
+                .Field(i) => {
+                    val start = match variant {
+                        // It is the value itself.
+                        some(_) if layout.same_as.is_some() => 0,
+                        some(n) => layout.variants[n][i],
+                        none => layout.fields[i],
+                    };
+                    now = now.plus(start);
+                }
+                .Variant(_) => {}
+                .Element(_) | .At(_) | .First(_) | .Last(_) => {
+                    val count = match all.program.types[ty] {
+                        .Array(_, n) => length_of(all, n),
+                        _ => return self.refuse(at, "lists"),
+                    };
+                    val size = self.layouts.of(all, next).size;
+                    now = match part {
+                        .First(i) => now.plus(i * size),
+                        .Last(i) => now.plus((count - i) * size),
+                        .Element(v) => {
+                            self.check_index(self.word(v), count, at);
+                            self.element(now, self.word(v), size)
+                        }
+                        .At(v) => self.element(now, self.word(v), size),
+                        _ => panic("the arm above says which parts there are"),
+                    };
+                }
+                .Inside => return self.refuse(at, "what is in a `Box`, an `Rc` or an `Arc`"),
+                .Key(_) | .Entry(_) => return self.refuse(at, "maps"),
+                .Lent(_) => return self.refuse(at, "`subscript`"),
+            }
+            variant = match part {
+                .Variant(n) => some(n),
+                _ => none,
+            };
+            ty = next;
+        }
+        some(now)
+    }
+
+    /// Panics if there is no element with this index.
+    fn check_index(mut self, i: Id<Word>, count: Int, at: Span) -> () {
+        val end = self.number(count);
+        // An index below 0 is a large number without its sign.
+        val wrong = self.compare(i, .GreaterEqual, end, signed: false);
+        val message: List<Said> = [
+            .Text("index "),
+            .Number(i, .Int),
+            .Text(" is out of bounds for length {count}"),
+        ];
+        self.panic_if(wrong, message, at);
+    }
+
+    /// The address of the element with this index, behind the first one.
+    fn element(mut self, first: Address, i: Id<Word>, size: Int) -> Address {
+        val step = self.number(size);
+        val distance = self.compute(i, .Multiply, step);
+        val start = self.address_word(first);
+        Address { base: .Word(self.compute(start, .Add, distance)), offset: 0 }
+    }
+
+    /// The address that a slot has.
+    fn load_address(mut self, slot: Id<Slot>) -> Id<Word> {
+        self.load(Address { base: .Slot(slot), offset: 0 }, .Eight, signed: false, kind: .Whole)
+    }
+
+    /// Reads a word.
+    fn load(mut self, from: Address, width: Width, signed: Bool, kind: Kind) -> Id<Word> {
+        val to = self.new_word(kind);
+        self.push(.Load(to, from, width, signed));
+        to
+    }
+
+    /// What is in a place. Only a word is read now.
+    fn read(mut self, all: Collected, f: sir.Function, place: Place, at: Span) -> Option<Held> {
+        val t = f.type_of(place);
+        val from = try self.address(all, f, place, at);
+        some(self.read_at(all, from, t))
+    }
+
+    /// The same for a value of this type that lies at an address.
+    fn read_at(mut self, all: Collected, from: Address, t: Id<Type>) -> Held {
+        val layout = self.layouts.of(all, t);
+        if layout.size == 0 { return .Nothing; }
+        val s = layout.scalar ?? return .At(from);
+        .Word(self.load(from, Width.of(s.size()), signed: s.has_sign(), kind: s.kind()))
+    }
+
+    /// Writes a value into memory.
+    fn store(mut self, all: Collected, to: Address, v: Id<sir.Value>, t: Id<Type>) -> () {
+        self.write(all, to, self.held(v), t);
+    }
+
+    /// The same for what a value has become.
+    fn write(mut self, all: Collected, to: Address, held: Held, t: Id<Type>) -> () {
+        val layout = self.layouts.of(all, t);
+        match held {
+            .Nothing => {}
+            .Word(from) => {
+                val s = layout.scalar ?? panic("only a simple type is a word");
+                self.push(.Store(to, from, width: Width.of(s.size())));
+            }
+            .At(from) => self.push(.Copy(to, from, size: layout.size)),
+        }
+    }
+
+    /// A new value whose parts have these types and lie at these distances from its start.
+    fn made(
+        mut self,
+        all: Collected,
+        layout: Layout,
+        starts: List<Int>,
+        types: List<Id<Type>>,
+        values: List<Id<sir.Value>>,
+    ) -> Held {
+        if layout.size == 0 { return .Nothing; }
+        val to = self.new_slot(layout);
+        for i, v in values.enumerate() { self.store(all, to.plus(starts[i]), v, types[i]); }
+        .At(to)
+    }
+
+    /// What a value has become.
+    fn held(self, v: Id<sir.Value>) -> Held {
+        self.now.values[v] ?? panic("`sir` checks that a value is made before it is used")
+    }
+
+    /// A value that is a word.
+    fn word(self, v: Id<sir.Value>) -> Id<Word> => match self.held(v) {
+        .Word(w) => w,
+        _ => panic("this value isn't a word"),
+    };
+
+    /// A value as an argument. `none` if it has no bytes.
+    fn argument(mut self, v: Id<sir.Value>) -> Option<Id<Word>> => match self.held(v) {
+        .Nothing => none,
+        .Word(w) => some(w),
+        .At(a) => some(self.address_word(a)),
+    };
+}
+
+impl Address {
+    /// The slot that it is, if it is one from its start on.
+    fn slot(self) -> Option<Id<Slot>> => match self.base {
+        .Slot(s) if self.offset == 0 => some(s),
+        _ => none,
+    };
+}

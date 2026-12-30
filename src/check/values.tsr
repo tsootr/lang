@@ -1,6 +1,6 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, DeclaredFunction, Known, Place};
+import ~/names.{Block, Declared, DeclaredFunction, Known, Member, Place};
 import ~/package.{File};
 import ~/syntax.{Node};
 import ~/types.{Program, Type};
@@ -8,54 +8,44 @@ import ~/types.{Program, Type};
 // The values that stand outside of functions: those of constants, and the default values
 // of fields and parameters. Each has a tree of its own.
 impl Checker {
-    /// Checks all of them that belong to the program.
-    fn values(mut self, p: Program) -> () {
-        for d in p.names.declared.ids() {
-            if !p.names.is_checked(p.packages, d) { continue; }
-            val file = p.names.declared[d].file;
-            match p.names.declared[d].item {
-                .Constant(_) => { _ = self.constant_type(p, d); }
-                .Struct(s) => {
-                    val fields = self.fields_of_item(p, d);
-                    for i in 0..s.fields.len() {
-                        val n = s.fields[i].default ?? continue;
-                        self.outer_value(p, file, n, .Type(fields[i]), .Declared(d), .Field);
-                    }
-                }
-                .Trait(_, members) => {
-                    val constants = members.filter_map(
-                        fn(m) => match m.item {
-                            .Constant(c) => some(c.value),
-                            _ => none,
-                        },
-                    );
-                    for i, value in constants.enumerate() {
-                        val n = value ?? continue;
-                        val ty = match p.items[d] {
-                            .Trait(t) => t.members.constants[i].ty,
-                            _ => continue,
-                        };
-                        val of: BodyOf = .TraitConstant(d, i);
-                        self.outer_value(p, file, n, .Type(ty), .Declared(d), of);
-                    }
-                }
-                _ => {}
+    /// Checks those that belong to a declaration.
+    fn values(mut self, p: Program, d: Id<Declared>) -> () {
+        val file = p.names.declared[d].file;
+        match p.names.declared[d].item {
+            // The type of one may be known already, because other code needed it.
+            .Constant(_) => {
+                if !self.constants.contains_key(d) { _ = self.constant_value(p, d); }
             }
+            .Struct(s) => {
+                val fields = self.fields_of_item(p, d);
+                for i in 0..s.fields.len() {
+                    val n = s.fields[i].default ?? continue;
+                    val of: BodyOf = .Field(d, i);
+                    _ = self.outer_value(p, file, n, .Type(fields[i]), .Declared(d), of);
+                }
+            }
+            .Trait(_, members) => {
+                for i, value in written_constants(members).enumerate() {
+                    val n = value ?? continue;
+                    val ty = match p.items[d] {
+                        .Trait(t) => t.members.constants[i].ty,
+                        _ => continue,
+                    };
+                    val of: BodyOf = .TraitConstant(d, i);
+                    _ = self.outer_value(p, file, n, .Type(ty), .Declared(d), of);
+                }
+            }
+            _ => {}
         }
-        for b in p.names.blocks.ids() {
-            val file = p.names.blocks[b].file;
-            if !p.packages.is_checked(file) { continue; }
-            val constants = p.names.blocks[b].members.filter_map(
-                fn(m) => match m.item {
-                    .Constant(c) => some(c.value),
-                    _ => none,
-                },
-            );
-            for i, value in constants.enumerate() {
-                val n = value ?? continue;
-                val ty = p.blocks[b].members.constants[i].ty;
-                self.outer_value(p, file, n, .Type(ty), .Block(b), .BlockConstant(b, i));
-            }
+    }
+
+    /// Checks the constants of an `impl` block.
+    fn constants_of_block(mut self, p: Program, b: Id<Block>) -> () {
+        val file = p.names.blocks[b].file;
+        for i, value in written_constants(p.names.blocks[b].members).enumerate() {
+            val n = value ?? continue;
+            val ty = p.blocks[b].members.constants[i].ty;
+            _ = self.outer_value(p, file, n, .Type(ty), .Block(b), .BlockConstant(b, i));
         }
     }
 
@@ -72,7 +62,7 @@ impl Checker {
             val n = q.default ?? continue;
             val wanted = Wanted.Type(p.functions[f].params[i].ty);
             val file = p.names.functions[f].file;
-            _ = self.outer_value(p, file, n, wanted, .Function(f), .Default(f), known: known);
+            _ = self.outer_value(p, file, n, wanted, .Function(f), .Default(f, i), known: known);
         }
     }
 
@@ -91,6 +81,15 @@ impl Checker {
         };
         if self.constants.get(d) is some(t) { return some(t); }
         if !p.names.is_checked(p.packages, d) { return written; }
+        self.constant_value(p, d)
+    }
+
+    /// Checks the value of a constant, and gives its type.
+    fn constant_value(mut self, p: Program, d: Id<Declared>) -> Option<Id<Type>> {
+        val written = match p.items[d] {
+            .Constant(t) => t,
+            _ => none,
+        };
         // One that needs itself is reported by a pass of `rules`.
         self.constants[d] = written ?? self.solver.types.known.wrong;
         val value = match p.names.declared[d].item {
@@ -167,6 +166,14 @@ impl Checker {
         inside.filter_map(fn(part) => self.kept_out(p, part, around)).first()
     }
 }
+
+/// The values of the constants among these members. A trait can leave one out.
+fn written_constants(members: List<Member>) -> List<Option<Id<Node>>> => members.filter_map(
+    fn(m) => match m.item {
+        .Constant(c) => some(c.value),
+        _ => none,
+    },
+);
 
 impl Bodies {
     /// How many values of the program aren't computed: constants that need the interpreter, and

@@ -1,9 +1,9 @@
 import ~/base.{Id};
-import ~/names.{DeclaredFunction};
+import ~/collect.{Instance};
 
 // What every program contains. It is written instruction by instruction,
-// because the language of the skeleton can't express it. In H6, the runtime of
-// `std` takes its place, and this file goes away.
+// because the compiler doesn't build the runtime of `std` yet. That will take its
+// place, and this file goes away.
 
 /// The numbers of the system calls of Linux.
 val WRITE: Int = 1;
@@ -13,25 +13,31 @@ val EXIT: Int = 60;
 /// The exit code after a panic.
 val PANICKED: Int = 101;
 
+/// The numbers of the files to which a program writes.
+val OUTPUT: Int = 1;
+/// The one for errors.
+val ERRORS: Int = 2;
+
 /// All pieces of the runtime. The first one is where the program starts.
-pub fn runtime(main: Id<DeclaredFunction>) -> List<(Symbol, Piece)> {
-    mut out: List<(Symbol, Piece)> = [
-        (.Start, start(main)),
-        (.PrintInt, print_int()),
-        (.PrintBool, print_bool()),
-        (.Write, write()),
-        (.Panic, panicked()),
-        (.True, Piece.text("true\n")),
-        (.False, Piece.text("false\n")),
-    ];
-    for f in Failure.all() { out.push((.Message(f), Piece.text(f.message()))); }
-    out
-}
+pub fn runtime(main: Id<Instance>) -> List<(Symbol, Piece)> => [
+    (.Start, start(main)),
+    (.PrintNumber(signed: true), write_number(OUTPUT, signed: true, new_line: true)),
+    (.PrintNumber(signed: false), write_number(OUTPUT, signed: false, new_line: true)),
+    (.PrintBool, print_bool()),
+    (.Say, say()),
+    (.SayNumber(signed: true), write_number(ERRORS, signed: true, new_line: false)),
+    (.SayNumber(signed: false), write_number(ERRORS, signed: false, new_line: false)),
+    (.Write, write()),
+    (.Panic, panicked()),
+    (.True, Piece.text("true\n")),
+    (.False, Piece.text("false\n")),
+    (.NewLine, Piece.text("\n")),
+];
 
 /// The first code that runs. It calls `main`, and ends the program.
-fn start(main: Id<DeclaredFunction>) -> Piece {
+fn start(main: Id<Instance>) -> Piece {
     mut a = Assembler.new();
-    a.call(.Function(main));
+    a.call(.Instance(main));
     a.number(.Rdi, 0);
     a.number(.Rax, EXIT);
     a.system_call();
@@ -58,24 +64,45 @@ fn write() -> Piece {
     a.finish()
 }
 
-/// Prints the number in its argument, and a new line.
+/// Writes `rsi` bytes from `rdi` on, as a part of the message of a panic.
+fn say() -> Piece {
+    mut a = Assembler.new();
+    a.enter(size: 0);
+    a.move(to: .Rdx, from: .Rsi);
+    a.move(to: .Rsi, from: .Rdi);
+    a.number(.Rdi, ERRORS);
+    a.call(.Write);
+    a.leave();
+    a.finish()
+}
+
+/// Writes the number in `rdi` to a file.
 ///
 /// The digits are found from the last one to the first one, so they are
 /// written backwards into the frame. A number below 0 is made positive first.
 /// For the smallest `Int` this changes nothing, but its bits are the right ones
 /// if they are read without a sign.
-fn print_int() -> Piece {
+fn write_number(file: Int, signed: Bool, new_line: Bool) -> Piece {
     mut a = Assembler.new();
     val (positive, digit, done) = (a.label(), a.label(), a.label());
-    a.enter(size: 32);
-    a.load(.Rax, base: .Rbp, offset: 16);
-    a.address(.Rsi, base: .Rbp, offset: -1);
-    a.number(.Rbx, Int(b'\n'));
-    a.store_byte(base: .Rsi, offset: 0, from: .Rbx);
+    a.enter(size: 48);
+    a.store(base: .Rbp, offset: -48, from: .Rdi);
+    a.move(to: .Rax, from: .Rdi);
+    a.address(.Rsi, base: .Rbp, offset: -8);
     a.number(.Rbx, 0);
-    a.compare(.Rax, .Rbx);
-    a.jump_if(.GreaterEqual, positive);
-    a.negate(.Rax);
+    if new_line {
+        a.number(.Rcx, Int(b'\n'));
+        a.store_byte(base: .Rsi, offset: 0, from: .Rcx);
+        a.address(.Rsi, base: .Rsi, offset: 1);
+    }
+    // Where the text ends.
+    a.store(base: .Rbp, offset: -40, from: .Rsi);
+    a.address(.Rsi, base: .Rbp, offset: -8);
+    if signed {
+        a.compare(.Rax, .Rbx);
+        a.jump_if(.GreaterEqual, positive);
+        a.negate(.Rax);
+    }
     a.place(positive);
     a.number(.Rcx, 10);
     a.place(digit);
@@ -86,16 +113,18 @@ fn print_int() -> Piece {
     a.store_byte(base: .Rsi, offset: 0, from: .Rdx);
     a.compare(.Rax, .Rbx);
     a.jump_if(.NotEqual, digit);
-    a.load(.Rax, base: .Rbp, offset: 16);
-    a.compare(.Rax, .Rbx);
-    a.jump_if(.GreaterEqual, done);
-    a.number(.Rdx, Int(b'-'));
-    a.address(.Rsi, base: .Rsi, offset: -1);
-    a.store_byte(base: .Rsi, offset: 0, from: .Rdx);
+    if signed {
+        a.load(.Rax, base: .Rbp, offset: -48);
+        a.compare(.Rax, .Rbx);
+        a.jump_if(.GreaterEqual, done);
+        a.number(.Rdx, Int(b'-'));
+        a.address(.Rsi, base: .Rsi, offset: -1);
+        a.store_byte(base: .Rsi, offset: 0, from: .Rdx);
+    }
     a.place(done);
-    a.move(to: .Rdx, from: .Rbp);
+    a.load(.Rdx, base: .Rbp, offset: -40);
     a.subtract(.Rdx, .Rsi);
-    a.number(.Rdi, 1);
+    a.number(.Rdi, file);
     a.call(.Write);
     a.leave();
     a.finish()
@@ -106,9 +135,8 @@ fn print_bool() -> Piece {
     mut a = Assembler.new();
     val (yes, both) = (a.label(), a.label());
     a.enter(size: 0);
-    a.load(.Rax, base: .Rbp, offset: 16);
     a.number(.Rcx, 0);
-    a.compare(.Rax, .Rcx);
+    a.compare(.Rdi, .Rcx);
     a.jump_if(.NotEqual, yes);
     a.address_of(.Rsi, .False);
     a.number(.Rdx, "false\n".len());
@@ -117,14 +145,14 @@ fn print_bool() -> Piece {
     a.address_of(.Rsi, .True);
     a.number(.Rdx, "true\n".len());
     a.place(both);
-    a.number(.Rdi, 1);
+    a.number(.Rdi, OUTPUT);
     a.call(.Write);
     a.leave();
     a.finish()
 }
 
-/// Writes the message (`rdx` bytes from `rsi` on) and a line for each function
-/// that hasn't returned, and ends the program.
+/// Ends the message of a panic, writes a line for each function that hasn't
+/// returned, and ends the program.
 ///
 /// It goes from frame to frame. For each one, `r12` is where the program would
 /// go on in it, and `rbp` is its frame. The table `Sites` has the line for each
@@ -134,7 +162,9 @@ fn panicked() -> Piece {
     mut a = Assembler.new();
     val (frame, entry, found, end) = (a.label(), a.label(), a.label(), a.label());
     a.load(.R12, base: .Rsp, offset: 0);
-    a.number(.Rdi, 2);
+    a.address_of(.Rsi, .NewLine);
+    a.number(.Rdx, 1);
+    a.number(.Rdi, ERRORS);
     a.call(.Write);
 
     a.place(frame);
@@ -160,7 +190,7 @@ fn panicked() -> Piece {
     a.load_four(.Rsi, base: .Rbx, offset: 4);
     a.add(.Rsi, .Rbx);
     a.load_four(.Rdx, base: .Rbx, offset: 8);
-    a.number(.Rdi, 2);
+    a.number(.Rdi, ERRORS);
     a.call(.Write);
     a.load(.R12, base: .Rbp, offset: 8);
     a.load(.Rbp, base: .Rbp, offset: 0);

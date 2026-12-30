@@ -57,30 +57,45 @@
 //!     return v2
 //! ```
 //!
-//! `collect` starts at `main` and finds both functions. For `lir`, there are no
-//! variables and types any more, only words and places in memory. `tsootr dump
-//! lir` shows:
+//! `collect` starts at `main` and finds both functions. One with type parameters would be
+//! there once for each list of types. For `lir`, there are no variables and types any
+//! more, only words and places in memory. A number that doesn't fit is a block of its own,
+//! which writes the message. `tsootr dump lir` shows:
 //!
 //! ```text
-//! fn double, 1 arguments
+//! fn double
 //!     slot 0: 8 bytes
 //! block 0:
-//!     w0 = argument 0
-//!     word [slot 0] = w0
-//!     w1 = word [slot 0]
+//!     w0 = the arguments
+//!     64 bits [slot 0] = w0
+//!     goto block 1
+//! block 1:
+//!     w1 = 64 bits [slot 0]
 //!     w2 = 2
-//!     w3 = w1 * w2
+//!     w3, w4 = w1 * w2
+//!     if w4 block 2 else block 3
+//! block 2:
+//!     w5 = address [data 0]
+//!     w6 = 7
+//!     Say(w5, w6)
+//!     w7 = address [data 1]
+//!     w8 = 45
+//!     Say(w7, w8)
+//!     Panic()
+//!     nowhere
+//! block 3:
 //!     return w3
 //! ```
 //!
-//! `x64` writes instructions for each step. These are the ones of `w3 = w1 * w2`:
+//! `x64` writes instructions for each step. These are the ones of `w3, w4 = w1 * w2`:
 //!
 //! ```text
 //! mov  rax, [rbp - 16]
 //! mov  rcx, [rbp - 24]
 //! imul rax, rcx
-//! jo   …                  the result doesn't fit `Int`: a panic
+//! seto cl                 whether the result doesn't fit `Int`
 //! mov  [rbp - 32], rax
+//! mov  [rbp - 40], rcx
 //! ```
 //!
 //! `link` puts the functions behind each other, fills in the addresses, and adds
@@ -97,16 +112,16 @@ import std/os;
 import std/os.{Env, Process};
 
 import ~/base.{Id, Source, Sources};
-import ~/check.{check_bodies};
-import ~/collect.{collect_functions};
+import ~/check.{Bodies, check_bodies};
+import ~/collect.{Checked, collect, Collected};
 import ~/diag.{Diagnostic, has_errors};
 import ~/fmt.{format_files};
 import ~/link.{link};
-import ~/lir.{not_built, translate};
+import ~/lir.{Lowered, translate};
 import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names, DeclaredFunction};
 import ~/own.{check_ownership};
-import ~/package.{load, Packages};
+import ~/package.{LibraryUse, load, Packages};
 import ~/rules.{check_lints, check_rules, imports_without_use};
 import ~/syntax.{parse, parse_example, show_tokens};
 import ~/traits.{check_traits};
@@ -151,6 +166,17 @@ struct Request {
     with_library: Bool,
 }
 
+impl Request {
+    /// How much of the standard library the command needs.
+    fn library_use(self) -> LibraryUse => if self.with_library {
+        .Checked
+    } else if self.command == "build" || self.command == "dump lir" {
+        .Run
+    } else {
+        .Declared
+    };
+}
+
 /// Runs the command. With an error, the exit code is 1, and 2 if the command itself
 /// can't run (R2922).
 fn main(args: List<Str>) -> () fails Error {
@@ -167,7 +193,7 @@ fn main(args: List<Str>) -> () fails Error {
         Path.new(request.path),
         env.cwd(),
         Path.new(library),
-        request.with_library,
+        request.library_use(),
     ) catch e { stop("error: {e}") };
     if !packages.readable {
         report(packages.sources, mistakes, request.as_json);
@@ -180,20 +206,21 @@ fn main(args: List<Str>) -> () fails Error {
         request.as_json,
     );
     if has_errors(found) { os.exit(1); }
-    val (functions, not_computed) = checked ?? os.exit(1);
+    val (bodies, functions, not_computed) = checked ?? os.exit(1);
     if not_computed > 0 {
         val many = if not_computed == 1 { "" } else { "s" };
         eprintln("note: values aren't computed yet in {not_computed} place{many}");
     }
     match request.command {
         "check" => { if !request.as_json { println("no errors"); } }
-        "dump sir" => {
-            for id in functions.all.ids() { println(functions.all[id].show(program)); }
-        }
+        "dump sir" => { for of in functions.codes() { println(functions[of].show(program)); } }
         "dump lir" => {
-            for (_, main) in programs(program, request.program) {
-                val used = used_by(program, functions, main, request.as_json);
-                for (_, f) in translate(program, functions, used) { println(f.show(program)); }
+            val mains = programs(program, request.program);
+            mut known = Checked { program, bodies, functions };
+            for (_, main) in mains {
+                val (all, lir) = lowered(known, main, request.as_json);
+                for (_, f) in lir.functions { println(f.show(all)); }
+                known = all.checked();
             }
         }
         _ => {
@@ -207,8 +234,12 @@ fn main(args: List<Str>) -> () fails Error {
             };
             val folder = root / "target/debug";
             try fs.create_dir_all(folder);
-            for (name, main) in programs(program, request.program) {
-                try fs.write(folder / name, build(program, functions, main, request.as_json));
+            val mains = programs(program, request.program);
+            mut known = Checked { program, bodies, functions };
+            for (name, main) in mains {
+                val (all, lir) = lowered(known, main, request.as_json);
+                try fs.write(folder / name, build(all, lir));
+                known = all.checked();
                 try fs.set_executable(folder / name, true);
                 println("built {folder / name}");
             }
@@ -366,7 +397,7 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
 /// doesn't hide the errors in all bodies.
 fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) -> (
     Program,
-    Option<(Functions, Int)>,
+    Option<(Bodies, Functions, Int)>,
     List<Diagnostic>,
 ) {
     val (names, wrong_names) = collect_names(packages);
@@ -383,7 +414,7 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
     problems.extend(typed);
     problems.extend(check_rules(program, bodies));
     if has_errors(problems) { return (program, none, problems); }
-    val (steps, all_types) = lower_bodies(program, bodies);
+    val (steps, all_types) = lower_bodies(program, bodies, bodies.all.ids());
     program.types = all_types;
     val (functions, moves) = check_ownership(program, bodies, steps);
     problems.extend(moves);
@@ -391,37 +422,37 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
     problems.extend(check_lints(program, bodies, on_ci));
     problems.extend(imports_without_use(program, bodies));
     val not_computed = bodies.not_computed(program);
-    (program, some((functions, not_computed)), problems)
+    (program, some((bodies, functions, not_computed)), problems)
 }
 
-/// The functions that a program uses. If one of them can't become machine code yet, the
+/// Everything that a program uses, as LIR. If something of it can't become machine code yet, the
 /// compiler says so and ends.
-fn used_by(p: Program, functions: Functions, main: Id<DeclaredFunction>, as_json: Bool) -> List<
-    Id<DeclaredFunction>,
->
+fn lowered(own checked: Checked, main: Id<DeclaredFunction>, as_json: Bool) -> (Collected, Lowered)
     with Process, Stdio
 {
-    val used = collect_functions(functions, main);
-    val waiting = not_built(p, functions, used);
-    if !waiting.is_empty() {
-        report(p.packages.sources, waiting, as_json);
+    val (all, missing) = collect(checked, main);
+    if !missing.is_empty() {
+        report(all.program.packages.sources, missing, as_json);
         os.exit(1);
     }
-    used
+    val (lir, waiting) = translate(all);
+    if !waiting.is_empty() {
+        report(all.program.packages.sources, waiting, as_json);
+        os.exit(1);
+    }
+    (all, lir)
 }
 
 /// The executable of a program without errors. It has only what `main` uses.
-fn build(p: Program, functions: Functions, main: Id<DeclaredFunction>, as_json: Bool) -> Bytes
-    with Process, Stdio
-{
-    val used = used_by(p, functions, main, as_json);
-    mut pieces = runtime(main);
-    for (id, f) in translate(p, functions, used) { pieces.push((.Function(id), compile(f))); }
+fn build(all: Collected, lir: Lowered) -> Bytes {
+    mut pieces = runtime(all.instances.ids()[0]);
+    for (id, f) in lir.functions { pieces.push((.Instance(id), compile(f))); }
     link(
         pieces,
-        p.packages.sources,
+        lir.data,
+        all.program.packages.sources,
         fn(symbol) => match symbol {
-            .Function(f) => p.function_name(f),
+            .Instance(id) => all.name(id),
             _ => "the runtime",
         },
     )
