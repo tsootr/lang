@@ -5,7 +5,7 @@ import ~/diag.{Diagnostic};
 import ~/names.{Declared};
 import ~/sir;
 import ~/sir.{AfterPanic, Condition, Literal, Op, Place};
-import ~/types.{Program, Simple, Type};
+import ~/types.{Program, Simple, Type, WholeNumber};
 
 /// Where a local lies.
 @derive(Plain)
@@ -390,6 +390,21 @@ impl Translator {
             val (yes, no) = (self.start_of(then), self.start_of(other));
             some(.If(self.word(v), then: yes, other: no))
         }
+        .Switch(v, cases, other) if self.held(v) is .At(x) => {
+            mut numbers: List<(WholeNumber, Id<Block>)> = [];
+            for (literal, b) in cases {
+                val n = match literal {
+                    .Number(n) => n,
+                    _ => return self.refuse(somewhere(code.function), "a `match` of these values"),
+                };
+                numbers.push((n, self.start_of(b)));
+            }
+            val last = match other {
+                some(b) => self.start_of(b),
+                none => (numbers.pop() ?? panic("a `switch` leads somewhere")).1,
+            };
+            some(self.choose_wide(x, numbers, last))
+        }
         .Switch(v, cases, other) => {
             mut numbers: List<(Int, Id<Block>)> = [];
             for (literal, b) in cases {
@@ -602,12 +617,14 @@ impl Translator {
                     simple(all.program, code.function.values[x].ty),
                     simple(all.program, ty),
                 );
-                if from.size() > 8 || to.size() > 8 { return self.refuse(at, "128-bit numbers"); }
+                if is_wide(from) || is_wide(to) {
+                    return self.wide_converted(all, self.held(x), from, to, at);
+                }
                 some(.Word(try self.converted(all, self.word(x), from, to, at)))
             }
             .Single(operator, x) => {
                 val s = simple(all.program, ty);
-                if s.size() > 8 { return self.refuse(at, "128-bit numbers"); }
+                if is_wide(s) { return self.wide_single(all, operator, self.place_of(x), s, at); }
                 some(.Word(self.single(all, operator, self.word(x), s, at)))
             }
             // The two texts are lent, and the result owns a new one.
@@ -620,18 +637,41 @@ impl Translator {
             }
             .Arithmetic(l, operator, r) => {
                 val s = simple(all.program, ty);
-                if s.size() > 8 { return self.refuse(at, "128-bit numbers"); }
+                if is_wide(s) {
+                    return self.wide_arithmetic(
+                        all,
+                        self.place_of(l),
+                        operator,
+                        self.held(r),
+                        s,
+                        at,
+                    );
+                }
+                val by = simple(all.program, code.function.values[r].ty);
+                if simple(all.program, code.function.values[l].ty) == .Duration
+                    && (operator == .Multiply || operator == .Divide)
+                    && (by == .UInt || is_wide(by)) {
+                    val (low, high) = self.both_halves(self.held(r), by);
+                    val number = self.address_word(self.halves(low, high));
+                    val signed = self.flag(by.is_signed());
+                    val times = self.flag(operator == .Multiply);
+                    val given = [self.word(l), number, signed, times];
+                    return some(.Word(try self.help(all, .ScaleWide, given, .Whole, at)));
+                }
                 val (left, right) = (self.word(l), self.word(r));
                 if simple(all.program, code.function.values[l].ty) == .Duration
                     && (operator == .Multiply || operator == .Divide) {
-                    val by = simple(all.program, code.function.values[r].ty);
                     return some(.Word(try self.scaled(all, left, operator, right, by, at)));
                 }
                 some(.Word(try self.arithmetic(all, left, operator, right, s, at)))
             }
             .Compare(l, comparison, r) => {
                 val s = match all.program.types[code.function.values[l].ty] {
-                    .Simple(s) if s.size() <= 8 => s,
+                    .Simple(s) if is_wide(s) => {
+                        val (a, b) = (self.place_of(l), self.place_of(r));
+                        return some(.Word(try self.wide_comparison(all, a, comparison, b, s, at)));
+                    }
+                    .Simple(s) => s,
                     _ if is_text(all, code.function.values[l].ty) => {
                         return some(.Word(try self.compare_texts(all, l, comparison, r, at)));
                     }
@@ -803,7 +843,7 @@ impl Translator {
                 val whole = self.convert(bits, .Bits, .Float64);
                 some(.Word(try self.rounded(all, whole, s, at)))
             }
-            .Number(_) if simple(all.program, ty).size() > 8 => self.refuse(at, "128-bit numbers"),
+            .Number(n) if is_wide(simple(all.program, ty)) => some(.At(self.wide_number(n))),
             .Number(_) if simple(all.program, ty).is_fraction() => {
                 self.refuse(at, "a whole number as a float")
             }

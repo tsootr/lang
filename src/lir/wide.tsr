@@ -1,0 +1,358 @@
+import ~/base.{Id, Span};
+import ~/check.{Arithmetic, Comparison};
+import ~/collect.{Collected, WideWork};
+import ~/sir;
+import ~/sir.{Single};
+import ~/types.{Simple, Type, WholeNumber};
+
+// Whole numbers of 128 bits. They lie in memory as two halves, the lower one first, and
+// `std/runtime` computes with them.
+
+/// The size of such a number.
+val WIDE: Int = 16;
+
+/// Whether a number of this type has 128 bits.
+fn is_wide(s: Simple) -> Bool => s.size() == WIDE;
+
+/// The bits of the lower and of the upper half.
+fn halves_of(n: WholeNumber) -> (Int, Int) {
+    // -n has the bits of n - 1, each of them turned around.
+    val bits = if n.negative && n.size > 0 { UInt128.MAX - (n.size - 1) } else { n.size };
+    (bits_as_int(UInt(bits & UInt128(UInt.MAX))), bits_as_int(UInt(bits >> 64)))
+}
+
+impl Translator {
+    /// Memory with these halves.
+    fn halves(mut self, low: Id<Word>, high: Id<Word>) -> Address {
+        val to = self.new_memory(size: WIDE, align: WIDE);
+        self.push(.Store(to, from: low, width: .Eight));
+        self.push(.Store(to: to.plus(8), from: high, width: .Eight));
+        to
+    }
+
+    /// Memory with this number.
+    fn wide_number(mut self, n: WholeNumber) -> Address {
+        val (low, high) = halves_of(n);
+        val (a, b) = (self.number(low), self.number(high));
+        self.halves(a, b)
+    }
+
+    /// The half that begins so many bytes behind the start of the number.
+    fn half(mut self, x: Address, offset: Int) -> Id<Word> {
+        self.load(x.plus(offset), .Eight, signed: false, kind: .Whole)
+    }
+
+    fn flag(mut self, b: Bool) -> Id<Word> => self.number(if b { 1 } else { 0 });
+
+    /// Calls a function of the runtime that gives such a number.
+    fn wide_from(
+        mut self,
+        all: Collected,
+        work: WideWork,
+        arguments: List<Id<Word>>,
+        at: Span,
+    ) -> Option<Held> {
+        val to = self.new_memory(size: WIDE, align: WIDE);
+        mut given = [self.address_word(to)];
+        given.extend(arguments.copy());
+        try self.run(all, .Wide(work), given, some(at));
+        some(.At(to))
+    }
+
+    /// An operator that computes. Only the amount of a shift is a word.
+    fn wide_arithmetic(
+        mut self,
+        all: Collected,
+        left: Address,
+        operator: Arithmetic,
+        right: Held,
+        s: Simple,
+        at: Span,
+    ) -> Option<Held> {
+        val a = self.address_word(left);
+        val b = match right {
+            .Word(by) => by,
+            .At(place) => self.address_word(place),
+            .Nothing => panic("a number has bytes"),
+        };
+        val signed = self.flag(s.is_signed());
+        match operator {
+            .And => some(self.each_half(left, .And, right)),
+            .Or => some(self.each_half(left, .Or, right)),
+            .Xor => some(self.each_half(left, .Xor, right)),
+            .WrapAdd => self.wide_from(all, .Sum, [a, b], at),
+            .WrapSubtract => self.wide_from(all, .Difference, [a, b], at),
+            .WrapMultiply => self.wide_from(all, .Product, [a, b], at),
+            .Add => self.wide_from(all, .Add, [a, b, signed], at),
+            .Subtract => self.wide_from(all, .Subtract, [a, b, signed], at),
+            .Multiply => self.wide_from(all, .Multiply, [a, b, signed], at),
+            .Divide => self.wide_from(all, .Divide, [a, b, signed], at),
+            .Remainder => self.wide_from(all, .Remainder, [a, b, signed], at),
+            .ShiftLeft => self.wide_from(all, .ShiftLeft, [a, b, signed], at),
+            .ShiftRight => self.wide_from(all, .ShiftRight, [a, b, signed], at),
+        }
+    }
+
+    /// `&`, `|` and `^` do the same with both halves.
+    fn each_half(mut self, left: Address, operation: Operation, right: Held) -> Held {
+        val other = match right {
+            .At(place) => place,
+            _ => panic("a number of 128 bits lies in memory"),
+        };
+        mut out: List<Id<Word>> = [];
+        for offset in [0, 8] {
+            val (x, y) = (self.half(left, offset), self.half(other, offset));
+            out.push(self.compute(x, operation, y));
+        }
+        .At(self.halves(out[0], out[1]))
+    }
+
+    /// `-x` or `~x`.
+    fn wide_single(
+        mut self,
+        all: Collected,
+        operator: Single,
+        of: Address,
+        s: Simple,
+        at: Span,
+    ) -> Option<Held> => match operator {
+        .Negate => {
+            val zero = self.wide_number(WholeNumber { negative: false, size: 0 });
+            self.wide_arithmetic(all, zero, .Subtract, .At(of), s, at)
+        }
+        .Invert => {
+            val ones = self.wide_number(WholeNumber { negative: true, size: 1 });
+            some(self.each_half(of, .Xor, .At(ones)))
+        }
+        .Not | .Convert => panic("numbers of 128 bits don't have this operator here"),
+    };
+
+    /// Whether a comparison holds.
+    fn wide_comparison(
+        mut self,
+        all: Collected,
+        left: Address,
+        comparison: Comparison,
+        right: Address,
+        s: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        val (a, b) = (self.address_word(left), self.address_word(right));
+        val signed = self.flag(s.is_signed());
+        // `a <= b` is `!(b < a)`.
+        val holds = match comparison {
+            .Equal | .NotEqual => try self.help(all, .Wide(.Same), [a, b], .Whole, at),
+            .Less | .GreaterEqual => {
+                try self.help(all, .Wide(.Less), [a, b, signed], .Whole, at)
+            }
+            .Greater | .LessEqual => {
+                try self.help(all, .Wide(.Less), [b, a, signed], .Whole, at)
+            }
+        };
+        match comparison {
+            .Equal | .Less | .Greater => some(holds),
+            .NotEqual | .LessEqual | .GreaterEqual => {
+                val one = self.number(1);
+                some(self.compute(holds, .Xor, one))
+            }
+        }
+    }
+
+    /// Where a number of 128 bits is.
+    fn place_of(self, v: Id<sir.Value>) -> Address => match self.held(v) {
+        .At(a) => a,
+        _ => panic("a number of 128 bits lies in memory"),
+    };
+
+    // ---- Conversions -------------------------------------------------------------
+
+    /// A whole number in 128 bits.
+    fn both_halves(mut self, x: Held, s: Simple) -> (Id<Word>, Id<Word>) => match x {
+        .At(a) => (self.half(a, 0), self.half(a, 8)),
+        .Word(w) => (w, self.upper_of(w, s)),
+        .Nothing => panic("a number has bytes"),
+    };
+
+    /// The upper half of a number of this type with fewer bits.
+    fn upper_of(mut self, low: Id<Word>, s: Simple) -> Id<Word> {
+        if !s.has_sign() { return self.number(0); }
+        val places = self.number(63);
+        self.compute(low, .ShiftRight(signed: true), places)
+    }
+
+    /// `T(x)`, if one of the types has 128 bits.
+    fn wide_converted(
+        mut self,
+        all: Collected,
+        x: Held,
+        from: Simple,
+        to: Simple,
+        at: Span,
+    ) -> Option<Held> {
+        if from == to { return some(x); }
+        val name = self.literal_text("{to:?}".to_bytes());
+        val a = match x {
+            .At(a) => a,
+            .Word(w) if from.is_fraction() => {
+                val exact = try self.as_float(all, w, from, at);
+                val single = self.flag(from != .Float);
+                val there = self.address_word(name);
+                return self.wide_from(all, .FromFloat, [exact, single, there], at);
+            }
+            .Word(w) => {
+                if from.has_sign() && !to.is_signed() {
+                    val zero = self.number(0);
+                    val wrong = self.compare(w, .Less, zero, signed: true);
+                    self.panic_if(
+                        all,
+                        wrong,
+                        [.Number(w, from), .Text(" doesn't fit `{to:?}`")],
+                        at,
+                    );
+                }
+                val high = self.upper_of(w, from);
+                return some(.At(self.halves(w, high)));
+            }
+            .Nothing => panic("a number has bytes"),
+        };
+        val (number, signed) = (self.address_word(a), self.flag(from.is_signed()));
+        if to.is_fraction() {
+            val near = try self.help(all, .Wide(.ToFloat), [number, signed], .Float64, at);
+            return some(.Word(try self.rounded(all, near, to, at)));
+        }
+        val there = self.address_word(name);
+        if is_wide(to) { return self.wide_from(all, .Flip, [number, signed, there], at); }
+        val least = self.number(least_of(to));
+        val most = self.number(bits_as_int(largest_of(to)));
+        val given = [number, signed, least, most, there];
+        val low = try self.help(all, .Wide(.Narrow), given, .Whole, at);
+        some(.Word(self.extend(low, to)))
+    }
+
+    /// `number_as`: like `T(x)`, but a whole number keeps its lowest bits.
+    fn number_as(mut self, all: Collected, x: Held, from: Simple, to: Simple, at: Span) -> Option<
+        Held,
+    > {
+        if from == to { return some(x); }
+        if from.is_fraction() || to.is_fraction() {
+            return match x {
+                .Word(w) if !is_wide(to) => {
+                    some(.Word(try self.converted(all, w, from, to, at)))
+                }
+                _ => self.wide_converted(all, x, from, to, at),
+            };
+        }
+        val (low, high) = self.both_halves(x, from);
+        if is_wide(to) { return some(.At(self.halves(low, high))); }
+        some(.Word(self.extend(low, to)))
+    }
+
+    /// `number_fits`: whether `T(x)` doesn't panic.
+    fn number_fits(mut self, all: Collected, x: Held, from: Simple, to: Simple, at: Span) -> Option<
+        Id<Word>,
+    > {
+        if from == to || to.is_fraction() { return some(self.flag(true)); }
+        if x is .Word(w) && from.is_fraction() {
+            // The fraction doesn't count, so everything above `least - 1` fits. For large types,
+            // that isn't a float of its own.
+            val exact = try self.as_float(all, w, from, at);
+            val bits = to.size() * 8;
+            // 2 to the power of the bits without a sign.
+            val places = if to.is_signed() { bits - 1 } else { bits };
+            val end = Float(UInt128(1) << places - 1) * 2.0;
+            val least = if to.is_signed() { -end } else { 0.0 };
+            val is_exact = to.is_signed() && bits >= 64;
+            val low = self.float(if is_exact { least } else { least - 1.0 });
+            val high = self.float(end);
+            val above: Comparison = if is_exact { .GreaterEqual } else { .Greater };
+            // `NaN` is neither.
+            val is_above = self.compare(exact, above, low, signed: true);
+            val is_below = self.compare(exact, .Less, high, signed: true);
+            return some(self.compute(is_above, .And, is_below));
+        }
+        val (low, high) = self.both_halves(x, from);
+        if is_wide(to) {
+            // Only a number of a type with another kind of sign can be outside.
+            val always = from.is_signed() == to.is_signed() || !from.is_signed() && !is_wide(from);
+            if always { return some(self.flag(true)); }
+            val zero = self.number(0);
+            return some(self.compare(high, .GreaterEqual, zero, signed: true));
+        }
+        // It fits if its lowest bits are the same number.
+        val again = self.extend(low, to);
+        val upper = self.upper_of(again, to);
+        val same_low = self.compare(again, .Equal, low, signed: false);
+        val same_high = self.compare(upper, .Equal, high, signed: false);
+        some(self.compute(same_low, .And, same_high))
+    }
+
+    // ---- Functions ---------------------------------------------------------------
+
+    /// A method that the compiler implements.
+    fn of_wide(
+        mut self,
+        all: Collected,
+        name: Str,
+        s: Simple,
+        held: List<Held>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        if OPERATORS.get(name) is some(operator) && held is [.At(a), b] {
+            return self.wide_arithmetic(all, a, operator, b, s, at);
+        }
+        match (name, held.copy()) {
+            ("eq", [.At(a), .At(b)]) => {
+                some(.Word(try self.wide_comparison(all, a, .Equal, b, s, at)))
+            }
+            ("neg", [.At(a)]) => self.wide_single(all, .Negate, a, s, at),
+            ("copy", [.At(a)]) => {
+                val to = self.new_memory(size: WIDE, align: WIDE);
+                self.push(.Copy(to, from: a, size: WIDE));
+                some(.At(to))
+            }
+            ("default", []) => {
+                some(.At(self.wide_number(WholeNumber { negative: false, size: 0 })))
+            }
+            ("cmp", [.At(a), .At(b)]) => {
+                val not_less = try self.wide_comparison(all, a, .GreaterEqual, b, s, at);
+                val greater = try self.wide_comparison(all, a, .Greater, b, s, at);
+                val tag = self.compute(not_less, .Add, greater);
+                val to = self.new_slot(self.layouts.of(all, ty));
+                self.push(.Store(to, from: tag, width: .One));
+                some(.At(to))
+            }
+            ("show" | "debug" | "to_str", [.At(a)]) => {
+                val given = [self.address_word(a), self.flag(s.is_signed())];
+                some(.At(try self.text_from(all, .Wide(.Show), given, at)))
+            }
+            ("hash", [.At(a), .Word(hasher)]) => {
+                val (low, high) = (self.half(a, 0), self.half(a, 8));
+                try self.run(all, .FeedNumber, [hasher, low, high], some(at));
+                some(.Nothing)
+            }
+            _ => self.refuse(at, "the built-in function `{name}` of a `{s:?}`"),
+        }
+    }
+
+    /// Goes to the block of the number that `x` is.
+    fn choose_wide(
+        mut self,
+        x: Address,
+        cases: List<(WholeNumber, Id<Block>)>,
+        other: Id<Block>,
+    ) -> End {
+        val (low, high) = (self.half(x, 0), self.half(x, 8));
+        for (n, to) in cases {
+            val (a, b) = halves_of(n);
+            val (wanted_low, wanted_high) = (self.number(a), self.number(b));
+            val same_low = self.compare(low, .Equal, wanted_low, signed: false);
+            val same_high = self.compare(high, .Equal, wanted_high, signed: false);
+            val same = self.compute(same_low, .And, same_high);
+            val next = self.new_block();
+            self.finish(.If(same, then: to, other: next));
+            self.now.current = next;
+        }
+        .Goto(other)
+    }
+}

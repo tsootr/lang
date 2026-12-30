@@ -12,7 +12,7 @@ import ~/types.{Simple, Type};
 /// A value that is known.
 @derive(Copy)
 enum Computed {
-    /// A number, a `Bool`, a `Char` or a `Duration`.
+    /// A number, a `Bool`, a `Char` or a `Duration`. A `UInt128` is the `Int128` with its bits.
     Whole(Int128),
     Fraction(Float),
     /// The fields of a struct or a tuple, or the elements of an array.
@@ -250,6 +250,9 @@ impl Running {
                 (.Whole(a), .Whole(b)) if simple(all.program, t) == .Float => {
                     some(.Fraction(Float(a) / Float(b)))
                 }
+                (.Whole(_), .Whole(b)) if b < 0
+                    && simple(all.program, t) != .UInt128
+                    && simple(all.program, code.function.values[r].ty) == .UInt128 => none,
                 (.Whole(a), .Whole(b)) => {
                     some(.Whole(try whole_result(a, operator, b, simple(all.program, t))))
                 }
@@ -260,7 +263,16 @@ impl Running {
             }
             .Compare(l, comparison, r) => {
                 val holds = match (try self.values.get(l), try self.values.get(r)) {
-                    (.Whole(a), .Whole(b)) => holds(a.cmp(b), comparison),
+                    (.Whole(a), .Whole(b)) => {
+                        val is_unsigned = simple(all.program, code.function.values[l].ty)
+                            == .UInt128;
+                        val order = if is_unsigned {
+                            a.truncate<UInt128>().cmp(b.truncate<UInt128>())
+                        } else {
+                            a.cmp(b)
+                        };
+                        holds(order, comparison)
+                    }
                     (.Fraction(a), .Fraction(b)) if a == a && b == b => {
                         holds(a.cmp(b), comparison)
                     }
@@ -285,10 +297,10 @@ impl Running {
 
 /// The number that a literal is.
 fn whole_of(l: Literal) -> Option<Int128> => match l {
-    .Number(n) if n.size <= UInt128(Int128.MAX) => {
-        some(if n.negative { -Int128(n.size) } else { Int128(n.size) })
+    .Number(n) if n.negative && n.size > 0 => {
+        some((UInt128.MAX - (n.size - 1)).truncate<Int128>())
     }
-    .Number(_) => none,
+    .Number(n) => some(n.size.truncate<Int128>()),
     _ => number_of(l).map(fn(n) => Int128(n)),
 };
 
@@ -299,6 +311,11 @@ fn single_of(operator: Single, x: Computed, from: Simple, to: Simple) -> Option<
     .Whole(n) => match operator {
         .Not => some(.Whole(1 - n)),
         .Negate => some(.Whole(try whole_result(0, .Subtract, n, to))),
+        .Invert if is_wide(to) => some(.Whole(-1 - n)),
+        .Convert if from == .UInt128 && to == .Float => some(
+            .Fraction(Float(n.truncate<UInt128>())),
+        ),
+        .Convert if n < 0 && from != to && (from == .UInt128 || to == .UInt128) => none,
         .Invert => some(
             .Whole(try fitting(if to.is_signed() { -n - 1 } else { largest(to) - n }, to)),
         ),
@@ -316,8 +333,11 @@ fn single_of(operator: Single, x: Computed, from: Simple, to: Simple) -> Option<
 
 /// What an operator of whole numbers gives, if the type has it.
 fn whole_result(a: Int128, operator: Arithmetic, b: Int128, s: Simple) -> Option<Int128> {
-    // These could need more bits than there are here.
-    if s.size() > 8 { return none; }
+    if s == .UInt128 {
+        val (x, y) = (a.truncate<UInt128>(), b.truncate<UInt128>());
+        return some((try unsigned_result(x, operator, y)).truncate<Int128>());
+    }
+    if s == .Int128 { return signed_result(a, operator, b); }
     val exact = match operator {
         .Add => a + b,
         .Subtract => a - b,
@@ -342,9 +362,47 @@ fn whole_result(a: Int128, operator: Arithmetic, b: Int128, s: Simple) -> Option
     fitting(exact, s)
 }
 
+/// The same for two numbers of the type `Int128`.
+fn signed_result(a: Int128, operator: Arithmetic, b: Int128) -> Option<Int128> => match operator {
+    .Add => a.checked_add(b),
+    .Subtract => a.checked_sub(b),
+    .Multiply => a.checked_mul(b),
+    .Divide => a.checked_div(b),
+    .Remainder if b != 0 => some(a % b),
+    .And => some(a & b),
+    .Or => some(a | b),
+    .Xor => some(a ^ b),
+    .ShiftLeft if b >= 0 && b < 128 => some(a << Int(b)),
+    .ShiftRight if b >= 0 && b < 128 => some(a >> Int(b)),
+    .WrapAdd => some(a.wrapping_add(b)),
+    .WrapSubtract => some(a.wrapping_sub(b)),
+    .WrapMultiply => some(a.wrapping_mul(b)),
+    _ => none,
+};
+
+/// The same for two numbers of the type `UInt128`.
+fn unsigned_result(a: UInt128, operator: Arithmetic, b: UInt128) -> Option<
+    UInt128,
+> => match operator {
+    .Add => a.checked_add(b),
+    .Subtract => a.checked_sub(b),
+    .Multiply => a.checked_mul(b),
+    .Divide => a.checked_div(b),
+    .Remainder if b != 0 => some(a % b),
+    .And => some(a & b),
+    .Or => some(a | b),
+    .Xor => some(a ^ b),
+    .ShiftLeft if b >= 0 && b < 128 => some(a << Int(b)),
+    .ShiftRight if b >= 0 && b < 128 => some(a >> Int(b)),
+    .WrapAdd => some(a.wrapping_add(b)),
+    .WrapSubtract => some(a.wrapping_sub(b)),
+    .WrapMultiply => some(a.wrapping_mul(b)),
+    _ => none,
+};
+
 /// The number, if the type has it.
 fn fitting(n: Int128, s: Simple) -> Option<Int128> {
-    if s.size() > 8 { return none; }
+    if is_wide(s) { return some(n); }
     if n < smallest(s) || n > largest(s) { none } else { some(n) }
 }
 
