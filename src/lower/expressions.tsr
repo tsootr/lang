@@ -1,6 +1,6 @@
 import ~/base.{Id, Span};
 import ~/check.{Body, Expr, ExprKind, Pattern, Statement, TextValue, TypeArguments};
-import ~/names.{Block as BlockOfItems, DeclaredFunction};
+import ~/names.{Block as BlockOfItems, DeclaredFunction, Known};
 import ~/sir.{Block, Borrower, Facts, LeftOut, Local, Op, Place, Single, Value};
 import ~/syntax.{Convention};
 import ~/types.{Param, Program, Type};
@@ -314,6 +314,26 @@ impl Builder {
         some(())
     }
 
+    /// Whether something is added to a text without a copy of what is there already. Not if the part
+    /// can lie in the same variable: `s += s` can't read `s` while it changes.
+    fn adds_in_place(self, p: Program, ty: Id<Type>, to: Place, part: Waiting) -> Bool {
+        val is_text = match self.learned.solver.types[ty] {
+            .Declared(d, _) => [some(Known.Str), some(.Bytes)].contains(p.names.known_as(d)),
+            _ => false,
+        };
+        val from = match part {
+            .Read(place) | .Changed(place) | .Converted(place, _) => some(place.local),
+            .Value(_) | .In(_) => none,
+        };
+        is_text && from.map_or(true, fn(l) => self.root(l) != self.root(to.local))
+    }
+
+    /// The local that a name in a pattern or a loop stands for a part of.
+    fn root(self, l: Id<Local>) -> Id<Local> => match self.now.locals[l].stands_for {
+        some(place) => self.root(place.local),
+        none => l,
+    };
+
     /// The steps of the statements of the block `of`, one after the other.
     fn statements(mut self, p: Program, body: Body, all: List<Statement>, of: Id<Expr>) -> Option<
         (),
@@ -340,6 +360,15 @@ impl Builder {
                     val waiting = try self.lent(p, body, e, .Borrow);
                     val ty = body.exprs[to].ty;
                     self.learn(p, ty);
+                    if self.adds_in_place(p, ty, place, waiting) {
+                        val whole = self.make(.Lend(place), ty, body.exprs[to].at, to);
+                        val part = self.now(p, body, e, waiting);
+                        val unit = p.types.known.unit;
+                        self.learn(p, unit);
+                        _ = self.make(.Append(whole, part), unit, body.exprs[e].at, e);
+                        self.end_since(p, body, outside, body.exprs[to].at, to);
+                        continue;
+                    }
                     val read = if self.is_plain(p, ty) {
                         Op.Use(place.copy())
                     } else {

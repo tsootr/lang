@@ -1,15 +1,68 @@
 import ~/base.{Id};
 import ~/check.{Body, BodyOf, TypeArguments};
-import ~/names.{Declared, DeclaredFunction, Known};
-import ~/sir.{Function, Op};
+import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction, Known};
+import ~/sir.{Function, Op, Value};
 import ~/types.{Generics, Parameter, Program, Type};
 
 impl Collector {
     /// What runs for a step of the code of an instance. `none` if the step runs nothing else.
-    fn target(mut self, p: Program, f: Function, body: Body, op: Op, i: Instance) -> Option<
-        Target,
-    > => match op {
+    fn target(
+        mut self,
+        p: Program,
+        f: Function,
+        body: Body,
+        v: Id<Value>,
+        op: Op,
+        i: Instance,
+    ) -> Option<Target> => match op {
         .Call(g, types, _) => some(self.called(p, g, body.arguments[types], i)),
+        .Append(whole, _) => {
+            val name = match self.learned.solver.types[f.values[whole].ty] {
+                .Declared(d, _) if p.names.known_as(d) == some(.Bytes) => "add_to_bytes",
+                _ => "add_to_str",
+            };
+            some(.Instance(self.library_function(p, "prelude", name, [])))
+        }
+        .Find(place, _) => {
+            some(self.own_method(p, self.concrete(p, f.type_of(place), i), "find"))
+        }
+        .Collection(.Repeat, values) if !self.is_filled(p, f, values[0]) => {
+            match self.learned.solver.types[self.concrete(p, f.values[v].ty, i)] {
+                .Array(item, n) => {
+                    some(.Instance(self.library_function(p, "prelude", "filled_array", [item, n])))
+                }
+                _ => panic("only an array repeats a value"),
+            }
+        }
+        .Collection(.Map, _) => {
+            val t = self.concrete(p, f.values[v].ty, i);
+            some(self.own_method(p, t, "new"))
+        }
+        .Collection(.Slice(_, _, _), values) => {
+            some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "slice"))
+        }
+        .Collection(.Get, values) => {
+            some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "get"))
+        }
+        .Collection(.Put, values) => {
+            some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "insert"))
+        }
+        .Collection(.Entries, values) => {
+            some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "to_list"))
+        }
+        .Collection(.Items, values) => {
+            val on = self.concrete(p, f.values[values[0]].ty, i);
+            match self.learned.solver.types[on] {
+                .Array(item, n) => {
+                    some(.Instance(self.library_function(p, "prelude", "array_items", [item, n])))
+                }
+                _ => some(self.own_method(p, on, "into_items")),
+            }
+        }
+        .Collection(.Iterate, values) => {
+            val on = self.concrete(p, f.values[values[0]].ty, i);
+            some(self.method_of(p, .Iterable, "iter", on))
+        }
         .Collection(.Next, values) => {
             val on = self.concrete(p, f.values[values[0]].ty, i);
             some(self.method_of(p, .Iterator, "next", on))
@@ -44,6 +97,45 @@ impl Collector {
         }
         _ => none,
     };
+
+    /// Whether `[x; n]` needs no copies: `x` is plain, or a variant without fields (R0269).
+    fn is_filled(self, p: Program, f: Function, x: Id<Value>) -> Bool {
+        if f.facts_of(f.values[x].ty).kind == .Plain { return true; }
+        f.blocks.ids().any(
+            fn(b) => f.blocks[b].steps.any(fn(s) => s.kind is .Let(y, .Variant(_, [])) && y == x),
+        )
+    }
+
+    /// The function with this name that the library declares in a block for a type itself. Those of
+    /// an array are the ones of a list.
+    fn own_method(mut self, p: Program, t: Id<Type>, name: Str) -> Target {
+        val (d, arguments) = match self.learned.solver.types[t].copy() {
+            .Declared(d, arguments) => (d, arguments),
+            .Array(item, _) => {
+                (p.names.known.get(.List) ?? panic("the library has `List`"), [item])
+            }
+            _ => panic("the type has no `{name}`"),
+        };
+        val (b, g) = match self.own_methods.get((d, name.copy())) {
+            some(known) => known,
+            none => {
+                val found = find_method(p, d, name) ?? panic("the library declares `{name}`");
+                self.own_methods[(d, name.copy())] = found;
+                found
+            }
+        };
+        val types = named(p.blocks[b].generics).zip(arguments);
+        if !p.functions[g].has_body { return .Builtin(g, arguments.copy(), on: some(t)); }
+        self.checked(p, Instance { of: .Body(.Function(g)), types, of_trait: none })
+    }
+
+    /// The type `Option` of a type.
+    fn option_of(mut self, p: Program, t: Id<Type>) -> Id<Type> {
+        val d = p.names.known.get(.Option) ?? panic("the library has `Option`");
+        val option = self.learned.solver.types.add(.Declared(d, [t]));
+        self.learn(p, option);
+        option
+    }
 
     /// Some code that isn't a method of a trait, for these types of the instance around it.
     fn code(mut self, p: Program, of: BodyOf, those: TypeArguments, i: Instance) -> Target {
@@ -197,6 +289,23 @@ impl Collector {
         val of_trait = some((on, trait_type));
         self.keeping(p, f, Instance { of: .Body(.Function(f)), types: all.copy(), of_trait })
     }
+}
+
+/// The function with this name in a block for a declared type that implements no trait.
+fn find_method(p: Program, d: Id<Declared>, name: Str) -> Option<
+    (Id<BlockOfItems>, Id<DeclaredFunction>),
+> {
+    for b in p.blocks.ids() {
+        if p.blocks[b].of.is_some() { continue; }
+        val is_its = match p.types[p.blocks[b].for_type] {
+            .Declared(x, _) => x == d,
+            _ => false,
+        };
+        if !is_its { continue; }
+        val g = p.blocks[b].members.functions.find(fn(g) => p.functions[g].name.text == name);
+        if g is some(f) { return some((b, f)); }
+    }
+    none
 }
 
 /// The parameters of a declaration.

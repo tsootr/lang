@@ -13,6 +13,15 @@ pub struct Learned {
     everywhere: Map<Id<Type>, Arc<Facts>>,
     /// Those of the others, which depend on the bounds of the function.
     here: Map<Id<Type>, Arc<Facts>>,
+    /// What was found before anybody knew whether the values are destroyed quietly.
+    found: Map<Id<Type>, Arc<Found>>,
+}
+
+/// The facts about a type, except for `drops_quietly`.
+struct Found {
+    facts: Facts,
+    /// The types of everything that is destroyed with a value.
+    stored: List<Id<Type>>,
 }
 
 impl Learned {
@@ -22,6 +31,7 @@ impl Learned {
         all: all.copy(),
         everywhere: [:],
         here: [:],
+        found: [:],
     };
 
     /// Begins a new body, where the bounds of the declarations around it hold.
@@ -35,20 +45,9 @@ impl Learned {
         val depends = self.solver.types.contents(t).parameter;
         val known = if depends { self.here[t] } else { self.everywhere[t] };
         if known is some(facts) { return facts.copy(); }
-        // A type can have itself in it, behind a `Box`. That adds nothing new.
-        val first = Arc.new(Facts {
-            kind: .Moved,
-            can_copy: false,
-            has_drop: false,
-            has_invariant: false,
-            drops_quietly: true,
-            fields: [],
-            variants: [],
-            inside: none,
-            key: none,
-        });
-        self.note(t, first, depends);
-        val facts = Arc.new(self.find(p, t));
+        val found = self.found_about(p, t);
+        val drops_quietly = self.is_quiet(p, t);
+        val facts = Arc.new(Facts { drops_quietly, ..found.facts.copy() });
         self.note(t, facts, depends);
         facts
     }
@@ -66,8 +65,36 @@ impl Learned {
         if depends { self.here[t] = facts.copy(); } else { self.everywhere[t] = facts.copy(); }
     }
 
+    /// What is known about a type itself.
+    fn found_about(mut self, p: Program, t: Id<Type>) -> Arc<Found> {
+        if self.found[t] is some(found) { return found.copy(); }
+        val found = Arc.new(self.find(p, t));
+        if !self.solver.types.contents(t).parameter { self.found[t] = found.copy(); }
+        found
+    }
+
+    /// Whether nothing that is destroyed with a value can run code of the program. A type can have
+    /// itself in it, behind a `Box` or in a list, so each one is looked at once.
+    fn is_quiet(mut self, p: Program, t: Id<Type>) -> Bool {
+        mut (all, next) = ([t], 0);
+        while next < all.len() {
+            val now = all[next];
+            next += 1;
+            // Those that are finished know it already.
+            if self.everywhere[now] is some(facts) {
+                if !facts.drops_quietly { return false; }
+                continue;
+            }
+            val found = self.found_about(p, now);
+            if found.facts.kind == .Plain { continue; }
+            if found.facts.has_drop || !self.is_known(now) { return false; }
+            for part in found.stored { if !all.contains(part) { all.push(part); } }
+        }
+        true
+    }
+
     /// The same for a type that wasn't asked for before.
-    fn find(mut self, p: Program, t: Id<Type>) -> Facts {
+    fn find(mut self, p: Program, t: Id<Type>) -> Found {
         val kind: Kind = if self.is(p, t, .Plain) {
             .Plain
         } else if self.solver.is_cheap(p, self.all, t) {
@@ -102,6 +129,11 @@ impl Learned {
                 // A list says nothing about its elements.
                 val is_list = p.names.known.get(.List) == some(d);
                 if is_list { parts = arguments.copy(); }
+                // Neither do the others whose values lie on the heap. Their only field is what
+                // the runtime knows.
+                val on_heap = [Known.Box, .Rc, .Arc, .Cell, .OwnItems].any(
+                    fn(k) => p.names.known.get(k) == some(d),
+                );
                 if p.items[d] is .Enum(_, all) {
                     mut next = 0;
                     for v in all {
@@ -109,23 +141,28 @@ impl Learned {
                         next += v.fields.len();
                     }
                 }
-                (if p.items[d] is .Struct(_, _) && !is_list { parts.copy() } else { [] }, parts)
+                val fields = if p.items[d] is .Struct(_, _) && !is_list {
+                    parts.copy()
+                } else {
+                    []
+                };
+                (fields, if on_heap { arguments.copy() } else { parts })
             }
             _ => ([], []),
         };
         val has_drop = kind != .Plain && self.solver.has_drop(p, self.all, t);
-        Facts {
+        val facts = Facts {
             kind,
             can_copy: kind != .Moved || self.is(p, t, .Copy),
             has_drop,
             has_invariant: self.has_invariant(p, t),
-            drops_quietly: kind == .Plain
-                || !has_drop && self.is_known(t) && self.all_quiet(p, stored),
+            drops_quietly: false,
             fields,
             variants,
             inside,
             key,
-        }
+        };
+        Found { facts, stored }
     }
 
     /// Whether a type implements this trait of the library. A derive written in Tsootr can be
@@ -147,9 +184,4 @@ impl Learned {
         .Param(_) | .SelfType | .Associated(_, _, _) | .Any(_) | .Function(_) => false,
         _ => true,
     };
-
-    /// Whether each of these types is destroyed quietly.
-    fn all_quiet(mut self, p: Program, those: List<Id<Type>>) -> Bool {
-        those.all(fn(part) => self.of(p, part).drops_quietly)
-    }
 }

@@ -1,0 +1,161 @@
+import ~/base.{Id, Span};
+import ~/collect.{Code, Collected, Instance, Target};
+import ~/sir;
+import ~/sir.{OnCollection, Place};
+import ~/types.{Type};
+
+// Lists, arrays and maps. The library does nearly everything; `collect` has found its functions.
+impl Translator {
+    /// What the language itself does with a collection.
+    fn collection(
+        mut self,
+        all: Collected,
+        code: Code,
+        what: OnCollection,
+        values: List<Id<sir.Value>>,
+        v: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Held> {
+        val ty = code.function.values[v].ty;
+        if what == .AsList { return some(.At(self.as_list(all, code.function, values[0], ty))); }
+        val target = code.targets.get(v) ?? return self.filled(all, values[0], ty, at);
+        match what {
+            .Put => {
+                // The value that the key had before.
+                val id = instance_of(target);
+                val option = all.copies[id].function.result;
+                val old = try self.call_target(all, code.function, target, values, option, at);
+                if old is .At(there) && all.destroyer(option) is some(end) {
+                    try self.end_value(all, end, there, is_empty: false, at);
+                }
+                some(.Nothing)
+            }
+            .Slice(from, to, closed) => {
+                val id = instance_of(target);
+                val t = code.function.values[values[0]].ty;
+                val whole = if all.program.types[t] is .Array(_, _) {
+                    self.as_list(all, code.function, values[0], t)
+                } else {
+                    match self.held(values[0]) {
+                        .At(a) => a,
+                        _ => panic("a list and a text lie in memory"),
+                    }
+                };
+                val start = if from { self.word(values[1]) } else { self.number(0) };
+                // A text has its length at the same place as a list.
+                val end = if to {
+                    self.word(values[if from { 2 } else { 1 }])
+                } else {
+                    self.load(whole.plus(8), .Eight, signed: true, kind: .Whole)
+                };
+                val is_closed = self.number(if closed { 1 } else { 0 });
+                val layout = self.layouts.of(all, param_of(all, id, 1));
+                val range = self.new_slot(layout);
+                self.push(.Store(to: range.plus(layout.fields[0]), from: start, width: .Eight));
+                self.push(.Store(to: range.plus(layout.fields[1]), from: end, width: .Eight));
+                self.push(.Store(to: range.plus(layout.fields[2]), from: is_closed, width: .One));
+                val arguments = [self.address_word(whole), self.address_word(range)];
+                some(self.call(all, .Instance(id), arguments, ty, at))
+            }
+            _ => self.call_target(all, code.function, target, values, ty, at),
+        }
+    }
+
+    /// An array that is lent, as a list: the room 0 says that the items aren't on the heap.
+    fn as_list(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        x: Id<sir.Value>,
+        ty: Id<Type>,
+    ) -> Address {
+        val count = match all.program.types[f.values[x].ty] {
+            .Array(_, n) => length_of(all, n),
+            _ => panic("only an array is lent as a list"),
+        };
+        val to = self.new_memory(size: 24, align: 8);
+        val first = self.argument(x) ?? self.number(0);
+        self.push(.Store(to, from: first, width: .Eight));
+        val (n, room) = (self.number(count), self.number(0));
+        self.push(.Store(to: to.plus(8), from: n, width: .Eight));
+        self.push(.Store(to: to.plus(16), from: room, width: .Eight));
+        to
+    }
+
+    /// `[x; n]` with a value that needs no copies. A loop writes it to each place.
+    fn filled(mut self, all: Collected, x: Id<sir.Value>, ty: Id<Type>, at: Span) -> Option<Held> {
+        val (item, count) = match all.program.types[ty] {
+            .Array(item, n) if all.program.types[n] is .Length(count) => (item, count),
+            _ => return self.refuse(at, "a length that needs a computed value"),
+        };
+        val layout = self.layouts.of(all, ty);
+        if layout.size == 0 { return some(.Nothing); }
+        val to = self.new_slot(layout);
+        val size = self.layouts.of(all, item).size;
+        val held = self.held(x);
+        val home = self.new_memory(size: 8, align: 8);
+        val zero = self.number(0);
+        self.push(.Store(to: home, from: zero, width: .Eight));
+        val (head, body, done) = (self.new_block(), self.new_block(), self.new_block());
+        self.finish(.Goto(head));
+        self.now.current = head;
+        val i = self.load(home, .Eight, signed: true, kind: .Whole);
+        val end = self.number(count);
+        val goes_on = self.compare(i, .Less, end, signed: true);
+        self.finish(.If(goes_on, then: body, other: done));
+        self.now.current = body;
+        val there = self.element(to, i, size);
+        self.write(all, there, held, item);
+        val one = self.number(1);
+        val next = self.compute(i, .Add, one);
+        self.push(.Store(to: home, from: next, width: .Eight));
+        self.finish(.Goto(head));
+        self.now.current = done;
+        some(.At(to))
+    }
+
+    /// The number of the entry with this key, or -1.
+    fn find_entry(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        target: Target,
+        map: Place,
+        key: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        val id = instance_of(target);
+        val from = try self.address(all, f, map, at);
+        mut arguments = [self.address_word(from)];
+        if self.argument(key) is some(w) { arguments.push(w); }
+        val option = all.copies[id].function.result;
+        val found = match self.call(all, .Instance(id), arguments, option, at) {
+            .At(a) => a,
+            _ => panic("an `Option` of a number lies in memory"),
+        };
+        val layout = self.layouts.of(all, option);
+        val home = self.new_memory(size: 8, align: 8);
+        val missing = self.number(-1);
+        self.push(.Store(to: home, from: missing, width: .Eight));
+        val (is_there, done) = (self.new_block(), self.new_block());
+        val tag = self.load(found, layout.tag, signed: false, kind: .Whole);
+        self.finish(.If(tag, then: done, other: is_there));
+        self.now.current = is_there;
+        val n = self.load(found.plus(layout.variants[0][0]), .Eight, signed: true, kind: .Whole);
+        self.push(.Store(to: home, from: n, width: .Eight));
+        self.finish(.Goto(done));
+        self.now.current = done;
+        some(self.load(home, .Eight, signed: true, kind: .Whole))
+    }
+}
+
+/// The function of the library that `collect` has found.
+fn instance_of(target: Target) -> Id<Instance> => match target {
+    .Instance(id) => id,
+    _ => panic("the library has the code for it"),
+};
+
+/// The type of a parameter.
+fn param_of(all: Collected, id: Id<Instance>, n: Int) -> Id<Type> {
+    all.copies[id].function.locals[all.copies[id].function.params[n]].ty
+}
