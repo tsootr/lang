@@ -1,0 +1,243 @@
+import ~/base.{Id};
+import ~/check.{Body, Expr, ForLoop, Loop, Pattern, variables_in};
+import ~/sir;
+import ~/sir.{Block, Local, Place};
+import ~/types.{Program, Type};
+
+/// A loop around the place that is lowered.
+@derive(Copy)
+struct Around {
+    id: Id<Loop>,
+    /// Where the next pass begins, and what comes after the loop. The first way there makes
+    /// them.
+    again: Option<Id<Block>>,
+    after: Option<Id<Block>>,
+    /// How many locals are in use at both.
+    length: Int,
+    /// Where `break` puts its value.
+    result: Option<(Id<Local>, Id<Type>)>,
+}
+
+// Loops. Each has a block to which the end of a pass leads back:
+//
+//     before → head → after
+//               ↑ ↓
+//              block
+//
+// A `for` through a list, an array or a map counts, and its names stand for the elements where
+// they are. Every other `for` asks an iterator for the next item.
+impl Builder {
+    /// Lowers the block of a loop. The result says where the ways to the next pass and out of
+    /// the loop meet, if there are any.
+    fn pass(mut self, p: Program, body: Body, block: Id<Expr>, own around: Around) -> Around {
+        val length = around.length;
+        self.loops.push(around);
+        val goes_on = self.effect(p, body, block).is_some();
+        mut now = self.loops.pop() ?? panic("every loop takes its own entry away");
+        if goes_on { self.go_out(&now.again, length, body.exprs[block].at, block); }
+        now
+    }
+
+    /// The position of a loop among those around.
+    fn around(self, id: Id<Loop>) -> Int => self.loops.position(fn(l) => l.id == id)
+        ?? panic("`check` finds the loop of a `break`");
+
+    /// `break`. Afterwards no block is open.
+    fn break_out(
+        mut self,
+        p: Program,
+        body: Body,
+        id: Id<Loop>,
+        value: Option<Id<Expr>>,
+        e: Id<Expr>,
+    ) -> () {
+        val i = self.around(id);
+        if self.branch(p, body, value, self.loops[i].result.copy()).is_none() { return; }
+        mut after = self.loops[i].after;
+        self.go_out(&after, self.loops[i].length, body.exprs[e].at, e);
+        self.loops[i].after = after;
+    }
+
+    /// `continue`. Afterwards no block is open.
+    fn next_pass(mut self, body: Body, id: Id<Loop>, e: Id<Expr>) -> () {
+        val i = self.around(id);
+        mut again = self.loops[i].again;
+        self.go_out(&again, self.loops[i].length, body.exprs[e].at, e);
+        self.loops[i].again = again;
+    }
+
+    /// `while` (R0252). Its condition is asked before each pass.
+    fn repeated(
+        mut self,
+        p: Program,
+        body: Body,
+        id: Id<Loop>,
+        condition: Id<Expr>,
+        block: Id<Expr>,
+    ) -> Option<()> {
+        val length = self.in_use.len();
+        val head = self.begin_loop();
+        mut after: Option<Id<Block>> = none;
+        if self.test(p, body, condition, &after, length).is_some() {
+            val around = Around { id, again: some(head), after, length, result: none };
+            after = self.pass(p, body, block, around).after;
+        }
+        self.open(try after, length);
+        some(())
+    }
+
+    /// `loop` (R0255). Without a `break`, nothing comes after it.
+    fn endless(
+        mut self,
+        p: Program,
+        body: Body,
+        id: Id<Loop>,
+        block: Id<Expr>,
+        e: Id<Expr>,
+    ) -> Option<Id<sir.Value>> {
+        val ty = body.exprs[e].ty;
+        val has_value = ty != p.types.known.unit && ty != p.types.known.never;
+        val result = if has_value { some((self.temporary(ty), ty)) } else { none };
+        val length = self.in_use.len();
+        val head = self.begin_loop();
+        val around = Around { id, again: some(head), after: none, length, result };
+        val after = self.pass(p, body, block, around).after;
+        self.open(try after, length);
+        some(self.result_of_ways(p, body, result, e))
+    }
+
+    /// The block to which each pass leads back. It is open afterwards.
+    fn begin_loop(mut self) -> Id<Block> {
+        val head = self.new_block();
+        self.finish(.Goto(head));
+        self.open(head, self.in_use.len());
+        head
+    }
+
+    // ---- `for` ---------------------------------------------------------------------
+
+    /// `for` (R0242 to R0251)
+    fn each(mut self, p: Program, body: Body, form: ForLoop, e: Id<Expr>) -> Option<()> {
+        val outside = self.in_use.len();
+        val (of, at) = (form.values, body.exprs[form.values].at);
+        val ty = body.exprs[of].ty;
+        val item = body.patterns[form.pattern].ty;
+        match form.source {
+            .Elements | .Entries if form.takes => {
+                // R0245: the items are taken out one by one.
+                val whole = try self.value(p, body, of);
+                val items = self.known_with(p, .OwnItems, [item]);
+                self.learn(p, items);
+                val v = self.on_collection(.Items, [whole], items, at, of);
+                self.each_item(p, body, form, self.put(v, items, at, of));
+            }
+            .Entries if names_all(body, form.pattern) => {
+                // R0250: one name for an entry gets copies.
+                val waiting = try self.lent(p, body, of, .Borrow);
+                val map = self.now(p, body, of, waiting);
+                val list = self.known_with(p, .List, [item]);
+                self.learn(p, list);
+                val v = self.on_collection(.Entries, [map], list, at, of);
+                val copies = Place.whole(self.put(v, list, at, of));
+                self.each_place(p, body, form, copies, list, is_map: false);
+            }
+            .Elements | .Entries => {
+                if form.changes {
+                    for l in variables_in(body.patterns, form.pattern) {
+                        if body.locals[l].kind == .Mut { _ = self.shares.insert(l); }
+                    }
+                }
+                val place = try self.place_for(p, body, of, form.changes);
+                val is_map = form.source == .Entries;
+                self.each_place(p, body, form, place, ty, is_map);
+            }
+            .Iterator => {
+                val v = try self.value(p, body, of);
+                self.each_item(p, body, form, self.put(v, ty, at, of));
+            }
+            .Iterable(iterator) => {
+                val place = try self.place(p, body, of);
+                val l = self.borrow(p, place, ty, .Loop(changes: false), at, of);
+                val whole = self.make(.Borrow(Place.whole(l)), ty, at, of);
+                self.learn(p, iterator);
+                val v = self.on_collection(.Iterate, [whole], iterator, at, of);
+                self.each_item(p, body, form, self.put(v, iterator, at, of));
+            }
+        }
+        self.end_since(outside, body.exprs[e].at, e);
+        some(())
+    }
+
+    /// Goes through a list, an array or a map where it is.
+    fn each_place(
+        mut self,
+        p: Program,
+        body: Body,
+        form: ForLoop,
+        place: Place,
+        ty: Id<Type>,
+        is_map: Bool,
+    ) -> () {
+        val (of, at) = (form.values, body.exprs[form.values].at);
+        val (int, bool) = (p.types.known.int, p.types.known.bool);
+        val whole = Place.whole(self.borrow(p, place, ty, .Loop(form.changes), at, of));
+        self.learn(p, int);
+        val count = self.make(.Length(whole.copy()), int, at, of);
+        val zero = self.number(p, 0, at, of);
+        val position = Place.whole(self.put(zero, int, at, of));
+        val length = self.in_use.len();
+        val head = self.begin_loop();
+        val i = self.make(.Use(position.copy()), int, at, of);
+        val is_there = self.make(.Compare(i, .Less, count), bool, at, of);
+        val (yes, after) = (self.new_block(), self.new_block());
+        self.finish(.If(is_there, then: yes, other: after));
+        self.open(yes, length);
+        val parts: List<(Id<Pattern>, Place)> = if !is_map {
+            [(form.pattern, self.part(p, whole, ty, .At(i)))]
+        } else {
+            match body.patterns[form.pattern].kind {
+                .Fields(fields) => fields.map(fn((n, q)) {
+                    (q, self.part(p, whole, ty, if n == 0 { .Key(i) } else { .Entry(i) }))
+                }),
+                _ => [],
+            }
+        };
+        for (q, part) in parts {
+            _ = self.take_apart(p, body, part, q, of) ?? panic("a `for` takes every item");
+        }
+        val around = Around { id: form.id, again: none, after: some(after), length, result: none };
+        if self.pass(p, body, form.body, around).again is some(b) {
+            self.open(b, length);
+            val one = self.number(p, 1, at, of);
+            // It can't be too large: it is at most the length.
+            val next = self.make(.Arithmetic(i, .WrapAdd, one), int, at, of);
+            self.step(.Store(position, next), at, of);
+            self.finish(.Goto(head));
+        }
+        self.open(after, length);
+    }
+
+    /// Goes through what an iterator gives.
+    fn each_item(mut self, p: Program, body: Body, form: ForLoop, iterator: Id<Local>) -> () {
+        val (of, at) = (form.values, body.exprs[form.values].at);
+        val ty = self.locals[iterator].ty;
+        val option = self.known_with(p, .Option, [body.patterns[form.pattern].ty]);
+        self.learn(p, option);
+        val length = self.in_use.len();
+        val head = self.begin_loop();
+        val lent = self.make(.Lend(Place.whole(iterator)), ty, at, of);
+        val next = self.on_collection(.Next, [lent], option, at, of);
+        val found = Place.whole(self.put(next, option, at, of));
+        val now = self.in_use.len();
+        val (yes, no) = self.if_there(p, body, found, option, of);
+        self.open(no, now);
+        mut after: Option<Id<Block>> = none;
+        self.go_out(&after, length, at, of);
+        self.open(yes, now);
+        val item = self.in_variant(p, found, option, SOME);
+        _ = self.take_apart(p, body, item, form.pattern, of) ?? panic("a `for` takes every item");
+        val around = Around { id: form.id, again: some(head), after, length, result: none };
+        after = self.pass(p, body, form.body, around).after;
+        self.open(after ?? panic("the iterator can end"), length);
+    }
+}

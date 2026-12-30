@@ -7,11 +7,18 @@ import ~/types.{Program, Type, WholeNumber};
 
 /// A pattern that a part of the value still has to match.
 @derive(Copy)
-struct Look {
-    place: Place,
-    pattern: Id<Pattern>,
-    /// For a pattern of `catch`: the error of the set in the place that it is for.
-    member: Option<Int>,
+struct Look { place: Place, pattern: Id<Pattern>, seen: Seen }
+
+/// What a pattern sees in a place.
+@derive(Plain, Eq, Debug)
+enum Seen {
+    /// The value there.
+    Value,
+    /// For a pattern of `catch`: this error of the set there.
+    Error(Int),
+    /// An `Option` with the value there, which is the entry of a map. It is `none` if the map
+    /// has no such entry (R0352).
+    Entry,
 }
 
 /// An alternative of an arm on the way through the tests: what is still to be looked at, and
@@ -78,22 +85,24 @@ impl Builder {
         body: Body,
         value: Id<Expr>,
         arms: List<check.Arm>,
+        changes: Bool,
         into: Option<Id<Type>>,
         e: Id<Expr>,
     ) -> Option<Id<sir.Value>> {
         val result = into.map(fn(ty) => (self.temporary(ty), ty));
         val length = self.in_use.len();
-        val place = try self.place(p, body, value);
+        val patterns = arms.map(fn(a) => a.pattern);
+        val (place, seen) = try self.looked_at(p, body, value, patterns, changes);
         val rows = arms.enumerate().map(
             fn((i, a)) => Row {
                 arm: i,
-                looks: [Look { place: place.copy(), pattern: a.pattern, member: none }],
+                looks: [Look { place: place.copy(), pattern: a.pattern, seen }],
                 names: [],
             },
         );
         val cases = arms.map(
             fn(a) => Case {
-                names: variables_in(body.patterns, a.pattern),
+                names: self.names_in(p, body, a.pattern),
                 whole: none,
                 condition: a.condition,
                 body: some(a.body),
@@ -157,11 +166,29 @@ impl Builder {
         body: Body,
         value: Id<Expr>,
         q: Id<Pattern>,
+        changes: Bool,
         mut no: Option<Id<Block>>,
         length: Int,
     ) -> Option<()> {
-        val place = try self.place(p, body, value);
-        self.names_of(p, body, place, q, value, &no, length, can_fail: true)
+        val (place, seen) = try self.looked_at(p, body, value, [q], changes);
+        val look = Look { place, pattern: q, seen };
+        self.names_of(p, body, look, value, &no, length, can_fail: true)
+    }
+
+    /// The place of a value that these patterns are for. The entry of a map isn't copied, unless
+    /// a name stands for all of it (R0356).
+    fn looked_at(
+        mut self,
+        p: Program,
+        body: Body,
+        value: Id<Expr>,
+        patterns: List<Id<Pattern>>,
+        changes: Bool,
+    ) -> Option<(Place, Seen)> {
+        if body.exprs[value].kind is .Entry(_, _) && !patterns.any(fn(q) => names_all(body, q)) {
+            return some((try self.entry(p, body, value, changes), .Entry));
+        }
+        some((try self.place_for(p, body, value, changes), .Value))
     }
 
     /// Gives the names of a pattern that every value matches.
@@ -174,7 +201,8 @@ impl Builder {
         e: Id<Expr>,
     ) -> Option<()> {
         mut no: Option<Id<Block>> = none;
-        self.names_of(p, body, place, q, e, &no, self.in_use.len(), can_fail: false)
+        val look = Look { place: place.copy(), pattern: q, seen: .Value };
+        self.names_of(p, body, look, e, &no, self.in_use.len(), can_fail: false)
     }
 
     /// The same for both.
@@ -182,22 +210,18 @@ impl Builder {
         mut self,
         p: Program,
         body: Body,
-        place: Place,
-        q: Id<Pattern>,
+        look: Look,
         value: Id<Expr>,
         mut no: Option<Id<Block>>,
         length: Int,
         can_fail: Bool,
     ) -> Option<()> {
-        val names = variables_in(body.patterns, q);
-        val row = Row {
-            arm: 0,
-            looks: [Look { place: place.copy(), pattern: q, member: none }],
-            names: [],
-        };
-        val rows = self.simple(p, body, row);
+        val names = self.names_in(p, body, look.pattern);
+        val rows = self.simple(p, body, Row { arm: 0, looks: [look.copy()], names: [] });
         if rows[0].looks.is_empty() {
+            val before = self.in_use.len();
             for l in names { _ = self.bind(p, body, l, rows[0].part_of(l), value, none); }
+            self.close_unused(p, body, names, length, before, value);
             return some(());
         }
         mut c = Choice {
@@ -226,7 +250,8 @@ impl Builder {
         while i < now.looks.len() {
             val look = now.looks[i].copy();
             val (place, ty) = (look.place, body.patterns[look.pattern].ty);
-            if look.member.is_some() {
+            val seen = look.seen;
+            if seen is .Error(_) {
                 i += 1;
                 continue;
             }
@@ -238,24 +263,28 @@ impl Builder {
                 }
                 .Bound(l, of) => {
                     now.names.push((l, place.copy()));
-                    now.looks[i] = Look { place, pattern: of, member: none };
+                    now.looks[i] = Look { place, pattern: of, seen: .Value };
                 }
                 .Inside(of) => {
                     val inside = self.part(p, place, ty, .Inside);
-                    now.looks[i] = Look { place: inside, pattern: of, member: none };
+                    now.looks[i] = Look { place: inside, pattern: of, seen: .Value };
                 }
                 .Fields(fields) => now.replace(i, self.looks_at(p, place, ty, fields)),
+                .Items(first, last) if self.fits_all(ty, first, last) => {
+                    now.replace(i, self.items_at(p, place, ty, first, last, self.fixed_length(ty)));
+                }
                 .Variant(n, fields) if self.learned.of(p, ty).variants.len() == 1 => {
                     val variant = self.part(p, place, ty, .Variant(n));
                     now.replace(i, self.looks_at(p, variant, ty, fields));
                 }
                 .Either(all) => return all.flat_map(fn(one) {
                     mut next = now.copy();
-                    next.looks[i] = Look { place: place.copy(), pattern: one, member: none };
+                    next.looks[i] = Look { place: place.copy(), pattern: one, seen };
                     self.simple(p, body, next)
                 }),
                 .Variant(_, _) | .Literal(_) | .Range(_, _, _) => i += 1,
-                .Items(_, _) | .Wrong => panic("`later` leaves this out"),
+                .Items(_, _) => i += 1,
+                .Wrong => panic("a program with errors isn't lowered"),
             }
         }
         [now]
@@ -271,7 +300,7 @@ impl Builder {
     ) -> List<Look> {
         fields.map(fn((i, q)) {
             val part = self.part(p, place, ty, .Field(i));
-            Look { place: part, pattern: q, member: none }
+            Look { place: part, pattern: q, seen: .Value }
         })
     }
 
@@ -308,6 +337,7 @@ impl Builder {
                 .Number(_) | .Char(_) => self.by_number(p, body, rows, place, &c),
                 _ => self.by_value(p, body, rows, look, &c),
             }
+            .Items(start, end) => self.by_length(p, body, rows, look, start, end, &c),
             _ => self.by_value(p, body, rows, look, &c),
         }
     }
@@ -325,7 +355,16 @@ impl Builder {
         val looks = rows.filter_map(fn(r) => r.at(place));
         val named = looks.filter_map(fn(look) => look.variant(body)).unique();
         val ty = self.type_at(body, looks[0]);
-        val (blocks, other) = self.apart(p, place, ty, named, body, c.of);
+        val (blocks, other) = if looks[0].seen == .Entry {
+            val (yes, no) = self.if_entry(p, place, body, c.of);
+            val rest = if named.contains(SOME) { no } else { yes };
+            (
+                named.map(fn(n) => if n == SOME { yes } else { no }),
+                if named.len() == 1 { some(rest) } else { none },
+            )
+        } else {
+            self.apart(p, place, ty, named, body, c.of)
+        };
         for i, n in named.enumerate() {
             self.open(blocks[i], length);
             mut left: List<Row> = [];
@@ -348,17 +387,25 @@ impl Builder {
     }
 
     /// The type of the enum or of the error set that a pattern looks at.
-    fn type_at(self, body: Body, look: Look) -> Id<Type> => match look.member {
-        some(_) => self.locals[look.place.local].ty,
-        none => body.patterns[look.pattern].ty,
+    fn type_at(self, body: Body, look: Look) -> Id<Type> => match look.seen {
+        .Error(_) => self.locals[look.place.local].ty,
+        .Value | .Entry => body.patterns[look.pattern].ty,
     };
 
     /// What is to be looked at in the variant that a pattern names.
     fn inside(mut self, p: Program, body: Body, look: Look, ty: Id<Type>, n: Int) -> List<Look> {
+        if look.seen == .Entry {
+            return match body.patterns[look.pattern].kind {
+                .Variant(_, fields) => fields.map(
+                    fn(f) => Look { place: look.place.copy(), pattern: f.1, seen: .Value },
+                ),
+                _ => panic("the pattern names a variant"),
+            };
+        }
         val variant = self.part(p, look.place, ty, .Variant(n));
-        if look.member.is_some() {
+        if look.seen is .Error(_) {
             val error = self.part(p, variant, ty, .Field(0));
-            return [Look { place: error, pattern: look.pattern, member: none }];
+            return [Look { place: error, pattern: look.pattern, seen: .Value }];
         }
         match body.patterns[look.pattern].kind {
             .Variant(_, fields) => self.looks_at(p, variant, ty, fields),
@@ -522,14 +569,15 @@ impl Builder {
         if c.cases[row.arm].condition is some(condition) {
             // R0335: the condition only borrows the names, because the next arm can need them.
             val real = names.map(fn(l) => self.new_name(l));
-            val lent = names.map(fn(l) => self.lent_name(body, l, row.part_of(l)));
+            val lent = names.map(fn(l) => self.lent_name(body, l, row.part_of(l), c.of));
             val in_use = self.in_use.slice(0..length);
             mut no: Option<Id<Block>> = none;
             if self.test(p, body, condition, &no, length).is_some() {
                 for i, l in names.enumerate() {
                     _ = self.bind(p, body, l, row.part_of(l), c.of, some(real[i]));
                 }
-                self.move_names(body, lent.zip(real));
+                self.move_names(body, lent.zip(real), c.of);
+                self.close_unused(p, body, names, c.length, length, c.of);
                 self.run_case(p, body, row.arm, &c);
             }
             self.in_use = in_use;
@@ -551,6 +599,7 @@ impl Builder {
             val to = before.get(names.len()) ?? none;
             bound.push((l, self.bind_error(p, body, l, error, c.of, to)));
         }
+        self.close_unused(p, body, names, c.length, length, c.of);
         val is_new = known.is_none();
         val block = known.map(fn(l) => l.block) ?? self.new_block();
         self.finish(.Goto(block));
@@ -577,9 +626,19 @@ impl Builder {
         self.go_to(&c.join);
     }
 
+    /// The names of a pattern. Those that copy their part come first: a name that borrows its
+    /// part to change it begins after them.
+    fn names_in(mut self, p: Program, body: Body, q: Id<Pattern>) -> List<Id<check.Local>> {
+        val names = variables_in(body.patterns, q);
+        mut ordered = names.filter(fn(l) => self.is_own(p, body, l));
+        ordered.extend(names.filter(fn(l) => !self.is_own(p, body, l)));
+        ordered
+    }
+
     /// Whether a name of a pattern is a variable of its own (R0333), and no other name for the
     /// part.
     fn is_own(mut self, p: Program, body: Body, l: Id<check.Local>) -> Bool {
+        if self.shares.contains(l) { return false; }
         match body.locals[l].kind {
             .Mut => true,
             .Changed => false,
@@ -609,9 +668,37 @@ impl Builder {
             val owner = self.locals[part.local].owner;
             self.locals[to].owner = owner;
             self.locals[to].stands_for = some(part.copy());
+            self.open_name(body, to, l, e);
         }
         self.variables[l.index()].1 = to;
         to
+    }
+
+    /// A name of a pattern begins to borrow its part.
+    fn open_name(mut self, body: Body, name: Id<Local>, l: Id<check.Local>, e: Id<Expr>) -> () {
+        val changes = match body.locals[l].kind {
+            .Changed => true,
+            .Mut => self.shares.contains(l),
+            _ => false,
+        };
+        self.step(.Open(name, .Name(changes)), body.locals[l].at, e);
+    }
+
+    /// R0366: if no name of a pattern stands for a part of the value, nothing looks at it any
+    /// more. So what was borrowed to reach it, after there were `length` locals in use and up to
+    /// `before`, isn't needed.
+    fn close_unused(
+        mut self,
+        p: Program,
+        body: Body,
+        names: List<Id<check.Local>>,
+        length: Int,
+        before: Int,
+        e: Id<Expr>,
+    ) -> () {
+        if names.all(fn(l) => self.is_own(p, body, l)) {
+            self.close_since(length, before, body.exprs[e].at, e);
+        }
     }
 
     /// A local for a variable. Code that stands several times in the function has another one
@@ -623,7 +710,7 @@ impl Builder {
     }
 
     /// A name that only lends its part.
-    fn lent_name(mut self, body: Body, l: Id<check.Local>, part: Place) -> Id<Local> {
+    fn lent_name(mut self, body: Body, l: Id<check.Local>, part: Place, e: Id<Expr>) -> Id<Local> {
         val name = self.locals.add(Local {
             name: body.locals[l].name.copy(),
             ty: body.locals[l].ty,
@@ -633,12 +720,18 @@ impl Builder {
             stands_for: some(part.copy()),
         });
         self.variables[l.index()].1 = name;
+        self.step(.Open(name, .Name(changes: false)), body.locals[l].at, e);
         name
     }
 
     /// The names that a condition has made stand for parts of the names that it only borrowed.
     /// After it, they stand for the same parts of the real ones.
-    fn move_names(mut self, body: Body, own moved: List<(Id<Local>, Id<Local>)>) -> () {
+    fn move_names(
+        mut self,
+        body: Body,
+        own moved: List<(Id<Local>, Id<Local>)>,
+        e: Id<Expr>,
+    ) -> () {
         mut all = moved;
         for l in body.locals.ids() {
             val now = self.variables[l.index()].1;
@@ -651,9 +744,17 @@ impl Builder {
             });
             all.push((now, new));
             self.variables[l.index()].1 = new;
+            self.open_name(body, new, l, e);
         }
     }
 }
+
+/// Whether a pattern, or an alternative of it, names everything that it matches.
+fn names_all(body: Body, q: Id<Pattern>) -> Bool => match body.patterns[q].kind {
+    .Name(_) | .Bound(_, _) => true,
+    .Either(all) => all.any(fn(one) => names_all(body, one)),
+    _ => false,
+};
 
 impl Row {
     /// What is to be looked at in a place.
@@ -703,7 +804,7 @@ impl Row {
 impl Look {
     /// The variant that the pattern names, or the error of a set that it is for.
     fn variant(self, body: Body) -> Option<Int> {
-        if self.member.is_some() { return self.member; }
+        if self.seen is .Error(n) { return some(n); }
         match body.patterns[self.pattern].kind {
             .Variant(n, _) => some(n),
             _ => none,

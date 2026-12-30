@@ -43,6 +43,16 @@
 //! A name in a pattern is a local that *stands for* a part of the value: it is another way to
 //! write this place. If it is a variable of its own, the part is copied or moved into it.
 //!
+//! # Borrows
+//!
+//! What a `for` loop goes through, what a `subscript` lends, and a name in a pattern are all the
+//! same here: a local that stands for a place and begins with an `open`. It borrows the place, so
+//! until its last use nothing else can change it there. A loop and a `subscript` use it up to the
+//! `close`, and a name up to the last step in which it stands.
+//!
+//! What a `subscript` lends is a part of its first argument, but only the `subscript` knows
+//! which one. So it counts as every part of it.
+//!
 //! # Two forms
 //!
 //! `lower` writes `use p` where the program needs the value of a place, and an
@@ -76,7 +86,7 @@
 import ~/base.{Id, Span, Table};
 import ~/check;
 import ~/check.{Arithmetic, Body, Comparison, Expr, Format, TypeArguments};
-import ~/names.{Declared, DeclaredFunction};
+import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction};
 import ~/types.{Type, WholeNumber};
 
 /// A function. The numbers of its locals, values and blocks are its own.
@@ -113,8 +123,11 @@ pub struct Facts {
     pub fields: List<Id<Type>>,
     /// Those of each variant of an enum. For an error set, each error is one.
     pub variants: List<List<Id<Type>>>,
-    /// What a `Box`, an `Rc` or an `Arc` has in it.
+    /// What a `Box`, an `Rc` or an `Arc` has in it, the elements of a list or an array, or the
+    /// values of a map.
     pub inside: Option<Id<Type>>,
+    /// The keys of a map.
+    pub key: Option<Id<Type>>,
 }
 
 /// What a use that needs ownership does with a value (R0320).
@@ -139,7 +152,8 @@ pub struct Local {
     pub variable: Option<Id<check.Local>>,
     /// Whether it is declared without a value, as in `val x: T;`.
     pub starts_empty: Bool,
-    /// The place that it is another name for, as a name in a pattern is. It has no memory then.
+    /// The place that it is another name for, as a name in a pattern is. It has no memory then,
+    /// and begins with an `Open`.
     pub stands_for: Option<Place>,
 }
 
@@ -185,10 +199,40 @@ pub enum StepKind {
     /// The local isn't used after this, or is filled again. `own` puts a `Drop`
     /// before it for what is still inside.
     End(Id<Local>),
+    /// The local begins to borrow the place that it stands for.
+    Open(Id<Local>, Borrower),
+    /// A loop or a `subscript` doesn't borrow the place of the local any more.
+    Close(Id<Local>),
+    /// Lends the place to the code that uses the `subscript`, which runs here.
+    Yield(Place),
     /// The enum in the place has one of these variants from here on, because a `switch` led here.
     Has(Place, List<Int>),
     /// Destroys what is in the place, if all these conditions hold. Only `own` makes it.
     Drop(Place, List<Condition>),
+}
+
+/// What borrows a place for longer than one step.
+@derive(Copy)
+pub enum Borrower {
+    /// A name in a pattern. With `changes`, it can change the place.
+    Name(changes: Bool),
+    /// A `for` loop.
+    Loop(changes: Bool),
+    /// `x[…]` with this `subscript` of a block. The first argument is `x`, and it is lent.
+    Index(
+        block: Id<BlockOfItems>,
+        position: Int,
+        types: Id<TypeArguments>,
+        arguments: List<Id<Value>>,
+        changes: Bool,
+    ),
+}
+
+impl Borrower {
+    /// Whether the place can change through it.
+    pub fn can_change(self) -> Bool => match self {
+        .Name(changes) | .Loop(changes) | .Index(_, _, _, _, changes) => changes,
+    };
 }
 
 /// When something is destroyed. They are asked in their order, up to the first one that doesn't
@@ -244,6 +288,41 @@ pub enum Op {
     AsTrait(Id<Value>),
     /// An `Error` with a text, which is lent, about what the program was doing (R0750).
     Explain(Id<Value>, Id<Value>),
+    /// How many elements the list or the array in the place has, or how many entries the map.
+    Length(Place),
+    /// The number of the entry with this key, which is lent, in the map in the place. It is -1
+    /// if there is none.
+    Find(Place, Id<Value>),
+    /// Something that lists, maps or iterators do, with what it needs.
+    Collection(OnCollection, List<Id<Value>>),
+}
+
+/// What the language itself does with lists, maps and iterators.
+@derive(Plain, Eq, Debug)
+pub enum OnCollection {
+    /// A list or an array with these elements.
+    List,
+    /// An array with the value and copies of it. If it isn't plain, it is only lent, unless it
+    /// is `none`.
+    Repeat,
+    /// A map with these entries: a key, its value, the next key and so on.
+    Map,
+    /// An array that is lent, as a list that is lent.
+    AsList,
+    /// A part of a list, an array or a text that is lent, between a start and an end.
+    Slice(from: Bool, to: Bool, closed: Bool),
+    /// A copy of the value for a key, in an `Option`. Both are lent.
+    Get,
+    /// Changes a map: the key, which it takes, has this value from here on.
+    Put,
+    /// A list with copies of the entries of a map that is lent.
+    Entries,
+    /// The iterator that gives the elements or the entries away one by one.
+    Items,
+    /// The iterator that `iter` gives for a value that is lent.
+    Iterate,
+    /// The next item of an iterator, which it changes.
+    Next,
 }
 
 /// A value that stands in the source.
@@ -268,6 +347,8 @@ pub enum LeftOut {
     Field(Id<Declared>, Int),
     /// A parameter, by its position without `self`.
     Parameter(Id<DeclaredFunction>, Int),
+    /// A parameter of a `subscript` of a block, by both positions.
+    Index(Id<BlockOfItems>, Int, Int),
 }
 
 /// The operators with one operand.
@@ -309,6 +390,48 @@ pub enum Part {
     Variant(Int),
     /// What is in a `Box`, an `Rc` or an `Arc`.
     Inside,
+    /// The element of a list or an array with this index. A step that uses it panics if there is
+    /// none.
+    Element(Id<Value>),
+    /// The same for an index that is known to be right.
+    At(Id<Value>),
+    /// The element with this position, which is known to be there.
+    First(Int),
+    /// The same from the end: the last element is `Last(1)`.
+    Last(Int),
+    /// The key of the entry with this number in a map.
+    Key(Id<Value>),
+    /// The value of this entry.
+    Entry(Id<Value>),
+    /// The part that a `subscript` lends, which has this type.
+    Lent(Id<Type>),
+}
+
+impl Part {
+    /// The value that says which part it is.
+    pub fn value(self) -> Option<Id<Value>> => match self {
+        .Element(v) | .At(v) | .Key(v) | .Entry(v) => some(v),
+        .Field(_) | .Variant(_) | .Inside | .First(_) | .Last(_) | .Lent(_) => none,
+    };
+
+    /// Whether it is an element of a list or an array.
+    pub fn is_element(self) -> Bool => match self {
+        .Element(_) | .At(_) | .First(_) | .Last(_) => true,
+        _ => false,
+    };
+
+    /// Whether something else always owns it, whoever owns the value around it.
+    pub fn is_borrowed(self) -> Bool => match self {
+        .Key(_) | .Entry(_) | .Lent(_) => true,
+        _ => self.is_element(),
+    };
+
+    /// Whether both can be the same part. Two elements count as one, because their positions
+    /// aren't compared (R0374).
+    fn can_be(self, other: Part) -> Bool => match (self, other) {
+        (.Key(_), .Key(_)) | (.Entry(_), .Entry(_)) => true,
+        _ => self == other || self.is_element() && other.is_element(),
+    };
 }
 
 impl Place {
@@ -335,7 +458,17 @@ impl Place {
     }
 
     /// Whether changing one of them can change the other.
-    pub fn overlaps(self, other: Place) -> Bool => self.contains(other) || other.contains(self);
+    pub fn overlaps(self, other: Place) -> Bool {
+        if self.local != other.local { return false; }
+        for (a, b) in self.parts.iter().zip(other.parts.iter()) {
+            if a is .Lent(_) || b is .Lent(_) { return true; }
+            if !a.can_be(b) { return false; }
+        }
+        true
+    }
+
+    /// The values that say which part it is.
+    pub fn values(self) -> List<Id<Value>> => self.parts.filter_map(fn(part) => part.value());
 }
 
 impl Function {
@@ -382,7 +515,10 @@ impl Function {
                 none => facts.fields.get(position),
             }
             .Variant(n) => if n < facts.variants.len() { some(t) } else { none }
-            .Inside => facts.inside,
+            .Inside | .Entry(_) => facts.inside,
+            .Element(_) | .At(_) | .First(_) | .Last(_) => facts.inside,
+            .Key(_) => facts.key,
+            .Lent(ty) => some(ty),
         };
         found ?? panic("a place names a part that doesn't exist")
     }
@@ -392,7 +528,9 @@ impl Op {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) | .LeftOut(_) => [],
-        .Which(_) => [],
+        .Which(_) | .Length(_) => [],
+        .Find(_, key) => [key],
+        .Collection(_, values) => values.copy(),
         .Widen(v) | .AsTrait(v) => [v],
         .Explain(e, text) => [e, text],
         .Make(values) | .Variant(_, values) | .Call(_, _, values) | .Join(_, values) => {
@@ -408,12 +546,14 @@ impl Op {
         .Use(place) | .Copy(place) | .Move(place) | .Borrow(place) | .Lend(place) => {
             some(place.copy())
         }
-        .Which(place) => some(place.copy()),
+        .Which(place) | .Length(place) | .Find(place, _) => some(place.copy()),
         _ => none,
     };
 
     /// Whether it can panic. What a call does isn't known here.
     pub fn can_panic(self) -> Bool => match self {
+        .Length(_) | .Collection(.List, _) | .Collection(.AsList, _) => false,
+        .Find(_, _) | .Collection(_, _) => true,
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
         .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
         .Which(_) | .Widen(_) | .AsTrait(_) | .Explain(_, _) => false,
@@ -431,7 +571,16 @@ impl StepKind {
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Let(_, op) => op.uses(),
         .Store(_, v) => [v],
+        .Open(_, .Index(_, _, _, arguments, _)) => arguments.copy(),
+        .Open(_, _) | .Close(_) | .Yield(_) => [],
         .End(_) | .Has(_, _) | .Drop(_, _) => [],
+    };
+
+    /// The place that it names.
+    pub fn place(self) -> Option<Place> => match self {
+        .Let(_, op) => op.place(),
+        .Store(place, _) | .Yield(place) | .Has(place, _) | .Drop(place, _) => some(place.copy()),
+        .Open(l, _) | .Close(l) | .End(l) => some(Place.whole(l)),
     };
 }
 

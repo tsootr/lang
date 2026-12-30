@@ -1,11 +1,13 @@
-import ~/base.{Id};
+import ~/base.{Id, Span};
+import ~/check;
 import ~/check.{Body, Expr, Statement, TextValue, TypeArguments};
-import ~/names.{Declared, DeclaredFunction};
-import ~/sir.{Block, LeftOut, Local, Op, Place, Single, Value};
+import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction};
+import ~/sir.{Block, Borrower, Facts, LeftOut, Local, Op, Place, Single, Value};
 import ~/syntax.{Convention};
-import ~/types.{Program, Type};
+import ~/types.{Param, Program, Type};
 
 /// An operand that was computed and waits for the others.
+@derive(Copy)
 enum Waiting {
     /// A plain value.
     Value(Id<Value>),
@@ -15,6 +17,8 @@ enum Waiting {
     Read(Place),
     /// A place that a call can change.
     Changed(Place),
+    /// The place of an array of this type, which a call reads as a list (R0630).
+    AsList(Place, Id<Type>),
 }
 
 /// An argument of a call or of a literal: its position among all of them, its expression, and
@@ -43,13 +47,37 @@ impl Builder {
             .Duration(n) => self.make(.Literal(.Duration(n)), ty, at, e),
             .Bytes(b) => self.make(.Literal(.Bytes(b)), ty, at, e),
             .Text(parts, values) => try self.text(p, body, parts, values, e),
-            .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => {
+            .Local(_)
+                | .Field(_, _)
+                | .Inside(_)
+                | .Held(_)
+                | .Element(_, _)
+                | .Subscript(_, _, _, _, _) => {
                 val place = try self.place(p, body, e);
                 self.make(.Use(place), ty, at, e)
             }
             .Tuple(parts) => {
                 val values = try self.taken(p, body, parts.enumerate());
                 self.make(.Make(values), ty, at, e)
+            }
+            .List(items) => {
+                val values = try self.taken(p, body, items.enumerate());
+                self.on_collection(.List, values, ty, at, e)
+            }
+            .Repeated(of) => try self.repeated_value(p, body, of, e),
+            .Map(entries) => try self.map(p, body, entries, e),
+            .Range(from, to, closed) => try self.range(p, body, from, to, closed, e),
+            .Slice(of, from, to, closed) => try self.slice(p, body, of, from, to, closed, e),
+            .Entry(map, key) => try self.entry_copy(p, body, map, key, e),
+            .Indexed(of, f, types, key) => {
+                val all: List<Operand> = [(0, of, .Borrow), (1, key, .Borrow)];
+                val waiting = try self.waiting(p, body, all);
+                self.make(.Call(f, types, self.all_now(p, body, waiting)), ty, at, e)
+            }
+            .In(value, of, f, types) => {
+                val all: List<Operand> = [(1, value, .Borrow), (0, of, .Borrow)];
+                val waiting = try self.waiting(p, body, all);
+                self.make(.Call(f, types, self.all_now(p, body, waiting)), ty, at, e)
             }
             .Struct(values, rest) => try self.struct_value(p, body, values, rest, e),
             .Variant(n, values) => {
@@ -104,8 +132,26 @@ impl Builder {
             .If(condition, then, other) => {
                 try self.condition(p, body, condition, then, other, into: some(ty), e)
             }
-            .While(_, condition, block) => {
-                try self.repeated(p, body, condition, block);
+            .While(id, condition, block) => {
+                try self.repeated(p, body, id, condition, block);
+                self.unit(p, at, e)
+            }
+            .Loop(id, block) => try self.endless(p, body, id, block, e),
+            .For(form) => {
+                try self.each(p, body, form, e);
+                self.unit(p, at, e)
+            }
+            .Break(id, given) => {
+                self.break_out(p, body, id, given, e);
+                return none;
+            }
+            .Continue(id) => {
+                self.next_pass(body, id, e);
+                return none;
+            }
+            .Yield(of) => {
+                val place = try self.place(p, body, of);
+                self.step(.Yield(place), at, of);
                 self.unit(p, at, e)
             }
             .Block(statements, value) => {
@@ -127,9 +173,9 @@ impl Builder {
                 self.leave(p, v, at, e, is_error: false);
                 return none;
             }
-            .Match(value, arms, _) => {
+            .Match(value, arms, changes) => {
                 val into = if ty == p.types.known.unit { none } else { some(ty) };
-                try self.matched(p, body, value, arms, into, e)
+                try self.matched(p, body, value, arms, changes, into, e)
             }
             .Is(_, _, _) => try self.truth(p, body, e),
             .Try(value, ways, context) => try self.passed_on(p, body, value, ways, context),
@@ -160,9 +206,18 @@ impl Builder {
         val at = body.exprs[e].at;
         val outside = self.in_use.len();
         match body.exprs[e].kind {
-            .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => {
-                // Nothing is read, so this isn't a use of a variable (R0323).
-                _ = try self.place(p, body, e);
+            .Local(_)
+                | .Field(_, _)
+                | .Inside(_)
+                | .Held(_)
+                | .Element(_, _)
+                | .Subscript(_, _, _, _, _) => {
+                // Nothing is read, so this isn't a use of a variable (R0323). But whether there
+                // is such an element is asked.
+                val place = try self.place(p, body, e);
+                if place.parts.any(fn(part) => part is .Element(_)) {
+                    _ = self.make(.Borrow(place), body.exprs[e].ty, at, e);
+                }
             }
             .Block(statements, value) => {
                 try self.statements(p, body, statements, e);
@@ -171,7 +226,9 @@ impl Builder {
             .If(condition, then, other) => {
                 _ = try self.condition(p, body, condition, then, other, into: none, e);
             }
-            .Match(value, arms, _) => { _ = try self.matched(p, body, value, arms, none, e); }
+            .Match(value, arms, changes) => {
+                _ = try self.matched(p, body, value, arms, changes, none, e);
+            }
             _ => { _ = try self.held(p, body, e); }
         }
         self.end_since(outside, at, e);
@@ -206,16 +263,16 @@ impl Builder {
                     self.in_use.push(to);
                 }
                 .Assign(to, e) => {
-                    // The parts of a place have no steps of their own, so it makes
-                    // no difference that the value comes first (R0207).
+                    // R0207: what the place needs is computed first.
+                    val place = try self.place_for(p, body, to, changes: true);
                     val v = try self.value(p, body, e);
-                    val place = try self.place(p, body, to);
                     self.step(.Store(place, v), body.exprs[to].at, to);
+                    self.end_since(outside, body.exprs[to].at, to);
                 }
                 .Change(to, operator, e) => {
-                    // R0208: the value comes first, and then the place is read.
+                    // R0208: the value is computed before the place is read.
+                    val place = try self.place_for(p, body, to, changes: true);
                     val waiting = try self.lent(p, body, e, .Borrow);
-                    val place = try self.place(p, body, to);
                     val ty = body.exprs[to].ty;
                     self.learn(p, ty);
                     val read = if self.is_plain(p, ty) {
@@ -235,7 +292,7 @@ impl Builder {
                     self.end_since(outside, body.exprs[to].at, to);
                 }
                 .ChangeBy(to, f, types, e) => {
-                    val place = try self.place(p, body, to);
+                    val place = try self.place_for(p, body, to, changes: true);
                     val values = try self.arguments(p, body, f, types, some(to), [(0, e)], e);
                     val ty = body.exprs[to].ty;
                     val new = self.make(.Call(f, types, values), ty, body.exprs[e].at, e);
@@ -243,7 +300,8 @@ impl Builder {
                     self.end_since(outside, body.exprs[to].at, to);
                 }
                 .Guard(condition, other) => try self.guarded(p, body, condition, other),
-                .Put(_, _, _) | .Defer(_, _, _) => { panic("`later` leaves this out") }
+                .Put(map, key, value) => try self.put_entry(p, body, map, key, value),
+                .Defer(_, _, _) => panic("`later` leaves this out"),
                 .Expression(e) | .Discard(e) => try self.effect(p, body, e),
             }
         }
@@ -255,15 +313,29 @@ impl Builder {
     /// The place of an expression. If it isn't one, its value gets a temporary
     /// one, which the caller ends.
     fn place(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Place> {
+        self.place_for(p, body, e, changes: false)
+    }
+
+    /// The same for something that can also change the place.
+    fn place_for(mut self, p: Program, body: Body, e: Id<Expr>, changes: Bool) -> Option<Place> {
         match body.exprs[e].kind {
             .Local(l) => some(Place.whole(self.local_of(l))),
             .Field(of, position) => {
-                val whole = try self.place(p, body, of);
+                val whole = try self.place_for(p, body, of, changes);
                 some(self.part(p, whole, body.exprs[of].ty, .Field(position)))
             }
             .Inside(of) => {
-                val whole = try self.place(p, body, of);
+                val whole = try self.place_for(p, body, of, changes);
                 some(self.part(p, whole, body.exprs[of].ty, .Inside))
+            }
+            .Element(of, index) => {
+                val whole = try self.place_for(p, body, of, changes);
+                val i = try self.value(p, body, index);
+                some(self.part(p, whole, body.exprs[of].ty, .Element(i)))
+            }
+            .Subscript(b, i, types, of, arguments) => {
+                val whole = try self.place_for(p, body, of, changes);
+                self.lent_by_index(p, body, b, i, types, whole, of, arguments, changes, e)
             }
             .Held(of) => self.held_in.find(fn(h) => h.0 == of).map(fn(h) => h.1.copy()),
             _ => some(Place.whole(self.stored(try self.value(p, body, e), body, e))),
@@ -289,10 +361,15 @@ impl Builder {
     fn lent(mut self, p: Program, body: Body, e: Id<Expr>, how: Convention) -> Option<Waiting> {
         val has_place = match body.exprs[e].kind {
             .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => true,
+            .Element(_, _) | .Subscript(_, _, _, _, _) => true,
+            .AsList(of) => {
+                val place = try self.place(p, body, of);
+                return some(.AsList(place, body.exprs[of].ty));
+            }
             _ => how == .Change || !self.is_plain(p, body.exprs[e].ty),
         };
         if !has_place { return some(.Value(try self.value(p, body, e))); }
-        val place = try self.place(p, body, e);
+        val place = try self.place_for(p, body, e, changes: how == .Change);
         some(if how == .Change { .Changed(place) } else { .Read(place) })
     }
 
@@ -311,21 +388,55 @@ impl Builder {
             .In(l) => self.make(.Use(Place.whole(l)), ty, at, e),
             .Read(place) => self.make(.Borrow(place.copy()), ty, at, e),
             .Changed(place) => self.make(.Lend(place.copy()), ty, at, e),
+            .AsList(place, array) => {
+                self.learn(p, array);
+                val whole = self.make(.Borrow(place.copy()), array, at, e);
+                self.on_collection(.AsList, [whole], ty, at, e)
+            }
         }
     }
 
     /// Computes operands, from left to right (R0203). They wait until all are there.
     fn waiting(mut self, p: Program, body: Body, all: List<Operand>) -> Option<List<Held>> {
+        val changed = all.filter(fn(o) => o.2 == .Change).filter_map(fn(o) => root_of(body, o.1));
         mut found: List<Held> = [];
         for (position, e, how) in all {
-            val w = if how == .Own {
-                try self.held(p, body, e)
-            } else {
-                try self.lent(p, body, e, how)
-            };
+            if how == .Own {
+                found.push((position, e, try self.held(p, body, e)));
+                continue;
+            }
+            val before = self.in_use.len();
+            mut w = try self.lent(p, body, e, how);
+            // R0310: what a `subscript` lends of a variable that the call changes is copied here,
+            // so that the borrow ends before the call.
+            val is_changed = root_of(body, e).map_or(false, fn(l) => changed.contains(l));
+            val borrows = self.in_use.slice(before..self.in_use.len()).any(
+                fn(l) => self.locals[l].stands_for.is_some(),
+            );
+            if how == .Borrow && is_changed && borrows {
+                val length = self.in_use.len();
+                w = self.copied(p, body, e, w);
+                self.close_since(before, length, body.exprs[e].at, e);
+            }
             found.push((position, e, w));
         }
         some(found)
+    }
+
+    /// A copy of an operand that is lent, if its type is copied implicitly.
+    fn copied(mut self, p: Program, body: Body, e: Id<Expr>, own w: Waiting) -> Waiting {
+        val at = body.exprs[e].at;
+        val (place, ty) = match w {
+            .Read(place) => (place.copy(), body.exprs[e].ty),
+            .AsList(place, array) => (place.copy(), array),
+            .Value(_) | .In(_) | .Changed(_) => return w,
+        };
+        self.learn(p, ty);
+        if self.facts[ty].map_or(true, is_moved) { return w; }
+        val v = self.make(.Use(place), ty, at, e);
+        if w is .Read(_) && self.is_plain(p, ty) { return .Value(v); }
+        val new = Place.whole(self.put(v, ty, at, e));
+        if w is .Read(_) { .Read(new) } else { .AsList(new, ty) }
     }
 
     /// The value that a declaration has for what the expression `e` leaves out. It waits like
@@ -352,10 +463,27 @@ impl Builder {
         }
     }
 
-    /// The values of operands that have waited, in the order of their positions.
+    /// The values of operands that have waited, in the order of their positions. What is copied
+    /// implicitly is copied before the call changes the variable that it comes from (R0310).
     fn all_now(mut self, p: Program, body: Body, own all: List<Held>) -> List<Id<Value>> {
         mut waiting = all;
         waiting.sort_by_key(fn(w) => w.0);
+        val changed = waiting.filter_map(
+            fn(w) => match w.2 {
+                .Changed(place) => some(place.copy()),
+                _ => none,
+            },
+        );
+        if !changed.is_empty() {
+            waiting = waiting.map(
+                fn((i, e, w)) => match w {
+                    .Read(place) | .AsList(place, _) if changed.any(fn(c) => c.overlaps(place)) => {
+                        (i, e, self.copied(p, body, e, w.copy()))
+                    }
+                    _ => (i, e, w.copy()),
+                },
+            );
+        }
         waiting.map(fn((_, e, w)) => self.now(p, body, e, w))
     }
 
@@ -381,16 +509,80 @@ impl Builder {
         mut all: List<Operand> = [];
         if p.functions[f].receiver is some(how) && receiver is some(r) { all.push((0, r, how)); }
         val first = all.len();
-        for (i, a) in arguments { all.push((first + i, a, p.functions[f].params[i].convention)); }
+        val params = p.functions[f].params.copy();
+        for (i, a) in arguments { all.push((first + i, a, params[i].convention)); }
         mut waiting = try self.waiting(p, body, all);
-        for i in 0..p.functions[f].params.len() {
-            if arguments.any(fn(a) => a.0 == i) { continue; }
-            val ty = self.instance(p, p.functions[f].params[i].ty, body.arguments[types]);
-            val how = p.functions[f].params[i].convention;
-            val w = self.left_out(p, body, .Parameter(f, i), ty, how, e);
-            waiting.push((first + i, e, w));
+        for i in missing(params, arguments) {
+            val of = LeftOut.Parameter(f, i);
+            waiting.push(self.left_out_param(p, body, of, params[i], first + i, types, e));
         }
         some(self.all_now(p, body, waiting))
+    }
+
+    /// The default value of a parameter, as the argument with this position.
+    fn left_out_param(
+        mut self,
+        p: Program,
+        body: Body,
+        of: LeftOut,
+        param: Param,
+        position: Int,
+        types: Id<TypeArguments>,
+        e: Id<Expr>,
+    ) -> Held {
+        val ty = self.instance(p, param.ty, body.arguments[types]);
+        (position, e, self.left_out(p, body, of, ty, param.convention, e))
+    }
+
+    /// `x[…]` with a `subscript`: the local that stands for what it lends of `x`, which is in the
+    /// place `whole`. The caller ends it.
+    fn lent_by_index(
+        mut self,
+        p: Program,
+        body: Body,
+        block: Id<BlockOfItems>,
+        position: Int,
+        types: Id<TypeArguments>,
+        whole: Place,
+        of: Id<Expr>,
+        arguments: List<(Int, Id<Expr>)>,
+        changes: Bool,
+        e: Id<Expr>,
+    ) -> Option<Place> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val params = p.blocks[block].members.subscripts[position].params.copy();
+        val operands = arguments.map(fn((i, a)) => (i + 1, a, params[i].convention));
+        mut waiting = try self.waiting(p, body, operands);
+        for i in missing(params, arguments) {
+            val default = LeftOut.Index(block, position, i);
+            waiting.push(self.left_out_param(p, body, default, params[i], i + 1, types, e));
+        }
+        val first: Waiting = if changes { .Changed(whole.copy()) } else { .Read(whole.copy()) };
+        waiting.push((0, of, first));
+        val values = self.all_now(p, body, waiting);
+        val lent = self.part(p, whole, body.exprs[of].ty, .Lent(ty));
+        val l = self.borrow(p, lent, ty, .Index(block, position, types, values, changes), at, e);
+        self.locals[l].owner = .Caller;
+        some(Place.whole(l))
+    }
+
+    /// A local that borrows a place until it ends.
+    fn borrow(
+        mut self,
+        p: Program,
+        place: Place,
+        ty: Id<Type>,
+        own by: Borrower,
+        at: Span,
+        e: Id<Expr>,
+    ) -> Id<Local> {
+        self.learn(p, ty);
+        val l = self.temporary(ty);
+        val owner = self.locals[place.local].owner;
+        self.locals[l].owner = owner;
+        self.locals[l].stands_for = some(place.copy());
+        self.step(.Open(l, by), at, e);
+        l
     }
 
     /// A type of a declaration, as it is for these arguments.
@@ -504,7 +696,9 @@ impl Builder {
                 try self.test(p, body, left, &no, length);
                 return self.test(p, body, right, &no, length);
             }
-            .Is(value, q, _) => return self.is_match(p, body, value, q, &no, length),
+            .Is(value, q, changes) => {
+                return self.is_match(p, body, value, q, changes, &no, length);
+            }
             _ => {}
         }
         val c = try self.value(p, body, condition);
@@ -619,31 +813,6 @@ impl Builder {
         some(())
     }
 
-    /// `while` (R0252). Its condition has a block of its own, which the end of
-    /// each pass leads back to:
-    ///
-    /// ```text
-    /// before → condition → after
-    ///            ↑   ↓
-    ///            block
-    /// ```
-    fn repeated(mut self, p: Program, body: Body, condition: Id<Expr>, block: Id<Expr>) -> Option<
-        (),
-    > {
-        val length = self.in_use.len();
-        val head = self.new_block();
-        self.finish(.Goto(head));
-        self.open(head, length);
-        mut after: Option<Id<Block>> = none;
-        if self.test(p, body, condition, &after, length).is_some()
-            && self.effect(p, body, block).is_some() {
-            self.end_since(length, body.exprs[block].at, block);
-            self.finish(.Goto(head));
-        }
-        self.open(try after, length);
-        some(())
-    }
-
     /// `left && right` and `left || right`. The right side is computed only if
     /// the left one is `goes_on`; otherwise that is the result.
     fn shortened(
@@ -684,6 +853,23 @@ impl Builder {
         some(self.make(.Use(Place.whole(result)), bool, at, e))
     }
 }
+
+/// The parameters for which there is no argument.
+fn missing(params: List<Param>, arguments: List<(Int, Id<Expr>)>) -> List<Int> {
+    (0..params.len()).to_list().filter(fn(i) => !arguments.any(fn(a) => a.0 == i))
+}
+
+/// The variable with which a place begins.
+fn root_of(body: Body, e: Id<Expr>) -> Option<Id<check.Local>> {
+    match body.exprs[e].kind {
+        .Local(l) => some(l),
+        .AsList(of) => root_of(body, of),
+        kind => root_of(body, try kind.part_of()),
+    }
+}
+
+/// Whether a use of a value of this kind moves it.
+fn is_moved(facts: Facts) -> Bool => facts.kind == .Moved;
 
 /// The declaration of a struct.
 fn declared_of(p: Program, t: Id<Type>) -> Id<Declared> => match p.types[t] {

@@ -1,6 +1,6 @@
 import ~/base.{Id, Span, Table};
 import ~/check;
-import ~/check.{Bodies, Body, BodyOf, Expr, LocalKind};
+import ~/check.{Bodies, Body, BodyOf, count_params, Expr, LocalKind};
 import ~/sir.{
     Block,
     End,
@@ -39,6 +39,11 @@ struct Builder {
     variables: List<(Id<check.Local>, Id<Local>)>,
     /// The names of patterns that have used this local.
     named: Set<Id<check.Local>>,
+    /// The names of patterns that stand for their part also if it is plain: those that a
+    /// `for mut` changes in its place, and those that a `subscript` lends.
+    shares: Set<Id<check.Local>>,
+    /// The loops around this place. The last one is the innermost.
+    loops: List<Around>,
     /// The type that the function gives if it succeeds, what it can fail with, and both as one.
     success: Id<Type>,
     fails: Id<Type>,
@@ -64,6 +69,8 @@ impl Builder {
             in_use: [],
             variables: [],
             named: Set.new(),
+            shares: Set.new(),
+            loops: [],
             success: p.types.known.unit,
             fails: p.types.known.never,
             result: p.types.known.unit,
@@ -87,6 +94,7 @@ impl Builder {
         self.locals = Table.new();
         self.variables.clear();
         self.named = Set.new();
+        self.shares = names_lent(bodies.all[id]);
         for l in bodies.all[id].locals.ids() {
             val now = self.locals.add(Local {
                 name: bodies.all[id].locals[l].name.copy(),
@@ -149,6 +157,7 @@ impl Builder {
         for inside in facts.fields { self.learn(p, inside); }
         for fields in facts.variants { for inside in fields { self.learn(p, inside); } }
         if facts.inside is some(inside) { self.learn(p, inside); }
+        if facts.key is some(key) { self.learn(p, key); }
         place.part(part)
     }
 
@@ -215,7 +224,24 @@ impl Builder {
     /// Ends the locals that came into use since there were `length` of them.
     fn end_since(mut self, length: Int, at: Span, of: Id<Expr>) -> () {
         while self.in_use.len() > length {
-            if self.in_use.pop() is some(l) { self.step(.End(l), at, of); }
+            if self.in_use.pop() is some(l) { self.end(l, at, of); }
+        }
+    }
+
+    /// Ends one local. A loop or a `subscript` ends its borrow.
+    fn end(mut self, l: Id<Local>, at: Span, of: Id<Expr>) -> () {
+        val is_borrow = self.locals[l].stands_for.is_some();
+        self.step(if is_borrow { .Close(l) } else { .End(l) }, at, of);
+    }
+
+    /// Ends the borrows among the locals that came into use since there were `length` of them,
+    /// except the last ones, which came after there were `last`.
+    fn close_since(mut self, length: Int, last: Int, at: Span, of: Id<Expr>) -> () {
+        val all = self.in_use.slice(length..last);
+        for l in all.reversed() {
+            if self.locals[l].stands_for.is_none() { continue; }
+            self.end(l, at, of);
+            self.in_use.retain(fn(x) => x != l);
         }
     }
 
@@ -232,7 +258,7 @@ impl Builder {
     /// were `length` of them end. The list stays for the other ways.
     fn go_out(mut self, mut to: Option<Id<Block>>, length: Int, at: Span, of: Id<Expr>) -> () {
         val ended = self.in_use.slice(length..self.in_use.len());
-        for l in ended.reversed() { self.step(.End(l), at, of); }
+        for l in ended.reversed() { self.end(l, at, of); }
         self.go_to(&to);
     }
 }
@@ -244,22 +270,34 @@ fn owner_of(k: LocalKind) -> Owner => match k {
     .Lent => .Returned,
 };
 
-/// How many of the first variables of a body are parameters.
-fn count_params(p: Program, body: Body) -> Int => match body.of {
-    .Function(f) => {
-        p.functions[f].params.len() + (if p.functions[f].receiver.is_some() { 1 } else { 0 })
-    }
-    // Its variables are the fields of the error.
-    .Message(_, _) => body.locals.len(),
-    _ => 0,
-};
-
 /// The type that a body gives.
 fn result_of(p: Program, body: Body) -> Id<Type> => match body.of {
     .Function(f) => p.functions[f].result,
-    .Test(_) => p.types.known.unit,
+    .Test(_) | .Subscript(_, _) => p.types.known.unit,
     _ => body.exprs[body.value].ty,
 };
+
+/// The names of patterns of which a `yield` lends a part (R0361).
+fn names_lent(body: Body) -> Set<Id<check.Local>> {
+    mut found: Set<Id<check.Local>> = Set.new();
+    for e in body.exprs.ids() {
+        mut now = match body.exprs[e].kind {
+            .Yield(of) => some(of),
+            _ => none,
+        };
+        while now is some(of) {
+            now = match body.exprs[of].kind {
+                .Local(l) => {
+                    _ = found.insert(l);
+                    body.locals[l].part_of
+                }
+                .Entry(map, _) => some(map),
+                kind => kind.part_of(),
+            };
+        }
+    }
+    found
+}
 
 /// What a body is called when it is printed.
 fn name_of(p: Program, of: BodyOf) -> Str => match of {

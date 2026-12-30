@@ -89,6 +89,10 @@ impl Report {
         val at = taken_at(body, s);
         val can_copy = f.facts_of(f.type_of(place)).can_copy;
         val (rule, message) = match why {
+            .Element(of) => {
+                val around = f.written(p, of);
+                ("R0326", "cannot move an element out of `{around}`")
+            }
             .Borrowed => ("R0326", "cannot move out of `{root}`: it is borrowed"),
             .Wrapped(wrapper, ty) => {
                 val around = f.written(p, wrapper);
@@ -152,6 +156,52 @@ impl Report {
         self.add(problem.with_help("give `{name}` a new value before {before}"));
     }
 
+    // ---- Borrows -------------------------------------------------------------------
+
+    /// R0370 and R0371: a place is used while something borrows it.
+    fn borrowed(mut self, p: Program, body: Body, f: Function, u: Use, loan: Loan) -> () {
+        val name = f.written(p, u.place);
+        val verb = match u.how {
+            .Change => "mutate",
+            .Move => "move",
+            .Look => "use",
+        };
+        val changes = loan.by.can_change();
+        val who = match loan.by {
+            .Name(_) => "`{f.locals[loan.local].name}`",
+            .Loop(_) => "the `for` loop",
+            .Index(_, _, _, _, _) => "this index",
+        };
+        val at = root_of(body, u.of);
+        // The call that lends it as well is reported (R0379).
+        if u.how == .Move && self.problems.any(fn(d) => d.at == at && d.rule == "R0379") { return; }
+        val line = p.packages.sources.start(loan.at).line;
+        val where_it_is = if line == p.packages.sources.start(at).line {
+            ""
+        } else {
+            " (line {line})"
+        };
+        val how = if changes { " as `mut`" } else { "" };
+        val message = "cannot {verb} `{name}` while it is borrowed{how} by {who}{where_it_is}";
+        val rule = if changes { "R0370" } else { "R0371" };
+        self.add(Diagnostic.error("E0310", rule, at, message).note(loan.at, "borrowed here"));
+    }
+
+    /// R0370 and R0372: a call gets two places that can be the same one, and changes this one.
+    fn at_once(mut self, p: Program, body: Body, f: Function, s: Step, u: Use, both: Bool) -> () {
+        val name = f.written(p, u.place);
+        val at = body.exprs[s.of].at;
+        self.add(
+            if both {
+                val message = "`{name}` passed as `mut` twice in the same call";
+                Diagnostic.error("E0311", "R0372", at, message)
+            } else {
+                val message = "cannot mutate `{name}` while it is borrowed by the same call";
+                Diagnostic.error("E0310", "R0370", at, message)
+            },
+        );
+    }
+
     // ---- Variables without a value -------------------------------------------------
 
     /// R0376: a variable is used where it can be without a value.
@@ -179,8 +229,8 @@ fn step_at(f: Function, at: Position) -> Step => f.blocks[at.0].steps[at.1].copy
 /// The place that a step reads or fills.
 fn place_of(s: Step) -> Place => match s.kind {
     .Let(_, op) => op.place() ?? panic("the step has a place"),
-    .Store(place, _) | .Has(place, _) | .Drop(place, _) => place.copy(),
-    .End(l) => Place.whole(l),
+    .Store(place, _) | .Has(place, _) | .Drop(place, _) | .Yield(place) => place.copy(),
+    .End(l) | .Open(l, _) | .Close(l) => Place.whole(l),
 };
 
 /// Where a step takes a value. A name with `mut` in a `match` takes it in its arm, which says

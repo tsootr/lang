@@ -1,5 +1,5 @@
 import ~/base.{Id, Span};
-import ~/check.{Bodies, Body, BodyOf, Expr, Local, Loop, variables_in};
+import ~/check.{Bodies, Body, BodyOf, count_params, Expr, Local, Loop, variables_in};
 import ~/diag.{Diagnostic};
 import ~/names.{Known};
 import ~/types.{Program, Type};
@@ -31,6 +31,12 @@ fn wrong_yields(p: Program, bodies: Bodies) -> List<Diagnostic> {
         if bodies.all[b].exprs.ids().any(fn(e) => bodies.all[b].exprs[e].kind is .Wrong(_)) {
             continue;
         }
+        for e in bodies.all[b].exprs.ids() {
+            if bodies.all[b].exprs[e].kind is .Yield(place)
+                && lends_its_own(p, bodies, bodies.all[b], e, place) is some(problem) {
+                out.push(problem);
+            }
+        }
         mut paths = Paths { never: p.types.known.never, loops: [:], end: NOWHERE, twice: [] };
         val start = Yields { can_be_none: true, can_be_one: false };
         val end = paths.after(bodies.all[b], bodies.all[b].value, start);
@@ -47,6 +53,93 @@ fn wrong_yields(p: Program, bodies: Bodies) -> List<Diagnostic> {
         }
     }
     out
+}
+
+/// R0360: what a `subscript` lends through the `[…]` of another one isn't an argument that ends
+/// with it.
+fn lends_its_own(
+    p: Program,
+    bodies: Bodies,
+    body: Body,
+    lends: Id<Expr>,
+    place: Id<Expr>,
+) -> Option<Diagnostic> {
+    val start = "`yield` needs a part of `self` or of another parameter, and";
+    val count = count_params(p, body);
+    for from in origins(p, bodies, body, place, []) {
+        val what = match from {
+            .Variable(l) if l.index() < count => continue,
+            .Variable(l) => "`{body.locals[l].name}` is a variable of the `subscript`",
+            .New => "this `[…]` lends its argument, which is a new value",
+        };
+        return some(Diagnostic.error("E0212", "R0360", body.exprs[lends].at, "{start} {what}"));
+    }
+    none
+}
+
+/// Where a place can begin.
+@derive(Copy)
+enum Origin {
+    Variable(Id<Local>),
+    /// It is in a value without a name.
+    New,
+}
+
+/// Where a place of a body can begin, also through the `[…]` of other types. `outer` has the
+/// `subscript`s that are being looked at.
+fn origins(p: Program, bodies: Bodies, body: Body, place: Id<Expr>, outer: List<BodyOf>) -> List<
+    Origin,
+> {
+    match body.exprs[place].kind {
+        .Local(l) => match body.locals[l].part_of {
+            some(value) => origins(p, bodies, body, value, outer),
+            none => [.Variable(l)],
+        }
+        .Subscript(block, i, _, of, arguments) => {
+            mut found: List<Origin> = [];
+            for n in lent_params(p, bodies, .Subscript(block, i), outer) {
+                val argument = if n == 0 {
+                    some(of)
+                } else {
+                    arguments.find(fn(a) => a.0 == n - 1).map(fn(a) => a.1)
+                };
+                match argument {
+                    some(a) => found.extend(origins(p, bodies, body, a, outer)),
+                    none => found.push(.New),
+                }
+            }
+            found
+        }
+        .Entry(map, _) => origins(p, bodies, body, map, outer),
+        kind => match kind.part_of() {
+            some(of) => origins(p, bodies, body, of, outer),
+            none => [.New],
+        }
+    }
+}
+
+/// The parameters of which a `subscript` can lend a part, by position. `self` has 0.
+fn lent_params(p: Program, bodies: Bodies, of: BodyOf, outer: List<BodyOf>) -> List<Int> {
+    if outer.contains(of) { return []; }
+    // The bodies of the library are only there to check the library.
+    val b = bodies.all.ids().find(fn(b) => bodies.all[b].of == of) ?? return [0];
+    mut around = outer.copy();
+    around.push(of);
+    mut found: List<Int> = [];
+    for e in bodies.all[b].exprs.ids() {
+        val place = match bodies.all[b].exprs[e].kind {
+            .Yield(place) => place,
+            _ => continue,
+        };
+        for from in origins(p, bodies, bodies.all[b], place, around) {
+            if from is .Variable(l)
+                && l.index() < count_params(p, bodies.all[b])
+                && !found.contains(l.index()) {
+                found.push(l.index());
+            }
+        }
+    }
+    found
 }
 
 /// Goes along the paths of a body.

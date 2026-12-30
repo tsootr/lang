@@ -1,0 +1,299 @@
+import ~/base.{Id, Span};
+import ~/check;
+import ~/check.{Body, Expr, Pattern};
+import ~/sir;
+import ~/sir.{Block, OnCollection, Place, Value};
+import ~/types.{Program, Type};
+
+// Lists, arrays, maps and ranges, and the patterns for lists.
+impl Builder {
+    /// What the language itself does with a collection.
+    fn on_collection(
+        mut self,
+        what: OnCollection,
+        own values: List<Id<Value>>,
+        ty: Id<Type>,
+        at: Span,
+        e: Id<Expr>,
+    ) -> Id<Value> {
+        self.make(.Collection(what, values), ty, at, e)
+    }
+
+    /// A whole number of the type `Int`.
+    fn number(mut self, p: Program, n: Int, at: Span, e: Id<Expr>) -> Id<Value> {
+        self.learn(p, p.types.known.int);
+        self.make(.Literal(.Number(whole_number(n))), p.types.known.int, at, e)
+    }
+
+    /// `from..to`: a struct with both ends, and whether the last one belongs to it.
+    fn range(
+        mut self,
+        p: Program,
+        body: Body,
+        from: Id<Expr>,
+        to: Id<Expr>,
+        closed: Bool,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val at = body.exprs[e].at;
+        val waiting = try self.waiting(p, body, [(0, from, .Own), (1, to, .Own)]);
+        val is_closed = self.make(.Literal(.Bool(closed)), p.types.known.bool, at, e);
+        mut fields = self.all_now(p, body, waiting);
+        fields.push(is_closed);
+        some(self.make(.Make(fields), body.exprs[e].ty, at, e))
+    }
+
+    /// `[value; count]`. A value that isn't plain is copied, so it is only lent. `none` needs no
+    /// copy (R0269).
+    fn repeated_value(mut self, p: Program, body: Body, of: Id<Expr>, e: Id<Expr>) -> Option<
+        Id<Value>,
+    > {
+        val v = if body.exprs[of].kind is .Variant(_, []) {
+            try self.value(p, body, of)
+        } else {
+            val waiting = try self.lent(p, body, of, .Borrow);
+            self.now(p, body, of, waiting)
+        };
+        some(self.on_collection(.Repeat, [v], body.exprs[e].ty, body.exprs[e].at, e))
+    }
+
+    /// `[key: value]`
+    fn map(
+        mut self,
+        p: Program,
+        body: Body,
+        entries: List<(Id<Expr>, Id<Expr>)>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val parts = entries.flat_map(fn((key, value)) => [key, value]);
+        val values = try self.taken(p, body, parts.enumerate());
+        some(self.on_collection(.Map, values, body.exprs[e].ty, body.exprs[e].at, e))
+    }
+
+    /// `of[from..to]`
+    fn slice(
+        mut self,
+        p: Program,
+        body: Body,
+        of: Id<Expr>,
+        from: Option<Id<Expr>>,
+        to: Option<Id<Expr>>,
+        closed: Bool,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        mut all: List<Operand> = [(0, of, .Borrow)];
+        if from is some(start) { all.push((1, start, .Own)); }
+        if to is some(end) { all.push((2, end, .Own)); }
+        val waiting = try self.waiting(p, body, all);
+        val values = self.all_now(p, body, waiting);
+        val what = OnCollection.Slice(from: from.is_some(), to: to.is_some(), closed);
+        some(self.on_collection(what, values, body.exprs[e].ty, body.exprs[e].at, e))
+    }
+
+    // ---- The entries of maps -------------------------------------------------------
+
+    /// `map[key]` as a value: a copy (R0355).
+    fn entry_copy(
+        mut self,
+        p: Program,
+        body: Body,
+        map: Id<Expr>,
+        key: Id<Expr>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val waiting = try self.waiting(p, body, [(0, map, .Borrow), (1, key, .Borrow)]);
+        val values = self.all_now(p, body, waiting);
+        some(self.on_collection(.Get, values, body.exprs[e].ty, body.exprs[e].at, e))
+    }
+
+    /// The place of the value in `map[key]`, which may not be there (R0352). `if_entry` asks.
+    fn entry(mut self, p: Program, body: Body, e: Id<Expr>, changes: Bool) -> Option<Place> {
+        val (map, key) = match body.exprs[e].kind {
+            .Entry(map, key) => (map, key),
+            _ => panic("only `map[key]` is an entry"),
+        };
+        val whole = try self.place_for(p, body, map, changes);
+        val waiting = try self.lent(p, body, key, .Borrow);
+        val lent = self.now(p, body, key, waiting);
+        val int = p.types.known.int;
+        self.learn(p, int);
+        val number = self.make(.Find(whole.copy(), lent), int, body.exprs[e].at, e);
+        some(self.part(p, whole, body.exprs[map].ty, .Entry(number)))
+    }
+
+    /// Two ways for what `entry` found: one block where the map has it, and one where it
+    /// doesn't.
+    fn if_entry(mut self, p: Program, place: Place, body: Body, e: Id<Expr>) -> (
+        Id<Block>,
+        Id<Block>,
+    ) {
+        val (at, bool) = (body.exprs[e].at, p.types.known.bool);
+        val number = match place.parts.last() {
+            some(.Entry(n)) => n,
+            _ => panic("`entry` gives such a place"),
+        };
+        val zero = self.number(p, 0, at, e);
+        val is_there = self.make(.Compare(number, .GreaterEqual, zero), bool, at, e);
+        val (yes, no) = (self.new_block(), self.new_block());
+        self.finish(.If(is_there, then: yes, other: no));
+        (yes, no)
+    }
+
+    /// `map[key] = value`
+    fn put_entry(
+        mut self,
+        p: Program,
+        body: Body,
+        map: Id<Expr>,
+        key: Id<Expr>,
+        value: Id<Expr>,
+    ) -> Option<()> {
+        val outside = self.in_use.len();
+        val at = body.exprs[map].at.to(body.exprs[key].at);
+        val waiting = try self.waiting(
+            p,
+            body,
+            [(0, map, .Change), (1, key, .Own), (2, value, .Own)],
+        );
+        val values = self.all_now(p, body, waiting);
+        val unit = p.types.known.unit;
+        self.learn(p, unit);
+        _ = self.on_collection(.Put, values, unit, at, map);
+        self.end_since(outside, at, map);
+        some(())
+    }
+
+    // ---- Patterns for lists --------------------------------------------------------
+
+    /// How many elements an array always has. `none` for a list, and for a length that the
+    /// caller chooses.
+    fn fixed_length(self, ty: Id<Type>) -> Option<Int> => match self.learned.solver.types[ty] {
+        .Array(_, length) => match self.learned.solver.types[length] {
+            .Length(n) => some(n),
+            _ => none,
+        }
+        _ => none,
+    };
+
+    /// Whether every value of the type has the length that a pattern asks for.
+    fn fits_all(
+        self,
+        ty: Id<Type>,
+        first: List<Id<Pattern>>,
+        last: Option<List<Id<Pattern>>>,
+    ) -> Bool {
+        if self.fixed_length(ty).is_some() { return true; }
+        last.is_some() && least(first, last) == 0
+    }
+
+    /// The patterns for the elements of a list that is long enough. Those at the end have their
+    /// positions from there, unless the length is known.
+    fn items_at(
+        mut self,
+        p: Program,
+        place: Place,
+        ty: Id<Type>,
+        first: List<Id<Pattern>>,
+        last: Option<List<Id<Pattern>>>,
+        length: Option<Int>,
+    ) -> List<Look> {
+        mut found: List<Look> = [];
+        for i, q in first.enumerate() {
+            found.push(Look {
+                place: self.part(p, place, ty, .First(i)),
+                pattern: q,
+                seen: .Value,
+            });
+        }
+        val end = last.copy() ?? [];
+        for i, q in end.enumerate() {
+            val left = end.len() - i;
+            val part = match length {
+                some(n) => sir.Part.First(n - left),
+                none => .Last(left),
+            };
+            found.push(Look { place: self.part(p, place, ty, part), pattern: q, seen: .Value });
+        }
+        found
+    }
+
+    /// Two ways for a pattern of a list: the list has this length, or at least this one, or not.
+    fn by_length(
+        mut self,
+        p: Program,
+        body: Body,
+        rows: List<Row>,
+        look: Look,
+        first: List<Id<Pattern>>,
+        last: Option<List<Id<Pattern>>>,
+        mut c: Choice,
+    ) -> () {
+        val (at, int, bool) = (body.exprs[c.of].at, p.types.known.int, p.types.known.bool);
+        val length = self.in_use.len();
+        val ty = body.patterns[look.pattern].ty;
+        val is_exact = last.is_none();
+        val count = least(first, last);
+        self.learn(p, int);
+        // The types of the elements have to be known.
+        _ = self.part(p, look.place, ty, .First(0));
+        val found = self.make(.Length(look.place.copy()), int, at, c.of);
+        val wanted = self.number(p, count, at, c.of);
+        val how: check.Comparison = if is_exact { .Equal } else { .GreaterEqual };
+        val holds = self.make(.Compare(found, how, wanted), bool, at, c.of);
+        val (yes, no) = (self.new_block(), self.new_block());
+        self.finish(.If(holds, then: yes, other: no));
+        self.open(yes, length);
+        mut fitting: List<Row> = [];
+        for r in rows {
+            val (start, end) = match r.items(body, look.place) {
+                some(items) => items,
+                none => {
+                    fitting.push(r.copy());
+                    continue;
+                }
+            };
+            val fewest = least(start, end);
+            val is_long_enough = if end.is_none() { fewest == count } else { fewest <= count };
+            if is_exact && !is_long_enough { continue; }
+            if is_long_enough && (is_exact || end.is_some()) {
+                val known = if is_exact { some(count) } else { none };
+                val inside = self.items_at(p, look.place, ty, start, end, known);
+                fitting.extend(self.simple(p, body, r.after(look.place, inside)));
+            } else if end.is_some() || fewest >= count {
+                // It needs a test of its own.
+                fitting.push(r.copy());
+            }
+        }
+        self.choose(p, body, fitting, &c);
+        self.open(no, length);
+        val others = rows.filter(
+            fn(r) => match r.items(body, look.place) {
+                some((start, end)) => {
+                    val fewest = least(start, end);
+                    if is_exact { end.is_some() || fewest != count } else { fewest < count }
+                }
+                none => true,
+            },
+        );
+        self.choose(p, body, others, &c);
+    }
+}
+
+/// How many elements a list has at least that a pattern matches.
+fn least(first: List<Id<Pattern>>, last: Option<List<Id<Pattern>>>) -> Int => match last {
+    some(end) => first.len() + end.len(),
+    none => first.len(),
+};
+
+impl Row {
+    /// The patterns for the first and the last elements of the list in a place.
+    fn items(self, body: Body, place: Place) -> Option<
+        (List<Id<Pattern>>, Option<List<Id<Pattern>>>),
+    > {
+        val look = try self.at(place);
+        match body.patterns[look.pattern].kind {
+            .Items(first, last) => some((first.copy(), last.copy())),
+            _ => none,
+        }
+    }
+}

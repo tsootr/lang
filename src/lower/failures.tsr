@@ -72,7 +72,7 @@ impl Builder {
             out = self.make(.Variant(if is_error { ERR } else { OK }, [v]), self.result, at, of);
         }
         // The list stays for the other branches.
-        for l in self.in_use.reversed() { self.step(.End(l), at, of); }
+        for l in self.in_use.reversed() { self.end(l, at, of); }
         self.finish(.Return(out));
     }
 
@@ -342,7 +342,7 @@ impl Builder {
             mut whole: Option<(Id<check.Local>, Place)> = none;
             for q in a.patterns {
                 val named = variables_in(body.patterns, q.pattern);
-                mut looks = [Look { place: place.copy(), pattern: q.pattern, member: none }];
+                mut looks = [Look { place: place.copy(), pattern: q.pattern, seen: .Value }];
                 if set.len() > 1 && q.is_rest {
                     // The name gets every error that is left, as an `Error`.
                     whole = named.first().map(fn(l) => (l, place.copy()));
@@ -351,7 +351,8 @@ impl Builder {
                     names = named;
                     if set.len() > 1 {
                         val ty = body.patterns[q.pattern].ty;
-                        looks[0].member = set.position(fn(t) => t == ty);
+                        val n = set.position(fn(t) => t == ty) ?? panic("the set has the error");
+                        looks[0].seen = .Error(n);
                     }
                 }
                 rows.push(Row { arm: i, looks, names: [] });
@@ -395,6 +396,18 @@ impl Builder {
     ) {
         val (blocks, _) = self.apart(p, place, ty, [SOME, NONE], body, e);
         (blocks[0], blocks[1])
+    }
+
+    /// Whether `value` is a part of the value in an `Option`, and needs to own it.
+    fn takes_held(mut self, p: Program, body: Body, value: Id<Expr>) -> Bool {
+        val ty = body.exprs[value].ty;
+        self.learn(p, ty);
+        mut now = value;
+        while body.exprs[now].kind.part_of() is some(of) {
+            if body.exprs[now].kind is .Held(_) { return self.facts[ty].map_or(false, is_moved); }
+            now = of;
+        }
+        false
     }
 
     /// `try value` for an `Option` (R0706).
@@ -449,12 +462,27 @@ impl Builder {
     ) -> Option<Id<Value>> {
         val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
         val result = Place.whole(self.temporary(ty));
-        val whole = try self.place(p, body, of);
+        // R0352: the entry of a map is only looked at, unless a part of it has to be copied.
+        val is_entry = body.exprs[of].kind is .Entry(_, _) && !self.takes_held(p, body, value);
+        val whole = if is_entry {
+            try self.entry(p, body, of, changes: false)
+        } else {
+            try self.place(p, body, of)
+        };
         val length = self.in_use.len();
-        val (yes, no) = self.if_there(p, body, whole, body.exprs[of].ty, of);
+        val (yes, no) = if is_entry {
+            self.if_entry(p, whole, body, of)
+        } else {
+            self.if_there(p, body, whole, body.exprs[of].ty, of)
+        };
+        val inside = if is_entry {
+            whole
+        } else {
+            self.in_variant(p, whole, body.exprs[of].ty, SOME)
+        };
         mut join: Option<Id<Block>> = none;
         self.open(yes, length);
-        self.held_in.push((of, self.in_variant(p, whole, body.exprs[of].ty, SOME)));
+        self.held_in.push((of, inside));
         val found = self.value(p, body, value);
         _ = self.held_in.pop();
         if found is some(v) {
