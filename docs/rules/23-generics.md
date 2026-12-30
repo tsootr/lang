@@ -42,7 +42,7 @@ When a type implements a trait with several type arguments, `T.Out` is the one o
 
 ### R2308 Two bounds with the same associated type are ambiguous
 
-Writing `T.Out` is then an error, and so is a call of a method that uses it.
+Writing `T.Out` is then an error, and so is a call of a method that uses it. An operator says which trait it means, so with `T: Add + Sub`, `a + b` and `a - b` are allowed. Their results have two different types.
 
 - Error: E0601
 

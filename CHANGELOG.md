@@ -17,6 +17,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Corrected
 
+- With `T: Add + Sub`, the results of `a + b` and `a - b` have two different types ([R2308](docs/rules/23-generics.md#r2308-two-bounds-with-the-same-associated-type-are-ambiguous)). The older compiler `bootstrap` still mixes them.
 - A `mut` parameter that has no value at the end of the function is reported at the move that no new value follows ([R0327](docs/rules/03-memory.md#r0327-a-mut-parameter-can-be-moved-out-when-it-gets-a-new-value)). It was reported at the first move, also if a new value came after that one.
 - A type or trait that another module hides is an error also when it is written with its module, as in `p: shapes.Hidden` ([R1222](docs/rules/12-modules.md#r1222-who-can-see-an-item)). It was accepted before.
 - A member of a workspace without a package is an error also when the workspace is a package itself ([R1250](docs/rules/12-modules.md#r1250-each-member-of-a-workspace-has-a-package)).

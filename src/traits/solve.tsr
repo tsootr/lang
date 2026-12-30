@@ -1,6 +1,6 @@
 import ~/base.{Id};
 import ~/names.{Block, Declared, DeclaredFunction, Known};
-import ~/types.{AssociatedType, Generics, Parameter, Program, Simple, Type, Types};
+import ~/types.{AssociatedType, Generics, Parameter, Program, Said, Simple, Type, Types};
 
 /// Whether a type implements a trait.
 @derive(Plain, Eq, Debug)
@@ -39,6 +39,8 @@ pub struct Solver {
     pub bounds: List<(Id<Type>, Id<Type>)>,
     /// The associated types that a bound or a block gives: the first is the second one.
     pub given: List<(Id<Type>, Id<Type>)>,
+    /// What single bounds say about associated types.
+    pub said: List<Said>,
     /// What was found out about types with nothing open and no parameter in them: why each isn't
     /// `Send`. It is the same everywhere.
     why_not_send: Map<Id<Type>, Option<NotSend>>,
@@ -52,6 +54,7 @@ impl Solver {
             open: OpenTypes.new(),
             bounds: [],
             given: [],
+            said: [],
             why_not_send: [:],
         }
     }
@@ -60,6 +63,15 @@ impl Solver {
     pub fn learn(mut self, g: Generics) -> () {
         self.bounds.extend(g.bounds.copy());
         self.given.extend(g.given.copy());
+        self.said.extend(g.said.copy());
+    }
+
+    /// What the bound `trait_type` of a type parameter says about an associated type.
+    pub fn said_by(mut self, p: Program, of: Id<Type>, trait_type: Id<Type>, name: Str) -> Option<
+        Id<Type>,
+    > {
+        val about = self.said.filter(fn(s) => s.of == of && s.name == name);
+        about.find(fn(s) => self.full(p, s.bound, of) == trait_type).map(fn(s) => s.ty)
     }
 
     // ---- What traits require -----------------------------------------------------
@@ -154,10 +166,9 @@ impl Solver {
     /// type at a time.
     pub fn traits_of(mut self, p: Program, t: Id<Type>) -> List<Id<Type>> {
         mut found = self.bounds.filter(fn(b) => b.0 == t).map(fn(b) => b.1);
-        if self.types[t].copy() is .Associated(of, name) {
-            for outer in self.traits_of(p, of) {
-                found.extend(self.declared_bounds(p, outer, name, of));
-            }
+        if self.types[t].copy() is .Associated(of, name, from) {
+            val declaring = from.map_or(self.traits_of(p, of), fn(one) => [one]);
+            for outer in declaring { found.extend(self.declared_bounds(p, outer, name, of)); }
         }
         self.with_required(p, found, t)
     }
@@ -224,8 +235,8 @@ impl Solver {
             .Open(_) | .Wrong => return .Unknown,
             // R2217
             .Never => return .Yes,
-            .Associated(of, _) if self.open.is_open(self.types, of) => return .Unknown,
-            .Param(_) | .SelfType | .Associated(_, _) => {
+            .Associated(of, _, _) if self.open.is_open(self.types, of) => return .Unknown,
+            .Param(_) | .SelfType | .Associated(_, _, _) => {
                 val has = self.traits_of(p, now);
                 return self.among(has, d, arguments);
             }
@@ -533,7 +544,7 @@ impl Solver {
     fn waits(self, t: Id<Type>) -> Bool {
         if !self.types.contents(t).open { return false; }
         val now = self.open.outer(self.types, t);
-        val here = self.types[now] is .Associated(of, _) && self.open.is_open(self.types, of);
+        val here = self.types[now] is .Associated(of, _, _) && self.open.is_open(self.types, of);
         here || self.types.parts(now).any(fn(part) => self.waits(part))
     }
 
@@ -557,8 +568,8 @@ impl Solver {
         match self.types[now].copy() {
             .Open(_) => return none,
             .Wrong | .Never => return some(self.types.known.wrong),
-            .Param(_) | .SelfType | .Associated(_, _) | .Any(_) => {
-                val asked = self.types.add(.Associated(of: now, name: name.copy()));
+            .Param(_) | .SelfType | .Associated(_, _, _) | .Any(_) => {
+                val asked = self.types.add(.Associated(of: now, name: name.copy(), from: none));
                 return some(self.settled(p, all, asked, steps: 0));
             }
             _ => {}
@@ -600,7 +611,7 @@ impl Solver {
             return if other == now { now } else { self.settled(p, all, other, steps + 1) };
         }
         val (of, name) = match self.types[now].copy() {
-            .Associated(of, name) => (of, name),
+            .Associated(of, name, _) => (of, name),
             _ => return now,
         };
         val found = self.associated(p, all, of, name, steps);
@@ -626,7 +637,7 @@ impl Solver {
                 .flat_map(fn(part) => part.given.copy())
                 .filter(fn(g) => g.0 == name)
                 .map(fn(g) => g.1),
-            .Open(_) | .Wrong | .Param(_) | .SelfType | .Associated(_, _) | .Never => return [],
+            .Open(_) | .Wrong | .Param(_) | .SelfType | .Associated(_, _, _) | .Never => return [],
             _ => {}
         }
         mut found: List<Id<Type>> = [];
@@ -738,7 +749,7 @@ pub fn needs_the_type(p: Program, types: Types, function: Id<DeclaredFunction>) 
 /// Whether `Self` itself is in a type. What `Self.Item` is can be known.
 fn has_self(types: Types, t: Id<Type>) -> Bool => match types[t] {
     .SelfType => true,
-    .Associated(_, _) => false,
+    .Associated(_, _, _) => false,
     _ => types.parts(t).any(fn(part) => has_self(types, part)),
 };
 
