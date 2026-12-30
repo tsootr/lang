@@ -448,8 +448,10 @@ The fields of a struct may be borrowed independently.
 
 ### R0374 Two elements of a collection count as the same value
 
+`xs[i]` and `xs[j]` are the same value for these checks. The names of one pattern are not: in `[mut a, .., mut b]`, `a` and `b` stand for different elements.
+
 - Error: E0310, E0311
-- Why: in general, the compiler doesn't know that two indices are different.
+- Why: in general, the compiler doesn't know that two indices are different. A pattern shows it.
 
 ### R0375 Exclusivity is checked within one function
 

@@ -1,5 +1,5 @@
 import ~/base.{Along, Bits, Id, Run, Span};
-import ~/check.{Body, Expr};
+import ~/check.{Body, Expr, name_different_parts};
 import ~/sir.{Block, Borrower, Function, Kind, Local, Place, Step, Value};
 import ~/types.{Program};
 
@@ -39,7 +39,7 @@ fn check_borrows(p: Program, body: Body, f: Function, mut report: Report) -> () 
         mut wrong: List<(Use, Int)> = [];
         for s in f.blocks[b].steps.reversed() {
             val uses = uses_of(f, s, lent);
-            for (u, i) in forbidden(f, loans, now, s, uses).reversed() {
+            for (u, i) in forbidden(body, f, loans, now, s, uses).reversed() {
                 wrong.push((u.copy(), i));
             }
             if is_call(s) { check_call(p, body, f, s, uses, &report); }
@@ -169,15 +169,21 @@ fn uses_of(f: Function, s: Step, lent: List<(Id<Value>, Use)>) -> List<Use> {
 
 /// The uses of a step that a loan doesn't allow: at most one for each loan, because one change
 /// of the program corrects them all.
-fn forbidden(f: Function, loans: List<Loan>, now: Bits, s: Step, uses: List<Use>) -> List<
-    (Use, Int),
-> {
+fn forbidden(
+    body: Body,
+    f: Function,
+    loans: List<Loan>,
+    now: Bits,
+    s: Step,
+    uses: List<Use>,
+) -> List<(Use, Int)> {
     mut found: List<(Use, Int)> = [];
     if !now.has_any(Run { first: 0, end: loans.len() }) { return found; }
     // Two places that one call gets are the matter of `check_call`.
     val lent_here = uses.map(fn(u) => names_of(f, u.place)).filter(fn(_) => is_call(s));
     for u in uses {
-        if forbids(f, loans, now, u, s, lent_here) is some(i) && !found.any(fn(x) => x.1 == i) {
+        if forbids(body, f, loans, now, u, s, lent_here) is some(i)
+            && !found.any(fn(x) => x.1 == i) {
             found.push((u.copy(), i));
         }
     }
@@ -187,6 +193,7 @@ fn forbidden(f: Function, loans: List<Loan>, now: Bits, s: Step, uses: List<Use>
 /// The first loan that doesn't allow this use, if `now` are those that are used later.
 /// `lent_here` are the names of the places that the same call gets.
 fn forbids(
+    body: Body,
     f: Function,
     loans: List<Loan>,
     now: Bits,
@@ -194,7 +201,7 @@ fn forbids(
     s: Step,
     lent_here: List<List<Id<Local>>>,
 ) -> Option<Int> {
-    val (whole, names) = (f.whole(u.place), names_of(f, u.place));
+    val names = names_of(f, u.place);
     (0..loans.len()).find(fn(i) {
         val loan = loans[i].copy();
         now.has_any(Run { first: i, end: i + 1 })
@@ -207,10 +214,26 @@ fn forbids(
         // The one that begins here doesn't forbid its own beginning.
         && !(s.kind is .Open(l, _) && l == loan.local)
         // What is moved and used again through a name is reported as a move.
-        && !(u.how == .Move && loan.by is .Name(_)) && f.whole(Place.whole(loan.local)).overlaps(
-            whole,
+        && !(u.how == .Move && loan.by is .Name(_)) && can_be_one(
+            body,
+            f,
+            Place.whole(loan.local),
+            u.place,
         )
     })
+}
+
+/// Whether changing one place can change the other. The names of one pattern stand for different
+/// elements, although two elements count as one everywhere else (R0374).
+fn can_be_one(body: Body, f: Function, a: Place, b: Place) -> Bool {
+    if !f.whole(a).overlaps(f.whole(b)) { return false; }
+    val others = names_of(f, b).filter_map(fn(l) => f.locals[l].variable);
+    val are_apart = names_of(f, a).filter_map(fn(l) => f.locals[l].variable).any(
+        fn(x) => others.any(
+            fn(y) => body.patterns.ids().any(fn(q) => name_different_parts(body.patterns, q, x, y)),
+        ),
+    );
+    !are_apart
 }
 
 /// Whether a step runs code that gets places from here.
@@ -232,7 +255,7 @@ fn check_call(
         for y in uses.slice(i + 1..uses.len()) {
             val both = x.how == .Change && y.how == .Change;
             if x.how == .Look && y.how == .Look { continue; }
-            if !f.whole(x.place).overlaps(f.whole(y.place)) { continue; }
+            if !can_be_one(body, f, x.place, y.place) { continue; }
             val changed = if x.how == .Change { x.copy() } else { y.copy() };
             report.at_once(p, body, f, s, changed, both);
         }

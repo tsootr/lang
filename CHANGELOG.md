@@ -17,6 +17,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Corrected
 
+- The names of one pattern of a list stand for different elements, so `[mut a, mut b]` can be used together ([R0374](docs/rules/03-memory.md#r0374-two-elements-of-a-collection-count-as-the-same-value)). It was an error before.
 - A part of an element that nothing uses, as in `xs[5].name;`, is still looked up. So a wrong position panics, and a list that was moved before is an error ([R0270](docs/rules/02-expressions.md#r0270-an-index-outside-a-collection-panics)). It was left out before.
 - A name with `mut` in an arm with a guard takes its part of the value only when the guard is true, so the next arm can use it ([R0335](docs/rules/03-memory.md#r0335-a-guard-only-borrows-the-variables-of-its-pattern)). Such a program was an error before.
 - With `T: Add + Sub`, the results of `a + b` and `a - b` have two different types ([R2308](docs/rules/23-generics.md#r2308-two-bounds-with-the-same-associated-type-are-ambiguous)). The older compiler `bootstrap` still mixes them.
