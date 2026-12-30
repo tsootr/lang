@@ -160,7 +160,7 @@ The uses of the next pass of a loop come after those of this one. So a variable 
 
 ### R0325 A value moved in one branch is moved after it
 
-A value that one branch of an `if` or `match` moves counts as moved after the whole expression, whichever branch ran.
+A value that one branch of an `if` or `match` moves counts as moved after the whole expression, whichever branch ran. If a branch without the move ran, the value is destroyed at the end of its scope.
 
 - Error: E0301
 

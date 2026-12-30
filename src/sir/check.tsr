@@ -1,4 +1,5 @@
 import ~/base.{Along, flow, Id};
+import ~/names.{DeclaredFunction};
 import ~/types.{Program, Type};
 
 /// The function is as `sir.tsr` describes it.
@@ -9,7 +10,7 @@ pub contract is_right(p: Program, f: Function) = mistakes(p, f).is_empty() else 
 /// What is wrong with the function, as `sir.tsr` describes it. Every entry is a
 /// mistake of the compiler, never one of the program.
 fn mistakes(p: Program, f: Function) -> List<Str> {
-    mut c = Checker { wrong: [] };
+    mut c = Checker { wrong: [], here: [] };
     val made = made_before(f);
     for b in f.blocks.ids() {
         // Nothing can be wrong in a block that is never reached, except that it
@@ -20,23 +21,29 @@ fn mistakes(p: Program, f: Function) -> List<Str> {
                 continue;
             };
         for s in f.blocks[b].steps {
-            c.uses(s.kind.uses(), known, "{f.show_step(p, s.kind)}");
+            c.uses(s.kind.uses(), known);
             c.step(p, f, s.kind);
+            if !c.here.is_empty() { c.name(f.show_step(p, s.kind)); }
             if s.kind is .Let(v, _) {
                 if known.contains(v) { c.wrong.push("{value(v)} is made twice"); }
                 known.push(v);
             }
         }
-        c.uses(f.blocks[b].end.uses(), known, show_end(f.blocks[b].end));
+        c.uses(f.blocks[b].end.uses(), known);
         c.end(p, f, f.blocks[b].end);
-        c.direct_uses(p, f, b);
-        c.ways_to(f, b);
+        if !c.here.is_empty() { c.name(show_end(f.blocks[b].end)); }
+        c.direct_uses(f, b);
     }
     c.wrong
 }
 
 /// Collects what is wrong. It goes on after a mistake, so that a test sees all.
-struct Checker { wrong: List<Str> }
+struct Checker {
+    wrong: List<Str>,
+    /// What is wrong with the step that is checked, without its text: that is written only if
+    /// something is wrong.
+    here: List<Str>,
+}
 
 /// The values that every way to a block has made.
 fn made_before(f: Function) -> Along<Block, Option<List<Id<Value>>>> {
@@ -44,10 +51,12 @@ fn made_before(f: Function) -> Along<Block, Option<List<Id<Value>>>> {
     flow(
         f.blocks,
         start,
-        next: fn(b) => b.end.next(),
+        next: fn(b) => f.blocks[b].end.next(),
         through: fn(b, before) {
             mut out = before.copy();
-            for s in b.steps { if s.kind is .Let(v, _) && !out.contains(v) { out.push(v); } }
+            for s in f.blocks[b].steps {
+                if s.kind is .Let(v, _) && !out.contains(v) { out.push(v); }
+            }
             out
         },
         both: fn(a, b) => a.filter(fn(v) => b.contains(v)),
@@ -55,92 +64,118 @@ fn made_before(f: Function) -> Along<Block, Option<List<Id<Value>>>> {
 }
 
 impl Checker {
+    /// Adds what is wrong with one step, which has this text.
+    fn name(mut self, step: Str) -> () {
+        for w in self.here { self.wrong.push("`{step}` {w}"); }
+        self.here.clear();
+    }
+
     /// A value has to be made on every way to its use.
-    fn uses(mut self, needed: List<Id<Value>>, known: List<Id<Value>>, step: Str) -> () {
+    fn uses(mut self, needed: List<Id<Value>>, known: List<Id<Value>>) -> () {
         for v in needed {
             if !known.contains(v) {
-                self.wrong.push("`{step}` uses {value(v)}, which isn't always made before");
+                self.here.push("uses {value(v)}, which isn't always made before");
             }
         }
     }
 
     /// Reports a type that isn't the expected one.
-    fn same(mut self, p: Program, step: Str, found: Id<Type>, expected: Id<Type>) -> () {
+    fn same(mut self, p: Program, found: Id<Type>, expected: Id<Type>) -> () {
         if found != expected {
-            self.wrong.push("`{step}` has {p.show(found)} where {p.show(expected)} is needed");
+            self.here.push("has {p.show(found)} where {p.show(expected)} is needed");
         }
     }
 
     /// The types of a step, and what it does to a local.
     fn step(mut self, p: Program, f: Function, s: StepKind) -> () {
-        val text = f.show_step(p, s);
         match s {
-            .Let(v, op) => {
-                val made = self.op(p, f, op, text);
-                self.same(p, text, made, f.values[v].ty);
-            }
-            .Store(place, v) => self.same(p, text, f.values[v].ty, type_of_place(p, f, place)),
+            .Let(v, op) => self.op(p, f, op, f.values[v].ty),
+            .Store(place, v) => self.same(p, f.values[v].ty, f.type_of(place)),
             .End(l) => {
-                if f.locals[l].borrowed { self.wrong.push("`{text}` ends what the caller owns"); }
+                if f.locals[l].owner != .Function { self.here.push("ends what the caller owns"); }
             }
-            .Drop(place) => {
-                if p.is_plain(type_of_place(p, f, place)) {
-                    self.wrong.push("`{text}` destroys a plain value");
+            .Drop(place, flags) => {
+                if f.kind_of(f.type_of(place)) == .Plain {
+                    self.here.push("destroys a plain value");
                 }
+                for (flag, _) in flags { self.same(p, f.locals[flag].ty, p.types.known.bool); }
             }
         }
     }
 
-    /// Checks what the op needs, and gives the type of what it makes.
-    fn op(mut self, p: Program, f: Function, op: Op, text: Str) -> Id<Type> {
+    /// Checks what the op needs, and that it makes a value of the type `ty`.
+    fn op(mut self, p: Program, f: Function, op: Op, ty: Id<Type>) -> () {
         val known = p.types.known;
         match op {
-            .Unit => known.unit,
-            .Number(_) => known.int,
-            .Bool(_) => known.bool,
+            // The literal of a number has any type of numbers.
+            .Literal(.Unit) => self.same(p, ty, known.unit),
+            .Literal(.Bool(_)) => self.same(p, ty, known.bool),
+            .Literal(_) | .LeftOut(_) => {}
+            .Use(place) | .Borrow(place) | .Lend(place) => { self.same(p, ty, f.type_of(place)); }
             .Copy(place) => {
-                val ty = type_of_place(p, f, place);
-                if !p.is_plain(ty) { self.wrong.push("`{text}` copies what isn't plain"); }
-                ty
+                self.same(p, ty, f.type_of(place));
+                if f.kind_of(ty) == .Moved { self.here.push("copies what is only moved"); }
             }
             .Move(place) => {
-                val ty = type_of_place(p, f, place);
-                if p.is_plain(ty) { self.wrong.push("`{text}` moves what is plain"); }
-                ty
+                self.same(p, ty, f.type_of(place));
+                if f.kind_of(ty) == .Plain { self.here.push("moves what is plain"); }
             }
-            .Borrow(place) => type_of_place(p, f, place),
-            .Struct(s, values) => {
-                val fields = (p.fields(p.type_of(s)) ?? []).map(fn(x) => x.ty);
-                self.all_same(p, f, text, values, fields);
-                p.type_of(s)
+            .Make(values) => self.all_same(p, f, values, f.facts_of(ty).fields),
+            .Variant(n, values) => {
+                val needed = match p.types[ty] {
+                    .Declared(d, _) if p.items[d] is .Enum(_, variants) => {
+                        variants.get(n).map(fn(v) => v.fields.len())
+                    }
+                    _ => none,
+                };
+                if needed != some(values.len()) {
+                    self.here.push("isn't a variant of {p.show(ty)}");
+                }
             }
-            .Negate(v) => {
-                self.same(p, text, f.values[v].ty, known.int);
-                known.int
+            .Single(.Not, v) => {
+                self.same(p, f.values[v].ty, known.bool);
+                self.same(p, ty, known.bool);
             }
-            .Not(v) => {
-                self.same(p, text, f.values[v].ty, known.bool);
-                known.bool
-            }
-            .Arithmetic(left, _, right) => {
-                self.same(p, text, f.values[left].ty, known.int);
-                self.same(p, text, f.values[right].ty, known.int);
-                known.int
-            }
+            .Single(.Convert, _) => {}
+            .Single(_, v) => self.same(p, f.values[v].ty, ty),
+            // The right side of a shift and of a `Duration` has a type of its own.
+            .Arithmetic(_, _, _) => {}
             .Compare(left, _, right) => {
-                self.same(p, text, f.values[right].ty, f.values[left].ty);
-                known.bool
+                self.same(p, f.values[right].ty, f.values[left].ty);
+                self.same(p, ty, known.bool);
             }
-            .Call(g, values) => {
-                val params = p.functions[g].params.map(fn(x) => x.ty);
-                self.all_same(p, f, text, values, params);
-                p.functions[g].result
+            .Order(_, _) => self.same(p, ty, known.bool),
+            .Call(g, _, values) => self.call(p, f, g, values, ty),
+            .Show(_, _) => {}
+            .Join(parts, values) => {
+                if parts.len() != values.len() + 1 {
+                    self.here.push("has {values.len()} values for {parts.len()} parts");
+                }
             }
-            .Print(v) => {
-                if !p.is_plain(f.values[v].ty) { self.wrong.push("`{text}` prints a struct"); }
-                known.unit
-            }
+            .Print(_) => self.same(p, ty, known.unit),
         }
+    }
+
+    /// The arguments of a call. A type of the signature that depends on where the function is
+    /// used isn't compared.
+    fn call(
+        mut self,
+        p: Program,
+        f: Function,
+        g: Id<DeclaredFunction>,
+        values: List<Id<Value>>,
+        ty: Id<Type>,
+    ) -> () {
+        val with_self = if p.functions[g].receiver.is_some() { 1 } else { 0 };
+        val needed = p.functions[g].params.len() + with_self;
+        if values.len() != needed {
+            self.here.push("has {values.len()} values where {needed} are needed");
+            return;
+        }
+        for i, q in p.functions[g].params.enumerate() {
+            if is_fixed(p, q.ty) { self.same(p, f.values[values[i + with_self]].ty, q.ty); }
+        }
+        if is_fixed(p, p.functions[g].result) { self.same(p, ty, p.functions[g].result); }
     }
 
     /// Each value has the type at its position.
@@ -148,46 +183,45 @@ impl Checker {
         mut self,
         p: Program,
         f: Function,
-        text: Str,
         values: List<Id<Value>>,
         types: List<Id<Type>>,
     ) -> () {
         if values.len() != types.len() {
-            self.wrong.push("`{text}` has {values.len()} values where {types.len()} are needed");
+            self.here.push("has {values.len()} values where {types.len()} are needed");
             return;
         }
-        for i, v in values.enumerate() { self.same(p, text, f.values[v].ty, types[i]); }
+        for i, v in values.enumerate() { self.same(p, f.values[v].ty, types[i]); }
     }
 
     /// The type that a block ends with.
     fn end(mut self, p: Program, f: Function, e: End) -> () {
         match e {
-            .If(v, _, _) => self.same(p, show_end(e), f.values[v].ty, p.types.known.bool),
-            .Return(v) => self.same(p, show_end(e), f.values[v].ty, f.result),
+            .If(v, _, _) => self.same(p, f.values[v].ty, p.types.known.bool),
+            .Return(v) => self.same(p, f.values[v].ty, f.result),
             .Missing => self.wrong.push("a block has no end"),
-            .Goto(_) => {}
+            .Goto(_) | .Nowhere => {}
         }
     }
 
     /// A value that isn't plain is used once, by the next step that isn't an
     /// `end` or a `drop`. Other moves can stand between, because a call needs
     /// all its arguments at the same time.
-    fn direct_uses(mut self, p: Program, f: Function, b: Id<Block>) -> () {
+    fn direct_uses(mut self, f: Function, b: Id<Block>) -> () {
         mut waiting: List<Id<Value>> = [];
         for s in f.blocks[b].steps {
             for v in s.kind.uses() { waiting.retain(fn(w) => w != v); }
             match s.kind {
-                .End(_) | .Drop(_) => {}
+                .End(_) | .Drop(_, _) => {}
                 .Let(v, op) => {
-                    val takes = op is .Move(_) || op is .Borrow(_);
-                    if !takes { self.still_waiting(waiting); }
-                    if !p.is_plain(f.values[v].ty) && !(op is .Borrow(_)) { waiting.push(v); }
+                    val is_lent = op is .Borrow(_) || op is .Lend(_);
+                    if op.place().is_none() { self.still_waiting(waiting); }
+                    if !is_lent && f.kind_of(f.values[v].ty) != .Plain { waiting.push(v); }
                 }
                 .Store(_, _) => self.still_waiting(waiting),
             }
         }
         for v in f.blocks[b].end.uses() { waiting.retain(fn(w) => w != v); }
-        self.still_waiting(waiting);
+        if !(f.blocks[b].end is .Nowhere) { self.still_waiting(waiting); }
     }
 
     /// A value that isn't plain is used by the next step, or somebody forgets to
@@ -195,21 +229,10 @@ impl Checker {
     fn still_waiting(mut self, all: List<Id<Value>>) -> () {
         for v in all { self.wrong.push("{value(v)} isn't plain, and isn't used directly"); }
     }
-
-    /// Several ways to a block all come from a `goto`.
-    fn ways_to(mut self, f: Function, b: Id<Block>) -> () {
-        val before = f.blocks.ids().filter(fn(x) => f.blocks[x].end.next().contains(b));
-        if before.len() > 1 && before.any(fn(x) => f.blocks[x].end is .If(_, _, _)) {
-            self.wrong.push("block {b.index()} is reached by an `if` and in another way");
-        }
-    }
 }
 
-/// The type of what is in a place.
-pub fn type_of_place(p: Program, f: Function, place: Place) -> Id<Type> {
-    mut ty = f.locals[place.local].ty;
-    for position in place.fields {
-        ty = (p.field(ty, position) ?? panic("a place names a field that doesn't exist")).1;
-    }
-    ty
+/// Whether a type of a signature is the same wherever the function is used.
+fn is_fixed(p: Program, t: Id<Type>) -> Bool {
+    val contents = p.types.contents(t);
+    !contents.parameter && !contents.associated
 }

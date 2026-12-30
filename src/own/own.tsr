@@ -3,46 +3,82 @@
 //! ```text
 //! val a = make();                 a is full
 //! if c { eat(a); }                a is empty after this branch
-//!                                 → `drop a` in the other one
 //! println(a.x);                   E0301: `a` was moved
 //! ```
 //!
-//! # What is empty
+//! # One question at a time
 //!
-//! For every point of the function, `own` knows which places are *empty*: not
-//! filled yet, or moved out of. Everything else follows from that:
+//! Each file answers one question about the whole function, and uses the answers before it:
 //!
-//! - using a place that is empty, or has an empty part, is an error (R0323);
-//! - at the `end` of a local, what isn't empty is destroyed;
-//! - before a `store`, the old value is destroyed, if there is one.
+//! | File | Question |
+//! |---|---|
+//! | `paths.tsr` | Which places are followed on their own? |
+//! | `effects.tsr` | What does each step do with them? |
+//! | `last_use.tsr` | Which use is the last one, and moves the value? (R0320 to R0325, R0379) |
+//! | `filled.tsr` | Does a variable have a value wherever it is used? (R0376, R0377, R0327) |
+//! | `drops.tsr` | Where is each value destroyed? (R2001 to R2008) |
 //!
-//! Where two branches meet, a place is empty if it is empty after one of them
-//! (R0325). The other branch then destroys it, so that the program never has to
-//! ask while it runs.
+//! `held.tsr` has what the last two need: which paths hold a value at the start of each block.
+//! `report.tsr` writes the errors in the words of the program.
 //!
-//! # Two passes
+//! The drops are added only to a function without errors. So their code never has to think
+//! about a program that is wrong.
 //!
-//! `flow` first finds what is empty at the start of each block. It can visit a
-//! block several times, so it reports nothing. Then every block is gone through
-//! once, with errors and drops. Both use the same function for a step,
-//! `State.after`.
+//! # A value that is moved on only one way
+//!
+//! It is used by nothing after the ways have met (R0325), but on the other ways it lives until
+//! its scope ends (R2001). So the program itself remembers whether it is still there, in a
+//! *flag*. Only such a value has one.
 //!
 //! # What isn't here yet
 //!
-//! The rules for types that implement `Copy` (E0302), and what a panic destroys
-//! (R2009).
+//! What is borrowed at the same time (E0310, E0311), what closures capture (E0305), what tasks
+//! share (E0901), and what a panic destroys (R2009).
 
+import ~/check.{Bodies, Body};
 import ~/diag.{Diagnostic};
 import ~/lower.{Functions};
+import ~/sir.{Function, Kind};
 import ~/types.{Program};
 
 /// Checks all functions, and adds their drops.
-pub fn check_ownership(p: Program, functions: Functions) -> (Functions, List<Diagnostic>) {
+pub fn check_ownership(p: Program, bodies: Bodies, own functions: Functions) -> (
+    Functions,
+    List<Diagnostic>,
+) {
     mut problems: List<Diagnostic> = [];
-    val out = functions.map(fn(_, f) {
-        val (new, found) = check_moves(p, f);
+    val all = functions.all.map(fn(id, f) {
+        val (new, found) = check_function(p, bodies.all[id], f.copy());
         problems.extend(found);
         new
     });
-    (out, problems)
+    (Functions { all, ..functions }, problems)
+}
+
+/// Checks one function, and gives it with its drops.
+fn check_function(p: Program, body: Body, own f: Function) -> (Function, List<Diagnostic>) {
+    mut report = Report { problems: [] };
+    val paths = Paths.of(f);
+    mut effects = effects_of(f, paths);
+    check_owners(p, body, f, &report);
+    val (decided, twice) = decide_uses(f, paths, &effects);
+    for t in twice { report.taken_twice(p, body, decided, t); }
+    if !report.problems.is_empty() { return (decided, report.problems); }
+    val held = held_in(decided, paths, effects);
+    check_filled(p, body, decided, paths, effects, held, &report);
+    if !report.problems.is_empty() { return (decided, report.problems); }
+    (with_drops(p, decided, paths, effects, held), [])
+}
+
+/// R0326, R0331 and R2037: a value can be moved only out of a place whose owner allows it.
+fn check_owners(p: Program, body: Body, f: Function, mut report: Report) -> () {
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            if s.kind is .Let(v, .Use(place))
+                && f.kind_of(f.values[v].ty) == Kind.Moved
+                && why_fixed(f, place) is some(why) {
+                report.fixed(p, body, f, s, why);
+            }
+        }
+    }
 }

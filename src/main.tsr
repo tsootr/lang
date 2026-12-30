@@ -49,12 +49,11 @@
 //!
 //! ```text
 //! fn double
-//!     n: Int, parameter
+//!     n: Int, borrowed
 //! block 0:
 //!     v0 = copy n
 //!     v1 = 2
 //!     v2 = v0 * v1
-//!     end n
 //!     return v2
 //! ```
 //!
@@ -103,7 +102,7 @@ import ~/collect.{collect_functions};
 import ~/diag.{Diagnostic, has_errors};
 import ~/fmt.{format_files};
 import ~/link.{link};
-import ~/lir.{translate};
+import ~/lir.{not_built, translate};
 import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names, DeclaredFunction};
 import ~/own.{check_ownership};
@@ -181,14 +180,10 @@ fn main(args: List<Str>) -> () fails Error {
         request.as_json,
     );
     if has_errors(found) { os.exit(1); }
-    val (functions, waiting, not_computed) = checked ?? os.exit(1);
-    if !waiting.is_empty() {
-        if request.command != "check" {
-            report(program.packages.sources, waiting, request.as_json);
-            os.exit(1);
-        }
-        val many = if waiting.len() == 1 { "" } else { "s" };
-        eprintln("note: moves aren't checked yet in {waiting.len()} function{many}");
+    val (functions, not_computed) = checked ?? os.exit(1);
+    if !functions.waiting.is_empty() {
+        val many = if functions.waiting.len() == 1 { "" } else { "s" };
+        eprintln("note: moves aren't checked yet in {functions.waiting.len()} function{many}");
     }
     if not_computed > 0 {
         val many = if not_computed == 1 { "" } else { "s" };
@@ -196,10 +191,12 @@ fn main(args: List<Str>) -> () fails Error {
     }
     match request.command {
         "check" => { if !request.as_json { println("no errors"); } }
-        "dump sir" => { for id in functions.ids() { println(functions[id].show(program)); } }
+        "dump sir" => {
+            for id in functions.all.ids() { println(functions.all[id].show(program)); }
+        }
         "dump lir" => {
             for (_, main) in programs(program, request.program) {
-                val used = collect_functions(functions, main);
+                val used = used_by(program, functions, main, request.as_json);
                 for (_, f) in translate(program, functions, used) { println(f.show(program)); }
             }
         }
@@ -215,7 +212,7 @@ fn main(args: List<Str>) -> () fails Error {
             val folder = root / "target/debug";
             try fs.create_dir_all(folder);
             for (name, main) in programs(program, request.program) {
-                try fs.write(folder / name, build(program, functions, main));
+                try fs.write(folder / name, build(program, functions, main, request.as_json));
                 try fs.set_executable(folder / name, true);
                 println("built {folder / name}");
             }
@@ -365,16 +362,15 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
 }
 
 /// Everything that can find an error after the files are read. `mistakes` are those that
-/// are known already. The functions are `none` if there is an error. With them stands what
-/// can't be built yet: `check` understands more than the stages after it, and so the moves
-/// in these functions aren't checked.
+/// are known already. The functions are `none` if there is an error. With them stands how many
+/// values wait for the code that computes them.
 ///
 /// A stage needs a program without errors from the stage before. Only the names
 /// and types of a program are collected to the end, so that one wrong name
 /// doesn't hide the errors in all bodies.
 fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) -> (
     Program,
-    Option<(Functions, List<Diagnostic>, Int)>,
+    Option<(Functions, Int)>,
     List<Diagnostic>,
 ) {
     val (names, wrong_names) = collect_names(packages);
@@ -391,19 +387,38 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
     problems.extend(typed);
     problems.extend(check_rules(program, bodies));
     if has_errors(problems) { return (program, none, problems); }
-    val (steps, waiting) = lower_bodies(program, bodies);
-    val (functions, moves) = check_ownership(program, steps);
+    val (steps, all_types) = lower_bodies(program, bodies);
+    program.types = all_types;
+    val (functions, moves) = check_ownership(program, bodies, steps);
     problems.extend(moves);
     if has_errors(problems) { return (program, none, problems); }
     problems.extend(check_lints(program, bodies, on_ci));
     problems.extend(imports_without_use(program, bodies));
     val not_computed = bodies.not_computed(program);
-    (program, some((functions, waiting, not_computed)), problems)
+    (program, some((functions, not_computed)), problems)
+}
+
+/// The functions that a program uses. If one of them can't become machine code yet, the
+/// compiler says so and ends.
+fn used_by(p: Program, functions: Functions, main: Id<DeclaredFunction>, as_json: Bool) -> List<
+    Id<DeclaredFunction>,
+>
+    with Process, Stdio
+{
+    val used = collect_functions(functions, main);
+    val waiting = not_built(p, functions, used);
+    if !waiting.is_empty() {
+        report(p.packages.sources, waiting, as_json);
+        os.exit(1);
+    }
+    used
 }
 
 /// The executable of a program without errors. It has only what `main` uses.
-fn build(p: Program, functions: Functions, main: Id<DeclaredFunction>) -> Bytes {
-    val used = collect_functions(functions, main);
+fn build(p: Program, functions: Functions, main: Id<DeclaredFunction>, as_json: Bool) -> Bytes
+    with Process, Stdio
+{
+    val used = used_by(p, functions, main, as_json);
     mut pieces = runtime(main);
     for (id, f) in translate(p, functions, used) { pieces.push((.Function(id), compile(f))); }
     link(

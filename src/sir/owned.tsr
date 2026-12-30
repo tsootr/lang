@@ -1,0 +1,142 @@
+import ~/base.{Id};
+import ~/types.{Program};
+
+/// The function is in the form that `own` gives it, as `sir.tsr` describes it.
+pub contract is_owned(p: Program, f: Function) = misuses(p, f).is_empty() else (
+    "{misuses(p, f).join("\n")}\n{f.show(p)}"
+);
+
+/// With more ways to a block than this, only so many are followed.
+val MOST_WAYS: Int = 64;
+
+/// What the locals hold at one point, on one of the ways to it.
+@derive(Eq, Copy)
+struct Held {
+    /// The places without a value. None of them contains another one. They are in the order of
+    /// their numbers, so that equal states look the same.
+    empty: List<Place>,
+    /// The flags that are set.
+    set: List<Id<Local>>,
+}
+
+/// What goes wrong when the function runs: a place that is used without a value, and one that
+/// is destroyed twice or never. Every entry is a mistake of the compiler.
+///
+/// Each way through the function is followed with what the locals hold there. Two ways to a
+/// block with the same content go on as one, so a loop comes to an end.
+fn misuses(p: Program, f: Function) -> List<Str> {
+    mut flags: Set<Id<Local>> = Set.new();
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            if s.kind is .Drop(_, conditions) { for (l, _) in conditions { _ = flags.insert(l); } }
+        }
+    }
+    mut wrong: List<Str> = [];
+    mut seen: Map<Id<Block>, List<Held>> = [:];
+    val start = Held {
+        empty: f.locals
+            .ids()
+            .filter(fn(l) => !f.params.contains(l) && f.kind_of(f.locals[l].ty) != .Plain)
+            .map(fn(l) => Place.whole(l)),
+        set: [],
+    };
+    mut waiting = [(f.blocks.ids()[0], start)];
+    while waiting.pop() is some((b, held)) {
+        val before = seen.get(b) ?? [];
+        if before.contains(held) || before.len() >= MOST_WAYS { continue; }
+        seen.or_insert(b, []);
+        _ = seen.update(b, fn(mut all) => all.push(held.copy()));
+        mut now = held;
+        mut known: List<(Id<Value>, Bool)> = [];
+        for s in f.blocks[b].steps {
+            if now.after(f, s.kind, flags, &known) is some(what) {
+                val text = "`{f.show_step(p, s.kind)}` in block {b.index()} {what}";
+                if !wrong.contains(text) { wrong.push(text); }
+            }
+        }
+        if f.blocks[b].end is .Return(_) {
+            for l in f.locals.ids() {
+                val place = Place.whole(l);
+                val is_right = match f.locals[l].owner {
+                    .Function => now.is_empty(f, place),
+                    .Caller | .Returned => now.is_full(place),
+                };
+                val text = "block {b.index()} returns with a wrong {f.show_place(p, place)}";
+                if !is_right && !wrong.contains(text) { wrong.push(text); }
+            }
+        }
+        for next in f.blocks[b].end.next() { waiting.push((next, now.copy())); }
+    }
+    wrong
+}
+
+impl Held {
+    /// Whether nothing has to be destroyed in the place.
+    fn is_empty(self, f: Function, place: Place) -> Bool {
+        val ty = f.type_of(place);
+        if f.kind_of(ty) == .Plain || self.empty.any(fn(e) => e.contains(place)) { return true; }
+        if !self.empty.any(fn(e) => place.contains(e)) { return false; }
+        val parts = f.facts_of(ty).fields.enumerate();
+        !parts.is_empty() && parts.all(fn((i, _)) => self.is_empty(f, place.part(.Field(i))))
+    }
+
+    /// Whether the place has its whole value.
+    fn is_full(self, place: Place) -> Bool => !self.empty.any(fn(e) => e.overlaps(place));
+
+    /// The place has a value from here on.
+    fn fill(mut self, place: Place) -> () {
+        self.empty.retain(fn(e) => !place.contains(e));
+    }
+
+    /// The place has none from here on.
+    fn clear(mut self, place: Place) -> () {
+        if self.empty.any(fn(e) => e.contains(place)) { return; }
+        self.fill(place);
+        self.empty.push(place.copy());
+        self.empty.sort_by_key(fn(e) => (e.local.index(), "{e.parts:?}"));
+    }
+
+    /// Runs a step. It gives what is wrong with it.
+    fn after(
+        mut self,
+        f: Function,
+        s: StepKind,
+        flags: Set<Id<Local>>,
+        mut known: List<(Id<Value>, Bool)>,
+    ) -> Option<Str> {
+        match s {
+            .Let(v, .Literal(.Bool(b))) => known.push((v, b)),
+            .Let(_, .Use(_)) => return some("is left for `own` to decide"),
+            .Let(_, op) => {
+                val place = op.place() ?? return none;
+                if !self.is_full(place) { return some("needs a value that isn't there"); }
+                if op is .Move(_) {
+                    if f.locals[place.local].owner == .Caller { return some("takes what is lent"); }
+                    self.clear(place);
+                }
+            }
+            .Store(place, v) => {
+                if flags.contains(place.local) {
+                    self.set.retain(fn(l) => l != place.local);
+                    if known.contains((v, true)) { self.set.push(place.local); }
+                    self.set.sort_by_key(fn(l) => l.index());
+                } else if !self.is_empty(f, place) {
+                    return some("forgets the old value");
+                }
+                self.fill(place);
+            }
+            .End(l) => {
+                if !self.is_empty(f, Place.whole(l)) { return some("forgets a value"); }
+                if f.kind_of(f.locals[l].ty) != .Plain { self.clear(Place.whole(l)); }
+            }
+            .Drop(place, conditions) => {
+                if !conditions.all(fn((l, is_set)) => self.set.contains(l) == is_set) {
+                    return none;
+                }
+                if !self.is_full(place) { return some("destroys what isn't there"); }
+                self.clear(place);
+            }
+        }
+        none
+    }
+}

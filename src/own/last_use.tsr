@@ -1,0 +1,120 @@
+import ~/base.{Along, Bits, Id, Run};
+import ~/sir.{Block, Function, Kind, Place, Step, Value};
+
+/// Where a step stands: its block, and its position there.
+type Position = (Id<Block>, Int);
+
+/// A step that takes a value, and one that needs the value later.
+struct TakenTwice { taken: Position, later: Position }
+
+/// Decides for each `use` whether it copies or moves (R0315, R0320), and gives the function with
+/// these steps. The second result has the moves that aren't the last use.
+///
+/// The blocks are gone through backwards. What is known at a step is which paths are used after
+/// it, on any way, before they get a new value. A `use` of such a path isn't the last one.
+fn decide_uses(own f: Function, paths: Paths, mut effects: Effects) -> (
+    Function,
+    List<TakenTwice>,
+) {
+    val later = used_later(f, paths, effects);
+    mut wrong: List<TakenTwice> = [];
+    mut new = f;
+    for b in new.blocks.ids() {
+        mut now = after(new, paths, later, b);
+        for i in (0..effects[b].len()).rev() {
+            val (step, e) = effects[b][i].copy();
+            if e is .Take(run) && used_by(new.blocks[b].steps[step]) is some((v, place)) {
+                val is_shared = new.kind_of(new.values[v].ty) == Kind.Shared;
+                val is_used = now.has_any(run);
+                if is_used && !is_shared {
+                    val next = next_use(new, effects, (b, i + 1), run)
+                        ?? panic("something uses the path later");
+                    wrong.push(TakenTwice { taken: (b, step), later: next });
+                }
+                val copies = is_used && is_shared;
+                if copies { effects[b][i] = (step, .Read(run)); }
+                new.blocks[b].steps[step].kind = .Let(
+                    v,
+                    if copies { .Copy(place) } else { .Move(place) },
+                );
+            }
+            before(&now, e);
+        }
+        // What is left takes nothing: it is plain, or a part of something that stays whole.
+        for i in 0..new.blocks[b].steps.len() {
+            if used_by(new.blocks[b].steps[i]) is some((v, place)) {
+                new.blocks[b].steps[i].kind = .Let(v, .Copy(place));
+            }
+        }
+    }
+    (new, wrong)
+}
+
+/// The value and the place of a step that nobody has decided about yet.
+fn used_by(s: Step) -> Option<(Id<Value>, Place)> => match s.kind {
+    .Let(v, .Use(place)) => some((v, place.copy())),
+    _ => none,
+};
+
+/// For each block, the paths that are used in it or after it, before they get a new value.
+fn used_later(f: Function, paths: Paths, effects: Effects) -> Along<Block, Bits> {
+    mut found = Along.new(f.blocks, fn(_, _) => Bits.new(paths.all.len()));
+    mut is_done = paths.all.is_empty();
+    while !is_done {
+        is_done = true;
+        for b in f.blocks.ids().reversed() {
+            mut now = after(f, paths, found, b);
+            for (_, e) in effects[b].reversed() { before(&now, e); }
+            if found[b].add(now) { is_done = false; }
+        }
+    }
+    found
+}
+
+/// The paths that are used after the end of a block.
+fn after(f: Function, paths: Paths, later: Along<Block, Bits>, b: Id<Block>) -> Bits {
+    mut now = Bits.new(paths.all.len());
+    for next in f.blocks[b].end.next() { _ = now.add(later[next]); }
+    now
+}
+
+/// From what is used after a step to what is used before it.
+fn before(mut now: Bits, e: Effect) -> () {
+    match e {
+        .Read(run) | .Take(run) => now.set(run, is_in: true),
+        .Fill(run) | .Clear(run) => now.set(run, is_in: false),
+    }
+}
+
+/// The nearest step that uses one of the paths, from the effect at `from` on.
+fn next_use(f: Function, effects: Effects, from: Position, run: Run) -> Option<Position> {
+    mut seen: List<Id<Block>> = [];
+    mut waiting = [from];
+    mut next = 0;
+    while next < waiting.len() {
+        val (b, first) = waiting[next];
+        next += 1;
+        // The paths that haven't got a new value yet.
+        mut left = Bits.new(run.end);
+        left.set(run, is_in: true);
+        for (step, e) in effects[b].slice(first..effects[b].len()) {
+            match e {
+                .Read(r) | .Take(r) => {
+                    val both = Run { first: r.first.max(run.first), end: r.end.min(run.end) };
+                    if both.first < both.end && left.has_any(both) { return some((b, step)); }
+                }
+                .Fill(r) | .Clear(r) => {
+                    val both = Run { first: r.first.max(run.first), end: r.end.min(run.end) };
+                    if both.first < both.end { left.set(both, is_in: false); }
+                }
+            }
+        }
+        if !left.has_any(run) { continue; }
+        for n in f.blocks[b].end.next() {
+            if seen.contains(n) { continue; }
+            seen.push(n);
+            waiting.push((n, 0));
+        }
+    }
+    none
+}

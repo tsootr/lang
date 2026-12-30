@@ -4,7 +4,7 @@
 //! fn f(a: Int) -> Int { if a > 0 { return a; } 0 }
 //!
 //!     fn f
-//!         a: Int, parameter
+//!         a: Int, borrowed
 //!     block 0:
 //!         v0 = copy a
 //!         v1 = 0
@@ -12,7 +12,6 @@
 //!         if v2 block 1 else block 2
 //!     block 1:
 //!         v3 = copy a
-//!         end a
 //!         return v3
 //!     block 2:
 //!         …
@@ -31,17 +30,29 @@
 //! What two branches both compute goes through a local. So a block needs no
 //! parameters, and the way from a block to the next one has no other effect.
 //!
+//! # Two forms
+//!
+//! `lower` writes `use p` where the program needs the value of a place, and an
+//! `end` where the life of a local ends. It decides nothing about moves.
+//!
+//! `own` decides. In its form, there is a `copy` or a `move` in place of each
+//! `use`, and a `drop` wherever something is destroyed. A value that was moved
+//! only on some of the ways to a place has a *flag*, a local of the type `Bool`
+//! that says whether it is still there: `drop p if tmp3`.
+//!
+//! A generic function has one SIR. Its steps are the same for all types.
+//!
 //! # What always holds
 //!
-//! `check.tsr` checks this after every stage that makes or changes SIR, in
-//! every debug build:
+//! `check.tsr` checks this after both stages, in every debug build:
 //!
 //! - every value is made once, before all its uses, and has the right type;
 //! - a value that isn't plain is used once, and directly: only an `end` or a
 //!   `drop` can stand between. So nothing that has to be destroyed waits in a
-//!   value: what waits is in a local, where `own` sees it;
-//! - a block that several others lead to is reached only by `goto`. So `own` can
-//!   add a `drop` for one of these ways, at the end of the block before.
+//!   value: what waits is in a local, where `own` sees it.
+//!
+//! `owned.tsr` checks the form of `own`: on every way through the function, no
+//! place is used without a value, and everything is destroyed exactly once.
 //!
 //! # Adding a step
 //!
@@ -49,13 +60,17 @@
 //! type in `check.tsr`, and its translation in `lir`.
 
 import ~/base.{Id, Span, Table};
-import ~/check.{Arithmetic, Comparison};
+import ~/check;
+import ~/check.{Arithmetic, Body, Comparison, Expr, Format, TypeArguments};
 import ~/names.{Declared, DeclaredFunction};
-import ~/types.{Type};
+import ~/types.{Type, WholeNumber};
 
 /// A function. The numbers of its locals, values and blocks are its own.
+@derive(Copy)
 pub struct Function {
     pub name: Str,
+    /// The tree that it comes from.
+    pub body: Id<Body>,
     /// The locals for the parameters, in their order.
     pub params: List<Id<Local>>,
     pub result: Id<Type>,
@@ -64,6 +79,37 @@ pub struct Function {
     pub values: Table<Value>,
     /// The first one is where the function begins.
     pub blocks: Table<Block>,
+    /// What is known about the type of each local, each value and each place, and
+    /// about the parts of a type of which a part is used.
+    pub facts: Map<Id<Type>, Facts>,
+}
+
+/// What the steps of a function depend on in a type. The bounds of the function decide it for
+/// a type parameter.
+@derive(Copy)
+pub struct Facts {
+    pub kind: Kind,
+    /// Whether it has `.copy()`.
+    pub can_copy: Bool,
+    /// Whether it implements `Drop`, so that nothing can be moved out of it (R0331).
+    pub has_drop: Bool,
+    /// Whether nothing of the program runs when a value is destroyed, so that it can't panic.
+    pub drops_quietly: Bool,
+    /// The types of the fields of a struct or a tuple.
+    pub fields: List<Id<Type>>,
+    /// What a `Box`, an `Rc` or an `Arc` has in it.
+    pub inside: Option<Id<Type>>,
+}
+
+/// What a use that needs ownership does with a value (R0320).
+@derive(Plain, Eq, Debug)
+pub enum Kind {
+    /// It copies the value, and there is nothing to destroy (R0309).
+    Plain,
+    /// The last use moves the value, and any other one copies it (R0315, R0316).
+    Shared,
+    /// It moves the value.
+    Moved,
 }
 
 /// A variable, a parameter, or something that waits. It has a place in memory.
@@ -72,9 +118,23 @@ pub struct Local {
     /// Empty for a temporary value.
     pub name: Str,
     pub ty: Id<Type>,
-    /// Whether it belongs to the caller. Nothing can be moved out of it
-    /// (R0326), and the function doesn't destroy it.
-    pub borrowed: Bool,
+    pub owner: Owner,
+    /// The variable that it is. `none` for a temporary value.
+    pub variable: Option<Id<check.Local>>,
+    /// Whether it is declared without a value, as in `val x: T;`.
+    pub starts_empty: Bool,
+}
+
+/// Who destroys the value of a local.
+@derive(Plain, Eq, Debug)
+pub enum Owner {
+    /// The function.
+    Function,
+    /// The caller, who only lends it (R0336).
+    Caller,
+    /// The caller, who gets it back with its changes (R0337). So it can be moved out only if
+    /// a new value follows (R0327).
+    Returned,
 }
 
 /// What one step makes and others use. It never changes.
@@ -82,12 +142,19 @@ pub struct Local {
 pub struct Value { pub ty: Id<Type> }
 
 /// Steps that run one after the other, without a way in or out between them.
+@derive(Copy)
 pub struct Block { pub steps: List<Step>, pub end: End }
 
-/// One step, and the part of the source that it comes from. An error or a
-/// panic names this place. For `Arithmetic`, it is the right side.
+/// One step, and the part of the source that it comes from.
 @derive(Copy)
-pub struct Step { pub kind: StepKind, pub at: Span }
+pub struct Step {
+    pub kind: StepKind,
+    /// What a panic names. For `Arithmetic`, it is the right side.
+    pub at: Span,
+    /// The expression that needs the step. For a step with a place, it is the one that names
+    /// the place.
+    pub of: Id<Expr>,
+}
 
 /// What a step does.
 @derive(Copy)
@@ -100,32 +167,81 @@ pub enum StepKind {
     /// The local isn't used after this, or is filled again. `own` puts a `Drop`
     /// before it for what is still inside.
     End(Id<Local>),
-    /// Destroys what is in the place. Only `own` makes it.
-    Drop(Place),
+    /// Destroys what is in the place, if each of these flags has this value. Only `own` makes
+    /// it.
+    Drop(Place, List<(Id<Local>, Bool)>),
 }
 
 /// What makes a value.
 @derive(Copy)
 pub enum Op {
-    Unit,
-    Number(Int),
-    Bool(Bool),
-    /// Reads a plain value.
+    Literal(Literal),
+    /// The value of a place, for something that needs to own it. Only `lower` makes it.
+    Use(Place),
+    /// A copy that isn't written: of a plain value, or of one that is shared. Only `own` makes
+    /// it.
     Copy(Place),
-    /// Takes a value that isn't plain. Its place is empty afterwards.
+    /// Takes a value that isn't plain. Its place is empty afterwards. Only `own` makes it.
     Move(Place),
-    /// Lends a place to a call.
+    /// Lends a place to a call, which reads it.
     Borrow(Place),
-    /// The values of all fields, in the order of the declaration.
-    Struct(Id<Declared>, List<Id<Value>>),
-    Negate(Id<Value>),
-    Not(Id<Value>),
+    /// Lends a place to a call, which can change it.
+    Lend(Place),
+    /// A struct or a tuple: the values of all fields, in the order of the declaration.
+    Make(List<Id<Value>>),
+    /// The variant with this position, with the values of its fields.
+    Variant(Int, List<Id<Value>>),
+    /// The value that stands in a declaration for what is left out.
+    LeftOut(LeftOut),
+    /// One operand.
+    Single(Single, Id<Value>),
     Arithmetic(Id<Value>, Arithmetic, Id<Value>),
     Compare(Id<Value>, Comparison, Id<Value>),
-    /// An argument for each parameter. One that is borrowed and isn't plain
-    /// comes from `Borrow`.
-    Call(Id<DeclaredFunction>, List<Id<Value>>),
+    /// Whether the result of `Ord` is the one that the operator asks for.
+    Order(Id<Value>, Comparison),
+    /// An argument for each parameter, `self` first. What is only lent comes from `Borrow` or
+    /// `Lend`, except for a plain value without a place.
+    Call(Id<DeclaredFunction>, Id<TypeArguments>, List<Id<Value>>),
+    /// The text of a value that is lent.
+    Show(Id<Value>, Format),
+    /// One text of these parts, with a value between each two of them.
+    Join(List<Str>, List<Id<Value>>),
     Print(Id<Value>),
+}
+
+/// A value that stands in the source.
+@derive(Copy)
+pub enum Literal {
+    Unit,
+    /// A whole number of any type.
+    Number(WholeNumber),
+    Fraction(Float),
+    Bool(Bool),
+    Char(Char),
+    /// Its nanoseconds.
+    Duration(Int),
+    Bytes(Bytes),
+    Text(Str),
+}
+
+/// What has a default value.
+@derive(Plain, Eq, Debug)
+pub enum LeftOut {
+    /// A field of a struct, by its position.
+    Field(Id<Declared>, Int),
+    /// A parameter, by its position without `self`.
+    Parameter(Id<DeclaredFunction>, Int),
+}
+
+/// The operators with one operand.
+@derive(Plain, Eq, Debug)
+pub enum Single {
+    Negate,
+    Not,
+    /// `~x`
+    Invert,
+    /// A number as one of another type.
+    Convert,
 }
 
 /// How a block ends.
@@ -134,46 +250,108 @@ pub enum End {
     Goto(Id<Block>),
     If(Id<Value>, then: Id<Block>, other: Id<Block>),
     Return(Id<Value>),
+    /// Never reached, because the call before it doesn't come back.
+    Nowhere,
     /// The block isn't finished. Only while it is made.
     Missing,
 }
 
-/// A local, or a part of one: each number is the position of a field in the
-/// struct before it.
+/// A local, or a part of one.
 @derive(Eq, Debug, Copy)
-pub struct Place { pub local: Id<Local>, pub fields: List<Int> }
+pub struct Place { pub local: Id<Local>, pub parts: List<Part> }
+
+/// The way from a value to a part of it.
+@derive(Plain, Eq, Debug, Hash)
+pub enum Part {
+    /// The field of a struct or a tuple, by its position.
+    Field(Int),
+    /// What is in a `Box`, an `Rc` or an `Arc`.
+    Inside,
+}
 
 impl Place {
     /// All of a local.
-    pub fn whole(local: Id<Local>) -> Place => Place { local, fields: [] };
+    pub fn whole(local: Id<Local>) -> Place => Place { local, parts: [] };
 
-    /// A field of this place.
-    pub fn field(self, position: Int) -> Place {
+    /// A part of this place.
+    pub fn part(self, part: Part) -> Place {
         mut out = self.copy();
-        out.fields.push(position);
+        out.parts.push(part);
         out
     }
 
     /// Whether `other` is this place or a part of it.
     pub fn contains(self, other: Place) -> Bool {
-        val n = self.fields.len();
-        self.local == other.local
-            && n <= other.fields.len()
-            && other.fields.slice(0..n) == self.fields
+        val n = self.parts.len();
+        self.local == other.local && n <= other.parts.len() && other.parts.slice(0..n) == self.parts
     }
 
     /// Whether changing one of them can change the other.
     pub fn overlaps(self, other: Place) -> Bool => self.contains(other) || other.contains(self);
 }
 
+impl Function {
+    /// What is known about a type in it.
+    pub fn facts_of(self, t: Id<Type>) -> Facts {
+        self.facts.get(t) ?? panic("`lower` notes every type of a function")
+    }
+
+    /// What a use does with a value of the type.
+    pub fn kind_of(self, t: Id<Type>) -> Kind {
+        match self.facts[t] {
+            some(facts) => facts.kind,
+            none => panic("`lower` notes every type of a function"),
+        }
+    }
+
+    /// The type of what is in a place.
+    pub fn type_of(self, place: Place) -> Id<Type> {
+        mut ty = self.locals[place.local].ty;
+        for part in place.parts { ty = self.type_of_part(ty, part); }
+        ty
+    }
+
+    /// The type of a part of a value.
+    pub fn type_of_part(self, t: Id<Type>, part: Part) -> Id<Type> {
+        val found = match (self.facts[t], part) {
+            (some(facts), .Field(position)) => facts.fields.get(position),
+            (some(facts), .Inside) => facts.inside,
+            (none, _) => none,
+        };
+        found ?? panic("a place names a part that doesn't exist")
+    }
+}
+
 impl Op {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
-        .Unit | .Number(_) | .Bool(_) | .Copy(_) | .Move(_) | .Borrow(_) => [],
-        .Struct(_, values) | .Call(_, values) => values.copy(),
-        .Negate(v) | .Not(v) | .Print(v) => [v],
+        .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) | .LeftOut(_) => [],
+        .Make(values) | .Variant(_, values) | .Call(_, _, values) | .Join(_, values) => {
+            values.copy()
+        }
+        .Single(_, v) | .Print(v) | .Order(v, _) | .Show(v, _) => [v],
         .Arithmetic(left, _, right) => [left, right],
         .Compare(left, _, right) => [left, right],
+    };
+
+    /// The place that it reads.
+    pub fn place(self) -> Option<Place> => match self {
+        .Use(place) | .Copy(place) | .Move(place) | .Borrow(place) | .Lend(place) => {
+            some(place.copy())
+        }
+        _ => none,
+    };
+
+    /// Whether it can panic. What a call does isn't known here.
+    pub fn can_panic(self) -> Bool => match self {
+        .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
+        .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
+        .Single(operator, _) => operator == .Negate || operator == .Convert,
+        .Arithmetic(_, operator, _) => match operator {
+            .WrapAdd | .WrapSubtract | .WrapMultiply | .And | .Or | .Xor => false,
+            _ => true,
+        }
+        .LeftOut(_) | .Call(_, _, _) | .Show(_, _) | .Print(_) => true,
     };
 }
 
@@ -182,7 +360,7 @@ impl StepKind {
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Let(_, op) => op.uses(),
         .Store(_, v) => [v],
-        .End(_) | .Drop(_) => [],
+        .End(_) | .Drop(_, _) => [],
     };
 }
 
@@ -190,13 +368,13 @@ impl End {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .If(v, _, _) | .Return(v) => [v],
-        .Goto(_) | .Missing => [],
+        .Goto(_) | .Nowhere | .Missing => [],
     };
 
     /// The blocks that can come next.
     pub fn next(self) -> List<Id<Block>> => match self {
         .Goto(b) => [b],
         .If(_, then, other) => [then, other],
-        .Return(_) | .Missing => [],
+        .Return(_) | .Nowhere | .Missing => [],
     };
 }

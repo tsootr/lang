@@ -1,0 +1,121 @@
+import ~/base.{Along, Id};
+import ~/check.{Body, LocalKind};
+import ~/sir.{Block, Function, Local, Place, Step, StepKind};
+import ~/types.{Program};
+
+/// Checks that variables have a value where they are used, that a `val` gets one once, and
+/// that a `mut` parameter is given back with one.
+fn check_filled(
+    p: Program,
+    body: Body,
+    f: Function,
+    paths: Paths,
+    effects: Effects,
+    held: Along<Block, Held>,
+    mut report: Report,
+) -> () {
+    val returned = f.locals.ids().filter(
+        fn(l) => f.locals[l].owner == .Returned && paths.of_locals[l].is_some(),
+    );
+    mut panics: List<(Id<Local>, Position)> = [];
+    for b in f.blocks.ids() {
+        mut now = held[b].copy();
+        mut next = 0;
+        for i, s in f.blocks[b].steps.enumerate() {
+            while next < effects[b].len() && effects[b][next].0 == i {
+                val e = effects[b][next].1;
+                match e {
+                    .Read(run) | .Take(run) => {
+                        val place = paths.all[run.first].place.copy();
+                        if f.locals[place.local].owner == .Function && now.content(run) != .Full {
+                            report.not_filled(p, body, f, s, place);
+                        }
+                    }
+                    .Fill(run) => {
+                        val place = paths.all[run.first].place.copy();
+                        if is_once(body, f, place) && now.content(run) != .Empty {
+                            report.filled_twice(p, body, f, s, place);
+                        }
+                    }
+                    .Clear(_) => {}
+                }
+                now.step(e);
+                next += 1;
+            }
+            if returned.is_empty() || !can_panic(f, paths, s.kind) { continue; }
+            for l in returned { if !is_full(paths, now, l) { panics.push((l, (b, i))); } }
+        }
+        if !(f.blocks[b].end is .Return(_)) { continue; }
+        for l in returned {
+            if !is_full(paths, now, l) {
+                not_returned(p, body, f, paths, effects, l, none, &report);
+            }
+        }
+    }
+    // One that never gets a value back was reported before.
+    for (l, at) in panics { not_returned(p, body, f, paths, effects, l, some(at), &report); }
+}
+
+/// Whether a place is all of a `val x: T;`.
+fn is_once(body: Body, f: Function, place: Place) -> Bool => place.parts.is_empty()
+    && f.locals[place.local].variable is some(l)
+    && body.locals[l].kind == LocalKind.Once;
+
+/// Whether a parameter has its whole value.
+fn is_full(paths: Paths, now: Held, l: Id<Local>) -> Bool => match paths.of_locals[l] {
+    some(path) => now.content(paths.run(path)) == .Full,
+    none => true,
+};
+
+/// Whether a step can panic, once it is known what it destroys.
+fn can_panic(f: Function, paths: Paths, s: StepKind) -> Bool => match s {
+    .Let(_, op) => op.can_panic(),
+    .End(l) => !f.facts_of(f.locals[l].ty).drops_quietly,
+    .Store(place, _) => {
+        // Nothing is destroyed in a place that is known to be empty.
+        val is_followed = paths.find(place).map_or(false, fn(found) => found.is_exact);
+        !is_followed && !f.facts_of(f.type_of(place)).drops_quietly
+    }
+    .Drop(_, _) => true,
+};
+
+/// Reports the first step that takes something out of a parameter which has no new value yet at
+/// the step `panics`, or where the function ends.
+fn not_returned(
+    p: Program,
+    body: Body,
+    f: Function,
+    paths: Paths,
+    effects: Effects,
+    l: Id<Local>,
+    panics: Option<Position>,
+    mut report: Report,
+) -> () {
+    val run = paths.run(paths.of_locals[l] ?? return);
+    // The caller needs the value there, as if a step read it.
+    val needed = Along.new(f.blocks, fn(b, block) {
+        mut all = effects[b].copy();
+        match panics {
+            some((at, step)) if at == b => {
+                val next = all.position(fn(e) => e.0 > step) ?? all.len();
+                all.insert((step, .Read(run)), at: next);
+            }
+            none if block.end is .Return(_) => all.push((block.steps.len(), .Read(run))),
+            _ => {}
+        }
+        all
+    });
+    mut taken: List<Step> = [];
+    for b in f.blocks.ids() {
+        for i, (step, e) in needed[b].enumerate() {
+            if e is .Take(r) && r.overlaps(run) && next_use(f, needed, (b, i + 1), r).is_some() {
+                taken.push(f.blocks[b].steps[step].copy());
+            }
+        }
+    }
+    taken.sort_by_key(fn(s) => body.exprs[s.of].at.start);
+    if taken.first() is some(s) {
+        val other = panics.map(fn((b, step)) => f.blocks[b].steps[step].at);
+        report.not_returned(p, body, f, s, other);
+    }
+}

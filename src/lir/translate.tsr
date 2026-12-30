@@ -40,12 +40,12 @@ fn translate_function(p: Program, f: sir.Function) -> Function
 {
     mut slots: Table<Slot> = Table.new();
     val homes = Along.new(f.locals, fn(id, l) {
-        val behind = f.params.contains(id) && !p.is_plain(l.ty);
+        val behind = f.params.contains(id) && !is_word(p, l.ty);
         val size = if behind { Width.Word.size() } else { layout(p, l.ty).size };
         val slot = slots.add(Slot { size });
         if behind { Home.Behind(slot) } else { Home.In(slot) }
     });
-    val writes = !p.is_plain(f.result);
+    val writes = !is_word(p, f.result);
     val result = if writes { some(slots.add(Slot { size: Width.Word.size() })) } else { none };
     mut t = Translator {
         slots,
@@ -69,6 +69,7 @@ fn translate_function(p: Program, f: sir.Function) -> Function
             .Goto(next) => .Goto(same[next]),
             .If(v, then, other) => .If(t.word(v), then: same[then], other: same[other]),
             .Return(v) => .Return(t.give_back(p, f, v)),
+            .Nowhere => .Nowhere,
             .Missing => panic("`sir` checks that every block has an end"),
         };
         blocks[same[b]] = Block { steps: t.steps, end };
@@ -118,52 +119,61 @@ impl Translator {
     fn step(mut self, p: Program, f: sir.Function, s: sir.Step) -> () {
         match s.kind {
             .Let(v, op) => {
-                val held = self.op(p, f, op, s);
+                val held = self.op(p, f, op, f.values[v].ty, s);
                 self.values[v] = some(held);
             }
             .Store(place, v) => {
                 val to = self.address(p, f, place);
-                self.store(p, to, v, sir.type_of_place(p, f, place));
+                self.store(p, to, v, f.type_of(place));
             }
             // The memory of a local is there for the whole function.
             .End(_) => {}
             // No type of the skeleton does anything when it is destroyed.
-            .Drop(_) => {}
+            .Drop(_, _) => {}
         }
     }
 
     /// The steps for the operation, and where its value is afterwards.
-    fn op(mut self, p: Program, f: sir.Function, op: Op, s: sir.Step) -> Held {
+    fn op(mut self, p: Program, f: sir.Function, op: Op, ty: Id<Type>, s: sir.Step) -> Held {
         match op {
-            .Unit => .Word(self.number(0)),
-            .Number(n) => .Word(self.number(n)),
-            .Bool(b) => .Word(self.number(if b { 1 } else { 0 })),
-            .Copy(place) => {
+            .Literal(.Unit) => .Word(self.number(0)),
+            .Literal(.Number(n)) => {
+                .Word(self.number(n.to_int() ?? panic("`rules` checked that it fits its type")))
+            }
+            .Literal(.Bool(b)) => .Word(self.number(if b { 1 } else { 0 })),
+            .Copy(place) | .Borrow(place) if is_word(p, f.type_of(place)) => {
                 val from = self.address(p, f, place);
-                val width = width_of(p, sir.type_of_place(p, f, place))
-                    ?? { return .Word(self.number(0)); };
+                val width = width_of(p, f.type_of(place)) ?? { return .Word(self.number(0)); };
                 val to = self.new_word();
                 self.steps.push(.Load(to, from, width));
                 .Word(to)
             }
+            .Copy(place) => {
+                // The place can change before the copy is used.
+                val from = self.address(p, f, place);
+                val size = layout(p, f.type_of(place)).size;
+                val to = Address { base: .Slot(self.new_slot(size)), offset: 0 };
+                self.steps.push(.Copy(to, from, size));
+                .At(to)
+            }
             .Move(place) | .Borrow(place) => .At(self.address(p, f, place)),
-            .Struct(id, values) => {
-                val fields = p.fields(p.type_of(id)) ?? [];
-                val whole = layout(p, p.type_of(id));
+            .Make(values) => {
+                val fields = f.facts_of(ty).fields;
+                val whole = layout(p, ty);
                 val slot = self.new_slot(whole.size);
                 for i, v in values.enumerate() {
                     val to = Address { base: .Slot(slot), offset: whole.fields[i] };
-                    self.store(p, to, v, fields[i].ty);
+                    self.store(p, to, v, fields[i]);
                 }
                 .At(Address { base: .Slot(slot), offset: 0 })
             }
-            .Negate(v) => {
+            .Single(.Negate, v) => {
                 val of = self.word(v);
                 val to = self.new_word();
                 self.steps.push(.Negate(to, of, at: s.at));
                 .Word(to)
             }
-            .Not(v) => {
+            .Single(.Not, v) => {
                 val of = self.word(v);
                 val to = self.new_word();
                 self.steps.push(.Flip(to, of));
@@ -181,11 +191,11 @@ impl Translator {
                 self.steps.push(.Compare(to, left, comparison, right));
                 .Word(to)
             }
-            .Call(g, values) => {
+            .Call(g, _, values) => {
                 val result = p.functions[g].result;
                 mut arguments: List<Id<Word>> = [];
                 mut given: Option<Address> = none;
-                if !p.is_plain(result) {
+                if !is_word(p, result) {
                     val slot = self.new_slot(layout(p, result).size);
                     val address = Address { base: .Slot(slot), offset: 0 };
                     given = some(address);
@@ -209,6 +219,7 @@ impl Translator {
                 self.steps.push(.Call(to, callee, arguments: [self.word(v)], at: s.at));
                 .Word(to)
             }
+            _ => panic("`later` leaves this out"),
         }
     }
 
@@ -257,9 +268,12 @@ impl Translator {
     fn address(mut self, p: Program, f: sir.Function, place: Place) -> Address {
         mut offset = 0;
         mut ty = f.locals[place.local].ty;
-        for position in place.fields {
-            offset += layout(p, ty).fields[position];
-            ty = (p.field(ty, position) ?? panic("a place names a field that doesn't exist")).1;
+        for part in place.parts {
+            match part {
+                .Field(position) => offset += layout(p, ty).fields[position],
+                .Inside => panic("`later` leaves this out"),
+            }
+            ty = f.type_of_part(ty, part);
         }
         match self.homes[place.local] {
             .In(slot) => Address { base: .Slot(slot), offset },
@@ -285,10 +299,17 @@ impl Translator {
     }
 }
 
-/// How much memory a plain value takes. `none` for `()`, which takes nothing.
+/// Whether a value is a word, and doesn't lie in memory.
+pub fn is_word(p: Program, ty: Id<Type>) -> Bool => match p.types[ty] {
+    .Simple(_) | .Never => true,
+    .Tuple(parts) => parts.is_empty(),
+    _ => false,
+};
+
+/// How much memory a word takes. `none` for `()`, which takes nothing.
 fn width_of(p: Program, ty: Id<Type>) -> Option<Width> => match p.types[ty] {
     .Simple(.Int) => some(.Word),
     .Simple(.Bool) => some(.Byte),
     .Tuple(parts) if parts.is_empty() => none,
-    _ => panic("`{p.show(ty)}` isn't plain"),
+    _ => panic("`{p.show(ty)}` isn't a word"),
 };

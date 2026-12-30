@@ -1,69 +1,56 @@
 import ~/base.{Id, Span};
-import ~/check.{Arithmetic, Body, Expr};
+import ~/check.{Body, Expr};
 import ~/names.{DeclaredFunction};
 import ~/traits.{has_attribute};
 import ~/types.{Program, Type};
 
-/// What can't be lowered yet in a function, and where it is. `check` understands more of
-/// the language than the stages after it. Each part that they learn goes away here.
-fn later(p: Program, f: Id<DeclaredFunction>, body: Body) -> Option<(Span, Str)> {
-    if p.functions[f].errors != p.types.known.never {
-        return some((p.functions[f].name.at, "`fails`"));
-    }
-    if p.names.functions[f].item.has_conditions() {
-        return some((p.functions[f].name.at, "contracts"));
-    }
-    if has_attribute(p.names.functions[f].attributes, "tailrec") {
-        return some((p.functions[f].name.at, "`@tailrec`"));
-    }
-    if p.names.functions[f].owner == .Inside {
-        return some((p.functions[f].name.at, "functions inside functions"));
+/// What can't be lowered yet in a body, and where it is. `check` understands more of
+/// the language than this stage. Each part that it learns goes away here.
+fn later(p: Program, body: Body) -> Option<(Span, Str)> {
+    val whole = body.exprs[body.value].at;
+    match body.of {
+        .Function(f) => { if later_function(p, f) is some(found) { return some(found); } }
+        .Before(_) | .After(_) => return some((whole, "contracts")),
+        .Invariants(_) => return some((whole, "invariants")),
+        .Constant(_) | .BlockConstant(_, _) | .TraitConstant(_, _) => {
+            return some((whole, "constants"));
+        }
+        .Subscript(_, _) => return some((whole, "subscripts")),
+        .Message(_, _) => return some((whole, "the messages of errors")),
+        .Default(_) | .Field | .Test(_) => {}
     }
     if body.system.first() is some(e) { return some((body.exprs[e].at, "system code")); }
-    val in_generic = p.names.functions[f].owner is .Block(b)
-        && !p.blocks[b].generics.params.is_empty();
-    if in_generic || !p.functions[f].generics.params.is_empty() {
-        return some((p.functions[f].name.at, "type parameters"));
-    }
-    if p.names.functions[f].item.compile_time
-        || p.functions[f].params.any(fn(q) => q.length.is_some()) {
-        return some((p.functions[f].name.at, "code that runs during compilation"));
-    }
-    if p.functions[f].receiver.is_some() { return some((p.functions[f].name.at, "methods")); }
-    if p.functions[f].params.any(fn(q) => q.convention == .Change) {
-        return some((p.functions[f].name.at, "`mut` parameters"));
-    }
-    val of_signature = p.functions[f].params.map(fn(q) => q.ty);
-    if of_signature.any(fn(t) => is_named_by_trait(p, t))
-        || is_named_by_trait(p, p.functions[f].result) {
-        return some((p.functions[f].name.at, "associated types"));
-    }
-    val of_local = body.locals.ids().filter_map(
-        fn(l) => later_type(p, body.locals[l].ty).map(fn(what) => (body.locals[l].at, what)),
-    );
-    if of_local.first() is some(found) { return some(found); }
     val of_pattern = body.patterns.ids().find(fn(q) => !(body.patterns[q].kind is .Name(_)));
     if of_pattern is some(q) { return some((body.patterns[q].at, "patterns")); }
     val of_expr = body.exprs.ids().filter_map(fn(e) {
-        val what = try later_form(p, body, body.exprs[e]).or(later_type(p, body.exprs[e].ty));
-        some((body.exprs[e].at, what))
+        some((body.exprs[e].at, try later_form(p, body.exprs[e])))
     });
     of_expr.first()
 }
 
-/// What an expression is, if it can't be lowered yet.
-fn later_form(p: Program, body: Body, e: Expr) -> Option<Str> => match e.kind {
-    .Unit | .Number(_) | .Bool(_) | .Local(_) | .Field(_, _) => none,
-    .AllHold(_) | .Old(_) => some("contracts"),
-    .Struct(_, _) if has_invariant(p, e.ty) => some("invariants"),
-    .Struct(values, rest) => {
-        val all = p.fields(e.ty).map_or(0, fn(f) => f.len());
-        if rest.is_some() || values.len() < all { some("this struct literal") } else { none }
+/// What the signature of a function has in it that can't be lowered yet.
+fn later_function(p: Program, f: Id<DeclaredFunction>) -> Option<(Span, Str)> {
+    val at = p.functions[f].name.at;
+    if p.functions[f].errors != p.types.known.never { return some((at, "`fails`")); }
+    if p.names.functions[f].item.has_conditions() { return some((at, "contracts")); }
+    if has_attribute(p.names.functions[f].attributes, "tailrec") {
+        return some((at, "`@tailrec`"));
     }
-    .Tuple(_) => some("tuples"),
-    .Variant(_, _) => some("enums"),
-    .Inside(_) => some("a value in a `Box`"),
-    .Order(_, _) => some("this comparison"),
+    if p.names.functions[f].owner == .Inside { return some((at, "functions inside functions")); }
+    if p.names.functions[f].item.compile_time
+        || p.functions[f].params.any(fn(q) => q.length.is_some()) {
+        return some((at, "code that runs during compilation"));
+    }
+    none
+}
+
+/// What an expression is, if it can't be lowered yet.
+fn later_form(p: Program, e: Expr) -> Option<Str> => match e.kind {
+    .Unit | .Number(_) | .Fraction(_) | .Bool(_) | .Char(_) | .Duration(_) => none,
+    .Bytes(_) | .Text(_, _) | .Local(_) | .Field(_, _) | .Inside(_) => none,
+    .Tuple(_) | .Variant(_, _) | .Order(_, _) | .Convert(_) | .Invert(_) => none,
+    .AllHold(_) | .Old(_) => some("contracts"),
+    .Struct(_, _) => if has_invariant(p, e.ty) { some("invariants") } else { none }
     .List(_) | .Repeated(_) | .AsList(_) | .Slice(_, _, _, _) => some("lists"),
     .Map(_) | .Entry(_, _) => some("maps"),
     .Range(_, _, _) => some("ranges"),
@@ -90,83 +77,33 @@ fn later_form(p: Program, body: Body, e: Expr) -> Option<Str> => match e.kind {
         "constants",
     ),
     .Loop(_, _) | .Break(_, _) | .Continue(_) => some("this loop"),
-    .Call(f, types, _, receiver, arguments) => {
-        if !body.arguments[types].all.is_empty() {
-            some("type parameters")
-        } else if receiver.is_some() {
-            some("methods")
-        } else if arguments.len() < p.functions[f].params.len() {
-            some("default values")
-        } else if p.functions[f].params.any(fn(q) => q.convention == .Change) {
-            some("`mut` parameters")
+    .Template(_, _, _) => some("texts of other formats"),
+    .Call(f, _, _, _, _) => {
+        if p.functions[f].params.any(fn(q) => q.length.is_some()) {
+            some("code that runs during compilation")
+        } else if p.functions[f].errors != p.types.known.never {
+            some("errors")
         } else {
             none
-        }
-    }
-    .Fraction(_) => some("numbers with a fraction"),
-    .Char(_) => some("characters"),
-    .Duration(_) => some("durations"),
-    .Bytes(_) => some("bytes"),
-    .Text(_, _) | .Template(_, _, _) => some("texts"),
-    .Convert(_) => some("conversions"),
-    .Invert(_) => some("the operator `~`"),
-    .Arithmetic(_, operator, _) => later_operator(operator),
-    .CallKnown(_, _, argument) => {
-        val ty = body.exprs[argument].ty;
-        match p.types[ty] {
-            .Simple(.Int) | .Simple(.Bool) | .Never | .Wrong => none,
-            _ => some("a `println` of this type"),
         }
     }
     .Block(statements, _) => {
         val found = statements.filter_map(
             fn(s) => match s {
-                .Change(_, operator, _) => later_operator(operator),
-                .ChangeBy(_, _, _, _) => some("operators of other types"),
                 .Put(_, _, _) => some("maps"),
                 .Guard(_, _) => some("`guard`"),
                 .Defer(_, _, _) => some("`defer`"),
-                .Later(_) => some("variables without a value"),
                 _ => none,
             },
         );
         found.first()
     }
-    .Negate(_, _) | .Not(_) | .Compare(_, _, _) => none,
-    .Both(_, _) | .Either(_, _) => none,
+    .Arithmetic(_, _, _) | .Negate(_, _) | .Not(_) | .Compare(_, _, _) => none,
+    .Both(_, _) | .Either(_, _) | .CallKnown(_, _, _) => none,
     .If(_, _, _) | .While(_, _, _) | .Return(_) | .Wrong(_) => none,
 };
-
-/// Whether a type is the one that an `impl` gives for a name, as `Point.Item` is.
-fn is_named_by_trait(p: Program, t: Id<Type>) -> Bool {
-    p.types.contents(t).associated
-}
 
 /// Whether something must be true for every value of a struct (R1728).
 fn has_invariant(p: Program, t: Id<Type>) -> Bool => p.types[t] is .Declared(d, _)
     && p.names.declared[d].item is .Struct(s)
     && !s.invariants.is_empty();
-
-/// The operator, if it can't be lowered yet.
-fn later_operator(o: Arithmetic) -> Option<Str> => match o {
-    .Add | .Subtract | .Multiply | .Divide | .Remainder => none,
-    .WrapAdd | .WrapSubtract | .WrapMultiply => some("the operator `{o.symbol()}`"),
-    .And | .Or | .Xor | .ShiftLeft | .ShiftRight => some("the operator `{o.symbol()}`"),
-};
-
-/// The type, if its values can't be lowered yet.
-fn later_type(p: Program, t: Id<Type>) -> Option<Str> {
-    val is_known = match p.types[t] {
-        .Simple(.Int) | .Simple(.Bool) | .Never | .Wrong => true,
-        .Tuple(parts) => parts.is_empty(),
-        .Declared(_, arguments) if !arguments.is_empty() => false,
-        .Declared(d, _) => match p.fields(t) {
-            some(fields) if !p.names.is_library(p.packages, d) => fields.all(
-                fn(f) => later_type(p, f.ty).is_none(),
-            ),
-            _ => false,
-        }
-        _ => false,
-    };
-    if is_known { none } else { some("values of the type `{p.show(t)}`") }
-}

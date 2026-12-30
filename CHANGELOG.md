@@ -17,6 +17,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Corrected
 
+- A `mut` parameter that has no value at the end of the function is reported at the move that no new value follows ([R0327](docs/rules/03-memory.md#r0327-a-mut-parameter-can-be-moved-out-when-it-gets-a-new-value)). It was reported at the first move, also if a new value came after that one.
 - A type or trait that another module hides is an error also when it is written with its module, as in `p: shapes.Hidden` ([R1222](docs/rules/12-modules.md#r1222-who-can-see-an-item)). It was accepted before.
 - A member of a workspace without a package is an error also when the workspace is a package itself ([R1250](docs/rules/12-modules.md#r1250-each-member-of-a-workspace-has-a-package)).
 - The arguments of a type are checked also where the type stands behind an alias, as in `type Many<T> = List<Shown<T>>`, and where an alias is one of them ([R2324](docs/rules/23-generics.md#r2324-an-alias-needs-no-bounds)). Some wrong types were accepted before.

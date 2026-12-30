@@ -1,0 +1,218 @@
+import ~/base.{Id, Span};
+import ~/check.{Body, Expr};
+import ~/diag.{Diagnostic, Edit};
+import ~/names.{Known};
+import ~/sir.{Function, Place, Step};
+import ~/types.{Program, Type};
+
+/// Writes the errors of one function, in the words of the program.
+struct Report { problems: List<Diagnostic> }
+
+impl Report {
+    /// Adds an error, unless there is one with the same code at the same place.
+    fn add(mut self, own d: Diagnostic) -> () {
+        if self.problems.any(fn(x) => x.code == d.code && x.at == d.at) { return; }
+        self.problems.push(d);
+    }
+
+    // ---- Moves -------------------------------------------------------------------
+
+    /// R0322 and R0323: a value is taken, and used again later.
+    fn taken_twice(mut self, p: Program, body: Body, f: Function, t: TakenTwice) -> () {
+        val (taken, later) = (step_at(f, t.taken), step_at(f, t.later));
+        val place = place_of(taken);
+        val name = f.written(p, place);
+        val at = body.exprs[taken.of].at;
+        val can_copy = f.facts_of(f.type_of(place)).can_copy;
+        val again = root_of(body, later.of);
+        if is_lent_to_same_call(body, f, t) {
+            // R0379
+            self.add(
+                if can_copy {
+                    val message = "`{name}` is also lent to this call";
+                    val problem = Diagnostic.error("E0302", "R0379", at, message);
+                    val help = " to keep an independent copy";
+                    copied(p, body, problem.note(again, "lent here"), name, taken.of, help)
+                } else {
+                    val message = "`{name}` is moved and lent in the same call";
+                    Diagnostic.error("E0301", "R0379", at, message).note(again, "lent here")
+                },
+            );
+            return;
+        }
+        // R0324: the same step comes again only in a loop.
+        val is_next_pass = t.taken == t.later;
+        self.add(
+            if can_copy {
+                val problem = if is_next_pass {
+                    val message = "`{name}` is used again in the next pass of the loop";
+                    Diagnostic.error("E0302", "R0324", at, message)
+                } else {
+                    val line = p.packages.sources.start(again).line;
+                    val message = "`{name}` is used later (line {line})";
+                    Diagnostic.error("E0302", "R0322", at, message).note(again, "used here")
+                };
+                copied(p, body, problem, name, taken.of, " to keep an independent copy")
+            } else if is_next_pass {
+                val message = "`{name}` was moved in the previous pass of the loop";
+                Diagnostic.error("E0301", "R0324", at, message)
+            } else {
+                val line = p.packages.sources.start(at).line;
+                val message = "`{name}` was moved on line {line}";
+                Diagnostic.error("E0301", "R0323", again, message).note(at, "moved here")
+            },
+        );
+    }
+
+    /// R0326, R0331 and R2037: a value is taken out of a place that has to keep it.
+    fn fixed(mut self, p: Program, body: Body, f: Function, s: Step, why: Fixed) -> () {
+        val place = place_of(s);
+        val name = f.written(p, place);
+        val root = f.written(p, Place.whole(place.local));
+        val at = body.exprs[s.of].at;
+        val can_copy = f.facts_of(f.type_of(place)).can_copy;
+        val (rule, message) = match why {
+            .Borrowed => ("R0326", "cannot move out of `{root}`: it is borrowed"),
+            .Wrapped(wrapper, ty) => {
+                val around = f.written(p, wrapper);
+                val what = if around == name { "the value" } else { "`{name}`" };
+                val kind = match wrapper_kind(p, ty) {
+                    some(.Box) => "a `Box`",
+                    some(.Rc) => "an `Rc`",
+                    _ => "an `Arc`",
+                };
+                ("R2037", "cannot move {what} out of `{around}`, which is {kind}")
+            }
+            .Drops(ty) => (
+                "R0331",
+                "cannot move `{name}` out of `{p.show(ty)}`, which implements `Drop`",
+            ),
+        };
+        mut problem = Diagnostic.error("E0303", rule, at, message);
+        val is_param = why is .Borrowed && f.params.contains(place.local);
+        val advice = "declare the parameter as `own {root}`";
+        if can_copy {
+            val more = if is_param { ", or {advice}" } else { "" };
+            problem = copied(p, body, problem, name, s.of, more);
+        } else if is_param {
+            problem = problem.with_help(advice);
+        }
+        if why is .Wrapped(wrapper, ty) && wrapper_kind(p, ty) == some(.Box) && !can_copy {
+            val around = f.written(p, wrapper);
+            problem = problem.with_help(
+                "`{around}.into_inner()` takes the whole value out of the box",
+            );
+        }
+        self.add(problem);
+    }
+
+    /// R0327 and R0328: a `mut` parameter is taken, and has no value at the end of the
+    /// function, or where something can panic.
+    fn not_returned(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Function,
+        s: Step,
+        panics: Option<Span>,
+    ) -> () {
+        val place = place_of(s);
+        val name = f.written(p, place);
+        val root = f.written(p, Place.whole(place.local));
+        val message = "cannot move out of `{root}`: it is borrowed";
+        val at = body.exprs[s.of].at;
+        self.add(
+            match panics {
+                some(other) => {
+                    val problem = Diagnostic.error("E0303", "R0328", at, message);
+                    val help = "give `{name}` a new value before anything that can panic";
+                    problem.note(other, "this may panic").with_help(help)
+                }
+                none => {
+                    val problem = Diagnostic.error("E0303", "R0327", at, message);
+                    problem.with_help("give `{name}` a new value before the function ends")
+                }
+            },
+        );
+    }
+
+    // ---- Variables without a value -------------------------------------------------
+
+    /// R0376: a variable is used where it can be without a value.
+    fn not_filled(mut self, p: Program, body: Body, f: Function, s: Step, place: Place) -> () {
+        val name = f.written(p, Place.whole(place.local));
+        val message = "`{name}` isn't assigned on every path to here";
+        val problem = Diagnostic.error("E0304", "R0376", root_of(body, s.of), message);
+        self.add(problem.note(declared_at(body, f, place), "declared here without a value"));
+    }
+
+    /// R0377: a `val` gets a value where it can have one.
+    fn filled_twice(mut self, p: Program, body: Body, f: Function, s: Step, place: Place) -> () {
+        val name = f.written(p, place);
+        val message = "`{name}` may have a value already, and a `val` is assigned once";
+        val problem = Diagnostic.error("E0304", "R0377", body.exprs[s.of].at, message);
+        self.add(problem.note(declared_at(body, f, place), "declared here").with_help(
+            "declare it with `mut {name}` to assign it again",
+        ));
+    }
+}
+
+/// The step at a position.
+fn step_at(f: Function, at: Position) -> Step => f.blocks[at.0].steps[at.1].copy();
+
+/// The place that a step reads or fills.
+fn place_of(s: Step) -> Place => match s.kind {
+    .Let(_, op) => op.place() ?? panic("the step has a place"),
+    .Store(place, _) | .Drop(place, _) => place.copy(),
+    .End(l) => Place.whole(l),
+};
+
+/// The variable with which a place begins, as it is written.
+fn root_of(body: Body, e: Id<Expr>) -> Span => match body.exprs[e].kind.part_of() {
+    some(of) => root_of(body, of),
+    none => body.exprs[e].at,
+};
+
+/// Where the variable of a place is declared.
+fn declared_at(body: Body, f: Function, place: Place) -> Span {
+    val l = f.locals[place.local].variable ?? panic("only a variable begins without a value");
+    body.locals[l].at
+}
+
+/// Whether the later step lends the value to the call that also gets it.
+fn is_lent_to_same_call(body: Body, f: Function, t: TakenTwice) -> Bool {
+    val lent = match step_at(f, t.later).kind {
+        .Let(v, .Borrow(_)) | .Let(v, .Lend(_)) => v,
+        _ => return false,
+    };
+    val steps = f.blocks[t.later.0].steps.filter(fn(s) => s.kind.uses().contains(lent));
+    steps.any(fn(s) => body.exprs[s.of].at.contains(body.exprs[step_at(f, t.taken).of].at))
+}
+
+/// Which one a `Box`, an `Rc` or an `Arc` is.
+fn wrapper_kind(p: Program, t: Id<Type>) -> Option<Known> => match p.types[t] {
+    .Declared(d, _) => [Known.Box, .Rc, .Arc].find(fn(k) => p.names.known.get(k) == some(d)),
+    _ => none,
+};
+
+/// The error with the advice to copy the value, and with the edit that does it. A temporary
+/// value has no name that could be copied.
+fn copied(
+    p: Program,
+    body: Body,
+    own problem: Diagnostic,
+    name: Str,
+    e: Id<Expr>,
+    more: Str,
+) -> Diagnostic {
+    val at = body.exprs[e].at;
+    // `T { name }` needs the name of the field as well.
+    val text = if body.short_fields.contains(at) {
+        "{name}: {name}.copy()"
+    } else {
+        "{name}.copy()"
+    };
+    val advised = problem.with_help("write `{text}`{more}");
+    if p.text(at) != name { return advised; }
+    advised.with_fix("copy `{name}`", [Edit { at, text }])
+}

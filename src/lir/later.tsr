@@ -1,0 +1,92 @@
+import ~/base.{Id, Span};
+import ~/diag.{Diagnostic};
+import ~/lower.{Functions};
+import ~/names.{DeclaredFunction};
+import ~/sir;
+import ~/types.{Program, Type};
+
+/// What can't become machine code yet in these functions, at most once for each.
+pub fn not_built(p: Program, functions: Functions, used: List<Id<DeclaredFunction>>) -> List<
+    Diagnostic,
+> {
+    // The call of another one is reported where it stands.
+    used.filter(fn(id) => is_simple(p, id)).filter_map(fn(id) {
+        if functions.has(id) {
+            val (at, what) = try later(p, id, functions[id]);
+            return some(Diagnostic.not_yet(at, what));
+        }
+        match functions.of_functions[id] {
+            some(b) => functions.waiting[b].copy(),
+            none => some(Diagnostic.not_yet(
+                p.functions[id].name.at,
+                "machine code for this function",
+            )),
+        }
+    })
+}
+
+/// What a function has in it that can't become machine code yet, and where it is. The stages
+/// before this one understand more of the language. Each part that this one learns goes away
+/// here.
+fn later(p: Program, id: Id<DeclaredFunction>, f: sir.Function) -> Option<(Span, Str)> {
+    val at = p.functions[id].name.at;
+    if f.params.any(fn(l) => f.locals[l].owner == .Returned) {
+        return some((at, "machine code for `mut` parameters"));
+    }
+    for l in f.locals.ids() {
+        if !has_layout(p, f.locals[l].ty) {
+            return some((at, "machine code for values of the type `{p.show(f.locals[l].ty)}`"));
+        }
+        if f.facts_of(f.locals[l].ty).has_drop {
+            return some((at, "machine code for the end of a `{p.show(f.locals[l].ty)}`"));
+        }
+    }
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            val (v, op) = match s.kind {
+                .Let(v, op) => (v, op.copy()),
+                _ => continue,
+            };
+            val ty = f.values[v].ty;
+            if !has_layout(p, ty) {
+                return some((s.at, "machine code for values of the type `{p.show(ty)}`"));
+            }
+            if later_op(p, op) is some(what) { return some((s.at, "machine code for {what}")); }
+        }
+    }
+    none
+}
+
+/// Whether a function is an ordinary one: no method, and without type parameters.
+fn is_simple(p: Program, id: Id<DeclaredFunction>) -> Bool => p.functions[id].receiver.is_none()
+    && p.functions[id].generics.params.is_empty();
+
+/// What makes a value, if there is no machine code for it yet.
+fn later_op(p: Program, op: sir.Op) -> Option<Str> => match op {
+    .Literal(.Unit) | .Literal(.Bool(_)) | .Literal(.Number(_)) => none,
+    .Literal(_) => some("this literal"),
+    .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Make(_) | .Compare(_, _, _) | .Print(_) => none,
+    .Lend(_) => some("`mut` arguments"),
+    .Variant(_, _) => some("enums"),
+    .LeftOut(_) => some("default values"),
+    .Single(.Negate, _) | .Single(.Not, _) => none,
+    .Single(_, _) => some("this operator"),
+    .Arithmetic(_, operator, _) => match operator {
+        .Add | .Subtract | .Multiply | .Divide | .Remainder => none,
+        _ => some("the operator `{operator.symbol()}`"),
+    }
+    .Order(_, _) => some("this comparison"),
+    .Call(f, _, _) => if is_simple(p, f) { none } else { some("methods and generic functions") }
+    .Show(_, _) | .Join(_, _) => some("texts"),
+};
+
+/// Whether values of a type can lie in memory already.
+fn has_layout(p: Program, t: Id<Type>) -> Bool => match p.types[t] {
+    .Simple(.Int) | .Simple(.Bool) | .Never => true,
+    .Tuple(parts) => parts.all(fn(part) => has_layout(p, part)),
+    .Declared(d, arguments) => arguments.is_empty()
+        && !p.names.is_library(p.packages, d)
+        && p.fields(t) is some(fields)
+        && fields.all(fn(f) => has_layout(p, f.ty)),
+    _ => false,
+};

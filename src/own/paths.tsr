@@ -1,0 +1,152 @@
+import ~/base.{Along, Id, Run};
+import ~/sir.{Function, Kind, Local, Part, Place};
+import ~/types.{Type};
+
+/// A place that is followed: all of a variable, or a part that is moved on its own.
+struct Path {
+    place: Place,
+    ty: Id<Type>,
+    /// The path that it is a part of.
+    around: Option<Int>,
+    /// The number behind the last path inside this one.
+    end: Int,
+}
+
+/// The places of a function whose content `own` follows. They have numbers.
+///
+/// ```text
+/// eat(o.p); log(o.name);        0: o    1: o.p
+/// ```
+///
+/// A path and all paths inside it are a run of numbers. The number of a path with others in it
+/// stands for the rest of its value: for everything outside of these others.
+struct Paths { all: List<Path>, of_locals: Along<Local, Option<Int>> }
+
+/// Where a place is among the paths.
+@derive(Plain)
+struct Found {
+    path: Int,
+    /// Whether the place is this path, and not a part of it that isn't followed.
+    is_exact: Bool,
+}
+
+/// Why nothing can be moved out of a place.
+@derive(Copy)
+enum Fixed {
+    /// It belongs to somebody else (R0326).
+    Borrowed,
+    /// It is in this `Box`, `Rc` or `Arc` (R2037).
+    Wrapped(Place, Id<Type>),
+    /// It is in a value of this type, which implements `Drop` (R0331).
+    Drops(Id<Type>),
+}
+
+/// Why a value can't be moved out of a place. `none` if it can.
+fn why_fixed(f: Function, place: Place) -> Option<Fixed> {
+    if f.locals[place.local].owner == .Caller { return some(.Borrowed); }
+    mut now = Place.whole(place.local);
+    for part in place.parts {
+        val ty = f.type_of(now);
+        if part == .Inside { return some(.Wrapped(now, ty)); }
+        if f.facts_of(ty).has_drop { return some(.Drops(ty)); }
+        now = now.part(part);
+    }
+    none
+}
+
+impl Paths {
+    /// The paths of a function: every variable that owns something to destroy or that begins
+    /// without a value, each part that is moved, and what is moved out of a `mut` parameter.
+    fn of(f: Function) -> Paths {
+        mut moved: List<Place> = [];
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                if s.kind is .Let(v, .Use(place))
+                    && f.kind_of(f.values[v].ty) == Kind.Moved
+                    && (!place.parts.is_empty() || f.locals[place.local].owner == .Returned)
+                    && !moved.contains(place)
+                    && why_fixed(f, place).is_none() {
+                    moved.push(place.copy());
+                }
+            }
+        }
+        mut all: List<Path> = [];
+        val of_locals = Along.new(f.locals, fn(id, l) {
+            val parts = moved.filter(fn(place) => place.local == id);
+            val is_followed = match l.owner {
+                .Function => l.starts_empty || f.kind_of(l.ty) != .Plain,
+                .Returned => !parts.is_empty(),
+                .Caller => false,
+            };
+            if !is_followed { return none; }
+            some(add(
+                f,
+                &all,
+                Place.whole(id),
+                l.ty,
+                none,
+                parts.map(fn(place) => place.parts.copy()),
+            ))
+        });
+        Paths { all, of_locals }
+    }
+
+    /// The path that a place is, or that it is a part of. `none` if its variable isn't
+    /// followed.
+    fn find(self, place: Place) -> Option<Found> {
+        mut path = try self.of_locals[place.local];
+        for i, part in place.parts.enumerate() {
+            match self.inside(path).find(fn(n) => self.all[n].place.parts[i] == part) {
+                some(n) => path = n,
+                none => return some(Found { path, is_exact: false }),
+            }
+        }
+        some(Found { path, is_exact: true })
+    }
+
+    /// The paths directly inside a path.
+    fn inside(self, path: Int) -> List<Int> {
+        mut found: List<Int> = [];
+        mut next = path + 1;
+        while next < self.all[path].end {
+            found.push(next);
+            next = self.all[next].end;
+        }
+        found
+    }
+
+    /// A path with all paths inside it.
+    fn run(self, path: Int) -> Run => Run { first: path, end: self.all[path].end };
+
+    /// What a step that looks at a place needs: all of a path, or only the rest of one.
+    fn seen(self, place: Place) -> Option<Run> {
+        val found = try self.find(place);
+        some(
+            if found.is_exact {
+                self.run(found.path)
+            } else {
+                Run { first: found.path, end: found.path + 1 }
+            },
+        )
+    }
+}
+
+/// Adds a path, and the ones inside it that these ways lead to.
+fn add(
+    f: Function,
+    mut all: List<Path>,
+    place: Place,
+    ty: Id<Type>,
+    around: Option<Int>,
+    ways: List<List<Part>>,
+) -> Int {
+    val path = all.len();
+    all.push(Path { place: place.copy(), ty, around, end: path + 1 });
+    for first in ways.filter_map(fn(way) => way.first()).unique() {
+        val deeper = ways.filter(fn(way) => way.first() == some(first));
+        val rest = deeper.map(fn(way) => way.slice(1..way.len()));
+        _ = add(f, &all, place.part(first), f.type_of_part(ty, first), some(path), rest);
+    }
+    all[path].end = all.len();
+    path
+}

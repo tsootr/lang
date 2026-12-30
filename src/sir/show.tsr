@@ -1,17 +1,15 @@
 import ~/base.{Id};
-import ~/types.{Program};
+import ~/types.{Program, Type};
 
 impl Function {
     /// The function as text, for tests and for whoever works on the compiler.
     pub fn show(self, p: Program) -> Str {
         mut out = "fn {self.name}\n";
         for id in self.locals.ids() {
-            val how = if self.locals[id].borrowed {
-                ", borrowed"
-            } else if self.params.contains(id) {
-                ", parameter"
-            } else {
-                ""
+            val how = match self.locals[id].owner {
+                .Caller => ", borrowed",
+                .Returned => ", lent",
+                .Function => if self.params.contains(id) { ", parameter" } else { "" }
             };
             out.push_str("    {self.name_of(id)}: {p.show(self.locals[id].ty)}{how}\n");
         }
@@ -23,18 +21,30 @@ impl Function {
         out
     }
 
-    /// The place as the source writes it.
+    /// The place, with a `*` for what is in a `Box`, an `Rc` or an `Arc`.
     pub fn show_place(self, p: Program, place: Place) -> Str {
         mut out = self.name_of(place.local);
         mut ty = self.locals[place.local].ty;
-        for position in place.fields {
-            match p.field(ty, position) {
-                some(f) => {
-                    out.push_str(".{f.0}");
-                    ty = f.1;
-                }
-                none => out.push_str(".{position}?"),
-            }
+        for part in place.parts {
+            out.push_str(
+                match part {
+                    .Field(position) => ".{field_name(p, ty, position)}",
+                    .Inside => ".*",
+                },
+            );
+            ty = self.type_of_part(ty, part);
+        }
+        out
+    }
+
+    /// The place as the source writes it. A temporary value has no name.
+    pub fn written(self, p: Program, place: Place) -> Str {
+        val name = self.locals[place.local].name.copy();
+        mut out = if name.is_empty() { "this value" } else { name };
+        mut ty = self.locals[place.local].ty;
+        for part in place.parts {
+            if part is .Field(position) { out.push_str(".{field_name(p, ty, position)}"); }
+            ty = self.type_of_part(ty, part);
         }
         out
     }
@@ -50,35 +60,89 @@ impl Function {
 
     /// A step in one line.
     fn show_step(self, p: Program, s: StepKind) -> Str => match s {
-        .Let(v, op) => "{value(v)} = {self.show_op(p, op)}",
+        .Let(v, op) => "{value(v)} = {self.show_op(p, op, self.values[v].ty)}",
         .Store(place, v) => "{self.show_place(p, place)} = {value(v)}",
         .End(l) => "end {self.name_of(l)}",
-        .Drop(place) => "drop {self.show_place(p, place)}",
+        .Drop(place, flags) => {
+            val conditions = flags.map(
+                fn((flag, is_set)) => "{if is_set { "" } else { "!" }}{self.name_of(flag)}",
+            );
+            val when = if conditions.is_empty() { "" } else { " if {conditions.join(" && ")}" };
+            "drop {self.show_place(p, place)}{when}"
+        }
     };
 
-    /// What makes a value.
-    fn show_op(self, p: Program, op: Op) -> Str => match op {
-        .Unit => "()",
-        .Number(n) => "{n}",
-        .Bool(b) => "{b}",
+    /// What makes a value of this type.
+    fn show_op(self, p: Program, op: Op, ty: Id<Type>) -> Str => match op {
+        .Literal(l) => show_literal(l),
+        .Use(place) => "use {self.show_place(p, place)}",
         .Copy(place) => "copy {self.show_place(p, place)}",
         .Move(place) => "move {self.show_place(p, place)}",
         .Borrow(place) => "borrow {self.show_place(p, place)}",
-        .Struct(s, values) => "{p.names.declared[s].name.text} \{ {values_of(values)} \}",
-        .Negate(v) => "-{value(v)}",
-        .Not(v) => "!{value(v)}",
+        .Lend(place) => "lend {self.show_place(p, place)}",
+        .Make(values) => match p.types[ty] {
+            .Declared(d, _) => "{p.names.declared[d].name.text} \{ {values_of(values)} \}",
+            _ => "({values_of(values)})",
+        }
+        .Variant(n, values) => match p.types[ty] {
+            .Declared(d, _) if p.items[d] is .Enum(_, variants) => {
+                ".{variants[n].name.text}({values_of(values)})"
+            }
+            _ => ".{n}({values_of(values)})",
+        }
+        .LeftOut(.Field(d, n)) => {
+            val field = match p.items[d] {
+                .Struct(_, fields) => fields[n].name.text.copy(),
+                _ => "{n}",
+            };
+            "the default of {p.names.declared[d].name.text}.{field}"
+        }
+        .LeftOut(.Parameter(f, n)) => {
+            "the default of {p.functions[f].name.text}({p.functions[f].params[n].name.text})"
+        }
+        .Single(operator, v) => match operator {
+            .Negate => "-{value(v)}",
+            .Not => "!{value(v)}",
+            .Invert => "~{value(v)}",
+            .Convert => "{p.show(ty)}({value(v)})",
+        }
         .Arithmetic(left, operator, right) => "{value(left)} {operator.symbol()} {value(right)}",
         .Compare(left, comparison, right) => "{value(left)} {comparison.symbol()} {value(right)}",
-        .Call(f, values) => "{p.functions[f].name.text}({values_of(values)})",
+        .Order(v, comparison) => "{value(v)} {comparison.symbol()} Equal",
+        .Call(f, _, values) => "{p.functions[f].name.text}({values_of(values)})",
+        .Show(v, _) => "show {value(v)}",
+        .Join(parts, values) => {
+            mut out = "\"{parts[0]}";
+            for i, v in values.enumerate() { out.push_str("\{{value(v)}\}{parts[i + 1]}"); }
+            "{out}\""
+        }
         .Print(v) => "println({value(v)})",
     };
 }
+
+/// The name of a field of a struct, or its position in a tuple.
+fn field_name(p: Program, t: Id<Type>, position: Int) -> Str {
+    p.field(t, position).map(fn(f) => f.0) ?? "{position}"
+}
+
+/// A literal as it could stand in the source.
+fn show_literal(l: Literal) -> Str => match l {
+    .Unit => "()",
+    .Number(n) => n.show(),
+    .Fraction(x) => "{x}",
+    .Bool(b) => "{b}",
+    .Char(c) => "'{c}'",
+    .Duration(n) => "{n}ns",
+    .Bytes(b) => "{b.len()} bytes",
+    .Text(s) => "{s:?}",
+};
 
 /// How a block ends.
 fn show_end(e: End) -> Str => match e {
     .Goto(b) => "goto block {b.index()}",
     .If(v, then, other) => "if {value(v)} block {then.index()} else block {other.index()}",
     .Return(v) => "return {value(v)}",
+    .Nowhere => "nowhere",
     .Missing => "missing",
 };
 

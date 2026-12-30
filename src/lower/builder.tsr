@@ -1,12 +1,32 @@
-import ~/base.{Along, Id, Span, Table};
+import ~/base.{Id, Span, Table};
 import ~/check;
-import ~/check.{Body};
-import ~/names.{DeclaredFunction};
-import ~/sir.{Block, End, Function, is_right, Local, Op, Place, Step, StepKind, Value};
+import ~/check.{Bodies, Body, BodyOf, Expr, LocalKind};
+import ~/sir.{
+    Block,
+    End,
+    Facts,
+    Function,
+    is_right,
+    Kind,
+    Literal,
+    Local,
+    Op,
+    Owner,
+    Part,
+    Place,
+    Step,
+    StepKind,
+    Value,
+};
+import ~/traits.{Implementations};
 import ~/types.{Program, Type};
 
-/// Makes the SIR of one function.
+/// Makes the SIR of one function after the other.
 struct Builder {
+    /// What was found out about types so far.
+    learned: Learned,
+    /// The same for the types of this function.
+    facts: Map<Id<Type>, Facts>,
     locals: Table<Local>,
     values: Table<Value>,
     blocks: Table<Block>,
@@ -16,77 +36,113 @@ struct Builder {
     /// destroyed in reverse (R2003).
     in_use: List<Id<Local>>,
     /// The local of each variable.
-    variables: Along<check.Local, Id<Local>>,
-}
-
-/// Lowers one body. The parameters are its first locals.
-fn lower_body(p: Program, id: Id<DeclaredFunction>, body: Body) -> Function
-    ensures is_right(p, result)
-{
-    mut locals: Table<Local> = Table.new();
-    val variables = Along.new(
-        body.locals,
-        fn(_, l) => locals.add(Local {
-            name: l.name.copy(),
-            ty: l.ty,
-            // A plain argument is copied, so the function has its own.
-            borrowed: l.kind == .Borrowed && !p.is_plain(l.ty),
-        }),
-    );
-    // The parameters are the first variables of a body.
-    val params = body.locals
-        .ids()
-        .slice(0..p.functions[id].params.len())
-        .map(fn(l) => variables[l]);
-    mut blocks: Table<Block> = Table.new();
-    val first = blocks.add(Block { steps: [], end: .Missing });
-    mut b = Builder {
-        in_use: params.filter(fn(l) => !locals[l].borrowed),
-        locals,
-        values: Table.new(),
-        blocks,
-        block: first,
-        variables,
-    };
-    val result = p.functions[id].result;
-    val at = body.exprs[body.value].at;
-    if b.value(p, body, body.value) is some(v) { b.leave(v, at); }
-    Function {
-        name: p.functions[id].name.text.copy(),
-        params,
-        result,
-        locals: b.locals,
-        values: b.values,
-        blocks: b.blocks,
-    }
+    variables: List<(Id<check.Local>, Id<Local>)>,
 }
 
 impl Builder {
+    /// Before the first body.
+    fn new(p: Program, implementations: Implementations) -> Builder {
+        mut blocks: Table<Block> = Table.new();
+        val block = blocks.add(Block { steps: [], end: .Missing });
+        Builder {
+            learned: Learned.new(p, implementations),
+            facts: [:],
+            locals: Table.new(),
+            values: Table.new(),
+            blocks,
+            block,
+            in_use: [],
+            variables: [],
+        }
+    }
+
+    /// Lowers one body. The variables of the tree are its first locals, and the parameters are
+    /// the first of them.
+    fn body(mut self, p: Program, bodies: Bodies, id: Id<Body>) -> Function
+        ensures is_right(p, result)
+    {
+        self.learned.at(p, bodies.all[id].place);
+        self.facts.clear();
+        // `own` can add variables of this type.
+        self.learn(p, p.types.known.bool);
+        self.values = Table.new();
+        self.blocks = Table.new();
+        self.block = self.blocks.add(Block { steps: [], end: .Missing });
+        self.locals = Table.new();
+        self.variables.clear();
+        for l in bodies.all[id].locals.ids() {
+            val now = self.locals.add(Local {
+                name: bodies.all[id].locals[l].name.copy(),
+                ty: bodies.all[id].locals[l].ty,
+                owner: owner_of(bodies.all[id].locals[l].kind),
+                variable: some(l),
+                starts_empty: false,
+            });
+            self.variables.push((l, now));
+            self.learn(p, bodies.all[id].locals[l].ty);
+        }
+        val params = self.variables.slice(0..count_params(p, bodies.all[id].of)).map(fn(v) => v.1);
+        self.in_use = params.filter(fn(l) => self.locals[l].owner == .Function);
+        val of = bodies.all[id].value;
+        val declared = result_of(p, bodies.all[id]);
+        val result = self.learned.settled(p, declared);
+        if self.value(p, bodies.all[id], of) is some(v) {
+            self.leave(v, bodies.all[id].exprs[of].at, of);
+        }
+        Function {
+            name: name_of(p, bodies.all[id].of),
+            body: id,
+            params,
+            result,
+            locals: self.locals.take(),
+            values: self.values.take(),
+            blocks: self.blocks.take(),
+            facts: self.facts.copy(),
+        }
+    }
+
+    // ---- Types -------------------------------------------------------------------
+
+    /// Notes the facts about a type of the function.
+    fn learn(mut self, p: Program, t: Id<Type>) -> () {
+        if self.facts.contains_key(t) { return; }
+        self.facts[t] = self.learned.of(p, t);
+    }
+
+    /// Whether a value of the type needs nothing when it is left alone.
+    fn is_plain(mut self, p: Program, t: Id<Type>) -> Bool {
+        self.learn(p, t);
+        self.facts[t].map_or(false, fn(facts) => facts.kind == Kind.Plain)
+    }
+
+    /// A part of a place whose type is `t`. What is left beside it is destroyed later, so all
+    /// parts have to be known.
+    fn part(mut self, p: Program, place: Place, t: Id<Type>, part: Part) -> Place {
+        self.learn(p, t);
+        val facts = self.learned.of(p, t);
+        for inside in facts.fields { self.learn(p, inside); }
+        if facts.inside is some(inside) { self.learn(p, inside); }
+        place.part(part)
+    }
+
     // ---- Steps -------------------------------------------------------------------
 
     /// Adds a step to the block that is being filled.
-    fn step(mut self, own kind: StepKind, at: Span) -> () {
-        self.blocks[self.block].steps.push(Step { kind, at });
+    fn step(mut self, own kind: StepKind, at: Span, of: Id<Expr>) -> () {
+        self.blocks[self.block].steps.push(Step { kind, at, of });
     }
 
-    /// The value that a new step makes.
-    fn make(mut self, own op: Op, ty: Id<Type>, at: Span) -> Id<Value> {
+    /// The value that a new step makes. Its type is known already.
+    fn make(mut self, own op: Op, ty: Id<Type>, at: Span, of: Id<Expr>) -> Id<Value> {
         val v = self.values.add(Value { ty });
-        self.step(.Let(v, op), at);
+        self.step(.Let(v, op), at, of);
         v
     }
 
     /// The value `()`.
-    fn unit(mut self, p: Program, at: Span) -> Id<Value> => self.make(
-        .Unit,
-        p.types.known.unit,
-        at,
-    );
-
-    /// The value in a place: a copy if it is plain, and otherwise the value
-    /// itself.
-    fn read(mut self, p: Program, own place: Place, ty: Id<Type>, at: Span) -> Id<Value> {
-        self.make(if p.is_plain(ty) { .Copy(place) } else { .Move(place) }, ty, at)
+    fn unit(mut self, p: Program, at: Span, of: Id<Expr>) -> Id<Value> {
+        self.learn(p, p.types.known.unit);
+        self.make(.Literal(Literal.Unit), p.types.known.unit, at, of)
     }
 
     // ---- Blocks ------------------------------------------------------------------
@@ -109,24 +165,65 @@ impl Builder {
 
     // ---- Locals ------------------------------------------------------------------
 
+    /// The local of a variable.
+    fn local_of(self, l: Id<check.Local>) -> Id<Local> => self.variables[l.index()].1;
+
     /// A new local that is in use from now on. The caller fills it.
     fn temporary(mut self, ty: Id<Type>) -> Id<Local> {
-        val l = self.locals.add(Local { name: "", ty, borrowed: false });
+        val l = self.locals.add(Local {
+            name: "",
+            ty,
+            owner: .Function,
+            variable: none,
+            starts_empty: false,
+        });
         self.in_use.push(l);
         l
     }
 
     /// Ends the locals that came into use since there were `length` of them.
-    fn end_since(mut self, length: Int, at: Span) -> () {
+    fn end_since(mut self, length: Int, at: Span, of: Id<Expr>) -> () {
         while self.in_use.len() > length {
-            if self.in_use.pop() is some(l) { self.step(.End(l), at); }
+            if self.in_use.pop() is some(l) { self.step(.End(l), at, of); }
         }
     }
 
     /// Leaves the function with a value: ends every local, but keeps the list
     /// for the other branches.
-    fn leave(mut self, v: Id<Value>, at: Span) -> () {
-        for l in self.in_use.reversed() { self.step(.End(l), at); }
+    fn leave(mut self, v: Id<Value>, at: Span, of: Id<Expr>) -> () {
+        for l in self.in_use.reversed() { self.step(.End(l), at, of); }
         self.finish(.Return(v));
     }
 }
+
+/// Who destroys the value of a variable.
+fn owner_of(k: LocalKind) -> Owner => match k {
+    .Val | .Once | .Mut | .Each | .Key | .Part | .Changed | .Owned => .Function,
+    .Borrowed | .Fixed | .Compiled => .Caller,
+    .Lent => .Returned,
+};
+
+/// How many of the first variables of a body are parameters.
+fn count_params(p: Program, of: BodyOf) -> Int => match of {
+    .Function(f) => {
+        p.functions[f].params.len() + (if p.functions[f].receiver.is_some() { 1 } else { 0 })
+    }
+    _ => 0,
+};
+
+/// The type that a body gives.
+fn result_of(p: Program, body: Body) -> Id<Type> => match body.of {
+    .Function(f) => p.functions[f].result,
+    .Test(_) => p.types.known.unit,
+    _ => body.exprs[body.value].ty,
+};
+
+/// What a body is called when it is printed.
+fn name_of(p: Program, of: BodyOf) -> Str => match of {
+    .Function(f) | .Before(f) | .After(f) | .Default(f) => p.functions[f].name.text.copy(),
+    .Constant(d) | .Invariants(d) | .TraitConstant(d, _) | .Message(d, _) => {
+        p.names.declared[d].name.text.copy()
+    }
+    .BlockConstant(_, _) | .Subscript(_, _) | .Field => "{of:?}",
+    .Test(_) => "a test",
+};

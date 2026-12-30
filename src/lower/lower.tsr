@@ -5,16 +5,24 @@
 //!
 //!     →   v0 = make()
 //!         tmp1 = v0            the struct waits in a local
-//!         v1 = borrow tmp1
-//!         v2 = copy n
-//!         v3 = 1
-//!         v4 = v2 + v3
-//!         v5 = look(v1, v4)
+//!         v1 = use n
+//!         v2 = 1
+//!         v3 = v1 + v2
+//!         v4 = borrow tmp1
+//!         v5 = look(v4, v3)
 //!         end tmp1             R2007: destroyed after the call
 //! ```
 //!
 //! No error is found here. What the program does is decided: the order of the
 //! steps, the lifetime of every value, and where the program branches.
+//!
+//! # Who decides
+//!
+//! Where the program needs the value of a place, the step is a `use`. Whether it
+//! copies or moves the value depends on what comes later, and that is what `own`
+//! finds out. An argument that a call only borrows is lent directly before the call,
+//! after all others were computed: another argument that takes the same value is
+//! then a mistake that `own` sees (R0379).
 //!
 //! # What waits is in a local
 //!
@@ -35,27 +43,46 @@
 //! An arm in `Builder.value`, and one in `Builder.effect` if nobody has to use
 //! its value. `later.tsr` has what is missing.
 
-import ~/base.{Partly};
-import ~/check.{Bodies};
+import ~/base.{Id, Partly};
+import ~/check.{Bodies, Body};
 import ~/diag.{Diagnostic};
 import ~/names.{DeclaredFunction};
 import ~/sir.{Function};
-import ~/types.{Program};
+import ~/types.{Program, Types};
 
-/// The SIR of all functions with a body.
-pub type Functions = Partly<DeclaredFunction, Function>;
+/// The SIR of all bodies.
+pub struct Functions {
+    pub all: Partly<Body, Function>,
+    /// The bodies of the functions.
+    pub of_functions: Map<Id<DeclaredFunction>, Id<Body>>,
+    /// What can't be lowered yet in each body that has no SIR.
+    pub waiting: Map<Id<Body>, Diagnostic>,
+}
 
-/// Lowers every body, of which none has an error. The second result says what can't be
-/// lowered yet, once for each body that is left out.
-pub fn lower_bodies(p: Program, bodies: Bodies) -> (Functions, List<Diagnostic>) {
-    mut waiting: List<Diagnostic> = [];
-    val functions = Partly.new(p.names.functions, fn(id, _) {
-        val b = try bodies.of_functions.get(id);
-        if later(p, id, bodies.all[b]) is some((at, what)) {
-            waiting.push(Diagnostic.not_yet(at, what));
+impl Functions {
+    /// Whether the function has SIR.
+    pub fn has(self, f: Id<DeclaredFunction>) -> Bool {
+        self.of_functions[f] is some(b) && self.all.contains(b)
+    }
+
+    /// The SIR of a function with a body.
+    pub subscript (self, f: Id<DeclaredFunction>) -> Function {
+        yield self.all[self.of_functions[f] ?? panic("a function without a body is never used")];
+    }
+}
+
+/// Lowers every body, of which none has an error. The types grow with those that parts of
+/// values have.
+pub fn lower_bodies(p: Program, bodies: Bodies) -> (Functions, Types) {
+    mut waiting: Map<Id<Body>, Diagnostic> = [:];
+    mut b = Builder.new(p, bodies.implementations);
+    val all = Partly.new(bodies.all, fn(id, body) {
+        if later(p, body) is some((at, what)) {
+            waiting[id] = Diagnostic.not_yet(at, what);
             return none;
         }
-        some(lower_body(p, id, bodies.all[b]))
+        some(b.body(p, bodies, id))
     });
-    (functions, waiting)
+    val of_functions = bodies.of_functions.copy();
+    (Functions { all, of_functions, waiting }, b.learned.solver.types)
 }

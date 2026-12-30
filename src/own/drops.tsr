@@ -1,0 +1,193 @@
+import ~/base.{Along, Id, Run, Table};
+import ~/sir.{Block, Function, is_owned, is_right, Literal, Local, Place, Step, StepKind, Value};
+import ~/types.{Program, Type};
+
+/// A flag has to have this value, for a value to be destroyed.
+type Condition = (Id<Local>, Bool);
+
+/// Writes a function with its drops.
+struct Dropper {
+    paths: Paths,
+    locals: Table<Local>,
+    values: Table<Value>,
+    /// The paths that hold a value on only some of the ways to the place where they are
+    /// destroyed, each with its flag.
+    flags: List<(Int, Id<Local>)>,
+    /// The type of the flags.
+    bool: Id<Type>,
+}
+
+/// Adds the drops to a function without errors: before a `store`, for the old value, and before
+/// the `end` of a local, for what it still has.
+///
+/// ```text
+/// if c { eat(a); }      a is moved on one of the ways
+/// log("b");             a value has to live up to the end of its scope (R2001)
+///                       → `drop a if tmp3`, where tmp3 is `true` as long as `a` has its value
+/// ```
+fn with_drops(
+    p: Program,
+    own f: Function,
+    own paths: Paths,
+    effects: Effects,
+    held: Along<Block, Held>,
+) -> Function
+    ensures is_right(p, result) && is_owned(p, result)
+{
+    mut d = Dropper {
+        paths,
+        locals: f.locals.copy(),
+        values: f.values.copy(),
+        flags: [],
+        bool: p.types.known.bool,
+    };
+    val drops = Along.new(f.blocks, fn(b, _) => d.drops(f, b, effects[b], held[b]));
+    if d.flags.is_empty() && f.blocks.ids().all(fn(b) => drops[b].is_empty()) { return f; }
+    mut blocks: Table<Block> = Table.new();
+    for b in f.blocks.ids() {
+        val steps = d.block(f, b, effects[b], drops[b]);
+        _ = blocks.add(Block { steps, end: f.blocks[b].end.copy() });
+    }
+    mut new = f;
+    new.blocks = blocks;
+    new.locals = d.locals;
+    new.values = d.values;
+    new
+}
+
+impl Dropper {
+    /// The drops of a block, each with the position of the step that it comes before.
+    fn drops(mut self, f: Function, b: Id<Block>, effects: List<(Int, Effect)>, held: Held) -> List<
+        (Int, StepKind),
+    > {
+        mut found: List<(Int, StepKind)> = [];
+        mut now = held.copy();
+        mut next = 0;
+        for i, s in f.blocks[b].steps.enumerate() {
+            val left = match s.kind {
+                .Store(place, _) => match self.paths.find(place) {
+                    some(path) if path.is_exact => self.left_in(f, now, path.path, []),
+                    _ => if f.kind_of(f.type_of(place)) == .Plain {
+                        []
+                    } else {
+                        [StepKind.Drop(place.copy(), [])]
+                    }
+                }
+                .End(l) => match self.paths.of_locals[l] {
+                    some(path) => self.left_in(f, now, path, []),
+                    none => [],
+                }
+                .Let(_, _) | .Drop(_, _) => [],
+            };
+            for d in own left { found.push((i, d)); }
+            while next < effects.len() && effects[next].0 == i {
+                now.step(effects[next].1);
+                next += 1;
+            }
+        }
+        found
+    }
+
+    /// Destroys what a path still has, in the order of the fields (R2005).
+    fn left_in(mut self, f: Function, now: Held, path: Int, when: List<Condition>) -> List<
+        StepKind,
+    > {
+        val place = self.paths.all[path].place.copy();
+        val ty = self.paths.all[path].ty;
+        if f.kind_of(ty) == .Plain { return []; }
+        match now.content(self.paths.run(path)) {
+            .Empty => return [],
+            .Full => return [.Drop(place, when.copy())],
+            .Mixed => {}
+        }
+        val rest = Run { first: path, end: path + 1 };
+        mut conditions = when.copy();
+        match now.content(rest) {
+            // Taking the whole value takes its parts.
+            .Empty => return [],
+            .Full => {}
+            .Mixed => conditions.push((self.flag(path), true)),
+        }
+        val inside = self.paths.inside(path);
+        if inside.is_empty() { return [.Drop(place, conditions)]; }
+        mut found: List<StepKind> = [];
+        for i, part in f.facts_of(ty).fields.enumerate() {
+            val here = place.part(.Field(i));
+            match inside.find(fn(n) => self.paths.all[n].place == here) {
+                some(n) => found.extend(self.left_in(f, now, n, when)),
+                none => {
+                    if f.kind_of(part) != .Plain { found.push(.Drop(here, conditions.copy())); }
+                }
+            }
+        }
+        found
+    }
+
+    /// The flag of a path.
+    fn flag(mut self, path: Int) -> Id<Local> {
+        if self.flags.find(fn(x) => x.0 == path) is some((_, l)) { return l; }
+        val l = self.locals.add(Local {
+            name: "",
+            ty: self.bool,
+            owner: .Function,
+            variable: none,
+            starts_empty: false,
+        });
+        self.flags.push((path, l));
+        l
+    }
+
+    /// The steps of a block with its drops, and with those that set the flags.
+    fn block(
+        mut self,
+        f: Function,
+        b: Id<Block>,
+        effects: List<(Int, Effect)>,
+        drops: List<(Int, StepKind)>,
+    ) -> List<Step> {
+        mut steps: List<Step> = [];
+        val somewhere = f.blocks.ids().find(fn(x) => !f.blocks[x].steps.is_empty());
+        if b == f.blocks.ids()[0] && somewhere is some(first) {
+            // Any step will do: these come from no place in the source.
+            val s = f.blocks[first].steps[0].copy();
+            for (path, l) in self.flags.copy() {
+                val is_full = f.params.contains(self.paths.all[path].place.local);
+                self.set(l, s, &steps, is_full);
+            }
+        }
+        mut (next_drop, next_effect) = (0, 0);
+        for i, s in f.blocks[b].steps.enumerate() {
+            while next_drop < drops.len() && drops[next_drop].0 == i {
+                steps.push(Step { kind: drops[next_drop].1.copy(), ..s.copy() });
+                next_drop += 1;
+            }
+            // A value that was just moved has to be used directly, so its flag changes before.
+            mut after: List<Run> = [];
+            while next_effect < effects.len() && effects[next_effect].0 == i {
+                match effects[next_effect].1 {
+                    .Take(run) | .Clear(run) => { self.set_all(run, s, &steps, is_full: false); }
+                    .Fill(run) => after.push(run),
+                    .Read(_) => {}
+                }
+                next_effect += 1;
+            }
+            steps.push(s.copy());
+            for run in after { self.set_all(run, s, &steps, is_full: true); }
+        }
+        steps
+    }
+
+    /// Sets the flags of these paths.
+    fn set_all(mut self, run: Run, s: Step, mut steps: List<Step>, is_full: Bool) -> () {
+        for (path, l) in self.flags.copy() {
+            if run.first <= path && path < run.end { self.set(l, s, &steps, is_full); }
+        }
+    }
+
+    /// Sets a flag. The steps belong to the same place in the source as `s`.
+    fn set(mut self, flag: Id<Local>, s: Step, mut steps: List<Step>, is_full: Bool) -> () {
+        val v = self.values.add(Value { ty: self.bool });
+        steps.push(Step { kind: .Let(v, .Literal(Literal.Bool(is_full))), ..s.copy() });
+        steps.push(Step { kind: .Store(Place.whole(flag), v), ..s.copy() });
+    }
+}

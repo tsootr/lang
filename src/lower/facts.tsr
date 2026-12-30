@@ -1,0 +1,120 @@
+import ~/base.{Id};
+import ~/names.{Known, Place};
+import ~/sir.{Facts, Kind};
+import ~/traits.{Implementations, Solver};
+import ~/types.{Program, Type};
+
+/// Finds out what SIR has to know about types, each of them once.
+struct Learned {
+    solver: Solver,
+    /// What implements the traits.
+    all: Implementations,
+    /// The facts of types without a type parameter: they are the same everywhere.
+    everywhere: Map<Id<Type>, Facts>,
+    /// Those of the others, which depend on the bounds of the function.
+    here: Map<Id<Type>, Facts>,
+}
+
+impl Learned {
+    /// Nothing is known yet.
+    fn new(p: Program, all: Implementations) -> Learned => Learned {
+        solver: Solver.new(p),
+        all: all.copy(),
+        everywhere: [:],
+        here: [:],
+    };
+
+    /// Begins a new body, where the bounds of the declarations around it hold.
+    fn at(mut self, p: Program, place: Place) -> () {
+        self.solver.at(p, place);
+        self.here.clear();
+    }
+
+    /// The facts about a type.
+    fn of(mut self, p: Program, t: Id<Type>) -> Facts {
+        val depends = self.solver.types.contents(t).parameter;
+        val known = if depends { self.here[t] } else { self.everywhere[t] };
+        if known is some(facts) { return facts.copy(); }
+        // A type can have itself in it, behind a `Box`. That adds nothing new.
+        val first = Facts {
+            kind: .Moved,
+            can_copy: false,
+            has_drop: false,
+            drops_quietly: true,
+            fields: [],
+            inside: none,
+        };
+        self.note(t, first, depends);
+        val facts = self.find(p, t);
+        self.note(t, facts, depends);
+        facts
+    }
+
+    /// The type with its associated types replaced by what they are.
+    fn settled(mut self, p: Program, t: Id<Type>) -> Id<Type> {
+        self.solver.settled(p, self.all, t, steps: 0)
+    }
+
+    /// Keeps the facts about a type.
+    fn note(mut self, t: Id<Type>, facts: Facts, depends: Bool) -> () {
+        if depends { self.here[t] = facts.copy(); } else { self.everywhere[t] = facts.copy(); }
+    }
+
+    /// The same for a type that wasn't asked for before.
+    fn find(mut self, p: Program, t: Id<Type>) -> Facts {
+        val kind: Kind = if self.is(p, t, .Plain) {
+            .Plain
+        } else if self.solver.is_cheap(p, self.all, t) {
+            .Shared
+        } else {
+            .Moved
+        };
+        mut inside: Option<Id<Type>> = none;
+        val (fields, stored) = match self.solver.types[t].copy() {
+            .Tuple(parts) => (parts.copy(), parts),
+            .Array(item, _) => ([], [item]),
+            .Errors(members) => ([], members),
+            .Declared(d, arguments) => {
+                if [Known.Box, .Rc, .Arc].any(fn(k) => p.names.known.get(k) == some(d)) {
+                    inside = arguments.first();
+                }
+                mut parts: List<Id<Type>> = [];
+                for part in self.solver.stored_in(p, d, arguments) {
+                    parts.push(self.settled(p, part));
+                }
+                (if p.items[d] is .Struct(_, _) { parts.copy() } else { [] }, parts)
+            }
+            _ => ([], []),
+        };
+        val has_drop = kind != .Plain && self.solver.has_drop(p, self.all, t);
+        Facts {
+            kind,
+            can_copy: kind != .Moved || self.is(p, t, .Copy),
+            has_drop,
+            drops_quietly: kind == .Plain
+                || !has_drop && self.is_known(t) && self.all_quiet(p, stored),
+            fields,
+            inside,
+        }
+    }
+
+    /// Whether a type implements this trait of the library. A derive written in Tsootr can be
+    /// why that isn't known; then nothing is reported because of it.
+    fn is(mut self, p: Program, t: Id<Type>, k: Known) -> Bool {
+        self.solver.known_traits(p, [k]).any(
+            fn(b) => self.solver.implements(p, self.all, t, b) != .No,
+        )
+    }
+
+    /// Whether the parts of a value show everything that runs when it is destroyed. A type
+    /// parameter, a function and a trait type can be anything.
+    fn is_known(self, t: Id<Type>) -> Bool => match self.solver.types[t] {
+        .Param(_) | .SelfType | .Associated(_, _) | .Any(_) | .Function(_) => false,
+        _ => true,
+    };
+
+    /// Whether each of these types is destroyed quietly.
+    fn all_quiet(mut self, p: Program, those: List<Id<Type>>) -> Bool {
+        those.all(fn(part) => self.of(p, part).drops_quietly)
+    }
+}

@@ -6,10 +6,17 @@ import ~/types.{program_of};
 val DECLARED: Str = """
     struct P \{ x: Int, y: Bool \}
     struct O \{ p: P, n: Int \}
+    struct D \{ p: P, s: Str \}
+    impl Drop for D \{ fn drop(mut self) -> () \{\} \}
     fn make() -> P => P \{ x: 1, y: true \};
     fn eat(own p: P) -> Int => p.x;
     fn look(p: P) -> Int => p.x;
     fn both(a: P, own b: P) -> Int => a.x;
+    fn change(mut p: P) -> () \{ p.x = 2; \}
+    @derive(Copy) struct C \{ s: Str, n: Int \}
+    fn keep(own s: Str) -> () \{\}
+    fn hold(own k: C) -> () \{\}
+    fn read(s: Str) -> () \{\}
 
     """;
 
@@ -19,15 +26,17 @@ fn owned(f: Str) -> (Str, List<Str>) {
     val (program, _) = program_of("{DECLARED}{f}");
     val (bodies, _, wrong) = check_bodies(program, check_traits(program).0);
     assert(wrong.is_empty(), "the text has an error of types");
-    val (functions, problems) = check_ownership(program, lower_bodies(program, bodies).0);
-    val last = functions.ids().last() ?? panic("there are functions");
+    val (functions, problems) = check_ownership(program, bodies, lower_bodies(program, bodies).0);
+    val last = functions.all.ids().last() ?? panic("there are functions");
     val errors = problems.map(fn(d) => "{d.code} {d.rule} {program.text(d.at)}");
-    (functions[last].show(program), errors)
+    (functions.all[last].show(program), errors)
 }
 
-/// The errors of a function with this body and the variables `p`, `o` and `c`.
+/// The errors of a function with this body and these variables.
 fn errors(body: Str) -> List<Str> {
-    owned("fn f(own p: P, own o: O, lent: P, c: Bool) -> () \{ {body} \}").1
+    owned(
+        "fn f(own p: P, own o: O, own s: Str, own d: D, own k: C, lent: P, mut m: P, c: Bool) -> () \{ {body} \}",
+    ).1
 }
 
 /// Its drops, block by block.
@@ -36,42 +45,113 @@ fn drops(body: Str) -> List<Str> {
     shown.lines().map(fn(l) => l.trim()).filter(fn(l) => l.starts_with("drop"))
 }
 
-test "R0323 to R0379: what an owner can't do" for (body, error) in [
+/// The steps of `f` that take a value, or copy one that isn't plain.
+fn uses(body: Str) -> List<Str> {
+    val shown = owned("fn f(own s: Str, own p: P, c: Bool) -> () \{ {body} \}").0;
+    shown
+        .lines()
+        .map(fn(l) => l.trim())
+        .filter_map(fn(l) {
+            val (_, op) = try l.split_once(" = ");
+            val is_use = op.starts_with("move s")
+                || op.starts_with("copy s")
+                || op.starts_with("move p");
+            if is_use { some(op) } else { none }
+        })
+}
+
+test "R0320: the last use moves, and an earlier one copies a text" for (body, found) in [
+    ("keep(s);", ["move s"]),
+    ("read(s); keep(s);", ["move s"]),
+    ("keep(s); read(s);", ["copy s"]),
+    ("keep(s); keep(s);", ["copy s", "move s"]),
+    ("while c \{ keep(s); \}", ["copy s"]),
+    ("val n = p.x; eat(p);", ["move p"]),
+    ("if c \{ keep(s); \} else \{ keep(s); \}", ["move s", "move s"]),
+    ("eat(p); p = make(); eat(p);", ["move p", "move p"]),
+    ("while c \{ eat(p); p = make(); \}", ["move p"]),
+] {
+    expect(uses(body) == found);
+}
+
+test "R0322 to R0379: a value that is used later" for (body, error) in [
+    ("hold(k); k.n;  hold(k);", "E0302 R0322 k"),
+    ("if c \{ hold(k); \} read(k.s);", "E0302 R0322 k"),
+    ("while c \{ hold(k); \}", "E0302 R0324 k"),
+    ("while c \{ eat(p); \}", "E0301 R0324 p"),
     ("eat(p); look(p);", "E0301 R0323 p"),
-    ("eat(o.p); look(o.p);", "E0301 R0323 o.p"),
+    ("eat(o.p); look(o.p);", "E0301 R0323 o"),
     ("eat(o.p); val a = o;", "E0301 R0323 o"),
-    ("val a = o; val b = o.n;", "E0301 R0323 o.n"),
-    ("val a = o; o.n = 1;", "E0301 R0323 o.n"),
+    ("val a = o; val b = o.n;", "E0301 R0323 o"),
+    ("val a = o; o.n = 1;", "E0301 R0323 o"),
     ("if c \{ eat(p); \} look(p);", "E0301 R0323 p"),
     ("if c \{ eat(p); \} else \{ return; \} look(p);", "E0301 R0323 p"),
     ("val a = c && eat(p) == 1; look(p);", "E0301 R0323 p"),
     ("eat(p); p.x; look(p); look(p);", "E0301 R0323 p"),
-    ("eat(lent);", "E0303 R0326 lent"),
     ("both(p, p);", "E0301 R0379 p"),
 ] {
     expect(errors(body) == [error]);
 }
 
-test "what an owner can do" for body in [
+test "R0326, R0327, R0328 and R0331: a place that has to keep its value" for (body, error) in [
+    ("eat(lent);", "E0303 R0326 lent"),
+    ("eat(m);", "E0303 R0327 m"),
+    ("if c \{ eat(m); return; \}", "E0303 R0327 m"),
+    ("val a = m; val n = 1 + 1; m = a;", "E0303 R0328 m"),
+    ("m = m; if c \{ eat(m); \} else \{ val a = m; m = P \{ x: 1, y: true \}; \}", "E0303 R0327 m"),
+    ("eat(d.p);", "E0303 R0331 d.p"),
+] {
+    expect(errors(body) == [error]);
+}
+
+test "R0376 and R0377: a variable without a value" for (body, error) in [
+    ("val x: P; look(x);", "E0304 R0376 x"),
+    ("val x: Int; if c \{ x = 1; \} x + 1;", "E0304 R0376 x"),
+    ("val x: Int; x = 1; x = 2;", "E0304 R0377 x"),
+    ("val x: Int; while c \{ x = 1; \}", "E0304 R0377 x"),
+] {
+    expect(errors(body) == [error]);
+}
+
+test "what is allowed" for body in [
     "eat(o.p); val a = o.n;",
     "eat(p); p = make(); eat(p);",
     "eat(o.p); o.p = make(); val a = o;",
     "if c \{ eat(p); return; \} look(p);",
     "if c \{ eat(p); \} else \{ eat(p); \}",
     "eat(p); p;",
+    "val a = m; m = P \{ x: 1, y: true \}; eat(a);",
+    "val x: Int; if c \{ x = 1; \} else \{ x = 2; \} x + 1;",
+    "mut x: Int; x = 1; x = 2;",
+    "change(&p); change(&o.p); eat(p);",
 ] {
     expect(errors(body) == []);
 }
 
-test "R2003, R2005: what is left is destroyed" for (body, dropped) in [
+test "R2001 to R2005: what is left is destroyed" for (body, dropped) in [
     ("", ["drop o", "drop p"]),
     ("eat(p);", ["drop o"]),
     ("eat(o.p);", ["drop p"]),
     ("val a = make(); eat(p);", ["drop a", "drop o"]),
     ("make();", ["drop tmp3", "drop o", "drop p"]),
     ("p = make();", ["drop p", "drop o", "drop p"]),
-    ("if c \{ eat(p); \}", ["drop p", "drop o"]),
     ("if c \{ return; \} eat(p);", ["drop o", "drop p", "drop o"]),
+    (
+        "val x: P; if c \{ x = make(); \} else \{ return; \}",
+        ["drop o", "drop p", "drop x", "drop o", "drop p"],
+    ),
+] {
+    expect(drops(body) == dropped);
+}
+
+test "R0325: a value that one way moves is destroyed at the end of its scope" for (
+    body,
+    dropped,
+) in [
+    ("if c \{ eat(p); \}", ["drop o", "drop p if tmp4"]),
+    ("if c \{ eat(o.p); \}", ["drop o.p if tmp4", "drop p"]),
+    ("if c \{ eat(p); \} p = make();", ["drop p if tmp4", "drop o", "drop p"]),
+    ("while c \{ eat(p); return; \}", ["drop o", "drop o", "drop p"]),
 ] {
     expect(drops(body) == dropped);
 }
