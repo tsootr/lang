@@ -33,8 +33,15 @@ fn mistakes(p: Program, f: Function) -> List<Str> {
         c.uses(f.blocks[b].end.uses(), known);
         c.end(p, f, f.blocks[b].end);
         if !c.here.is_empty() { c.name(show_end(f.blocks[b].end)); }
-        c.direct_uses(f, b);
     }
+    // A value can be used on the other side of a step that can panic.
+    val later = f.blocks.ids().filter_map(
+        fn(b) => match f.blocks[b].end {
+            .OrPanic(next, _) => some(next),
+            _ => none,
+        },
+    );
+    for b in f.blocks.ids() { if !later.contains(b) { c.direct_uses(f, b); } }
     for i, inside in f.closures.enumerate() {
         for w in mistakes(p, inside) { c.wrong.push("closure {i}: {w}"); }
     }
@@ -257,7 +264,7 @@ impl Checker {
             .If(v, _, _) => self.same(p, f.values[v].ty, p.types.known.bool),
             .Return(v) => self.same(p, f.values[v].ty, f.result),
             .Missing => self.wrong.push("a block has no end"),
-            .Goto(_) | .Nowhere => {}
+            .Goto(_) | .OrPanic(_, _) | .Panicking | .Nowhere => {}
             .Switch(_, cases, _) => {
                 if cases.is_empty() { self.wrong.push("a `switch` has no cases"); }
             }
@@ -267,8 +274,20 @@ impl Checker {
     /// A value that isn't plain is used once, by the next step that isn't an
     /// `end`, a `drop` or the change of a flag. Other moves can stand between, because a call
     /// needs all its arguments at the same time.
-    fn direct_uses(mut self, f: Function, b: Id<Block>) -> () {
+    fn direct_uses(mut self, f: Function, first: Id<Block>) -> () {
         mut waiting: List<Id<Value>> = [];
+        mut b = first;
+        self.direct_uses_in(f, b, &waiting);
+        while f.blocks[b].end is .OrPanic(next, _) {
+            b = next;
+            self.direct_uses_in(f, b, &waiting);
+        }
+        for v in f.blocks[b].end.uses() { waiting.retain(fn(w) => w != v); }
+        if !(f.blocks[b].end is .Nowhere) { self.still_waiting(waiting); }
+    }
+
+    /// The same for the steps of one block. `waiting` are the values that nothing has used yet.
+    fn direct_uses_in(mut self, f: Function, b: Id<Block>, mut waiting: List<Id<Value>>) -> () {
         for s in f.blocks[b].steps {
             for v in s.kind.uses() { waiting.retain(fn(w) => w != v); }
             match s.kind {
@@ -287,8 +306,6 @@ impl Checker {
                 }
             }
         }
-        for v in f.blocks[b].end.uses() { waiting.retain(fn(w) => w != v); }
-        if !(f.blocks[b].end is .Nowhere) { self.still_waiting(waiting); }
     }
 
     /// A value that isn't plain is used by the next step, or somebody forgets to

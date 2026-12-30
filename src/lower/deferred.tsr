@@ -1,0 +1,155 @@
+import ~/base.{Id, Span};
+import ~/check.{Body, Expr};
+import ~/sir.{Block, Local, Place, StepKind, Value};
+import ~/types.{Program};
+
+// The actions of `defer` and `errdefer`. An action has steps wherever its scope is left:
+//
+//     defer log(a);
+//     if c { return; }      →   log(a), then the function returns
+//     work();               →   if it panics: log(a), then the panic goes on
+//                               log(a) at the end of the scope
+
+/// Something that is undone when its scope is left.
+@derive(Plain, Eq)
+enum InUse {
+    /// Its value is destroyed, or its borrow ends.
+    Local(Id<Local>),
+    /// It runs (R2021).
+    Action(Id<Action>),
+}
+
+impl InUse {
+    /// The local that it is.
+    fn local(self) -> Option<Id<Local>> => match self {
+        .Local(l) => some(l),
+        .Action(_) => none,
+    };
+}
+
+/// The action of a `defer`, or of an `errdefer`.
+@derive(Plain)
+struct Action { on_error: Bool, value: Id<Expr> }
+
+/// How a scope is left. A panic is the third way.
+@derive(Plain, Eq)
+enum Leaving {
+    Normal,
+    /// By `fail`, or by a `try` that passes on an error or a `none` (R2023).
+    WithError,
+}
+
+/// A block that runs an action after a panic, with what is there for it (R2025).
+struct AfterPanic {
+    action: Id<Action>,
+    block: Id<Block>,
+    in_use: List<InUse>,
+    variables: List<Option<Id<Local>>>,
+}
+
+impl Builder {
+    /// `defer`: the action waits until its scope is left.
+    fn deferred(mut self, on_error: Bool, value: Id<Expr>) -> () {
+        val a = self.now.actions.add(Action { on_error, value });
+        self.now.in_use.push(.Action(a));
+    }
+
+    /// The steps of an action. What came into use after it has ended already.
+    fn run_action(mut self, p: Program, body: Body, a: Id<Action>) -> () {
+        if self.effect(p, body, self.now.actions[a].value).is_some() { return; }
+        // It never ends, so nothing comes after it.
+        self.now.block = self.new_block();
+        self.now.has_unreached = true;
+    }
+
+    /// Undoes what came into use since there were `length` entries, with a value that is needed
+    /// behind it. While an action runs, the value waits in a local.
+    fn undo_behind(
+        mut self,
+        p: Program,
+        body: Body,
+        v: Id<Value>,
+        length: Int,
+        at: Span,
+        of: Id<Expr>,
+        why: Leaving,
+    ) -> Id<Value> {
+        val runs = self.now.in_use.slice(length..self.now.in_use.len()).any(
+            fn(x) => x is .Action(_),
+        );
+        if !runs {
+            self.undo(p, body, length, at, of, why);
+            return v;
+        }
+        val ty = self.now.values[v].ty;
+        val waiting = Place.whole(self.new_local(ty));
+        self.step(.Store(waiting.copy(), v), at, of);
+        self.undo(p, body, length, at, of, why);
+        self.make(.Use(waiting), ty, at, of)
+    }
+
+    // ---- After a panic ---------------------------------------------------------------
+
+    /// Whether a step can panic. Destroying a value can, if the value is still there, which `own`
+    /// finds out.
+    fn can_panic(self, s: StepKind) -> Bool => match s {
+        .Let(_, op) => op.can_panic() || op.place().map_or(false, has_element),
+        .Open(l, by) => by is .Index(_, _, _, _, _)
+            || self.now.locals[l].stands_for.copy().map_or(false, has_element),
+        // The rest of a `subscript` runs there.
+        .Close(l) => self.now.locals[l].stands_for.copy().map_or(
+            false,
+            fn(place) => place.parts.last() is some(.Lent(_)),
+        ),
+        .Yield(_) => true,
+        .End(l) | .Store(Place { local: l, .. }, _) => {
+            !self.now.facts[self.now.locals[l].ty].map_or(false, fn(facts) => facts.drops_quietly)
+        }
+        .Has(_, _) | .Drop(_, _) => false,
+    };
+
+    /// Ends the block behind a step that can panic, if a `defer` is waiting. The next block is
+    /// open.
+    fn or_panic(mut self) -> () {
+        if self.now.in_panic { return; }
+        val panic_at = self.next_after_panic(self.now.in_use.copy()) ?? return;
+        val next = self.new_block();
+        self.finish(.OrPanic(next, panic: panic_at));
+        self.now.block = next;
+    }
+
+    /// The block with the last action of this list, where a panic leads to.
+    fn next_after_panic(mut self, own in_use: List<InUse>) -> Option<Id<Block>> {
+        mut left = in_use;
+        loop {
+            val a = match try left.pop() {
+                .Action(a) if !self.now.actions[a].on_error => a,
+                _ => continue,
+            };
+            if self.now.after_panic[a] is some(b) { return some(b); }
+            val block = self.new_block();
+            self.now.after_panic[a] = block;
+            val variables = self.now.variables.copy();
+            self.now.unfinished.push(AfterPanic { action: a, block, in_use: left, variables });
+            return some(block);
+        }
+    }
+
+    /// The steps after the panics of a function, whose other steps are done.
+    fn finish_after_panics(mut self, p: Program, body: Body) -> () {
+        self.now.in_panic = true;
+        while self.now.unfinished.pop() is some(x) {
+            self.now.block = x.block;
+            self.now.in_use = x.in_use;
+            self.now.variables = x.variables;
+            self.run_action(p, body, x.action);
+            match self.next_after_panic(self.now.in_use.copy()) {
+                some(b) => self.finish(.Goto(b)),
+                none => self.finish(.Panicking),
+            }
+        }
+    }
+}
+
+/// Whether a place has an element in it, which may not be there.
+fn has_element(place: Place) -> Bool => place.parts.any(fn(part) => part is .Element(_));

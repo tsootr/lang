@@ -141,7 +141,7 @@ impl Builder {
                 return none;
             }
             .Continue(id) => {
-                self.next_pass(body, id, e);
+                self.next_pass(p, body, id, e);
                 return none;
             }
             .Yield(of) => {
@@ -165,7 +165,7 @@ impl Builder {
                     some(v) => try self.value(p, body, v),
                     none => self.unit(p, at, e),
                 };
-                self.leave(p, v, at, e, is_error: false);
+                self.leave(p, body, v, at, e, .Normal);
                 return none;
             }
             .Match(value, arms, changes) => {
@@ -193,16 +193,14 @@ impl Builder {
         };
         // R0451: what the closures of a chain borrow is borrowed until it is used up.
         val kept = if keeps_closures(p, body, e) {
-            self.now.in_use.slice(outside..self.now.in_use.len()).filter(
-                fn(l) => self.now.borrowed.contains(l),
-            )
+            self.locals_since(outside).filter(fn(l) => self.now.borrowed.contains(l))
         } else {
             []
         };
-        self.now.in_use.retain(fn(l) => !kept.contains(l));
-        self.end_since(outside, at, e);
-        self.now.in_use.extend(kept);
-        some(v)
+        self.now.in_use.retain(fn(x) => x.local().map_or(true, fn(l) => !kept.contains(l)));
+        val result = self.undo_behind(p, body, v, outside, at, e, .Normal);
+        for l in kept { self.now.in_use.push(.Local(l)); }
+        some(result)
     }
 
     /// Calls something that can fail with these errors, which go to the innermost handler. `none`
@@ -262,7 +260,7 @@ impl Builder {
             }
             _ => { _ = try self.held(p, body, e); }
         }
-        self.end_since(outside, at, e);
+        self.end_since(p, body, outside, at, e);
         some(())
     }
 
@@ -286,19 +284,19 @@ impl Builder {
                     val v = try self.value(p, body, e);
                     val to = self.local_of(l);
                     self.step(.Store(Place.whole(to), v), body.locals[l].at, e);
-                    self.now.in_use.push(to);
+                    self.now.in_use.push(.Local(to));
                 }
                 .Later(l) => {
                     val to = self.local_of(l);
                     self.now.locals[to].starts_empty = true;
-                    self.now.in_use.push(to);
+                    self.now.in_use.push(.Local(to));
                 }
                 .Assign(to, e) => {
                     // R0207: what the place needs is computed first.
                     val place = try self.place_for(p, body, to, changes: true);
                     val v = try self.value(p, body, e);
                     self.step(.Store(place, v), body.exprs[to].at, to);
-                    self.end_since(outside, body.exprs[to].at, to);
+                    self.end_since(p, body, outside, body.exprs[to].at, to);
                 }
                 .Change(to, operator, e) => {
                     // R0208: the value is computed before the place is read.
@@ -320,7 +318,7 @@ impl Builder {
                         e,
                     );
                     self.step(.Store(place, new), body.exprs[to].at, to);
-                    self.end_since(outside, body.exprs[to].at, to);
+                    self.end_since(p, body, outside, body.exprs[to].at, to);
                 }
                 .ChangeBy(to, f, types, e) => {
                     val place = try self.place_for(p, body, to, changes: true);
@@ -328,11 +326,11 @@ impl Builder {
                     val ty = body.exprs[to].ty;
                     val new = self.make(.Call(f, types, values), ty, body.exprs[e].at, e);
                     self.step(.Store(place, new), body.exprs[to].at, to);
-                    self.end_since(outside, body.exprs[to].at, to);
+                    self.end_since(p, body, outside, body.exprs[to].at, to);
                 }
                 .Guard(condition, other) => try self.guarded(p, body, condition, other),
                 .Put(map, key, value) => try self.put_entry(p, body, map, key, value),
-                .Defer(_, _, _) => panic("`later` leaves this out"),
+                .Defer(on_error, value, _) => self.deferred(on_error, value),
                 .Expression(e) | .Discard(e) => try self.effect(p, body, e),
             }
         }
@@ -447,7 +445,7 @@ impl Builder {
             // R0310: what a `subscript` lends of a variable that the call changes is copied here,
             // so that the borrow ends before the call.
             val is_changed = body.root_variable(e).map_or(false, fn(l) => changed.contains(l));
-            val borrows = self.now.in_use.slice(before..self.now.in_use.len()).any(
+            val borrows = self.locals_since(before).any(
                 fn(l) => self.now.locals[l].stands_for.is_some(),
             );
             if how == .Borrow && is_changed && borrows {
@@ -748,7 +746,7 @@ impl Builder {
             no = some(other);
         } else {
             self.open(other, now);
-            self.go_out(&no, length, body.exprs[condition].at, condition);
+            self.go_out(p, body, &no, length, body.exprs[condition].at, condition, .Normal);
         }
         self.open(yes, now);
         some(())
@@ -763,7 +761,7 @@ impl Builder {
         if self.test(p, body, e, &no, length).is_some() {
             val v = self.make(.Literal(.Bool(true)), bool, at, e);
             self.step(.Store(result.copy(), v), at, e);
-            self.end_since(length, at, e);
+            self.end_since(p, body, length, at, e);
             self.go_to(&join);
         }
         if no is some(b) {
@@ -818,7 +816,7 @@ impl Builder {
         mut (no, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
         if self.test(p, body, condition, &no, length).is_some()
             && self.branch(p, body, some(then), result).is_some() {
-            self.end_since(length, at, e);
+            self.end_since(p, body, length, at, e);
             self.go_to(&join);
         }
         if no is some(block) {
@@ -877,7 +875,7 @@ impl Builder {
         };
         if is_right_next && self.value(p, body, right) is some(r) {
             self.step(.Store(Place.whole(result), r), at, e);
-            self.end_since(length, at, e);
+            self.end_since(p, body, length, at, e);
             self.go_to(&join);
         }
         if skip is some(block) {

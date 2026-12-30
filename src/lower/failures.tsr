@@ -66,18 +66,37 @@ impl Builder {
     // ---- Leaving the function --------------------------------------------------------
 
     /// Leaves the function with a value, or with an error.
-    fn leave(mut self, p: Program, v: Id<Value>, at: Span, of: Id<Expr>, is_error: Bool) -> () {
+    fn leave(
+        mut self,
+        p: Program,
+        body: Body,
+        v: Id<Value>,
+        at: Span,
+        of: Id<Expr>,
+        why: Leaving,
+    ) -> () {
+        self.leave_with(p, body, v, at, of, why, if why == .WithError { ERR } else { OK });
+    }
+
+    /// The same, where the variant of the `Result` is known.
+    fn leave_with(
+        mut self,
+        p: Program,
+        body: Body,
+        v: Id<Value>,
+        at: Span,
+        of: Id<Expr>,
+        why: Leaving,
+        variant: Int,
+    ) -> () {
         mut out = v;
         if self.now.fails != p.types.known.never {
-            out = self.make(
-                .Variant(if is_error { ERR } else { OK }, [v]),
-                self.now.result,
-                at,
-                of,
-            );
+            out = self.make(.Variant(variant, [v]), self.now.result, at, of);
         }
         // The list stays for the other branches.
-        for l in self.now.in_use.reversed() { self.end(l, at, of); }
+        val in_use = self.now.in_use.copy();
+        out = self.undo_behind(p, body, out, length: 0, at, of, why);
+        self.now.in_use = in_use;
         self.finish(.Return(out));
     }
 
@@ -125,10 +144,10 @@ impl Builder {
                 match context {
                     some(text) => {
                         if self.explained(p, body, error, text, e) is some(new) {
-                            self.leave(p, new, at, e, is_error: true);
+                            self.leave(p, body, new, at, e, .WithError);
                         }
                     }
-                    none => self.leave(p, error, at, e, is_error: true),
+                    none => self.leave(p, body, error, at, e, .WithError),
                 }
                 self.now.handlers.push(handler);
             }
@@ -137,7 +156,7 @@ impl Builder {
                 val error = if from == ty { v } else { self.make(.Widen(v), ty, at, e) };
                 self.step(.Store(Place.whole(c.error), error), at, e);
                 mut block = c.block;
-                self.go_out(&block, c.length, at, e);
+                self.go_out(p, body, &block, c.length, at, e, .WithError);
                 self.now.handlers.push(.Catch(Caught { block, ..c }));
             }
         }
@@ -250,7 +269,7 @@ impl Builder {
     ) -> () {
         val v = self.value(p, body, error) ?? return;
         val new = self.as_error(p, body, v, body.exprs[error].ty, self.now.fails, ways, e);
-        self.leave(p, new, body.exprs[e].at, e, is_error: true);
+        self.leave(p, body, new, body.exprs[e].at, e, .WithError);
     }
 
     // ---- `catch` ---------------------------------------------------------------------
@@ -280,9 +299,9 @@ impl Builder {
         };
         if block is some(b) {
             self.open(b, length);
-            self.now.in_use.push(error);
+            self.now.in_use.push(.Local(error));
             if self.recovered(p, body, error, handler, result, length, e).is_some() {
-                self.end_since(length, body.exprs[e].at, e);
+                self.end_since(p, body, length, body.exprs[e].at, e);
                 self.go_to(&join);
             }
         }
@@ -306,7 +325,7 @@ impl Builder {
         match handler {
             .Value(other) => {
                 // Nothing needs the error.
-                self.end_since(length, at, e);
+                self.end_since(p, body, length, at, e);
                 self.branch(p, body, some(other), result)
             }
             .Named(l, block) => {
@@ -390,8 +409,8 @@ impl Builder {
         val v = self.make(.Use(error.copy()), from, at, e);
         val new = self.as_error(p, body, v, from, want, ways, e);
         self.step(.Store(Place.whole(to), new), at, e);
-        self.end_since(length, at, e);
-        self.now.in_use.push(to);
+        self.end_since(p, body, length, at, e);
+        self.now.in_use.push(.Local(to));
         self.now.variables[l.index()] = some(to);
         to
     }
@@ -430,7 +449,8 @@ impl Builder {
         self.open(no, length);
         self.learn(p, self.now.success);
         val nothing = self.make(.Variant(NONE, []), self.now.success, at, e);
-        self.leave(p, nothing, at, e, is_error: false);
+        // R2023: for `errdefer`, a `none` counts as an error.
+        self.leave_with(p, body, nothing, at, e, .WithError, OK);
         self.open(yes, length);
         some(self.make(.Use(self.in_variant(p, whole, ty, SOME)), body.exprs[e].ty, at, e))
     }

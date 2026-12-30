@@ -75,6 +75,13 @@
 //! One that outlives the expression around it takes the values, with a `use` of each. Any other
 //! borrows the variables, up to the `close` behind its call or its chain.
 //!
+//! # Panics
+//!
+//! A panic destroys what is there, and the program has no steps for that. But a `defer` runs its
+//! action then. So where one is in scope, a block ends behind each step that can panic, with two
+//! ways: `goto block 2, or block 5 after a panic`. Block 5 has the action. Its end is
+//! `panicking`: the panic goes on.
+//!
 //! # Two forms
 //!
 //! `lower` writes `use p` where the program needs the value of a place, and an
@@ -93,7 +100,7 @@
 //!
 //! - every value is made once, before all its uses, and has the right type;
 //! - a value that isn't plain is used once, and directly: only an `end`, a
-//!   `drop` or the change of a flag can stand between. So nothing that has to
+//!   `drop`, the change of a flag or the way past a panic can stand between. So nothing that has to
 //!   be destroyed waits in a value: what waits is in a local, where `own`
 //!   sees it.
 //!
@@ -425,6 +432,11 @@ pub enum End {
     /// always does.
     Switch(Id<Value>, List<(Literal, Id<Block>)>, other: Option<Id<Block>>),
     Return(Id<Value>),
+    /// The last step of the block can panic. After it, the program goes on at `next`, or at
+    /// `panic`, where a deferred action runs.
+    OrPanic(next: Id<Block>, panic: Id<Block>),
+    /// A deferred action has run after a panic, which goes on.
+    Panicking,
     /// Never reached, because the call before it doesn't come back.
     Nowhere,
     /// The block isn't finished. Only while it is made.
@@ -578,6 +590,34 @@ impl Function {
     }
 }
 
+impl Function {
+    /// The function without the blocks to which no way leads.
+    pub fn without_unreached(own self) -> Function {
+        mut order = [self.blocks.ids()[0]];
+        mut next = 0;
+        while next < order.len() {
+            for b in self.blocks[order[next]].end.next() {
+                if !order.contains(b) { order.push(b); }
+            }
+            next += 1;
+        }
+        if order.len() == self.blocks.len() { return self; }
+        order.sort_by_key(fn(b) => b.index());
+        mut blocks: Table<Block> = Table.new();
+        mut numbers: Map<Id<Block>, Id<Block>> = [:];
+        for b in order { numbers[b] = blocks.add(self.blocks[b].copy()); }
+        for b in blocks.ids() {
+            val end = blocks[b].end.renumbered(
+                fn(old) => numbers.get(old) ?? panic("a way leads to the block"),
+            );
+            blocks[b].end = end;
+        }
+        mut new = self;
+        new.blocks = blocks;
+        new
+    }
+}
+
 impl Op {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
@@ -650,7 +690,7 @@ impl End {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .If(v, _, _) | .Return(v) | .Switch(v, _, _) => [v],
-        .Goto(_) | .Nowhere | .Missing => [],
+        .Goto(_) | .OrPanic(_, _) | .Panicking | .Nowhere | .Missing => [],
     };
 
     /// The blocks that can come next.
@@ -662,6 +702,20 @@ impl End {
             if other is some(b) { all.push(b); }
             all
         }
-        .Return(_) | .Nowhere | .Missing => [],
+        .OrPanic(next, panic) => [next, panic],
+        .Return(_) | .Panicking | .Nowhere | .Missing => [],
+    };
+
+    /// The same end, with another number for each block.
+    fn renumbered(self, new: fn(Id<Block>) -> Id<Block>) -> End => match self {
+        .Goto(b) => .Goto(new(b)),
+        .If(v, then, other) => .If(v, then: new(then), other: new(other)),
+        .Switch(v, cases, other) => .Switch(
+            v,
+            cases.map(fn((l, b)) => (l.copy(), new(b))),
+            other: other.map(fn(b) => new(b)),
+        ),
+        .OrPanic(next, panic) => .OrPanic(next: new(next), panic: new(panic)),
+        .Return(_) | .Panicking | .Nowhere | .Missing => self.copy(),
     };
 }

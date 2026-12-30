@@ -59,9 +59,19 @@ struct InWork {
     closures: List<Function>,
     /// The block that gets the next step.
     block: Id<Block>,
-    /// The locals in use, in the order in which they were filled. They are
-    /// destroyed in reverse (R2003).
-    in_use: List<Id<Local>>,
+    /// What is undone when its scope is left, in the order in which it began. It ends in reverse
+    /// (R2003, R2004).
+    in_use: List<InUse>,
+    /// The actions of all `defer` that were reached.
+    actions: Table<Action>,
+    /// The block where each action runs after a panic, if there is one.
+    after_panic: Map<Id<Action>, Id<Block>>,
+    /// Those of these blocks that have no steps yet.
+    unfinished: List<AfterPanic>,
+    /// Whether the steps run after a panic. Another one ends the program (R2012).
+    in_panic: Bool,
+    /// Whether there can be blocks to which no way leads.
+    has_unreached: Bool,
     /// Those of them through which closures borrow.
     borrowed: Set<Id<Local>>,
     /// The local of each variable of the body, if this function has it.
@@ -94,6 +104,11 @@ impl InWork {
             closures: [],
             block,
             in_use: [],
+            actions: Table.new(),
+            after_panic: [:],
+            unfinished: [],
+            in_panic: false,
+            has_unreached: false,
             borrowed: Set.new(),
             variables: [],
             named: Set.new(),
@@ -107,23 +122,22 @@ impl InWork {
     }
 
     /// The finished function.
-    fn function(
-        own self,
-        name: Str,
-        kept: Option<Kept>,
-        own params: List<Id<Local>>,
-    ) -> Function => Function {
-        name,
-        body: self.body,
-        kept,
-        params,
-        result: self.result,
-        locals: self.locals,
-        values: self.values,
-        blocks: self.blocks,
-        facts: self.facts,
-        closures: self.closures,
-    };
+    fn function(own self, name: Str, kept: Option<Kept>, own params: List<Id<Local>>) -> Function {
+        val has_unreached = self.has_unreached;
+        val made = Function {
+            name,
+            body: self.body,
+            kept,
+            params,
+            result: self.result,
+            locals: self.locals,
+            values: self.values,
+            blocks: self.blocks,
+            facts: self.facts,
+            closures: self.closures,
+        };
+        if has_unreached { made.without_unreached() } else { made }
+    }
 }
 
 impl Builder {
@@ -215,14 +229,17 @@ impl Builder {
         patterns: List<(Id<Pattern>, Id<Local>)>,
         of: Id<Expr>,
     ) -> () {
-        self.now.in_use.extend(params.filter(fn(l) => self.now.locals[l].owner == .Function));
+        for l in params {
+            if self.now.locals[l].owner == .Function { self.now.in_use.push(.Local(l)); }
+        }
         for (q, whole) in patterns {
             _ = self.take_apart(p, body, Place.whole(whole), q, of)
                 ?? panic("a parameter takes every value (R0434)");
         }
         if self.value(p, body, of) is some(v) {
-            self.leave(p, v, body.exprs[of].at, of, is_error: false);
+            self.leave(p, body, v, body.exprs[of].at, of, .Normal);
         }
+        self.finish_after_panics(p, body);
     }
 
     // ---- Types -------------------------------------------------------------------
@@ -255,7 +272,9 @@ impl Builder {
 
     /// Adds a step to the block that is being filled.
     fn step(mut self, own kind: StepKind, at: Span, of: Id<Expr>) -> () {
+        val is_risky = self.now.actions.len() > 0 && self.can_panic(kind);
         self.now.blocks[self.now.block].steps.push(Step { kind, at, of });
+        if is_risky { self.or_panic(); }
     }
 
     /// The value that a new step makes. Its type is known already.
@@ -298,7 +317,7 @@ impl Builder {
     /// A new local that is in use from now on. The caller fills it.
     fn temporary(mut self, ty: Id<Type>) -> Id<Local> {
         val l = self.new_local(ty);
-        self.now.in_use.push(l);
+        self.now.in_use.push(.Local(l));
         l
     }
 
@@ -312,10 +331,36 @@ impl Builder {
         stands_for: none,
     });
 
-    /// Ends the locals that came into use since there were `length` of them.
-    fn end_since(mut self, length: Int, at: Span, of: Id<Expr>) -> () {
+    /// The locals that came into use since there were `length` entries.
+    fn locals_since(self, length: Int) -> List<Id<Local>> => self.now.in_use.slice(
+        length..self.now.in_use.len(),
+    ).filter_map(fn(x) => x.local());
+
+    /// Undoes what came into use since there were `length` entries, at the end of a scope.
+    fn end_since(mut self, p: Program, body: Body, length: Int, at: Span, of: Id<Expr>) -> () {
+        self.undo(p, body, length, at, of, .Normal);
+    }
+
+    /// The same for a scope that is left in this way.
+    fn undo(
+        mut self,
+        p: Program,
+        body: Body,
+        length: Int,
+        at: Span,
+        of: Id<Expr>,
+        why: Leaving,
+    ) -> () {
         while self.now.in_use.len() > length {
-            if self.now.in_use.pop() is some(l) { self.end(l, at, of); }
+            match self.now.in_use.pop() {
+                some(.Local(l)) => self.end(l, at, of),
+                some(.Action(a)) => {
+                    if why == .WithError || !self.now.actions[a].on_error {
+                        self.run_action(p, body, a);
+                    }
+                }
+                none => {}
+            }
         }
     }
 
@@ -328,11 +373,11 @@ impl Builder {
     /// Ends the borrows among the locals that came into use since there were `length` of them,
     /// except the last ones, which came after there were `last`.
     fn close_since(mut self, length: Int, last: Int, at: Span, of: Id<Expr>) -> () {
-        val all = self.now.in_use.slice(length..last);
+        val all = self.now.in_use.slice(length..last).filter_map(fn(x) => x.local());
         for l in all.reversed() {
             if self.now.locals[l].stands_for.is_none() { continue; }
             self.end(l, at, of);
-            self.now.in_use.retain(fn(x) => x != l);
+            self.now.in_use.retain(fn(x) => x != .Local(l));
         }
     }
 
@@ -345,11 +390,21 @@ impl Builder {
         self.finish(.Goto(next));
     }
 
-    /// The same for a way out of a part of the code: the locals that came into use since there
-    /// were `length` of them end. The list stays for the other ways.
-    fn go_out(mut self, mut to: Option<Id<Block>>, length: Int, at: Span, of: Id<Expr>) -> () {
-        val ended = self.now.in_use.slice(length..self.now.in_use.len());
-        for l in ended.reversed() { self.end(l, at, of); }
+    /// The same for a way out of a part of the code: what came into use since there were `length`
+    /// entries is undone. The list stays for the other ways.
+    fn go_out(
+        mut self,
+        p: Program,
+        body: Body,
+        mut to: Option<Id<Block>>,
+        length: Int,
+        at: Span,
+        of: Id<Expr>,
+        why: Leaving,
+    ) -> () {
+        val in_use = self.now.in_use.copy();
+        self.undo(p, body, length, at, of, why);
+        self.now.in_use = in_use;
         self.go_to(&to);
     }
 }
