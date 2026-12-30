@@ -60,10 +60,31 @@ impl Solver {
     }
 
     /// The bounds of a declaration hold from now on.
-    pub fn learn(mut self, g: Generics) -> () {
+    pub fn learn(mut self, p: Program, g: Generics) -> () {
         self.bounds.extend(g.bounds.copy());
-        self.given.extend(g.given.copy());
-        self.said.extend(g.said.copy());
+        // `where T.Item: Show` is about the `Item` of a trait, which another bound can say. Each
+        // round names one more level of `T.Item.Out`.
+        mut changed = g.bounds.any(fn(b) => self.types.contents(b.0).associated);
+        while changed {
+            changed = false;
+            for i in 0..self.bounds.len() {
+                val (t, b) = self.bounds[i];
+                val now = self.named(p, t);
+                if now != t {
+                    self.bounds[i] = (now, b);
+                    changed = true;
+                }
+            }
+        }
+        for s in g.said {
+            val of = self.named(p, s.of);
+            val from = self.full(p, s.bound, of);
+            self.said.push(Said { of, ..s.copy() });
+            for by in [some(from), none] {
+                val fact = (self.types.add(.Associated(of, name: s.name.copy(), from: by)), s.ty);
+                if !self.given.contains(fact) { self.given.push(fact); }
+            }
+        }
     }
 
     /// What the bound `trait_type` of a type parameter says about an associated type.
@@ -73,6 +94,38 @@ impl Solver {
         val about = self.said.filter(fn(s) => s.of == of && s.name == name);
         about.find(fn(s) => self.full(p, s.bound, of) == trait_type).map(fn(s) => s.ty)
     }
+
+    // ---- Which trait an associated type is of ------------------------------------
+
+    /// The type in which each `T.Output` says the trait whose `Output` it is. A type that takes
+    /// the place of `T` can have others with that name (R2307).
+    pub fn named(mut self, p: Program, t: Id<Type>) -> Id<Type> {
+        if !self.types.contents(t).associated { return t; }
+        if self.types[t].copy() is .Associated(of, name, from) {
+            val now = self.named(p, of);
+            val by = if from.is_some() { from } else { self.declaring(p, now, name) };
+            return self.types.add(.Associated(of: now, name, from: by));
+        }
+        val inside = self.types.parts(t);
+        mut new: List<Id<Type>> = [];
+        for part in inside { new.push(self.named(p, part)); }
+        if new == inside { t } else { self.types.with_parts(p.names, t, new) }
+    }
+
+    /// The one bound of a type parameter, or of a type like one, that declares `name`.
+    fn declaring(mut self, p: Program, of: Id<Type>, name: Str) -> Option<Id<Type>> {
+        if !self.is_like_param(of) { return none; }
+        val all = self.traits_of(p, of).filter(fn(b) => declares(p, self.types, b, name).is_some());
+        if all.len() != 1 { return none; }
+        // With `T: Add<T.Output>`, the name of the trait would have itself in it.
+        val asked = self.types.add(.Associated(of, name: name.copy(), from: none));
+        if self.types.has_part(all[0], asked) { none } else { some(all[0]) }
+    }
+
+    /// Whether only bounds say what this type can do.
+    pub fn is_like_param(self, t: Id<Type>) -> Bool => self.types[t] is .Param(_)
+        | .SelfType
+        | .Associated(_, _, _);
 
     // ---- What traits require -----------------------------------------------------
 
@@ -217,7 +270,7 @@ impl Solver {
         if steps > MOST_STEPS { return .Unknown; }
         val outer = self.open.outer(self.types, t);
         val now = self.settled(p, all, outer, steps);
-        val wanted = self.full(p, trait_type, now);
+        val wanted = self.settled_trait(p, all, self.full(p, trait_type, now), steps);
         val (d, arguments) = match self.types[wanted] {
             .Trait(d, arguments) => (d, arguments.copy()),
             _ => return .Unknown,
@@ -238,7 +291,7 @@ impl Solver {
             .Associated(of, _, _) if self.open.is_open(self.types, of) => return .Unknown,
             .Param(_) | .SelfType | .Associated(_, _, _) => {
                 val has = self.traits_of(p, now);
-                return self.among(has, d, arguments);
+                return self.among(p, has, d, arguments);
             }
             .Any(_) => {
                 val answer = self.of_any(p, now, wanted) ?? .No;
@@ -291,7 +344,7 @@ impl Solver {
             _ => return some(.Unknown),
         };
         val has = self.with_required(p, direct, t);
-        some(self.among(has, d, arguments))
+        some(self.among(p, has, d, arguments))
     }
 
     /// Whether each of these types implements the trait.
@@ -318,10 +371,18 @@ impl Solver {
 
     /// Whether a trait is among those that a type has. `T: Mul<Int> + Mul<Float>` has two
     /// that may fit.
-    fn among(mut self, has: List<Id<Type>>, d: Id<Declared>, arguments: List<Id<Type>>) -> Answer {
+    fn among(
+        mut self,
+        p: Program,
+        has: List<Id<Type>>,
+        d: Id<Declared>,
+        written: List<Id<Type>>,
+    ) -> Answer {
+        val arguments = written.map(fn(t) => self.named(p, t));
         mut fits: List<List<Id<Type>>> = [];
         mut is_broken = false;
-        for t in has {
+        for b in has {
+            val t = self.named(p, b);
             val given = match self.types[t] {
                 .Trait(other, given) if other == d => given.copy(),
                 .Wrong => {
@@ -589,9 +650,10 @@ impl Solver {
         p: Program,
         all: Implementations,
         t: Id<Type>,
-        trait_type: Id<Type>,
+        written: Id<Type>,
         name: Str,
     ) -> Option<Id<Type>> {
+        val trait_type = self.settled_trait(p, all, written, steps: 0);
         val now = self.settled(p, all, self.open.outer(self.types, t), steps: 0);
         val d = match self.types[trait_type] {
             .Trait(d, _) => d,
@@ -601,7 +663,11 @@ impl Solver {
             .Open(_) => return none,
             .Wrong | .Never => return some(self.types.known.wrong),
             .Param(_) | .SelfType | .Associated(_, _, _) | .Any(_) => {
-                val asked = self.types.add(.Associated(of: now, name: name.copy(), from: none));
+                // Its trait can depend on a type that is found out later.
+                if self.open.is_open(self.types, now) { return none; }
+                val wanted = self.named(p, trait_type);
+                val from = self.traits_of(p, now).find(fn(b) => self.named(p, b) == wanted);
+                val asked = self.types.add(.Associated(of: now, name: name.copy(), from));
                 return some(self.settled(p, all, asked, steps: 0));
             }
             _ => {}
@@ -637,15 +703,30 @@ impl Solver {
         val outer = self.open.outer(self.types, t);
         val inside = self.types.parts(outer);
         mut new: List<Id<Type>> = [];
-        for part in inside { new.push(self.settled(p, all, part, steps)); }
+        // The trait stays as the bound has it, so that the type is the same everywhere. Only what
+        // was open when it was put in may be known now.
+        val is_named = self.types[outer] is .Associated(_, _, some(_));
+        for i, part in inside.enumerate() {
+            new.push(
+                if is_named && i == 1 {
+                    self.open.whole(&self.types, p.names, part)
+                } else {
+                    self.settled(p, all, part, steps)
+                },
+            );
+        }
         val now = if new == inside { outer } else { self.types.with_parts(p.names, outer, new) };
-        if self.given.find(fn(g) => g.0 == now) is some((_, other)) {
-            return if other == now { now } else { self.settled(p, all, other, steps + 1) };
+        if self.given.find(fn(g) => g.0 == now) is some((_, other)) && other != now {
+            return self.settled(p, all, other, steps + 1);
         }
         val (of, name, from) = match self.types[now].copy() {
             .Associated(of, name, from) => (of, name, from),
             _ => return now,
         };
+        if from.is_none() && self.declaring(p, of, name) is some(by) {
+            val named = self.types.add(.Associated(of, name, from: some(by)));
+            return self.settled(p, all, named, steps + 1);
+        }
         // If the trait is known, only its implementation counts. An operator of two numbers has
         // none in the library.
         if from is some(trait_type) && self.is_concrete(of) {
@@ -657,6 +738,14 @@ impl Solver {
         } else {
             now
         }
+    }
+
+    /// The trait whose arguments are what they are here: `T: Add<U.Output>` can depend on what
+    /// another type gives.
+    fn settled_trait(mut self, p: Program, all: Implementations, t: Id<Type>, steps: Int) -> Id<
+        Type,
+    > {
+        if self.types.contents(t).associated { self.settled(p, all, t, steps + 1) } else { t }
     }
 
     /// Whether it is known which type this is, although its arguments may not be known.

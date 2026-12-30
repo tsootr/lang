@@ -1,0 +1,147 @@
+import ~/base.{Along, Id};
+import ~/names.{Block, Declared};
+import ~/types.{
+    AssociatedType,
+    BlockType,
+    ConstantType,
+    Field,
+    Generics,
+    ItemType,
+    Members,
+    Param,
+    Program,
+    Said,
+    Signature,
+    TraitType,
+    Type,
+    Variant,
+};
+
+/// Makes the types of all declarations what the bounds around them say: `T.Item` is the `Item`
+/// of one trait, or the type that a bound gives for it. `types` can't know it, because a bound
+/// can stand behind the type that needs it. Whoever puts a type in the place of `T` later finds
+/// the right `Item`, also if the type has another one (R2307).
+fn settle_declarations(mut p: Program, all: Implementations) -> () {
+    mut s = Solver.new(p);
+    // A bound is the name of a trait in the types that belong to it, so the bounds come first.
+    for d in p.names.declared.ids() {
+        val old = generics_of(p, d);
+        if old.bounds.is_empty() { continue; }
+        s.at(p, .Declared(d));
+        val new = s.generics(p, old);
+        match &p.items[d] {
+            .Struct(mut g, _) | .Enum(mut g, _) | .Alias(mut g, _) => { g = new; }
+            .Trait(mut t) => { t.generics = new; }
+            _ => {}
+        }
+    }
+    for f in p.names.functions.ids() {
+        if p.functions[f].generics.bounds.is_empty() { continue; }
+        s.at(p, .Function(f));
+        val new = s.generics(p, p.functions[f].generics);
+        p.functions[f].generics = new;
+    }
+    for b in p.names.blocks.ids() {
+        if p.blocks[b].generics.bounds.is_empty() { continue; }
+        s.at(p, .Block(b));
+        val new = s.generics(p, p.blocks[b].generics);
+        p.blocks[b].generics = new;
+    }
+    val items = Along.new(p.names.declared, fn(d, _) => s.item(p, all, d));
+    val functions = Along.new(p.names.functions, fn(f, _) {
+        s.at(p, .Function(f));
+        s.signature(p, all, p.functions[f])
+    });
+    val blocks = Along.new(p.names.blocks, fn(b, _) => s.block(p, all, b));
+    p.items = items;
+    p.functions = functions;
+    p.blocks = blocks;
+    p.types = s.types;
+}
+
+impl Solver {
+    /// The type as the bounds at this place have it.
+    fn here(mut self, p: Program, all: Implementations, t: Id<Type>) -> Id<Type> {
+        self.settled(p, all, t, steps: 0)
+    }
+
+    /// What a declaration is.
+    fn item(mut self, p: Program, all: Implementations, d: Id<Declared>) -> ItemType {
+        self.at(p, .Declared(d));
+        match p.items[d] {
+            .Function => .Function,
+            .Derive => .Derive,
+            .Constant(t) => .Constant(t.map(fn(x) => self.here(p, all, x))),
+            .Alias(g, t) => .Alias(g.copy(), self.here(p, all, t)),
+            .Struct(g, fields) => {
+                val new = fields.map(fn(f) => Field { ty: self.here(p, all, f.ty), ..f.copy() });
+                .Struct(g.copy(), new)
+            }
+            .Enum(g, variants) => {
+                mut new: List<Variant> = [];
+                for v in variants {
+                    val fields = v.fields.map(fn(f) => (f.0.copy(), self.here(p, all, f.1)));
+                    new.push(Variant { name: v.name.copy(), fields });
+                }
+                .Enum(g.copy(), new)
+            }
+            .Trait(t) => .Trait(TraitType {
+                generics: t.generics.copy(),
+                requires: t.requires.copy(),
+                members: self.members(p, all, t.members),
+            }),
+        }
+    }
+
+    /// An `impl` block.
+    fn block(mut self, p: Program, all: Implementations, b: Id<Block>) -> BlockType {
+        self.at(p, .Block(b));
+        BlockType {
+            generics: p.blocks[b].generics.copy(),
+            of: p.blocks[b].of,
+            for_type: p.blocks[b].for_type,
+            needs: p.blocks[b].needs.copy(),
+            members: self.members(p, all, p.blocks[b].members),
+        }
+    }
+
+    /// What stands in a trait or a block.
+    fn members(mut self, p: Program, all: Implementations, m: Members) -> Members => Members {
+        types: m.types.map(
+            fn(a) => AssociatedType { ty: a.ty.map(fn(t) => self.here(p, all, t)), ..a.copy() },
+        ),
+        constants: m.constants.map(
+            fn(c) => ConstantType { ty: self.here(p, all, c.ty), ..c.copy() },
+        ),
+        functions: m.functions.copy(),
+        subscripts: m.subscripts.map(fn(x) => self.signature(p, all, x)),
+    };
+
+    /// What a caller has to know of a function.
+    fn signature(mut self, p: Program, all: Implementations, f: Signature) -> Signature {
+        val params = f.params.map(fn(q) => Param { ty: self.here(p, all, q.ty), ..q.copy() });
+        Signature {
+            params,
+            result: self.here(p, all, f.result),
+            errors: self.here(p, all, f.errors),
+            ..f.copy(),
+        }
+    }
+
+    /// Type parameters and what is asked of them.
+    fn generics(mut self, p: Program, g: Generics) -> Generics {
+        mut new = g.copy();
+        new.bounds = g.bounds.map(fn(b) => (self.named(p, b.0), self.named(p, b.1)));
+        new.given = [];
+        new.said = [];
+        for x in g.said {
+            val of = self.named(p, x.of);
+            val bound = self.named(p, x.bound);
+            val from = self.full(p, bound, of);
+            val own_type = self.types.add(.Associated(of, name: x.name.copy(), from: some(from)));
+            new.given.push((own_type, x.ty));
+            new.said.push(Said { of, bound, ..x.copy() });
+        }
+        new
+    }
+}
