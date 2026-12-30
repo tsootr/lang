@@ -16,6 +16,19 @@ enum Access {
     Move,
 }
 
+/// All locals that borrow something.
+struct Loans {
+    /// In the order of the steps where they begin.
+    all: List<Loan>,
+    /// For each local, those that a use of it needs: its own one, the one of the local that it
+    /// stands for a part of, and so on.
+    through: Along<Local, List<Int>>,
+}
+
+/// For each value that stands for a place, the place that the function lends. The step that gets
+/// this value uses the place, and not the one that lends it.
+type Lent = Along<Value, Option<Use>>;
+
 /// A place that a step uses, and the expression that names it.
 @derive(Copy)
 struct Use { place: Place, how: Access, of: Id<Expr> }
@@ -31,79 +44,96 @@ struct Use { place: Place, how: Access, of: Id<Expr> }
 /// A borrow ends with the last step that uses the local. So the blocks are gone through
 /// backwards, and what is known at a step is which of these locals are used after it.
 fn check_borrows(p: Program, body: Body, f: Function, mut report: Report) -> () {
-    val loans = loans_of(f);
-    val later = used_after(f, loans);
+    val loans = Loans.of(f);
+    val later = loans.used_after(f);
     val lent = lent_in(f);
     for b in f.blocks.ids() {
-        mut now = at_end(f, loans, later, b);
+        mut now = loans.at_end(f, later, b);
         mut wrong: List<(Use, Int)> = [];
-        for s in f.blocks[b].steps.reversed() {
-            val uses = uses_of(f, s, lent);
-            for (u, i) in forbidden(body, f, loans, now, s, uses).reversed() {
-                wrong.push((u.copy(), i));
+        for n in (0..f.blocks[b].steps.len()).rev() {
+            val uses = uses_of(f, f.blocks[b].steps[n], lent);
+            for (u, i) in forbidden(
+                body,
+                f,
+                loans.all,
+                now,
+                f.blocks[b].steps[n],
+                uses,
+            ).reversed() { wrong.push((u.copy(), i)); }
+            if is_call(f.blocks[b].steps[n]) {
+                check_call(p, body, f, f.blocks[b].steps[n], uses, &report);
             }
-            if is_call(s) { check_call(p, body, f, s, uses, &report); }
-            before_step(f, loans, s, &now);
+            loans.before_step(f.blocks[b].steps[n], &now);
         }
         // The first one names what the others are a part of.
-        for (u, i) in wrong.reversed() { report.borrowed(p, body, f, u, loans[i]); }
+        for (u, i) in wrong.reversed() { report.borrowed(p, body, f, u, loans.all[i]); }
     }
-}
-
-/// All locals that borrow something, in the order of the steps.
-fn loans_of(f: Function) -> List<Loan> {
-    mut found: List<Loan> = [];
-    for b in f.blocks.ids() {
-        for s in f.blocks[b].steps {
-            // The same name can begin on several ways.
-            if s.kind is .Open(local, by) && !found.any(fn(l) => l.local == local) {
-                found.push(Loan { local, by: by.copy(), at: s.at });
-            }
-        }
-    }
-    found
 }
 
 // ---- What is used later ----------------------------------------------------------------
 
-/// For each block, the loans that are used in it or after it.
-fn used_after(f: Function, loans: List<Loan>) -> Along<Block, Bits> {
-    mut found = Along.new(f.blocks, fn(_, _) => Bits.new(loans.len()));
-    mut is_done = loans.is_empty();
-    while !is_done {
-        is_done = true;
-        for b in f.blocks.ids().reversed() {
-            mut now = at_end(f, loans, found, b);
-            for s in f.blocks[b].steps.reversed() { before_step(f, loans, s, &now); }
-            if found[b].add(now) { is_done = false; }
-        }
-    }
-    found
-}
-
-/// The loans that are used after the end of a block.
-fn at_end(f: Function, loans: List<Loan>, later: Along<Block, Bits>, b: Id<Block>) -> Bits {
-    mut now = Bits.new(loans.len());
-    for next in f.blocks[b].end.next() { _ = now.add(later[next]); }
-    now
-}
-
-/// From the loans that are used after a step to those that are used before it.
-fn before_step(f: Function, loans: List<Loan>, s: Step, mut now: Bits) -> () {
-    if loans.is_empty() { return; }
-    val place = match s.kind {
-        .Open(l, _) => {
-            for i, loan in loans.enumerate() {
-                if loan.local == l { now.set(Run { first: i, end: i + 1 }, is_in: false); }
+impl Loans {
+    fn of(f: Function) -> Loans {
+        mut all: List<Loan> = [];
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                // The same name can begin on several ways.
+                if s.kind is .Open(local, by) && !all.any(fn(l) => l.local == local) {
+                    all.push(Loan { local, by: by.copy(), at: s.at });
+                }
             }
-            return;
         }
-        .End(_) | .Has(_, _) | .Drop(_, _) => return,
-        _ => s.kind.place() ?? return,
-    };
-    val names = names_of(f, place);
-    for i, loan in loans.enumerate() {
-        if names.contains(loan.local) { now.set(Run { first: i, end: i + 1 }, is_in: true); }
+        mut through: Along<Local, List<Int>> = Along.new(f.locals, fn(_, _) => []);
+        if all.is_empty() { return Loans { all, through }; }
+        for l in f.locals.ids() {
+            for name in names_of(f, Place.whole(l)) {
+                if all.position(fn(loan) => loan.local == name) is some(i) { through[l].push(i); }
+            }
+        }
+        Loans { all, through }
+    }
+
+    /// For each block, the loans that are used in it or after it.
+    fn used_after(self, f: Function) -> Along<Block, Bits> {
+        mut found = Along.new(f.blocks, fn(_, _) => Bits.new(self.all.len()));
+        mut is_done = self.all.is_empty();
+        while !is_done {
+            is_done = true;
+            for b in f.blocks.ids().reversed() {
+                mut now = self.at_end(f, found, b);
+                for i in (0..f.blocks[b].steps.len()).rev() {
+                    self.before_step(f.blocks[b].steps[i], &now);
+                }
+                if found[b].add(now) { is_done = false; }
+            }
+        }
+        found
+    }
+
+    /// The loans that are used after the end of a block.
+    fn at_end(self, f: Function, later: Along<Block, Bits>, b: Id<Block>) -> Bits {
+        mut now = Bits.new(self.all.len());
+        for next in f.blocks[b].end.next() { _ = now.add(later[next]); }
+        now
+    }
+
+    /// From the loans that are used after a step to those that are used before it.
+    fn before_step(self, s: Step, mut now: Bits) -> () {
+        if self.all.is_empty() { return; }
+        match s.kind {
+            .Open(l, _) => {
+                if self.all.position(fn(loan) => loan.local == l) is some(i) {
+                    now.set(Run { first: i, end: i + 1 }, is_in: false);
+                }
+            }
+            .End(_) | .Has(_, _) | .Drop(_, _) => {}
+            _ => {
+                val place = s.kind.place() ?? return;
+                for i in self.through[place.local] {
+                    now.set(Run { first: i, end: i + 1 }, is_in: true);
+                }
+            }
+        }
     }
 }
 
@@ -121,29 +151,31 @@ fn names_of(f: Function, place: Place) -> List<Id<Local>> {
 
 // ---- What a step uses ------------------------------------------------------------------
 
-/// The places that the steps of a function lend, each with the value that stands for it. The step
-/// that gets this value uses the place, and not the one that lends it.
-fn lent_in(f: Function) -> List<(Id<Value>, Use)> {
-    mut found: List<(Id<Value>, Use)> = [];
-    for s in f.blocks.ids().flat_map(fn(b) => f.blocks[b].steps.copy()) {
-        match s.kind {
-            .Let(v, .Borrow(place)) => {
-                found.push((v, Use { place: place.copy(), how: .Look, of: s.of }));
+/// The places that the steps of a function lend.
+fn lent_in(f: Function) -> Lent {
+    mut found: Lent = Along.new(f.values, fn(_, _) => none);
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            match s.kind {
+                .Let(v, .Borrow(place)) => {
+                    found[v] = some(Use { place: place.copy(), how: .Look, of: s.of });
+                }
+                .Let(v, .Lend(place)) => {
+                    found[v] = some(Use { place: place.copy(), how: .Change, of: s.of });
+                }
+                .Let(v, op) if op.lent_as_other() is some(from) => {
+                    val same = found[from].copy();
+                    found[v] = same;
+                }
+                _ => {}
             }
-            .Let(v, .Lend(place)) => {
-                found.push((v, Use { place: place.copy(), how: .Change, of: s.of }));
-            }
-            .Let(v, op) if op.lent_as_other() is some(from) => {
-                if found.find(fn(x) => x.0 == from) is some((_, u)) { found.push((v, u.copy())); }
-            }
-            _ => {}
         }
     }
     found
 }
 
 /// The places that a step uses.
-fn uses_of(f: Function, s: Step, lent: List<(Id<Value>, Use)>) -> List<Use> {
+fn uses_of(f: Function, s: Step, lent: Lent) -> List<Use> {
     mut found = match s.kind {
         .Let(_, .Borrow(_)) | .Let(_, .Lend(_)) => return [],
         .Let(_, op) if op.lent_as_other().is_some() => return [],
@@ -166,9 +198,7 @@ fn uses_of(f: Function, s: Step, lent: List<(Id<Value>, Use)>) -> List<Use> {
         .Yield(place) => [Use { place: place.copy(), how: .Look, of: s.of }],
         .Open(_, _) | .Close(_) | .End(_) | .Has(_, _) | .Drop(_, _) => [],
     };
-    for v in s.kind.uses() {
-        if lent.find(fn(x) => x.0 == v) is some((_, u)) { found.push(u.copy()); }
-    }
+    for v in s.kind.uses() { if lent[v] is some(u) { found.push(u.copy()); } }
     found
 }
 
