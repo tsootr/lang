@@ -1,6 +1,6 @@
 import ~/base.{Id};
 import ~/check;
-import ~/check.{Body, Clause, Expr};
+import ~/check.{Body, Clause, count_params, Expr, Format};
 import ~/names.{DeclaredFunction};
 import ~/sir.{Block, Local, Op, Place, Value};
 import ~/types.{Program};
@@ -67,20 +67,74 @@ impl Builder {
         val (yes, no) = (self.new_block(), self.new_block());
         self.finish(.If(is_reported, then: yes, other: no));
         self.open(yes, length);
-        val text = match c.message {
-            some(m) => match self.lent(p, body, m, .Borrow) {
-                some(w) => some(some(self.now(p, body, m, w))),
-                none => none,
-            }
-            none => some(none),
-        };
-        if text is some(of_clause) {
+        if self.details(p, body, c) is some(text) {
             self.learn(p, p.types.known.unit);
-            _ = self.make(.Report(number, of_clause), p.types.known.unit, at, e);
+            _ = self.make(.Report(number, text), p.types.known.unit, at, e);
             self.end_since(p, body, length, at, e);
             self.finish(.Goto(no));
         }
         self.open(no, length);
+    }
+
+    /// What a report says about a clause behind its first line: its message (R1744), and the values
+    /// of the parameters and of `result` that it uses (R1745). `some(none)` if that is nothing, and
+    /// `none` if no block is open afterwards.
+    fn details(mut self, p: Program, body: Body, c: Clause) -> Option<Option<Id<Value>>> {
+        val (at, e) = (body.exprs[c.value].at, c.value);
+        mut (parts, shown): (List<Str>, List<Id<Local>>) = ([], []);
+        if c.message is some(m) {
+            parts.push("\n  message:  ");
+            shown.push(try self.shown(p, body, m, Format.plain()));
+        }
+        // The report of the function that uses a contract has the values.
+        if !(body.of is .Function(_)) {
+            mut before = "\n  values:   ";
+            for (l, of) in self.values_used(p, body, c.value) {
+                parts.push("{before}{body.locals[l].name} = ");
+                shown.push(try self.shown(p, body, of, Format.debug()));
+                before = ", ";
+            }
+        }
+        if shown.is_empty() { return some(none); }
+        parts.push("");
+        val ty = self.now.locals[shown[0]].ty;
+        val all = shown.map(fn(l) => self.make(.Use(Place.whole(l)), ty, at, e));
+        val text = self.make(.Join(parts, all), ty, at, e);
+        val whole = self.temporary(ty);
+        self.step(.Store(Place.whole(whole), text), at, e);
+        some(some(self.make(.Borrow(Place.whole(whole)), ty, at, e)))
+    }
+
+    /// The text of the value of an expression, in a local.
+    fn shown(mut self, p: Program, body: Body, e: Id<Expr>, format: Format) -> Option<Id<Local>> {
+        val at = body.exprs[e].at;
+        val ty = self.known_with(p, .Str, []);
+        self.learn(p, ty);
+        val w = try self.lent(p, body, e, .Borrow);
+        val read = self.now(p, body, e, w);
+        val text = self.make(.Show(read, format), ty, at, e);
+        val l = self.temporary(ty);
+        self.step(.Store(Place.whole(l), text), at, e);
+        some(l)
+    }
+
+    /// The variables from outside that a clause uses, in the order of the text, each with the
+    /// first expression that does. Those without a `Debug` are left out, and so is what only
+    /// `old(…)` uses.
+    fn values_used(mut self, p: Program, body: Body, e: Id<Expr>) -> List<
+        (Id<check.Local>, Id<Expr>),
+    > {
+        val outside = match body.of {
+            .After(_) => count_params(p, body) + 1,
+            .Invariants(_) => 1 + (p.fields(body.locals[body.locals.ids()[0]].ty) ?? []).len(),
+            _ => count_params(p, body),
+        };
+        mut found: List<(Id<check.Local>, Id<Expr>)> = [];
+        for (l, of) in variables_of(body, e) {
+            if l.index() >= outside || found.any(fn(x) => x.0 == l) { continue; }
+            if self.learned.is(p, body.locals[l].ty, .Debug) { found.push((l, of)); }
+        }
+        found
     }
 
     /// The parameters of invariants: `self`. The fields are names for its parts (R1728).
@@ -130,7 +184,7 @@ impl Builder {
             self.make(op, self.now.locals[l].ty, at, e)
         });
         val both = self.now.result;
-        val v = self.make(.Run(f, values), both, at, e);
+        val v = self.make(.Run(.Function(f), values), both, at, e);
         val success = self.now.success;
         if success == p.types.known.never && self.now.fails == success {
             self.finish(.Nowhere);
@@ -205,4 +259,13 @@ impl Builder {
 fn old_values_in(body: Body, e: Id<Expr>) -> List<Id<Expr>> => match body.exprs[e].kind {
     .Old(_) => [e],
     _ => body.exprs[e].parts().flat_map(fn(part) => old_values_in(body, part)),
+};
+
+/// The variables that an expression uses outside of `old(…)`, with the expressions that do.
+fn variables_of(body: Body, e: Id<Expr>) -> List<(Id<check.Local>, Id<Expr>)> => match (
+    body.exprs[e].kind
+) {
+    .Old(_) => [],
+    .Local(l) => [(l, e)],
+    _ => body.exprs[e].parts().flat_map(fn(part) => variables_of(body, part)),
 };

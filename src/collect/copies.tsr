@@ -1,5 +1,5 @@
 import ~/base.{Id, Table};
-import ~/check.{Bodies};
+import ~/check.{Bodies, Expr, Format};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
 import ~/sir;
@@ -24,6 +24,9 @@ impl Collector {
             self.learn(p, t);
         }
         mut (targets, blocks): (Map<Id<Value>, Target>, Table<sir.Block>) = ([:], Table.new());
+        mut report = self.report_of(p, bodies.all[f.body], i);
+        // Whether something is reported is known for each copy.
+        mut asks: Set<Id<Value>> = Set.new();
         for b in f.blocks.ids() {
             mut steps: List<Step> = [];
             for s in f.blocks[b].steps {
@@ -38,20 +41,34 @@ impl Collector {
                                     for t in arguments { _ = self.destroyer(p, t); }
                                 }
                             }
-                            targets[v] = target;
+                            val it = self.as_text(p, target);
+                            targets[v] = self.with_report(p, it, bodies, f, s.of, v, &report);
                         }
+                        if op is .IsReported { _ = asks.insert(v); }
+                        if op is .Run(.Function(g), _) {
+                            targets[v] = self.unchecked(p, g, i.copy());
+                        }
+                        if op is .Make(_) {
+                            val t = types[f.values[v].ty] ?? f.values[v].ty;
+                            if self.learned.of(p, t).has_invariant {
+                                targets[v] = self.invariant(t, owns: true);
+                            }
+                        }
+                        if op is .Report(_, _) { _ = self.help(p, .JoinTexts); }
                         if op is .Arithmetic(_, .Remainder, _)
                             && self.is_float(types[f.values[v].ty] ?? f.values[v].ty) {
                             _ = self.help(p, .FloatRest);
                         }
                         match op {
-                            .Show(x, _) => {
+                            .Show(x, format) => {
                                 val t = types[f.values[x].ty] ?? f.values[x].ty;
-                                if self.shown(p, t) is some(target) { targets[v] = target; }
+                                if self.shown(p, t, format) is some(target) { targets[v] = target; }
                             }
                             .Print(x) => {
                                 val t = types[f.values[x].ty] ?? f.values[x].ty;
-                                if self.shown(p, t) is some(target) { targets[v] = target; }
+                                if self.shown(p, t, Format.plain()) is some(target) {
+                                    targets[v] = target;
+                                }
                                 _ = self.help(p, .JoinTexts);
                                 _ = self.help(p, .WriteOut);
                             }
@@ -82,7 +99,17 @@ impl Collector {
                 }
                 steps.push(Step { kind, at: s.at, of: s.of, after: s.after });
             }
-            _ = blocks.add(sir.Block { steps, end: f.blocks[b].end.copy() });
+            val end: sir.End = match f.blocks[b].end {
+                .If(v, then, other) if asks.contains(v) => {
+                    .Goto(if report.is_some() { then } else { other })
+                }
+                .Broken(_) => {
+                    _ = self.help(p, .BrokenContract);
+                    f.blocks[b].end.copy()
+                }
+                _ => f.blocks[b].end.copy(),
+            };
+            _ = blocks.add(sir.Block { steps, end });
         }
         mut locals: Table<Local> = Table.new();
         for l in f.locals.ids() {
@@ -116,7 +143,7 @@ impl Collector {
                 if s.kind is .Drop(place, _) { _ = self.destroyer(p, function.type_of(place)); }
             }
         }
-        Code { function, targets }
+        Code { function, targets, report }
     }
 
     /// Refuses an associated type that two traits of a type give, as `Add` and `Sub` can.
@@ -157,17 +184,76 @@ impl Collector {
         for part in [facts.inside, facts.key] { if part is some(x) { self.learn(p, x); } }
     }
 
-    /// What gives the text of a value of this type. `none` for a text, which needs nothing.
-    fn shown(mut self, p: Program, t: Id<Type>) -> Option<Target> {
+    /// The same target, or for a clause that is a call of a contract, the copy of the contract that
+    /// writes about it. `e` is the expression of the step that makes `v`.
+    fn with_report(
+        mut self,
+        p: Program,
+        own target: Target,
+        bodies: Bodies,
+        f: sir.Function,
+        e: Id<Expr>,
+        v: Id<Value>,
+        mut report: Option<Report>,
+    ) -> Target {
+        if report.is_none() { return target; }
+        val n = clauses_of(bodies.all[f.body]).position(fn(c) => c.value == e) ?? return target;
+        val id = match target {
+            .Instance(id) => id,
+            _ => return target,
+        };
+        val g = match self.instances[id].of {
+            .Body(.Function(g)) if p.names.functions[g].item.is_contract() => g,
+            _ => return target,
+        };
+        if &report is some(mut r) {
+            r.asked[n] = v;
+            // The contract itself says which clause of it doesn't hold.
+            if r.clauses[n].starts_with("\n") { r.clauses[n] = ""; }
+        }
+        .Instance(self.instance(Instance { of: .Reporting(g), ..self.instances[id].copy() }))
+    }
+
+    /// The same target, or for a function that the compiler implements and that gives the text of a
+    /// number or a character, the one of the runtime.
+    fn as_text(mut self, p: Program, own target: Target) -> Target {
+        val (name, t) = match target {
+            .Builtin(g, _, on) => {
+                val t = match p.names.functions[g].owner {
+                    .Block(b) => p.blocks[b].for_type,
+                    _ => on ?? return target,
+                };
+                (p.functions[g].name.text.copy(), t)
+            }
+            _ => return target,
+        };
+        val format = match name {
+            "show" | "to_str" => Format.plain(),
+            "debug" => Format.debug(),
+            _ => return target,
+        };
+        match self.learned.solver.types[t] {
+            .Simple(s) if !s.is_fraction() => self.shown(p, t, format) ?? target,
+            _ => target,
+        }
+    }
+
+    /// What gives the text of a value of this type. `none` for a text as it is.
+    fn shown(mut self, p: Program, t: Id<Type>, format: Format) -> Option<Target> {
+        val is_debug = format.notation == .Debug;
         val s = match self.learned.solver.types[t] {
             .Simple(s) => s,
-            _ if self.is_text(p, t) => return none,
+            .Declared(d, _) if p.names.known_as(d) == some(.Str) => {
+                return if is_debug { some(.Instance(self.help(p, .Quoted))) } else { none };
+            }
+            _ if is_debug => return some(self.method_of(p, .Debug, "debug", t)),
             _ => return some(self.method_of(p, .Show, "show", t)),
         };
         val h: Helper = match s {
             .Bool => .ShowBool,
-            .Char => .ShowChar,
+            .Char => if is_debug { .QuoteChar } else { .ShowChar }
             .Duration => .ShowDuration,
+            .Float | .Float32 => .ShowFloat,
             _ if !s.is_whole() || s.size() > 8 => {
                 return some(.Later("a `{self.learned.solver.types.show(p.names, t)}` as text"));
             }

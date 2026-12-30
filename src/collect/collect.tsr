@@ -15,6 +15,7 @@
 //! 1. `resolve.tsr` finds what a call runs. For a method of a trait, the type decides it.
 //! 2. `copies.tsr` puts the types into the SIR of a function.
 //! 3. `destroy.tsr` writes the functions that destroy the values of a type.
+//! 4. `checks.tsr` writes those that check contracts around a call.
 //!
 //! # The standard library
 //!
@@ -74,7 +75,7 @@ impl Collected {
     /// The module of the library in which some code stands. `none` for that of another package, and
     /// for what the compiler writes.
     pub fn library_module(self, id: Id<Instance>) -> Option<Str> {
-        if self.instances[id].of is .Destroy(_) { return none; }
+        if self.instances[id].of.body().is_none() { return none; }
         val at = try first_place(self.copies[id].function);
         val m = self.program.packages.files[self.program.packages.file_at(at)].module;
         if self.program.packages.modules[m].package != self.program.packages.library {
@@ -110,8 +111,47 @@ pub struct Instance {
 pub enum Origin {
     /// The source.
     Body(BodyOf),
-    /// The compiler writes it: it destroys a value of this type.
+    /// The body of a contract, which also writes what a report says about the clause that doesn't
+    /// hold.
+    Reporting(Id<DeclaredFunction>),
+    // The compiler writes the others.
+    /// It destroys a value of this type.
     Destroy(Id<Type>),
+    /// It checks `requires`, and runs the function.
+    Requires(Id<DeclaredFunction>),
+    /// It runs the function, and checks the invariant of `self`.
+    Keeps(Id<DeclaredFunction>),
+    /// It panics if the invariant of a value of this type doesn't hold.
+    Invariant(Id<Type>, owns: Bool),
+}
+
+impl Origin {
+    /// The code in the source. `none` if the compiler writes it.
+    pub fn body(self) -> Option<BodyOf> => match self {
+        .Body(of) => some(of),
+        .Reporting(f) => some(.Function(f)),
+        _ => none,
+    };
+
+    /// The function that it is for.
+    pub fn function(self) -> Option<Id<DeclaredFunction>> => match self {
+        .Body(.Function(f)) | .Body(.Before(f)) | .Body(.After(f)) => some(f),
+        .Reporting(f) | .Requires(f) | .Keeps(f) => some(f),
+        _ => none,
+    };
+
+    /// Whether it says if conditions hold, and writes what a report says to the address of a text
+    /// that it gets first.
+    pub fn writes_report(self) -> Bool => match self {
+        .Reporting(_) | .Body(.Before(_)) | .Body(.Invariants(_)) => true,
+        _ => false,
+    };
+
+    /// Whether it consists of clauses of a function or a type. A stack trace leaves these out.
+    pub fn is_clauses(self) -> Bool => match self {
+        .Body(.Before(_)) | .Body(.After(_)) | .Body(.Invariants(_)) => true,
+        _ => false,
+    };
 }
 
 /// The SIR of an instance.
@@ -119,6 +159,8 @@ pub struct Code {
     pub function: sir.Function,
     /// What runs for each value that a call or a default value makes.
     pub targets: Map<Id<Value>, Target>,
+    /// For code that can find a broken contract.
+    pub report: Option<Report>,
 }
 
 /// What a call runs.
@@ -170,6 +212,12 @@ pub enum Helper {
     GoOn,
     /// The stack is used up.
     AtLimit,
+    /// A contract is broken.
+    BrokenContract,
+    /// The texts that `Debug` shows.
+    Quoted,
+    QuoteChar,
+    ShowFloat,
 }
 
 /// Those that every program needs.
@@ -208,6 +256,10 @@ impl Helper {
         .PanicUInts => "panic_uints",
         .GoOn => "go_on",
         .AtLimit => "at_limit",
+        .BrokenContract => "broken_contract",
+        .Quoted => "quoted",
+        .QuoteChar => "quote_char",
+        .ShowFloat => "show_float",
     };
 }
 
@@ -248,7 +300,7 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         known: Set.new(),
         later: [],
     };
-    _ = c.instance(Instance { of: .Body(.Function(main)), types: [], of_trait: none });
+    _ = c.checked(p, Instance { of: .Body(.Function(main)), types: [], of_trait: none });
     for h in needed { _ = c.help(p, h); }
     mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
         Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
@@ -256,13 +308,19 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
     );
     while copies.len() < c.instances.len() {
         val id = c.instances.id(copies.len());
-        val of = match c.instances[id].of {
-            .Body(of) => of,
-            .Destroy(t) => {
-                copies.push(c.destroying(p, t));
-                continue;
-            }
+        val i = c.instances[id].copy();
+        val written = match i.of {
+            .Destroy(t) => some(c.destroying(p, t)),
+            .Requires(f) => some(c.requiring(p, f, i)),
+            .Keeps(f) => some(c.keeping_code(p, f, i)),
+            .Invariant(t, owns) => some(c.invariant_code(p, t, owns)),
+            .Body(_) | .Reporting(_) => none,
         };
+        if written is some(code) {
+            copies.push(code);
+            continue;
+        }
+        val of = i.of.body() ?? panic("this code is in the source");
         if !functions.has(of) {
             val first = bodies.all.len();
             p.types = c.learned.solver.types.copy();
@@ -281,7 +339,6 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         }
         // The checks say what they can't do yet.
         if !functions.has(of) || !problems.is_empty() { break; }
-        val i = c.instances[id].copy();
         copies.push(c.copy_of(p, functions[of], bodies, i));
     }
     problems.extend(c.later);
@@ -336,10 +393,8 @@ impl Collector {
     fn missing(self, functions: Functions, done: Int) -> List<Place> {
         mut places: List<Place> = [];
         for id in self.instances.ids_after(done) {
-            val of = match self.instances[id].of {
-                .Body(of) if !functions.has(of) => of,
-                _ => continue,
-            };
+            val of = self.instances[id].of.body() ?? continue;
+            if functions.has(of) { continue; }
             val place = place_of(of);
             if !places.contains(place) { places.push(place); }
         }

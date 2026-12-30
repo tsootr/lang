@@ -66,6 +66,10 @@ struct Now {
     is_shown: Bool,
     /// Where the address for the result is, if the function writes it into memory.
     result: Option<Id<Slot>>,
+    /// Where the text of a report lies, for code that can find a broken contract.
+    report: Home,
+    /// The texts that the contracts in clauses have written, for the value of each call.
+    asked: Map<Id<sir.Value>, Address>,
 }
 
 impl Now {
@@ -85,6 +89,8 @@ impl Now {
             after: .Nothing,
             is_shown: true,
             result: none,
+            report: .Nowhere,
+            asked: [:],
         }
     }
 }
@@ -109,21 +115,27 @@ impl Translator {
     {
         val module = all.library_module(id);
         self.now = Now.new(all.copies[id].function);
-        // A stack trace shows only what the program itself has written.
-        self.now.is_shown = module.is_none() && all.instances[id].of is .Body(_);
-        _ = self.body(all, all.copies[id]);
+        val of = all.instances[id].of;
+        // A stack trace shows only what the program itself has written. The report of a contract
+        // can name a call in a clause of the library.
+        self.now.is_shown = of.is_clauses() || module.is_none() && of.body().is_some();
+        _ = self.body(all, all.copies[id], of.writes_report());
         Function {
             name: all.copies[id].function.name.copy(),
             slots: self.now.slots.take(),
             words: self.now.words.take(),
             blocks: self.now.blocks.take(),
             is_checked: module != some("runtime"),
+            is_hidden: of.is_clauses(),
         }
     }
 
     /// The steps of a function. `none` if it can't become machine code yet.
-    fn body(mut self, all: Collected, code: Code) -> Option<()> {
-        self.take_arguments(all, code.function);
+    fn body(mut self, all: Collected, code: Code, writes_report: Bool) -> Option<()> {
+        self.take_arguments(all, code.function, writes_report);
+        if code.report.is_some() && !writes_report {
+            self.now.report = .At(self.new_memory(size: TEXT, align: 8));
+        }
         try self.find_homes(all, code.function);
         val first = self.start_of(code.function.blocks.ids()[0]);
         self.finish(.Goto(first));
@@ -139,7 +151,7 @@ impl Translator {
                 try self.step(all, code, s);
             }
             self.now.after = .Nothing;
-            val end = try self.end(all, code.function, code.function.blocks[b].end);
+            val end = try self.end(all, code, code.function.blocks[b].end);
             self.finish(end);
         }
         some(())
@@ -222,7 +234,7 @@ impl Translator {
     // ---- Arguments and results ---------------------------------------------------
 
     /// Puts the arguments where the locals are.
-    fn take_arguments(mut self, all: Collected, f: sir.Function) -> () {
+    fn take_arguments(mut self, all: Collected, f: sir.Function, writes_report: Bool) -> () {
         mut words: List<Id<Word>> = [];
         mut stores: List<(Address, Id<Word>, Width)> = [];
         val result = self.layouts.of(all, f.result);
@@ -232,6 +244,13 @@ impl Translator {
             words.push(w);
             stores.push((at, w, .Eight));
             self.now.result = at.slot();
+        }
+        if writes_report {
+            val at = self.new_memory(size: 8, align: 8);
+            val w = self.new_word(.Whole);
+            words.push(w);
+            stores.push((at, w, .Eight));
+            self.now.report = .Behind(at.slot() ?? panic("the memory is a slot"));
         }
         for l in f.params {
             val layout = self.layouts.of(all, f.locals[l].ty);
@@ -281,7 +300,7 @@ impl Translator {
     }
 
     /// How a block ends.
-    fn end(mut self, all: Collected, f: sir.Function, e: sir.End) -> Option<End> => match e {
+    fn end(mut self, all: Collected, code: Code, e: sir.End) -> Option<End> => match e {
         .Goto(next) => some(.Goto(self.start_of(next))),
         .If(v, then, other) => {
             val (yes, no) = (self.start_of(then), self.start_of(other));
@@ -291,7 +310,7 @@ impl Translator {
             mut numbers: List<(Int, Id<Block>)> = [];
             for (literal, b) in cases {
                 val n = number_of(literal)
-                    ?? return self.refuse(somewhere(f), "a `match` of these values");
+                    ?? return self.refuse(somewhere(code.function), "a `match` of these values");
                 numbers.push((n, self.start_of(b)));
             }
             // Without another block, one of the numbers is always the right one.
@@ -301,15 +320,20 @@ impl Translator {
             };
             some(.Switch(self.word(v), numbers, other: last))
         }
-        .Return(v) => some(.Return(self.give_back(all, f, v))),
+        .Return(v) => some(.Return(self.give_back(all, code.function, v))),
         .Nowhere => some(.Nowhere),
         .Panicking(_, _) => {
             try self.run(all, .GoOn, [], none);
             some(.Nowhere)
         }
         .OrPanic(_, _) => panic("`own` puts these blocks together"),
-        .OrStopped(_, _) => self.refuse(somewhere(f), "tasks"),
-        .Broken(_) => self.refuse(somewhere(f), "contracts"),
+        .OrStopped(_, _) => self.refuse(somewhere(code.function), "tasks"),
+        .Broken(after) => {
+            self.now.after = after;
+            self.broken(all, code);
+            self.now.after = .Nothing;
+            some(.Nowhere)
+        }
         .Missing => panic("`sir` checks that every block has an end"),
     };
 
@@ -337,7 +361,7 @@ impl Translator {
 
     /// Says at its name what `main` can't do yet.
     fn refuse_main(mut self, all: Collected, what: Str) -> () {
-        if all.instances[all.instances.ids()[0]].of is .Body(.Function(f)) {
+        if all.instances[all.instances.ids()[0]].of.function() is some(f) {
             _ = self.refuse<()>(all.program.functions[f].name.at, what);
         }
     }
@@ -499,7 +523,16 @@ impl Translator {
             }
             .Make(values) => {
                 val layout = self.layouts.of(all, ty);
-                some(self.made(all, layout, layout.fields, all.facts_of(ty).fields, values))
+                val held = self.made(all, layout, layout.fields, all.facts_of(ty).fields, values);
+                if code.targets.get(v) is some(.Instance(id)) {
+                    val arguments = match held {
+                        .At(there) => [self.address_word(there)],
+                        _ => [],
+                    };
+                    // R1729
+                    _ = self.call(all, .Instance(id), arguments, all.program.types.known.unit, at);
+                }
+                some(held)
             }
             .Variant(n, values) => {
                 val layout = self.layouts.of(all, ty);
@@ -572,8 +605,11 @@ impl Translator {
                 val equal = self.number(1);
                 some(.Word(self.compare(tag, comparison, equal, signed: false)))
             }
-            .Call(_, _, values) | .Collection(.Next, values) => {
+            .Call(_, _, values) | .Run(_, values) | .Collection(.Next, values) => {
                 val target = code.targets.get(v) ?? panic("`collect` knows what every call runs");
+                if target is .Instance(id) && all.instances[id].of.writes_report() {
+                    return some(self.check(all, code, id, op, values, v, at));
+                }
                 self.call_target(all, code.function, target, values, ty, at)
             }
             .LeftOut(_) => match code.targets.get(v) {
@@ -588,8 +624,15 @@ impl Translator {
                 }
                 _ => self.refuse(at, "this constant"),
             }
+            .Report(n, text) => {
+                try self.report(all, code, n, text, at);
+                some(.Nothing)
+            }
+            .IsReported => some(.Word(self.number(if code.report.is_some() { 1 } else { 0 }))),
             .Show(x, format) => {
-                if format != Format.plain() { return self.refuse(at, "this format"); }
+                if format != Format.plain() && format != Format.debug() {
+                    return self.refuse(at, "this format");
+                }
                 some(.At(try self.shown(all, code, v, x, at)))
             }
             .Join(parts, values) => {

@@ -1,7 +1,6 @@
-import ~/base.{Id, Span, Table};
+import ~/base.{Id, Table};
 import ~/names.{DeclaredFunction, Known};
-import ~/sir;
-import ~/sir.{AfterPanic, Block, End, Facts, Literal, Local, Op, Place, StepKind, Value};
+import ~/sir.{AfterPanic, Block, End, Facts, Literal, Local, Op, Place};
 import ~/types.{Program, Type, WholeNumber};
 
 // The function that destroys a value of a type:
@@ -14,16 +13,6 @@ import ~/types.{Program, Type, WholeNumber};
 // The `drop` of the type runs first, and then its parts are destroyed (R2005, R2060). If one of
 // them panics, the others still are (R2011). So all of this is there twice: on the way after a
 // panic, nothing follows another one (R2012).
-
-/// Writes the function for one type.
-struct Destroyer {
-    f: sir.Function,
-    /// The value. The caller lends it, and doesn't look at it again.
-    value: Id<Local>,
-    targets: Map<Id<Value>, Target>,
-    /// All steps come from here. No stack trace shows it.
-    at: Span,
-}
 
 impl Collector {
     /// What destroys a value of this type. `none` if nothing has to be done.
@@ -106,27 +95,16 @@ impl Collector {
         if whole.inside is some(item) { all.push(item); }
         for x in all { facts[x] = self.learned.of(p, x); }
         val (drop_of, drop_trait) = self.drop_method(p);
-        mut locals: Table<Local> = Table.new();
-        val value = locals.add(local(t, .Returned));
-        mut d = Destroyer {
-            f: sir.Function {
-                name: "\{drop {self.learned.solver.types.show(p.names, t)}\}",
-                body: Table.new().next(),
-                kept: none,
-                params: [value],
-                result: known.unit,
-                locals,
-                values: Table.new(),
-                blocks: Table.new(),
-                in_use: Table.new(),
-                facts,
-                closures: [],
-            },
-            value,
-            targets: [:],
-            at: p.functions[drop_of].name.at,
-        };
-        val first = d.f.blocks.add(Block { steps: [], end: .Missing });
+        // The caller lends the value, and doesn't look at it again.
+        mut d = Writer.new(
+            "\{drop {self.learned.solver.types.show(p.names, t)}\}",
+            [local(t, .Returned)],
+            known.unit,
+            facts,
+            p.functions[drop_of].name.at,
+        );
+        val value = d.f.params[0];
+        val first = d.block(.Missing);
         // After a panic in `drop`, the parts follow.
         val rest = d.parts(&self, p, t, none);
         if whole.has_drop {
@@ -138,7 +116,7 @@ impl Collector {
         val end = d.returning(known.unit);
         val next = d.parts(&self, p, t, some(end)) ?? end;
         d.f.blocks[first].end = .Goto(next);
-        Code { function: d.f, targets: d.targets }
+        d.code()
     }
 
     /// How many elements an array has.
@@ -159,30 +137,7 @@ impl Collector {
     }
 }
 
-impl Destroyer {
-    /// Adds a step that makes a value.
-    fn make(mut self, b: Id<Block>, own op: Op, ty: Id<Type>, after: AfterPanic) -> Id<Value> {
-        val v = self.f.values.add(Value { ty });
-        self.step(b, .Let(v, op), after);
-        v
-    }
-
-    /// Adds a step.
-    fn step(mut self, b: Id<Block>, own kind: StepKind, after: AfterPanic) -> () {
-        self.f.blocks[b].steps.push(sir.Step { kind, at: self.at, of: Table.new().next(), after });
-    }
-
-    /// A block that ends in this way.
-    fn block(mut self, own end: End) -> Id<Block> => self.f.blocks.add(Block { steps: [], end });
-
-    /// The block that ends the function.
-    fn returning(mut self, unit: Id<Type>) -> Id<Block> {
-        val b = self.block(.Missing);
-        val v = self.make(b, .Literal(Literal.Unit), unit, .Nothing);
-        self.f.blocks[b].end = .Return(v);
-        b
-    }
-
+impl Writer {
     /// The first block of those that destroy the parts of the value, and then go on at `next`.
     /// Without it, they run after a panic. `none` if there is nothing to destroy.
     fn parts(
@@ -193,7 +148,7 @@ impl Destroyer {
         next: Option<Id<Block>>,
     ) -> Option<Id<Block>> {
         val facts = self.f.facts[t] ?? panic("the facts of the type are there");
-        val whole = Place.whole(self.value);
+        val whole = Place.whole(self.f.params[0]);
         if facts.inside is some(item) {
             _ = try c.destroyer(p, item);
             return some(self.items(p, c.length_of(t), next));
@@ -290,22 +245,12 @@ impl Destroyer {
         val one = self.make(body, .Literal(.Number(whole_number(1))), int, .Nothing);
         val more = self.make(body, .Arithmetic(now, .WrapAdd, one), int, .Nothing);
         self.step(body, .Store(Place.whole(i), more), .Nothing);
-        val place = Place.whole(self.value).part(.At(now));
+        val place = Place.whole(self.f.params[0]).part(.At(now));
         self.step(body, .Drop(place, []), panicked.map_or(.Nothing, fn(b) => .Block(b)));
         self.f.blocks[body].end = .Goto(head);
         head
     }
 }
-
-/// A local of the function.
-fn local(ty: Id<Type>, owner: sir.Owner) -> Local => Local {
-    name: "",
-    ty,
-    owner,
-    variable: none,
-    starts_empty: false,
-    stands_for: none,
-};
 
 /// A number of a variant or an element.
 fn whole_number(n: Int) -> WholeNumber => WholeNumber { negative: false, size: UInt128(n) };

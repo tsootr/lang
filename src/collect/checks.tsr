@@ -1,0 +1,316 @@
+import ~/base.{Id, Span};
+import ~/check.{Body, Clause};
+import ~/lower.{conventions, given_as};
+import ~/names.{DeclaredFunction};
+import ~/sir;
+import ~/sir.{AfterPanic, Facts, Local, Op, Place, Value};
+import ~/syntax.{Convention};
+import ~/types.{Program, Type};
+
+// The functions around one that has something to check. A call runs the first of them, and each
+// runs the next one:
+//
+//     {requires f}     the conditions after `requires` hold, or a report blames the caller
+//     f.After          the function that `lower` makes for `ensures`, with `old(…)` in it
+//     {keeps f}        the invariant of `self` holds after a `mut self` method (R1730)
+//     f                the function itself
+//
+// Those that have nothing to check are left out. For a method of a trait with clauses, the
+// functions of the trait come first, and those of the implementation are inside (R1733).
+//
+// A function that says whether conditions hold gets the address of a text from its caller. It
+// writes there what the report says about the first clause that doesn't hold. A contract has two
+// copies: one that does this, for a clause that is a call of it, and one for all other calls.
+
+/// What a function needs that reports a clause.
+@derive(Copy)
+pub struct Report {
+    /// What the report says about each clause before its message: the first line, or `clause` in a
+    /// contract. A clause that is a call of a contract leaves the second one to it.
+    pub clauses: List<Str>,
+    /// The value of each clause that is the call of a contract, which writes its part of the text.
+    pub asked: Map<Int, Id<Value>>,
+    /// The place of the function or the type that the report names.
+    pub here: Str,
+    pub blame: Blame,
+}
+
+/// Who is at fault (R1736).
+@derive(Plain, Eq)
+pub enum Blame { Caller, Function, Type }
+
+impl Collector {
+    /// What runs for a call of the function of an instance, which has a body.
+    fn checked(mut self, p: Program, own i: Instance) -> Target {
+        val f = i.of.function() ?? panic("a call runs a function");
+        if !p.names.functions[f].item.before.is_empty() {
+            return .Instance(self.instance(Instance { of: .Requires(f), ..i }));
+        }
+        self.after_requires(p, f, i)
+    }
+
+    /// The same behind `requires`.
+    fn after_requires(mut self, p: Program, f: Id<DeclaredFunction>, own i: Instance) -> Target {
+        if !p.names.functions[f].item.after.is_empty() {
+            return .Instance(self.instance(Instance { of: .Body(.After(f)), ..i }));
+        }
+        self.unchecked(p, f, i)
+    }
+
+    /// The same behind all clauses.
+    fn unchecked(mut self, p: Program, f: Id<DeclaredFunction>, own i: Instance) -> Target {
+        if i.of_trait is some((on, trait_type)) {
+            return self.implementation(p, f, on, trait_type, i.types);
+        }
+        self.keeping(p, f, i)
+    }
+
+    /// The function itself, with the invariant of `self` around it if it can change that.
+    fn keeping(mut self, p: Program, f: Id<DeclaredFunction>, own i: Instance) -> Target {
+        val direct = Instance { of: .Body(.Function(f)), ..i };
+        if p.functions[f].receiver != some(.Change) { return .Instance(self.instance(direct)); }
+        val t = self.self_type(p, f, direct);
+        // R1731: not after `drop`.
+        val is_drop = match p.names.functions[f].owner {
+            .Block(b) => p.blocks[b].of.map_or(
+                false,
+                fn(of) => self.learned.solver.known_traits(p, [.Drop]).contains(of),
+            ),
+            _ => false,
+        };
+        if is_drop || !self.learned.of(p, t).has_invariant {
+            return .Instance(self.instance(direct));
+        }
+        .Instance(self.instance(Instance { of: .Keeps(f), ..direct }))
+    }
+
+    /// The type of `self` in a method.
+    fn self_type(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> Id<Type> {
+        match p.names.functions[f].owner {
+            .Block(b) => self.concrete(p, p.blocks[b].for_type, i),
+            _ => (i.of_trait ?? panic("a method belongs to a type or a trait")).0,
+        }
+    }
+
+    /// The types of the parameters of a function, `self` first.
+    fn param_types(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> List<Id<Type>> {
+        mut all: List<Id<Type>> = [];
+        if p.functions[f].receiver.is_some() { all.push(self.self_type(p, f, i)); }
+        for q in p.functions[f].params { all.push(self.concrete(p, q.ty, i)); }
+        all
+    }
+
+    /// The type that a function gives, with its errors.
+    fn whole_result(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> Id<Type> {
+        val (result, errors) = (
+            self.concrete(p, p.functions[f].result, i),
+            self.concrete(p, p.functions[f].errors, i),
+        );
+        if errors == p.types.known.never { return result; }
+        val d = p.names.known.get(.Result) ?? panic("the library has `Result`");
+        self.learned.solver.types.add(.Declared(d, [result, errors]))
+    }
+
+    /// The beginning of a function around `f`, and how its parameters are passed.
+    fn around(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance, name: Str) -> (
+        Writer,
+        List<Convention>,
+    ) {
+        val types = self.param_types(p, f, i);
+        val result = self.whole_result(p, f, i);
+        mut all = [result, p.types.known.bool, p.types.known.unit];
+        all.extend(types.copy());
+        val hows = conventions(p.functions[f]);
+        val params = types.zip(hows).map(fn((t, how)) => local(t, given_as(how)));
+        val at = p.functions[f].name.at;
+        val facts = self.facts_about(p, all);
+        (Writer.new("\{{name} {p.function_name(f)}\}", params, result, facts, at), hows)
+    }
+
+    /// The facts about these types.
+    fn facts_about(mut self, p: Program, all: List<Id<Type>>) -> Map<Id<Type>, Arc<Facts>> {
+        mut facts: Map<Id<Type>, Arc<Facts>> = [:];
+        for t in all {
+            self.learn(p, t);
+            facts[t] = self.learned.of(p, t);
+        }
+        facts
+    }
+
+    /// The block that destroys these locals after a panic, the last one first.
+    fn destroying_after(mut self, p: Program, mut w: Writer, all: List<Id<Local>>) -> AfterPanic {
+        val those = all.filter(fn(l) => self.destroyer(p, w.f.locals[l].ty).is_some());
+        if those.is_empty() { return .Nothing; }
+        val b = w.block(.Panicking(none, next: none));
+        for l in those.reversed() { w.step(b, .Drop(Place.whole(l), []), .Nothing); }
+        .Block(b)
+    }
+
+    /// The function that checks `requires` before the next one runs.
+    fn requiring(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> Code {
+        val (writer, hows) = self.around(p, f, i, "requires");
+        mut w = writer;
+        val params = w.f.params.copy();
+        val owned = params.zip(hows).filter(fn(x) => x.1 == .Own).map(fn(x) => x.0);
+        val first = w.block(.Missing);
+        val after = self.destroying_after(p, &w, owned);
+        val lent = params.map(
+            fn(l) => w.make(first, .Borrow(Place.whole(l)), w.f.locals[l].ty, .Nothing),
+        );
+        val holds = w.make(first, .Run(.Before(f), lent), p.types.known.bool, after);
+        w.targets[holds] = .Instance(self.instance(Instance { of: .Body(.Before(f)), ..i.copy() }));
+        val (yes, no) = (w.block(.Missing), w.block(.Broken(after)));
+        w.f.blocks[first].end = .If(holds, then: yes, other: no);
+        val given = passed_on(&w, yes, hows);
+        val v = w.make(yes, .Run(.Function(f), given), w.f.result, .Nothing);
+        w.targets[v] = self.after_requires(p, f, i.copy());
+        w.f.blocks[yes].end = .Return(v);
+        _ = self.help(p, .BrokenContract);
+        val here = place_text(p, p.functions[f].name.at);
+        w.reporting(here, .Caller)
+    }
+
+    /// The function that checks the invariant of `self` after the method `f` (R1730).
+    fn keeping_code(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> Code {
+        val (writer, hows) = self.around(p, f, i, "keeps");
+        mut w = writer;
+        val (this, unit) = (w.f.params[0], p.types.known.unit);
+        val t = w.f.locals[this].ty;
+        val first = w.block(.Missing);
+        val given = passed_on(&w, first, hows);
+        val v = w.make(first, .Run(.Function(f), given), w.f.result, .Nothing);
+        w.targets[v] = .Instance(self.instance(Instance { of: .Body(.Function(f)), ..i.copy() }));
+        val result = w.f.locals.add(local(w.f.result, .Function));
+        w.step(first, .Store(Place.whole(result), v), .Nothing);
+        val after = self.destroying_after(p, &w, [result]);
+        val lent = w.make(first, .Lend(Place.whole(this)), t, .Nothing);
+        val d = match self.learned.solver.types[t] {
+            .Declared(d, _) => d,
+            _ => panic("only a struct has an invariant"),
+        };
+        val done = w.make(first, .Run(.Invariants(d), [lent]), unit, after);
+        w.targets[done] = self.invariant(t, owns: false);
+        val out = w.make(first, .Move(Place.whole(result)), w.f.result, .Nothing);
+        w.f.blocks[first].end = .Return(out);
+        w.code()
+    }
+
+    /// The function that panics if the invariant of a value of this type doesn't hold. With `owns`,
+    /// it destroys the value then.
+    fn invariant(mut self, t: Id<Type>, owns: Bool) -> Target => .Instance(self.instance(Instance {
+        of: .Invariant(t, owns),
+        types: [],
+        of_trait: none,
+    }));
+
+    /// The code of that function.
+    fn invariant_code(mut self, p: Program, t: Id<Type>, owns: Bool) -> Code {
+        val (d, arguments) = match self.learned.solver.types[t] {
+            .Declared(d, arguments) => (d, arguments.copy()),
+            _ => panic("only a struct has an invariant"),
+        };
+        val types = match p.items[d] {
+            .Struct(g, _) => named(g).zip(arguments),
+            _ => panic("only a struct has an invariant"),
+        };
+        val (bool, unit) = (p.types.known.bool, p.types.known.unit);
+        val at = p.names.declared[d].name.at;
+        val facts = self.facts_about(p, [t, bool, unit]);
+        val name = "\{invariant {self.learned.solver.types.show(p.names, t)}\}";
+        mut w = Writer.new(name, [local(t, .Returned)], unit, facts, at);
+        val value = w.f.params[0];
+        val first = w.block(.Missing);
+        val after = self.destroying_after(p, &w, if owns { [value] } else { [] });
+        val lent = w.make(first, .Borrow(Place.whole(value)), t, .Nothing);
+        val holds = w.make(first, .Run(.Invariants(d), [lent]), bool, after);
+        w.targets[holds] = .Instance(self.instance(Instance {
+            of: .Body(.Invariants(d)),
+            types,
+            of_trait: none,
+        }));
+        val (yes, no) = (w.returning(unit), w.block(.Broken(after)));
+        w.f.blocks[first].end = .If(holds, then: yes, other: no);
+        _ = self.help(p, .BrokenContract);
+        w.reporting(place_text(p, at), .Type)
+    }
+
+    /// What the report says about the clauses of some code. `none` if it reports nothing.
+    fn report_of(self, p: Program, body: Body, i: Instance) -> Option<Report> {
+        val (before, after, at, blame) = match i.of {
+            .Reporting(f) => ("\n  clause:   ", "", p.functions[f].name.at, Blame.Caller),
+            .Body(.Before(f)) => {
+                ("requires `", "` of `{report_name(p, f)}`", p.functions[f].name.at, .Caller)
+            }
+            .Body(.After(f)) => {
+                ("ensures `", "` of `{report_name(p, f)}`", p.functions[f].name.at, .Function)
+            }
+            .Body(.Invariants(d)) => {
+                val name = p.names.declared[d].name.copy();
+                ("invariant `", "` of `{name.text}`", name.at, .Type)
+            }
+            _ => return none,
+        };
+        val clauses = clauses_of(body).map(fn(c) {
+            // On one line, however it is written.
+            val written = p.packages.sources.text(c.at).split_whitespace().join(" ");
+            match i.of {
+                .Reporting(f) => {
+                    val place = place_text(p, c.at);
+                    val line = place.slice(0..(place.rfind(":") ?? place.len()));
+                    "{before}{written} (contract `{report_name(p, f)}`, {line})"
+                }
+                _ => "{before}{written}{after}",
+            }
+        });
+        some(Report { clauses, asked: [:], here: place_text(p, at), blame })
+    }
+}
+
+impl Writer {
+    /// The finished function, which reports what the one says that it asks.
+    fn reporting(own self, own here: Str, blame: Blame) -> Code => Code {
+        function: self.f,
+        targets: self.targets,
+        report: some(Report { clauses: [], asked: [:], here, blame }),
+    };
+}
+
+/// The parameters of a function around another one, as arguments for that one.
+fn passed_on(mut w: Writer, b: Id<sir.Block>, hows: List<Convention>) -> List<Id<Value>> {
+    mut all: List<Id<Value>> = [];
+    for i, how in hows.enumerate() {
+        val l = w.f.params[i];
+        val op: Op = match how {
+            .Borrow => .Borrow(Place.whole(l)),
+            .Change => .Lend(Place.whole(l)),
+            .Own => .Move(Place.whole(l)),
+        };
+        all.push(w.make(b, op, w.f.locals[l].ty, .Nothing));
+    }
+    all
+}
+
+/// The clauses that a body consists of.
+fn clauses_of(body: Body) -> List<Clause> => match body.exprs[body.value].kind {
+    .AllHold(all) => all.copy(),
+    _ => [],
+};
+
+/// How a report names a function: without its module.
+fn report_name(p: Program, f: Id<DeclaredFunction>) -> Str {
+    val name = p.functions[f].name.text;
+    match p.names.functions[f].owner {
+        .Block(b) => match p.types[p.blocks[b].for_type] {
+            .Declared(d, _) => "{p.names.declared[d].name.text}.{name}",
+            _ => "{p.show(p.blocks[b].for_type)}.{name}",
+        }
+        .Trait(d) => "{p.names.declared[d].name.text}.{name}",
+        .Module | .Group(_) | .Inside => name.copy(),
+    }
+}
+
+/// A place as a report shows it: `main.tsr:2:5`.
+fn place_text(p: Program, at: Span) -> Str {
+    val start = p.packages.sources.start(at);
+    "{p.packages.sources[at.file].name}:{start.line}:{start.column}"
+}
