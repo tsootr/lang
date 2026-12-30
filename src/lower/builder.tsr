@@ -12,6 +12,7 @@ import ~/check.{
     LocalKind,
     Pattern,
 };
+import ~/names.{Declared};
 import ~/sir.{
     Block,
     End,
@@ -29,7 +30,8 @@ import ~/sir.{
     StepKind,
     Value,
 };
-import ~/types.{Program, Type};
+import ~/syntax.{Convention};
+import ~/types.{Program, Signature, Type};
 
 /// Makes the SIR of one function after the other.
 struct Builder {
@@ -76,6 +78,10 @@ struct InWork {
     borrowed: Set<Id<Local>>,
     /// The local of each variable of the body, if this function has it.
     variables: List<Option<Id<Local>>>,
+    /// The names of the values that `old` keeps.
+    old_values: Map<Id<Expr>, Id<Local>>,
+    /// The local of each constant of a module that this function uses.
+    constants: Map<Id<Declared>, Id<Local>>,
     /// The names of patterns that have used this local.
     named: Set<Id<check.Local>>,
     /// The loops around this place. The last one is the innermost.
@@ -111,6 +117,8 @@ impl InWork {
             has_unreached: false,
             borrowed: Set.new(),
             variables: [],
+            old_values: [:],
+            constants: [:],
             named: Set.new(),
             loops: [],
             success,
@@ -159,16 +167,27 @@ impl Builder {
         self.captures = closures_of(p, bodies.all[id]);
         self.declared_in = bodies.all[id].closures_of_locals(self.captures.keys().to_list());
         val errors = match bodies.all[id].of {
-            .Function(f) => p.functions[f].errors,
+            .Function(f) | .After(f) => p.functions[f].errors,
             // R2407
             .Test(_) => self.any_error(p),
+            // R1309
+            .Constant(_) | .BlockConstant(_, _) | .TraitConstant(_, _) => self.any_error(p),
             _ => p.types.known.never,
         };
         self.now = self.begin_function(p, id, result_of(p, bodies.all[id]), errors);
         self.declare(p, bodies.all[id], none);
         val count = count_params(p, bodies.all[id]);
         val params = bodies.all[id].locals.ids().slice(0..count).map(fn(l) => self.local_of(l));
-        self.function_body(p, bodies.all[id], params, [], bodies.all[id].value);
+        if bodies.all[id].of is .Invariants(_) { self.name_fields(p, bodies.all[id]); }
+        if bodies.all[id].of is .After(f) {
+            for i, how in conventions(p.functions[f]).enumerate() {
+                self.now.locals[params[i]].owner = given_as(how);
+            }
+            self.ensured(p, bodies.all[id], f, params);
+            self.finish_after_panics(p, bodies.all[id]);
+        } else {
+            self.function_body(p, bodies.all[id], params, [], bodies.all[id].value);
+        }
         val next = nothing(p, bodies);
         val made = self.now;
         self.now = next;
@@ -217,6 +236,22 @@ impl Builder {
             starts_empty: false,
             stands_for: none,
         })
+    }
+
+    /// The local that is a constant of a module, which has this type.
+    fn constant(mut self, p: Program, d: Id<Declared>, ty: Id<Type>) -> Id<Local> {
+        if self.now.constants.get(d) is some(l) { return l; }
+        self.learn(p, ty);
+        val l = self.now.locals.add(Local {
+            name: p.names.declared[d].name.text.copy(),
+            ty,
+            owner: .Program,
+            variable: none,
+            starts_empty: false,
+            stands_for: none,
+        });
+        self.now.constants[d] = l;
+        l
     }
 
     /// The steps of a whole function, whose parameters are there. These patterns take some of them
@@ -422,9 +457,23 @@ fn owner_of(k: LocalKind) -> Owner => match k {
     .Lent => .Returned,
 };
 
+/// Who destroys the value of a parameter.
+fn given_as(how: Convention) -> Owner => match how {
+    .Borrow => .Caller,
+    .Change => .Returned,
+    .Own => .Function,
+};
+
+/// How the parameters of a function are passed, `self` first.
+fn conventions(f: Signature) -> List<Convention> {
+    mut all = f.receiver.map_or([], fn(how) => [how]);
+    all.extend(f.params.map(fn(q) => q.convention));
+    all
+}
+
 /// The type that a body gives.
 fn result_of(p: Program, body: Body) -> Id<Type> => match body.of {
-    .Function(f) => p.functions[f].result,
+    .Function(f) | .After(f) => p.functions[f].result,
     .Test(_) | .Subscript(_, _) => p.types.known.unit,
     _ => body.exprs[body.value].ty,
 };

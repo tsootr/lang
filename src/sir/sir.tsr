@@ -116,7 +116,7 @@ import ~/base.{Id, Span, Table};
 import ~/check;
 import ~/check.{Arithmetic, Body, Comparison, Expr, Format, Kept, NumberFunction, TypeArguments};
 import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction};
-import ~/types.{Type, WholeNumber};
+import ~/types.{Parameter, Type, WholeNumber};
 
 /// A function. The numbers of its locals, values and blocks are its own.
 @derive(Copy)
@@ -151,6 +151,8 @@ pub struct Facts {
     pub can_copy: Bool,
     /// Whether it implements `Drop`, so that nothing can be moved out of it (R0331).
     pub has_drop: Bool,
+    /// Whether it is a struct with an invariant, so that making one can panic (R1729).
+    pub has_invariant: Bool,
     /// Whether nothing of the program runs when a value is destroyed, so that it can't panic.
     pub drops_quietly: Bool,
     /// The types of the fields of a struct or a tuple.
@@ -204,6 +206,9 @@ pub enum Owner {
     /// The closure that captured it, or the variable that the closure borrows. The next call
     /// needs it again, so it can't be moved out (R0326).
     Captured(changes: Bool),
+    /// The program: it is a constant of a module. Every use of it needs the same value, so it
+    /// can't be moved out (R0326).
+    Program,
 }
 
 /// What one step makes and others use. It never changes.
@@ -310,6 +315,8 @@ pub enum Op {
     Variant(Int, List<Id<Value>>),
     /// The value that stands in a declaration for what is left out.
     LeftOut(LeftOut),
+    /// A constant that isn't one of a module. Each use has a value of its own.
+    Constant(Constant),
     /// One operand.
     Single(Single, Id<Value>),
     Arithmetic(Id<Value>, Arithmetic, Id<Value>),
@@ -321,6 +328,13 @@ pub enum Op {
     Call(Id<DeclaredFunction>, Id<TypeArguments>, List<Id<Value>>),
     /// The closure with this number in the function, and what it captures.
     Closure(Int, List<Id<Value>>),
+    /// The function whose `ensures` this is, with its own parameters. It is as in `Call`.
+    Run(Id<DeclaredFunction>, List<Id<Value>>),
+    /// Whether a report is made about the condition that is computed. Only then are its texts
+    /// needed.
+    IsReported,
+    /// Adds the clause with this number to the report, with its text, which is lent.
+    Report(Int, Option<Id<Value>>),
     Function(FunctionValue),
     /// A function as one of another type that it fits. It is taken or lent.
     AsFunction(Id<Value>),
@@ -412,6 +426,17 @@ pub enum LeftOut {
     Index(Id<BlockOfItems>, Int, Int),
 }
 
+/// A constant that depends on a type.
+@derive(Plain, Eq, Debug)
+pub enum Constant {
+    /// One of an `impl` block, by its position there.
+    OfBlock(Id<BlockOfItems>, Int, Id<TypeArguments>),
+    /// One of a trait, by its position there.
+    OfTrait(Id<Declared>, Int, Id<TypeArguments>),
+    /// A length, or another `comptime` parameter that stands between `<` and `>`.
+    Length(Id<Parameter>),
+}
+
 /// The operators with one operand.
 @derive(Plain, Eq, Debug)
 pub enum Single {
@@ -437,6 +462,8 @@ pub enum End {
     OrPanic(next: Id<Block>, panic: Id<Block>),
     /// A deferred action has run after a panic, which goes on.
     Panicking,
+    /// A clause after `ensures` doesn't hold, which panics (R1734).
+    Broken,
     /// Never reached, because the call before it doesn't come back.
     Nowhere,
     /// The block isn't finished. Only while it is made.
@@ -622,10 +649,11 @@ impl Op {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) | .LeftOut(_) => [],
-        .Which(_) | .Length(_) => [],
+        .Constant(_) | .Which(_) | .Length(_) => [],
         .Find(_, key) => [key],
         .Collection(_, values) | .Closure(_, values) => values.copy(),
-        .Function(_) => [],
+        .Function(_) | .IsReported => [],
+        .Report(_, text) => text.map_or([], fn(v) => [v]),
         .CallValue(f, values) => {
             mut all = [f];
             all.extend(values.copy());
@@ -634,9 +662,11 @@ impl Op {
         .AsFunction(v) => [v],
         .Widen(v) | .AsTrait(v) => [v],
         .Explain(e, text) => [e, text],
-        .Make(values) | .Variant(_, values) | .Call(_, _, values) | .Join(_, values) => {
-            values.copy()
-        }
+        .Make(values)
+            | .Variant(_, values)
+            | .Call(_, _, values)
+            | .Run(_, values)
+            | .Join(_, values) => { values.copy() }
         .Single(_, v) | .Print(v) | .Order(v, _) | .Show(v, _) => [v],
         .Arithmetic(left, _, right) => [left, right],
         .Compare(left, _, right) => [left, right],
@@ -657,14 +687,19 @@ impl Op {
         .Find(_, _) | .Collection(_, _) => true,
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
         .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
-        .Which(_) | .Widen(_) | .AsTrait(_) | .Explain(_, _) => false,
-        .Closure(_, _) | .Function(_) | .AsFunction(_) => false,
+        .Constant(_) | .Which(_) | .Widen(_) | .AsTrait(_) | .Explain(_, _) => false,
+        .Closure(_, _) | .Function(_) | .AsFunction(_) | .IsReported | .Report(_, _) => false,
         .Single(operator, _) => operator == .Negate || operator == .Convert,
         .Arithmetic(_, operator, _) => match operator {
             .WrapAdd | .WrapSubtract | .WrapMultiply | .And | .Or | .Xor => false,
             _ => true,
         }
-        .LeftOut(_) | .Call(_, _, _) | .CallValue(_, _) | .Show(_, _) | .Print(_) => true,
+        .LeftOut(_)
+            | .Call(_, _, _)
+            | .Run(_, _)
+            | .CallValue(_, _)
+            | .Show(_, _)
+            | .Print(_) => true,
     };
 }
 
@@ -690,7 +725,7 @@ impl End {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .If(v, _, _) | .Return(v) | .Switch(v, _, _) => [v],
-        .Goto(_) | .OrPanic(_, _) | .Panicking | .Nowhere | .Missing => [],
+        .Goto(_) | .OrPanic(_, _) | .Panicking | .Broken | .Nowhere | .Missing => [],
     };
 
     /// The blocks that can come next.
@@ -703,7 +738,7 @@ impl End {
             all
         }
         .OrPanic(next, panic) => [next, panic],
-        .Return(_) | .Panicking | .Nowhere | .Missing => [],
+        .Return(_) | .Panicking | .Broken | .Nowhere | .Missing => [],
     };
 
     /// The same end, with another number for each block.
@@ -716,6 +751,6 @@ impl End {
             other: other.map(fn(b) => new(b)),
         ),
         .OrPanic(next, panic) => .OrPanic(next: new(next), panic: new(panic)),
-        .Return(_) | .Panicking | .Nowhere | .Missing => self.copy(),
+        .Return(_) | .Panicking | .Broken | .Nowhere | .Missing => self.copy(),
     };
 }

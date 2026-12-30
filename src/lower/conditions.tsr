@@ -1,0 +1,207 @@
+import ~/base.{Id};
+import ~/check;
+import ~/check.{Body, Clause, Expr};
+import ~/names.{DeclaredFunction};
+import ~/sir.{Block, Local, Op, Place, Value};
+import ~/types.{Program};
+
+/// What messages call a value that `old` keeps.
+val OLD: Str = "old(…)";
+
+// Conditions: those of contracts, the clauses of functions, and invariants. All of one kind are a
+// function that says whether they hold. It can only look at what it gets (R1711), because a
+// clause that doesn't hold is computed again for the report.
+//
+// The conditions after `ensures` need more: values from before the function, and its result. So
+// they are around a call of the function:
+//
+//     fn add(mut a: Acc, own xs: List<Int>) -> Int ensures result > old(a.n) { … }
+//
+//         open a#1: borrow a         the name that `old(…)` uses
+//         tmp1 = copy a#1.n
+//         v = run add(lend a, move xs)
+//         tmp2 = v
+//         open result: borrow tmp2   now the clauses are computed
+impl Builder {
+    /// Whether all clauses hold. After the first one that doesn't, the others aren't computed.
+    fn all_hold(mut self, p: Program, body: Body, all: List<Clause>, e: Id<Expr>) -> Option<
+        Id<Value>,
+    > {
+        val (at, bool) = (body.exprs[e].at, p.types.known.bool);
+        val result = Place.whole(self.temporary(bool));
+        val length = self.now.in_use.len();
+        mut join: Option<Id<Block>> = none;
+        mut is_open = true;
+        for i, c in all.enumerate() {
+            val holds = match self.value(p, body, c.value) {
+                some(v) => v,
+                none => {
+                    is_open = false;
+                    break;
+                }
+            };
+            val (yes, no) = (self.new_block(), self.new_block());
+            self.finish(.If(holds, then: yes, other: no));
+            self.open(no, length);
+            self.reported(p, body, i, c);
+            val v = self.make(.Literal(.Bool(false)), bool, at, e);
+            self.step(.Store(result.copy(), v), at, e);
+            self.go_to(&join);
+            self.open(yes, length);
+        }
+        if is_open {
+            val v = self.make(.Literal(.Bool(true)), bool, at, e);
+            self.step(.Store(result.copy(), v), at, e);
+            self.go_to(&join);
+        }
+        self.open(try join, length);
+        some(self.make(.Use(result), bool, at, e))
+    }
+
+    /// The clause with this number doesn't hold. Its text is only computed for the report
+    /// (R1706).
+    fn reported(mut self, p: Program, body: Body, number: Int, c: Clause) -> () {
+        val (at, e) = (body.exprs[c.value].at, c.value);
+        val length = self.now.in_use.len();
+        val is_reported = self.make(.IsReported, p.types.known.bool, at, e);
+        val (yes, no) = (self.new_block(), self.new_block());
+        self.finish(.If(is_reported, then: yes, other: no));
+        self.open(yes, length);
+        val text = match c.message {
+            some(m) => match self.lent(p, body, m, .Borrow) {
+                some(w) => some(some(self.now(p, body, m, w))),
+                none => none,
+            }
+            none => some(none),
+        };
+        if text is some(of_clause) {
+            self.learn(p, p.types.known.unit);
+            _ = self.make(.Report(number, of_clause), p.types.known.unit, at, e);
+            self.end_since(p, body, length, at, e);
+            self.finish(.Goto(no));
+        }
+        self.open(no, length);
+    }
+
+    /// The parameters of invariants: `self`. The fields are names for its parts (R1728).
+    fn name_fields(mut self, p: Program, body: Body) -> () {
+        val e = body.value;
+        val this = body.locals.ids()[0];
+        val whole = Place.whole(self.local_of(this));
+        val fields = p.fields(body.locals[this].ty) ?? [];
+        for i in 0..fields.len() {
+            val l = body.locals.ids()[i + 1];
+            val part = self.part(p, whole, body.locals[this].ty, .Field(i));
+            self.is_name_for(body, l, part, e);
+        }
+    }
+
+    /// The steps around a call of the function `f` that has clauses after `ensures`. The first
+    /// variables of the body are its parameters, and the next one is `result`.
+    fn ensured(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Id<DeclaredFunction>,
+        params: List<Id<Local>>,
+    ) -> () {
+        val e = body.value;
+        val at = body.exprs[e].at;
+        for l in params {
+            if self.now.locals[l].owner == .Function { self.now.in_use.push(.Local(l)); }
+        }
+        self.name_params(body, params, e);
+        for old in body.exprs.ids() {
+            val of = match body.exprs[old].kind {
+                .Old(of) => of,
+                _ => continue,
+            };
+            val v = self.value(p, body, of) ?? return;
+            val kept = self.stored(v, body, of);
+            self.now.old_values[old] = self.old_name(body, kept, old);
+        }
+        val values = params.map(fn(l) {
+            val place = Place.whole(l);
+            val op: Op = match self.now.locals[l].owner {
+                .Function => .Use(place),
+                .Returned => .Lend(place),
+                _ => .Borrow(place),
+            };
+            self.make(op, self.now.locals[l].ty, at, e)
+        });
+        val both = self.now.result;
+        val v = self.make(.Run(f, values), both, at, e);
+        val success = self.now.success;
+        if success == p.types.known.never && self.now.fails == success {
+            self.finish(.Nowhere);
+            return;
+        }
+        mut given = Place.whole(self.put(v, both, at, e));
+        if self.now.fails != p.types.known.never {
+            val length = self.now.in_use.len();
+            val (blocks, _) = self.apart(p, given, both, [OK, ERR], body, e);
+            self.open(blocks[1], length);
+            // R1724
+            val failed = self.make(.Use(given.copy()), both, at, e);
+            val in_use = self.now.in_use.copy();
+            self.undo(p, body, length: 0, at, of: e, why: .WithError);
+            self.now.in_use = in_use;
+            self.finish(.Return(failed));
+            self.open(blocks[0], length);
+            if success == p.types.known.never {
+                self.finish(.Nowhere);
+                return;
+            }
+            given = self.in_variant(p, given, both, OK);
+        }
+        self.name_params(body, params, e);
+        self.is_name_for(body, body.locals.ids()[params.len()], given, e);
+        val holds = self.value(p, body, e) ?? return;
+        val length = self.now.in_use.len();
+        val (yes, no) = (self.new_block(), self.new_block());
+        self.finish(.If(holds, then: yes, other: no));
+        self.open(no, length);
+        self.finish(.Broken);
+        self.open(yes, length);
+        val out = self.make(.Use(given), success, at, e);
+        self.leave(p, body, out, at, e, .Normal);
+    }
+
+    /// New names for the parameters, through which nothing can change or be moved.
+    fn name_params(mut self, body: Body, params: List<Id<Local>>, e: Id<Expr>) -> () {
+        for i, l in params.enumerate() {
+            _ = self.lent_name(body, body.locals.ids()[i], Place.whole(l), e);
+        }
+    }
+
+    /// This variable is a name for the place, through which nothing can change or be moved.
+    fn is_name_for(mut self, body: Body, l: Id<check.Local>, place: Place, e: Id<Expr>) -> () {
+        val name = self.local_of(l);
+        self.now.locals[name].stands_for = some(place.copy());
+        self.step(.Open(name, .Name(changes: false)), body.locals[l].at, e);
+    }
+
+    /// The local with the name of a value that `old` keeps.
+    fn old_value(self, old: Id<Expr>) -> Id<Local> => self.now.old_values.get(old)
+        ?? panic("`old` is computed before the function runs");
+
+    /// The name of a value that `old` keeps. The clauses only look at it.
+    fn old_name(mut self, body: Body, kept: Id<Local>, old: Id<Expr>) -> Id<Local> {
+        val name = self.now.locals.add(Local {
+            name: OLD,
+            ty: body.exprs[old].ty,
+            owner: .Caller,
+            variable: none,
+            starts_empty: false,
+            stands_for: some(Place.whole(kept)),
+        });
+        self.step(.Open(name, .Name(changes: false)), body.exprs[old].at, old);
+        name
+    }
+}
+
+/// The values of `old` that an expression uses.
+fn old_values_in(body: Body, e: Id<Expr>) -> List<Id<Expr>> => match body.exprs[e].kind {
+    .Old(_) => [e],
+    _ => body.exprs[e].parts().flat_map(fn(part) => old_values_in(body, part)),
+};
