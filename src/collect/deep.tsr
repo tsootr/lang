@@ -1,0 +1,97 @@
+import ~/base.{Id};
+import ~/types.{Program, Type};
+
+// Deep values: a value of a deep type can have another one of it inside, as a node with a `Box` for
+// the next one can. Such a value can be too deep to be destroyed with a call for each level (R2014).
+// So when little of the stack is left, what has to be done goes into a list on the heap, and a loop
+// of `std/runtime/steps.tsr` does it. Each step runs a function that gets the address of a value and
+// the list. For a deep type, it adds a step for each part of the value.
+
+/// The functions that add steps for a value with parts.
+@derive(Copy)
+pub struct DeepParts {
+    /// The one for its parts, and its own `drop`, which runs before.
+    pub first: Option<(Id<Instance>, Target)>,
+}
+
+impl Collector {
+    /// Whether a value of a type can have another one of it inside. One of a trait type and a
+    /// function value can have anything inside.
+    fn is_deep(mut self, p: Program, t: Id<Type>) -> Bool {
+        if self.deep.get(t) is some(known) { return known; }
+        mut seen: Set<Id<Type>> = Set.new();
+        mut left = [t];
+        mut found = false;
+        while !found && left.pop() is some(now) {
+            found = self.learned.solver.types[now] is .Any(_) | .Function(_);
+            for inside in self.destroyed_with(p, now) {
+                if inside == t { found = true; }
+                if seen.insert(inside) { left.push(inside); }
+            }
+        }
+        self.deep[t] = found;
+        found
+    }
+
+    /// The types of the values that are destroyed directly with one of this type.
+    fn destroyed_with(mut self, p: Program, t: Id<Type>) -> List<Id<Type>> {
+        if self.is_text(p, t) { return []; }
+        if self.item_of(p, t) is some(item) { return [item]; }
+        if self.wrapped(p, t) is some((k, item)) { return if k == .Weak { [] } else { [item] }; }
+        val facts = self.learned.of(p, t);
+        mut all = facts.fields.copy();
+        for v in facts.variants { all.extend(v.copy()); }
+        if self.is_array(t) && facts.inside is some(item) { all.push(item); }
+        all
+    }
+
+    /// What a step runs for a value of this type. `none` if nothing has to be destroyed.
+    fn step_of(mut self, p: Program, t: Id<Type>) -> Option<Target> {
+        if self.steps.get(t) is some(known) { return known.copy(); }
+        val whole = self.destroyer(p, t);
+        if whole.is_none() || !self.is_deep(p, t) {
+            self.steps[t] = whole.copy();
+            return whole;
+        }
+        for h in [Helper.DestroyFrom, .PushStep, .Free] { _ = self.help(p, h); }
+        val name = match self.wrapped(p, t) {
+            some((.Box, item)) => some(("spread_box", item)),
+            some((.Rc, item)) | some((.Arc, item)) => some(("spread_handle", item)),
+            some((.Cell, item)) => some(("spread_cell", item)),
+            some((_, item)) => some(("spread_taken", item)),
+            none => self.item_of(p, t).map(fn(item) => ("spread_list", item)),
+        };
+        val of: Origin = match self.learned.solver.types[t] {
+            .Any(_) => .StepAny,
+            .Function(_) => .StepFunction,
+            _ => .StepOf(t),
+        };
+        val id = match name {
+            some((f, item)) => self.library_function(p, "runtime", f, [item]),
+            none => self.instance(Instance { of, types: [], of_trait: none }),
+        };
+        self.steps[t] = some(.Instance(id));
+        if of is .StepOf(_) && name.is_none() { self.deep_parts(p, t); }
+        some(.Instance(id))
+    }
+
+    /// Finds what the step for a value with parts needs.
+    fn deep_parts(mut self, p: Program, t: Id<Type>) -> () {
+        mut first: Option<(Id<Instance>, Target)> = none;
+        if self.learned.of(p, t).has_drop {
+            val (f, of_trait) = self.drop_method(p);
+            val it = Instance { of: .StepParts(t), types: [], of_trait: none };
+            first = some((self.instance(it), self.method(p, f, t, of_trait, [])));
+        }
+        self.parts_of_deep[t] = DeepParts { first };
+        for part in self.destroyed_with(p, t) { _ = self.step_of(p, part); }
+    }
+
+    /// What the table of a type has for the end of a value. It gets a list of steps or 0.
+    fn end_in_table(mut self, p: Program, t: Id<Type>) -> Option<Target> {
+        val whole = try self.destroyer(p, t);
+        if !self.is_deep(p, t) { return some(whole); }
+        _ = self.step_of(p, t);
+        some(.Instance(self.instance(Instance { of: .Either(t), types: [], of_trait: none })))
+    }
+}

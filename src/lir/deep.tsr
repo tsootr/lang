@@ -1,0 +1,205 @@
+import ~/base.{Id};
+import ~/collect.{Collected, Instance};
+import ~/types.{Type};
+
+// The functions that destroy deep values with a list of steps. `collect/deep.tsr` says when.
+
+/// With less of the stack than this, a deep value is destroyed with a list.
+val LOW: Int = 262144;
+
+/// The step that gives back memory, instead of an address of a function.
+val FREES: Int = 0;
+
+impl Translator {
+    /// The code of the function, as a word.
+    fn code_word(mut self, id: Id<Instance>) -> Id<Word> {
+        self.address_word(Address { base: .Code(id), offset: 0 })
+    }
+
+    /// Adds a step to the list: `does` with `count` values from `at` on.
+    fn push_step(
+        mut self,
+        all: Collected,
+        list: Id<Word>,
+        does: Id<Word>,
+        at: Id<Word>,
+        size: Id<Word>,
+        count: Int,
+    ) -> Option<()> {
+        val times = self.number(count);
+        self.run(all, .PushStep, [list, does, at, size, times], none)
+    }
+
+    /// Adds the step that destroys a value of this type.
+    fn push_value(
+        mut self,
+        all: Collected,
+        list: Id<Word>,
+        t: Id<Type>,
+        at: Address,
+        count: Int,
+    ) -> Option<()> {
+        val id = match all.step_of(t) {
+            some(.Instance(id)) => id,
+            _ => return some(()),
+        };
+        val (does, there) = (self.code_word(id), self.address_word(at));
+        val size = self.number(self.layouts.of(all, t).size);
+        self.push_step(all, list, does, there, size, count)
+    }
+
+    /// Destroys the value at `this` with a list and returns, if little of the stack is left. `step`
+    /// adds the first steps.
+    fn when_low(mut self, all: Collected, step: Id<Instance>, this: Id<Word>) -> Option<()> {
+        val frame = self.new_word(.Whole);
+        self.push(.Frame(frame));
+        val limit = Address { base: .Word(self.local_at(0)), offset: 0 };
+        val end = self.load(limit, .Eight, signed: false, kind: .Whole);
+        val room = self.number(LOW);
+        val rest = self.compute(frame, .Subtract, room);
+        val is_low = self.new_word(.Whole);
+        self.push(.Compare(is_low, rest, .Less, end, signed: false));
+        val (yes, no) = (self.new_block(), self.new_block());
+        self.finish(.If(is_low, then: yes, other: no));
+        self.now.current = yes;
+        val code = self.code_word(step);
+        try self.run(all, .DestroyFrom, [code, this], none);
+        self.finish(.Return(none));
+        self.now.current = no;
+        some(())
+    }
+
+    /// The address of a value, and the list.
+    fn take_step(mut self) -> (Id<Word>, Id<Word>) {
+        val (this, list) = (self.new_word(.Whole), self.new_word(.Whole));
+        self.push(.Arguments([this, list]));
+        (this, list)
+    }
+
+    /// The function that adds the steps for a value of any trait type.
+    fn step_of_any(mut self, all: Collected) -> Option<()> {
+        val (this, list) = self.take_step();
+        val at = Address { base: .Word(this), offset: 0 };
+        val value = self.load(at, .Eight, signed: false, kind: .Whole);
+        val table = Address {
+            base: .Word(self.load(at.plus(8), .Eight, signed: false, kind: .Whole)),
+            offset: 0,
+        };
+        val size = self.load(table, .Eight, signed: false, kind: .Whole);
+        val frees = self.number(FREES);
+        try self.push_step(all, list, frees, value, size, count: 1);
+        val end = self.load(table.plus(TABLE_END), .Eight, signed: false, kind: .Whole);
+        val done = self.new_block();
+        self.unless_zero(end, done);
+        val nothing = self.number(0);
+        try self.push_step(all, list, end, value, nothing, count: 1);
+        self.finish(.Goto(done));
+        self.now.current = done;
+        self.finish(.Return(none));
+        some(())
+    }
+
+    /// The same for a function value.
+    fn step_of_function(mut self, all: Collected) -> Option<()> {
+        val (this, list) = self.take_step();
+        val done = self.new_block();
+        val at = Address { base: .Word(this), offset: 8 };
+        val captured = self.load(at, .Eight, signed: false, kind: .Whole);
+        self.unless_zero(captured, done);
+        val memory = Address { base: .Word(captured), offset: 0 };
+        val end = self.load(memory, .Eight, signed: false, kind: .Whole);
+        self.unless_zero(end, done);
+        val nothing = self.number(0);
+        try self.push_step(all, list, end, captured, nothing, count: 1);
+        self.finish(.Goto(done));
+        self.now.current = done;
+        self.finish(.Return(none));
+        some(())
+    }
+
+    /// The same for a value of the type `t`, which has parts. With `whole`, its own `drop` runs
+    /// first. It can change the parts, and they are destroyed also if it panics.
+    fn step_of_parts(mut self, all: Collected, t: Id<Type>, whole: Bool) -> Option<()> {
+        val (this, list) = self.take_step();
+        val layout = self.layouts.of(all, t);
+        val first = all.own_drop(t);
+        if first is some((parts, target)) && whole {
+            val (does, nothing) = (self.code_word(parts), self.number(0));
+            try self.push_step(all, list, does, this, nothing, count: 1);
+            val id = match target {
+                .Instance(id) => id,
+                _ => panic("a `drop` has a body"),
+            };
+            val arguments = if layout.size == 0 { [] } else { [this] };
+            val site = CallSite { at: none, after: none, catches: false };
+            self.push(.Call(to: none, callee: .Instance(id), arguments, site));
+            self.finish(.Return(none));
+            return some(());
+        }
+        val at = Address { base: .Word(this), offset: 0 };
+        val facts = all.facts_of(t);
+        if all.program.types[t] is .Array(item, n) {
+            val count = match all.program.types[n] {
+                .Length(count) => count,
+                _ => panic("the length of an array is known"),
+            };
+            if count > 0 { try self.push_value(all, list, item, at, count); }
+            self.finish(.Return(none));
+            return some(());
+        }
+        if facts.variants.is_empty() || layout.same_as.is_some() {
+            val (types, starts) = if layout.same_as is some(inside) {
+                ([inside], [0])
+            } else {
+                (facts.fields.copy(), layout.fields.copy())
+            };
+            // The last step is done first.
+            for i in (0..types.len()).to_list().reversed() {
+                try self.push_value(all, list, types[i], at.plus(starts[i]), count: 1);
+            }
+            self.finish(.Return(none));
+            return some(());
+        }
+        val tag = self.load(at, layout.tag, signed: false, kind: .Whole);
+        val (start, done) = (self.now.current, self.new_block());
+        mut cases: List<(Int, Id<Block>)> = [];
+        for n, types in facts.variants.enumerate() {
+            if types.all(fn(x) => all.step_of(x).is_none()) { continue; }
+            val b = self.new_block();
+            cases.push((n, b));
+            self.now.current = b;
+            for i in (0..types.len()).to_list().reversed() {
+                try self.push_value(all, list, types[i], at.plus(layout.variants[n][i]), count: 1);
+            }
+            self.finish(.Goto(done));
+        }
+        self.now.current = start;
+        self.finish(.Switch(tag, cases, other: done));
+        self.now.current = done;
+        self.finish(.Return(none));
+        some(())
+    }
+
+    /// The function in the table of a deep type: with a list, it adds steps to it. Otherwise it
+    /// destroys the value.
+    fn either(mut self, all: Collected, t: Id<Type>) -> Option<()> {
+        val (this, list) = self.take_step();
+        val direct = self.new_block();
+        self.unless_zero(list, direct);
+        val site = CallSite { at: none, after: none, catches: false };
+        for (b, target, is_step) in [
+            (self.now.current, all.step_of(t), true),
+            (direct, all.destroyer(t), false),
+        ] {
+            self.now.current = b;
+            val id = match target {
+                some(.Instance(id)) => id,
+                _ => panic("a deep value has something to destroy"),
+            };
+            val arguments = if is_step { [this, list] } else { [this] };
+            self.push(.Call(to: none, callee: .Instance(id), arguments, site));
+            self.finish(.Return(none));
+        }
+        some(())
+    }
+}

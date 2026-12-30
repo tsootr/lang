@@ -57,6 +57,9 @@ pub struct Collected {
     pub captures: Map<Id<Instance>, Captures>,
     /// The table of each type whose values become values of a trait type.
     pub tables: Map<Id<Type>, TypeTable>,
+    /// What the steps for the values of some types run.
+    steps: Map<Id<Type>, Option<Target>>,
+    parts_of_deep: Map<Id<Type>, DeepParts>,
     /// What destroys the values of each type in a `drop`, if something has to be done.
     destroyers: Map<Id<Type>, Option<Target>>,
     /// What is known about the types, and about all types that lie in their values.
@@ -77,6 +80,17 @@ impl Collected {
     pub fn destroyer(self, t: Id<Type>) -> Option<Target> {
         self.destroyers.get(t).map(fn(d) => d.copy()) ?? panic("`collect` asks for each type")
     }
+
+    /// What a step runs that destroys a value of this type. `none` if nothing has to be done.
+    pub fn step_of(self, t: Id<Type>) -> Option<Target> => self.steps.get(t) ?? none;
+
+    /// For a type with a `drop`: what adds the steps for its parts, and that `drop`.
+    pub fn own_drop(self, t: Id<Type>) -> Option<(Id<Instance>, Target)> {
+        self.parts_of_deep.get(t).and_then(fn(d) => d.first.copy())
+    }
+
+    /// Whether the steps for the parts of this type are known: it is deep.
+    pub fn has_steps(self, t: Id<Type>) -> Bool => self.parts_of_deep.contains_key(t);
 
     /// The module of the library in which some code stands. `none` for that of another package, and
     /// for what the compiler writes.
@@ -157,8 +171,16 @@ pub enum Origin {
     // Those of trait types.
     /// The method in the table of a type. It gives a value of the trait type instead of `Self`.
     OnAny(Id<DeclaredFunction>, Option<Id<Type>>),
-    /// It destroys a value of any trait type.
-    EndAny,
+    /// It destroys a value of any trait type. The other one adds the steps for that.
+    EndAny(Id<Instance>),
+    // Those that add steps for a deep value to a list.
+    StepAny,
+    StepFunction,
+    StepOf(Id<Type>),
+    /// The same without the `drop` of the type itself.
+    StepParts(Id<Type>),
+    /// It adds steps if it gets a list, and otherwise destroys the value.
+    Either(Id<Type>),
 }
 
 impl Origin {
@@ -263,6 +285,9 @@ pub enum Helper {
     BrokenContract,
     /// A condition has panicked.
     ClausePanicked,
+    /// They destroy deep values.
+    DestroyFrom,
+    PushStep,
     /// The texts that `Debug` shows.
     Quoted,
     QuoteChar,
@@ -326,6 +351,8 @@ impl Helper {
         .AtLimit => "at_limit",
         .BrokenContract => "broken_contract",
         .ClausePanicked => "clause_panicked",
+        .DestroyFrom => "destroy_from",
+        .PushStep => "push_step",
         .Quoted => "quoted",
         .QuoteChar => "quote_char",
         .ShowFloat => "show_float",
@@ -345,6 +372,9 @@ struct Collector {
     helpers: Map<Helper, Id<Instance>>,
     captures: Map<Id<Instance>, Captures>,
     tables: Map<Id<Type>, TypeTable>,
+    deep: Map<Id<Type>, Bool>,
+    steps: Map<Id<Type>, Option<Target>>,
+    parts_of_deep: Map<Id<Type>, DeepParts>,
     /// The methods that are called on trait types. The number of each is its position.
     methods: List<Method>,
     /// The functions of library types that were looked up by their names.
@@ -377,6 +407,9 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         helpers: [:],
         captures: [:],
         tables: [:],
+        deep: [:],
+        steps: [:],
+        parts_of_deep: [:],
         methods: [],
         own_methods: [:],
         destroyers: [:],
@@ -407,7 +440,10 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             .Making(t, n) => some(c.making_code(p, t, n)),
             .Fitting(from, to, _) => some(c.fitting_code(p, from, to)),
             .Entry(f) => some(c.entry_code(p, f, i)),
-            .Captured(_) | .EndAny => some(c.no_code(p)),
+            .StepAny | .StepFunction | .StepOf(_) | .StepParts(_) | .Either(_) => some(c.no_code(
+                p,
+            )),
+            .Captured(_) | .EndAny(_) => some(c.no_code(p)),
             .OnAny(f, gives) => some(c.on_any_code(p, f, gives, i)),
             .Closure(around, n) => {
                 val f = copies[around].function.closures[n].copy();
@@ -443,7 +479,18 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         copies.push(c.copy_of(p, functions[of], bodies, i));
     }
     problems.extend(c.later);
-    val Collector { instances, constants, helpers, captures, tables, destroyers, learned, .. } = c;
+    val Collector {
+        instances,
+        constants,
+        helpers,
+        captures,
+        tables,
+        steps,
+        parts_of_deep,
+        destroyers,
+        learned,
+        ..,
+    } = c;
     p.types = learned.solver.types.copy();
     (
         Collected {
@@ -457,6 +504,8 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             helpers,
             captures,
             tables,
+            steps,
+            parts_of_deep,
             destroyers,
             facts: learned.everywhere(),
         },
