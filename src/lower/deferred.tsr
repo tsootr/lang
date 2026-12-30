@@ -1,6 +1,7 @@
 import ~/base.{Id, Span};
 import ~/check.{Body, Expr};
-import ~/sir.{Block, Local, Place, StepKind, Value};
+import ~/sir;
+import ~/sir.{AfterPanic, Block, Local, Place, StepKind, Undone, Value};
 import ~/types.{Program};
 
 // The actions of `defer` and `errdefer`, and the end of the tasks of a scope. An action has steps
@@ -54,7 +55,7 @@ enum Leaving {
 }
 
 /// A block that runs an action after a panic, with what is there for it (R2025).
-struct AfterPanic {
+struct ActionAfterPanic {
     action: Id<Action>,
     block: Id<Block>,
     in_use: List<InUse>,
@@ -147,6 +148,38 @@ impl Builder {
         .Has(_, _) | .Drop(_, _) => false,
     };
 
+    /// What a panic at this place has to undo.
+    fn after_panic(mut self) -> AfterPanic {
+        // R2012
+        if self.now.in_panic { return .Nothing; }
+        .Undo(self.noted(self.now.in_use.len()))
+    }
+
+    /// The entry in the table of the function for the first `count` things that are in use.
+    fn noted(mut self, count: Int) -> Option<Id<sir.InUse>> {
+        mut last: Option<Id<sir.InUse>> = none;
+        for i in 0..count {
+            val what: Undone = match self.now.in_use[i] {
+                .Local(l) => .Local(l),
+                .Action(a) => {
+                    // An `errdefer` doesn't run after a panic.
+                    if !self.now.actions[a].is_done(.Normal) { continue; }
+                    val block = self.next_after_panic(self.now.in_use.slice(0..i + 1));
+                    .Action(block ?? panic("the action has a block"))
+                }
+            };
+            val new = sir.InUse { what, before: last };
+            if self.now.numbers.get(new) is some(known) {
+                last = some(known);
+                continue;
+            }
+            val u = self.now.noted.add(new);
+            self.now.numbers[new] = u;
+            last = some(u);
+        }
+        last
+    }
+
     /// Ends the block behind a step that can panic, if a `defer` is waiting. The next block is
     /// open.
     fn or_panic(mut self) -> () {
@@ -169,7 +202,12 @@ impl Builder {
             val block = self.new_block();
             self.now.after_panic[a] = block;
             val variables = self.now.variables.copy();
-            self.now.unfinished.push(AfterPanic { action: a, block, in_use: left, variables });
+            self.now.unfinished.push(ActionAfterPanic {
+                action: a,
+                block,
+                in_use: left,
+                variables,
+            });
             return some(block);
         }
     }
@@ -190,10 +228,9 @@ impl Builder {
             self.now.variables = x.variables;
             // R0914: a panic cancels the tasks, like an error.
             self.run_action(p, body, x.action, body.exprs[body.value].at, body.value, .WithError);
-            match self.next_after_panic(self.now.in_use.copy()) {
-                some(b) => self.finish(.Goto(b)),
-                none => self.finish(.Panicking),
-            }
+            val rest = self.noted(self.now.in_use.len());
+            val next = self.next_after_panic(self.now.in_use.copy());
+            self.finish(.Panicking(rest, next));
         }
     }
 }

@@ -1,7 +1,9 @@
 import ~/base.{Along, Id, Run, Table};
 import ~/sir.{
+    AfterPanic,
     Block,
     Condition,
+    End,
     Facts,
     Function,
     is_owned,
@@ -25,6 +27,17 @@ struct Dropper {
     flags: List<(Int, Id<Local>)>,
     /// The type of the flags.
     bool: Id<Type>,
+    /// What runs after panics.
+    cleanup: Cleanup,
+}
+
+/// What is added to a block.
+struct Added {
+    /// The drops, each with the position of the step that it comes before.
+    drops: List<(Int, Step)>,
+    /// What follows a panic in each step.
+    after: List<AfterPanic>,
+    end: End,
 }
 
 /// Adds the drops to a function without errors: before a `store`, for the old value, and before
@@ -50,31 +63,50 @@ fn with_drops(
         values: f.values.copy(),
         flags: [],
         bool: p.types.known.bool,
+        cleanup: Cleanup.new(),
     };
-    val drops = Along.new(f.blocks, fn(b, _) => d.drops(f, b, effects[b], held[b]));
-    if d.flags.is_empty() && f.blocks.ids().all(fn(b) => drops[b].is_empty()) { return f; }
+    mut waiting: Map<Id<Block>, List<Id<Value>>> = [:];
+    val added = Along.new(f.blocks, fn(b, _) => d.added(f, b, effects[b], held[b], &waiting));
     mut blocks: Table<Block> = Table.new();
     for b in f.blocks.ids() {
-        val steps = d.block(f, b, effects[b], drops[b]);
-        _ = blocks.add(Block { steps, end: f.blocks[b].end.copy() });
+        val steps = d.block(f, b, effects[b], added[b]);
+        _ = blocks.add(Block { steps, end: added[b].end.copy() });
+    }
+    for (planned, end) in d.cleanup.take() {
+        mut steps: List<Step> = [];
+        for x in planned {
+            steps.push(x.step.copy());
+            if x.fills is some(run) { d.set_all(run, x.step, &steps, is_full: true); }
+        }
+        _ = blocks.add(Block { steps, end: end.copy() });
     }
     mut new = f;
     new.blocks = blocks;
     new.locals = d.locals;
     new.values = d.values;
-    new
+    new.in_use = Table.new();
+    joined(new)
 }
 
 impl Dropper {
-    /// The drops of a block, each with the position of the step that it comes before.
-    fn drops(mut self, f: Function, b: Id<Block>, effects: List<(Int, Effect)>, held: Held) -> List<
-        (Int, StepKind),
-    > {
-        mut found: List<(Int, StepKind)> = [];
+    /// The drops of a block, and what follows its panics. `carried` are the values that are on their
+    /// way at the start of a block that goes on with the steps of another one.
+    fn added(
+        mut self,
+        f: Function,
+        b: Id<Block>,
+        effects: List<(Int, Effect)>,
+        held: Held,
+        mut carried: Map<Id<Block>, List<Id<Value>>>,
+    ) -> Added {
+        mut drops: List<(Int, Step)> = [];
+        mut after: List<AfterPanic> = [];
+        mut waiting = carried.remove(b) ?? [];
         mut now = held.copy();
         mut next = 0;
         for i in 0..f.blocks[b].steps.len() {
-            val left = match f.blocks[b].steps[i].kind {
+            val s = f.blocks[b].steps[i].copy();
+            val left: List<StepKind> = match s.kind {
                 .Store(place, _) => match self.paths.find(f, place) {
                     some(path) if path.is_exact => self.left_in(f, now, path.path, []),
                     _ => if f.kind_of(f.type_of(place)) == .Plain {
@@ -90,13 +122,46 @@ impl Dropper {
                 .Let(_, _) | .Has(_, _) | .Drop(_, _) => [],
                 .Open(_, _) | .Close(_) | .Yield(_) => [],
             };
-            for d in own left { found.push((i, d)); }
+            val before = now.copy();
+            mut fills: Option<Run> = none;
             while next < effects.len() && effects[next].0 == i {
+                if effects[next].1 is .Fill(run) { fills = some(run); }
                 now.step(effects[next].1);
                 next += 1;
             }
+            on_the_way(f, s, &waiting);
+            for n in 0..left.len() {
+                // The other parts are still destroyed (R2011), and the new value is written.
+                mut rest = left.slice(n + 1..left.len()).map(fn(k) => quiet(s, k.copy()));
+                if s.kind is .Store(_, _) {
+                    rest.push(Planned { fills, ..quiet(s, s.kind.copy()) });
+                }
+                val panicked = self.after_panic(f, s, now, rest, waiting);
+                drops.push((i, Step { kind: left[n].copy(), after: panicked, ..s.copy() }));
+            }
+            after.push(
+                match s.kind {
+                    // Only a drop before it can panic.
+                    .End(_) | .Store(_, _) => .Nothing,
+                    // What it uses is its own already, and it hasn't made anything.
+                    .Let(v, _) => {
+                        val others = waiting.filter(fn(w) => w != v);
+                        self.after_panic(f, s, before, [], others)
+                    }
+                    _ => self.after_panic(f, s, before, [], waiting),
+                },
+            );
         }
-        found
+        val end: End = match f.blocks[b].end {
+            .Panicking(rest, _) => then(self.undone(f, some_step(f, b), now, rest)),
+            .Broken(.Undo(u)) => {
+                val block = self.undone(f, some_step(f, b), now, u);
+                .Broken(block.map_or(.Nothing, fn(x) => .Block(x)))
+            }
+            e => e.copy(),
+        };
+        if end.rest() is some(more) { carried[more] = waiting; }
+        Added { drops, after, end }
     }
 
     /// Destroys what a path still has, in the order of the fields (R2005).
@@ -215,8 +280,9 @@ impl Dropper {
         f: Function,
         b: Id<Block>,
         effects: List<(Int, Effect)>,
-        drops: List<(Int, StepKind)>,
+        added: Added,
     ) -> List<Step> {
+        val drops = added.drops.copy();
         mut steps: List<Step> = [];
         val somewhere = f.blocks.ids().find(fn(x) => !f.blocks[x].steps.is_empty());
         if b == f.blocks.ids()[0] && somewhere is some(first) {
@@ -231,7 +297,7 @@ impl Dropper {
         mut i = 0;
         for s in f.blocks[b].steps {
             while next_drop < drops.len() && drops[next_drop].0 == i {
-                steps.push(Step { kind: drops[next_drop].1.copy(), ..s.copy() });
+                steps.push(drops[next_drop].1.copy());
                 next_drop += 1;
             }
             // A value that was just moved has to be used directly, so its flag changes before.
@@ -244,7 +310,7 @@ impl Dropper {
                 }
                 next_effect += 1;
             }
-            steps.push(s.copy());
+            steps.push(Step { after: added.after[i], ..s.copy() });
             for run in after { self.set_all(run, s, &steps, is_full: true); }
             i += 1;
         }
@@ -261,8 +327,12 @@ impl Dropper {
     /// Sets a flag. The steps belong to the same place in the source as `s`.
     fn set(mut self, flag: Id<Local>, s: Step, mut steps: List<Step>, is_full: Bool) -> () {
         val v = self.values.add(Value { ty: self.bool });
-        steps.push(Step { kind: .Let(v, .Literal(Literal.Bool(is_full))), ..s.copy() });
-        steps.push(Step { kind: .Store(Place.whole(flag), v), ..s.copy() });
+        steps.push(Step {
+            kind: .Let(v, .Literal(Literal.Bool(is_full))),
+            after: .Nothing,
+            ..s.copy(),
+        });
+        steps.push(Step { kind: .Store(Place.whole(flag), v), after: .Nothing, ..s.copy() });
     }
 }
 
@@ -272,4 +342,11 @@ fn drop_of(place: Place, conditions: List<Condition>) -> StepKind {
     mut all = conditions.filter(fn(c) => c is .Flag(_));
     all.extend(conditions.filter(fn(c) => !(c is .Flag(_))));
     .Drop(place.copy(), all)
+}
+
+/// The step whose place in the source the steps behind this block get.
+fn some_step(f: Function, b: Id<Block>) -> Step {
+    if f.blocks[b].steps.last() is some(s) { return s.copy(); }
+    val other = f.blocks.ids().find(fn(x) => !f.blocks[x].steps.is_empty());
+    f.blocks[other ?? panic("a step panicked")].steps[0].copy()
 }

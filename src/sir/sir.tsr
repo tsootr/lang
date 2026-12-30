@@ -77,10 +77,26 @@
 //!
 //! # Panics
 //!
-//! A panic destroys what is there, and the program has no steps for that. But a `defer` runs its
-//! action then. So where one is in scope, a block ends behind each step that can panic, with two
-//! ways: `goto block 2, or block 5 after a panic`. Block 5 has the action. Its end is
-//! `panicking`: the panic goes on.
+//! A panic destroys what is in use, in the reverse order (R2009). `lower` notes at each step that
+//! can panic what that is: an entry of `Function.in_use`, which leads to the entries before it.
+//! `own` knows which of them still have a value, and writes the steps:
+//!
+//! ```text
+//!         v3 = work(v2)            after a panic: block 5
+//!     block 5:
+//!         drop b
+//!         goto block 6
+//!     block 6:
+//!         drop a
+//!         panicking                the panic goes on in the caller
+//! ```
+//!
+//! Two steps after which the same has to be done share the blocks. A panic in one of these blocks
+//! is the second one, which ends the program (R2012). So nothing follows it.
+//!
+//! The action of a `defer` is code of the program, whose moves have to be checked. So `lower`
+//! writes its steps, and while it is in use, a block ends behind each step that can panic, with
+//! two ways: `goto block 2, or block 5 after a panic`. `own` puts such blocks together again.
 //!
 //! # Two forms
 //!
@@ -135,6 +151,8 @@ pub struct Function {
     pub values: Table<Value>,
     /// The first one is where the function begins.
     pub blocks: Table<Block>,
+    /// What a panic has to undo. Only the form of `lower` needs it.
+    pub in_use: Table<InUse>,
     /// What is known about the type of each local, each value and each place, and
     /// about the parts of a type of which a part is used.
     pub facts: Map<Id<Type>, Arc<Facts>>,
@@ -228,6 +246,32 @@ pub struct Step {
     /// The expression that needs the step. For a step with a place, it is the one that names
     /// the place.
     pub of: Id<Expr>,
+    /// What follows if the step panics.
+    pub after: AfterPanic,
+}
+
+/// What the function does after a panic, before that goes on in the caller.
+@derive(Plain, Eq, Debug)
+pub enum AfterPanic {
+    /// The step can't panic, or nothing is left to do.
+    Nothing,
+    /// It undoes this entry and those before it, if there is one. Only `lower` makes it.
+    Undo(Option<Id<InUse>>),
+    /// It goes on at this block. Only `own` makes it.
+    Block(Id<Block>),
+}
+
+/// Something that is undone when its scope is left, and what came into use before it.
+@derive(Plain, Eq, Debug, Hash)
+pub struct InUse { pub what: Undone, pub before: Option<Id<InUse>> }
+
+/// What is undone.
+@derive(Plain, Eq, Debug, Hash)
+pub enum Undone {
+    /// The value of the local is destroyed, or its borrow ends.
+    Local(Id<Local>),
+    /// An action runs. Its steps after a panic begin at this block.
+    Action(Id<Block>),
 }
 
 /// What a step does.
@@ -288,7 +332,7 @@ impl Borrower {
 
 /// When something is destroyed. They are asked in their order, up to the first one that doesn't
 /// hold.
-@derive(Copy)
+@derive(Eq, Copy)
 pub enum Condition {
     /// The flag is `true`.
     Flag(Id<Local>),
@@ -520,15 +564,16 @@ pub enum End {
     Switch(Id<Value>, List<(Literal, Id<Block>)>, other: Option<Id<Block>>),
     Return(Id<Value>),
     /// The last step of the block can panic. After it, the program goes on at `next`, or at
-    /// `panic`, where a deferred action runs.
+    /// `panic`, where a deferred action runs. Only `lower` makes it.
     OrPanic(next: Id<Block>, panic: Id<Block>),
     /// The last step before it can be cut off, because a task of a scope around it failed. Then
     /// the program goes on at `stopped`, where that scope is left.
     OrStopped(next: Id<Block>, stopped: Id<Block>),
-    /// A deferred action has run after a panic, which goes on.
-    Panicking,
+    /// The panic goes on. In the form of `lower`, a deferred action has run, and this entry and
+    /// those before it are still undone. `next` is the block of the next action among them.
+    Panicking(rest: Option<Id<InUse>>, next: Option<Id<Block>>),
     /// A clause after `ensures` doesn't hold, which panics (R1734).
-    Broken,
+    Broken(AfterPanic),
     /// Never reached, because the call before it doesn't come back.
     Nowhere,
     /// The block isn't finished. Only while it is made.
@@ -696,7 +741,7 @@ impl Function {
         mut order = [self.blocks.ids()[0]];
         mut next = 0;
         while next < order.len() {
-            for b in self.blocks[order[next]].end.next() {
+            for b in self.blocks[order[next]].leads_to() {
                 if !order.contains(b) { order.push(b); }
             }
             next += 1;
@@ -706,15 +751,44 @@ impl Function {
         mut blocks: Table<Block> = Table.new();
         mut numbers: Map<Id<Block>, Id<Block>> = [:];
         for b in order { numbers[b] = blocks.add(self.blocks[b].copy()); }
+        // An action whose block is gone isn't undone by any step that is left.
+        val first = blocks.ids()[0];
+        mut in_use: Table<InUse> = Table.new();
+        for u in self.in_use.ids() {
+            val what: Undone = match self.in_use[u].what {
+                .Action(b) => .Action(numbers.get(b) ?? first),
+                .Local(l) => .Local(l),
+            };
+            _ = in_use.add(InUse { what, before: self.in_use[u].before });
+        }
         for b in blocks.ids() {
             val end = blocks[b].end.renumbered(
                 fn(old) => numbers.get(old) ?? panic("a way leads to the block"),
             );
             blocks[b].end = end;
+            for i in 0..blocks[b].steps.len() {
+                if blocks[b].steps[i].after is .Block(old) {
+                    blocks[b].steps[i].after = .Block(numbers[old] ?? first);
+                }
+            }
+            if blocks[b].end is .Broken(.Block(old)) {
+                blocks[b].end = .Broken(.Block(numbers[old] ?? first));
+            }
         }
         mut new = self;
         new.blocks = blocks;
+        new.in_use = in_use;
         new
+    }
+}
+
+impl Block {
+    /// The blocks that can run after it, also those after a panic in the middle of it.
+    pub fn leads_to(self) -> List<Id<Block>> {
+        mut all = self.end.next();
+        for s in self.steps { if s.after is .Block(b) && !all.contains(b) { all.push(b); } }
+        if self.end is .Broken(.Block(b)) { all.push(b); }
+        all
     }
 }
 
@@ -841,7 +915,7 @@ impl End {
     pub fn uses(self) -> List<Id<Value>> => match self {
         .If(v, _, _) | .Return(v) | .Switch(v, _, _) => [v],
         .Goto(_) | .OrPanic(_, _) | .OrStopped(_, _) => [],
-        .Panicking | .Broken | .Nowhere | .Missing => [],
+        .Panicking(_, _) | .Broken(_) | .Nowhere | .Missing => [],
     };
 
     /// The blocks that can come next.
@@ -854,7 +928,8 @@ impl End {
             all
         }
         .OrPanic(next, other) | .OrStopped(next, other) => [next, other],
-        .Return(_) | .Panicking | .Broken | .Nowhere | .Missing => [],
+        .Panicking(_, some(next)) => [next],
+        .Return(_) | .Panicking(_, none) | .Broken(_) | .Nowhere | .Missing => [],
     };
 
     /// The block that goes on with the steps of this one, if it ends only because its last step
@@ -875,6 +950,7 @@ impl End {
         ),
         .OrPanic(next, panic) => .OrPanic(next: new(next), panic: new(panic)),
         .OrStopped(next, stopped) => .OrStopped(next: new(next), stopped: new(stopped)),
-        .Return(_) | .Panicking | .Broken | .Nowhere | .Missing => self.copy(),
+        .Panicking(rest, next) => .Panicking(rest, next: next.map(fn(b) => new(b))),
+        .Return(_) | .Broken(_) | .Nowhere | .Missing => self.copy(),
     };
 }

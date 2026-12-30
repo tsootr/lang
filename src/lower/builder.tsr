@@ -13,6 +13,7 @@ import ~/check.{
     Pattern,
 };
 import ~/names.{Declared};
+import ~/sir;
 import ~/sir.{
     Block,
     End,
@@ -57,6 +58,10 @@ struct InWork {
     locals: Table<Local>,
     values: Table<Value>,
     blocks: Table<Block>,
+    /// What steps that can panic have in use.
+    noted: Table<sir.InUse>,
+    /// The entries of `noted` by what they say.
+    numbers: Map<sir.InUse, Id<sir.InUse>>,
     /// The closures in it that are finished.
     closures: List<Function>,
     /// The block that gets the next step.
@@ -69,7 +74,7 @@ struct InWork {
     /// The block where each action runs after a panic, if there is one.
     after_panic: Map<Id<Action>, Id<Block>>,
     /// Those of these blocks that have no steps yet.
-    unfinished: List<AfterPanic>,
+    unfinished: List<ActionAfterPanic>,
     /// Whether the steps run after a panic. Another one ends the program (R2012).
     in_panic: Bool,
     /// Whether the steps belong to a `defer`.
@@ -113,6 +118,8 @@ impl InWork {
             locals: Table.new(),
             values: Table.new(),
             blocks,
+            noted: Table.new(),
+            numbers: [:],
             closures: [],
             block,
             in_use: [],
@@ -150,6 +157,7 @@ impl InWork {
             locals: self.locals,
             values: self.values,
             blocks: self.blocks,
+            in_use: self.noted,
             facts: self.facts,
             closures: self.closures,
         };
@@ -319,11 +327,10 @@ impl Builder {
 
     /// Adds a step to the block that is being filled.
     fn step(mut self, own kind: StepKind, at: Span, of: Id<Expr>) -> () {
-        val has_actions = self.now.actions.len() > 0;
-        val is_risky = has_actions && self.can_panic(kind);
-        val can_stop = has_actions && can_be_stopped(kind);
-        self.now.blocks[self.now.block].steps.push(Step { kind, at, of });
-        if is_risky { self.or_panic(); }
+        val can_stop = self.now.actions.len() > 0 && can_be_stopped(kind);
+        val after = if self.can_panic(kind) { self.after_panic() } else { .Nothing };
+        self.now.blocks[self.now.block].steps.push(Step { kind, at, of, after });
+        if after != .Nothing { self.or_panic(); }
         if can_stop { self.or_stopped(at, of); }
     }
 
@@ -391,8 +398,8 @@ impl Builder {
         self.undo(p, body, length, at, of, .Normal, waiting: none);
     }
 
-    /// The same for a scope that is left in this way. While an action runs, the value in `waiting`
-    /// is in use, so a way out of the action destroys it.
+    /// The same for a scope that is left in this way. Meanwhile, the value in `waiting` is in use,
+    /// so a way out of an action destroys it, and a panic too.
     fn undo(
         mut self,
         p: Program,
@@ -404,18 +411,18 @@ impl Builder {
         waiting: Option<Id<Local>>,
     ) -> () {
         while self.now.in_use.len() > length {
-            match self.now.in_use.pop() {
-                some(.Local(l)) => self.end(l, at, of),
-                some(.Action(a)) => {
+            val last = self.now.in_use.pop() ?? break;
+            val outside = self.now.in_use.len();
+            if waiting is some(w) { self.now.in_use.push(.Local(w)); }
+            match last {
+                .Local(l) => self.end(l, at, of),
+                .Action(a) => {
                     if self.now.actions[a].is_done(why) {
-                        val outside = self.now.in_use.len();
-                        if waiting is some(l) { self.now.in_use.push(.Local(l)); }
                         self.run_action(p, body, a, at, of, why);
-                        self.now.in_use.truncate(outside);
                     }
                 }
-                none => {}
             }
+            self.now.in_use.truncate(outside);
         }
     }
 
@@ -446,7 +453,8 @@ impl Builder {
     }
 
     /// The same for a way out of a part of the code: what came into use since there were `length`
-    /// entries is undone. The list stays for the other ways.
+    /// entries is undone, while the value in `waiting` is in use. The list stays for the other
+    /// ways.
     fn go_out(
         mut self,
         p: Program,
@@ -456,9 +464,10 @@ impl Builder {
         at: Span,
         of: Id<Expr>,
         why: Leaving,
+        waiting: Option<Id<Local>>,
     ) -> () {
         val in_use = self.now.in_use.copy();
-        self.undo(p, body, length, at, of, why, waiting: none);
+        self.undo(p, body, length, at, of, why, waiting);
         self.now.in_use = in_use;
         self.go_to(&to);
     }

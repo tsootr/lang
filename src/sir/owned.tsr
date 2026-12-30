@@ -64,9 +64,12 @@ fn misuses(p: Program, f: Function) -> List<Str> {
         if before.contains(held) || before.len() >= MOST_WAYS { continue; }
         seen.or_insert(b, []);
         _ = seen.update(b, fn(mut all) => all.push(held.copy()));
-        for now in ends_of(p, f, b, held, flags, &wrong) {
+        mut panicked: List<(Id<Block>, Held)> = [];
+        for now in ends_of(p, f, b, held, flags, &wrong, &panicked) {
             for next in f.blocks[b].end.next() { waiting.push((next, now.copy())); }
+            if f.blocks[b].end is .Broken(.Block(next)) { waiting.push((next, now.copy())); }
         }
+        waiting.extend(panicked);
     }
     for i, inside in f.closures.enumerate() {
         for w in misuses(p, inside) { wrong.push("closure {i}: {w}"); }
@@ -74,7 +77,8 @@ fn misuses(p: Program, f: Function) -> List<Str> {
     wrong
 }
 
-/// What the locals can hold at the end of a block, if they hold this at its start.
+/// What the locals can hold at the end of a block, if they hold this at its start. `panicked` gets
+/// what they hold where a panic leaves the block.
 fn ends_of(
     p: Program,
     f: Function,
@@ -82,6 +86,7 @@ fn ends_of(
     held: Held,
     flags: Set<Id<Local>>,
     mut wrong: List<Str>,
+    mut panicked: List<(Id<Block>, Held)>,
 ) -> List<Held> {
     val known = values_of_flags(f.blocks[b]);
     mut found: List<Held> = [];
@@ -91,9 +96,16 @@ fn ends_of(
         mut i = first;
         while i < f.blocks[b].steps.len() {
             val kind = f.blocks[b].steps[i].kind.copy();
+            val before = now.copy();
             i += 1;
             match now.after(f, kind, flags, known) {
-                .Fine => {}
+                .Fine => {
+                    if f.blocks[b].steps[i - 1].after is .Block(next) {
+                        // A `drop` that panics has still destroyed its value (R2011).
+                        val then = if kind is .Drop(_, _) { now.copy() } else { before };
+                        panicked.push((next, then));
+                    }
+                }
                 .Impossible => break,
                 .Depends(place, those) => {
                     val others = now.can_have(f, place).filter(fn(n) => !those.contains(n));
@@ -112,6 +124,15 @@ fn ends_of(
             if i == f.blocks[b].steps.len() { found.push(now.copy()); }
         }
         if f.blocks[b].steps.is_empty() { found.push(now); }
+    }
+    if f.blocks[b].end is .Panicking(_, _) {
+        for now in found {
+            for l in f.locals.ids() {
+                if f.locals[l].owner != .Function || f.locals[l].stands_for.is_some() { continue; }
+                val text = "block {b.index()} forgets {f.show_place(p, Place.whole(l))} in a panic";
+                if !now.is_empty(f, Place.whole(l)) && !wrong.contains(text) { wrong.push(text); }
+            }
+        }
     }
     if f.blocks[b].end is .Return(_) {
         for now in found {

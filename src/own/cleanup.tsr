@@ -1,0 +1,205 @@
+import ~/base.{Id, Run};
+import ~/sir.{
+    AfterPanic,
+    Block,
+    Condition,
+    End,
+    Function,
+    InUse,
+    Local,
+    Op,
+    Place,
+    Step,
+    StepKind,
+    Value,
+};
+
+// What a panic destroys (R2009 to R2012):
+//
+//     val a = make();  val b = make();  work();
+//
+//         v2 = work(), or block 5 after a panic
+//     block 5:  drop b, goto block 6
+//     block 6:  drop a, panicking
+//
+// Each block undoes one entry of `Function.in_use`. A step with other things to do first has a
+// block of its own before them: the rest of a value whose first part panicked, or a value that was
+// on its way to a call.
+
+/// A step of the new function. If it fills a path, the flags of these paths are set behind it.
+struct Planned { step: Step, fills: Option<Run> }
+
+/// The blocks that run after panics, while they are made.
+struct Cleanup {
+    /// They get the numbers behind those of the function.
+    blocks: List<(List<Planned>, End)>,
+    /// The last answer for each entry. The next step often asks the same.
+    last: Map<Id<InUse>, (Held, Option<Id<Block>>)>,
+    /// The blocks that undo an entry, by what they destroy and where they go on.
+    made: Map<Id<InUse>, List<Undoing>>,
+}
+
+/// A block that undoes one entry.
+struct Undoing { drops: List<(Place, List<Condition>)>, next: Option<Id<Block>>, block: Id<Block> }
+
+impl Cleanup {
+    fn new() -> Cleanup => Cleanup { blocks: [], last: [:], made: [:] };
+
+    /// The finished blocks.
+    fn take(mut self) -> List<(List<Planned>, End)> {
+        val all = self.blocks;
+        self.blocks = [];
+        all
+    }
+}
+
+/// Where the steps go on after these blocks.
+fn then(next: Option<Id<Block>>) -> End => match next {
+    some(b) => .Goto(b),
+    none => .Panicking(none, next: none),
+};
+
+impl Dropper {
+    /// A new block that runs after a panic.
+    fn cleaning(mut self, f: Function, own steps: List<Planned>, next: Option<Id<Block>>) -> Id<
+        Block,
+    > {
+        self.cleanup.blocks.push((steps, then(next)));
+        // The table is only as long as the function was, so the number is counted on.
+        f.blocks.next_after(self.cleanup.blocks.len() - 1)
+    }
+
+    /// What follows a panic in the step `s`, when the paths hold `now`: first `steps`, then the end
+    /// of the values that were on their way, and then everything in use.
+    fn after_panic(
+        mut self,
+        f: Function,
+        s: Step,
+        now: Held,
+        own steps: List<Planned>,
+        waiting: List<Id<Value>>,
+    ) -> AfterPanic {
+        val entry = match s.after {
+            .Undo(last) => last,
+            .Nothing | .Block(_) => return .Nothing,
+        };
+        val next = self.undone(f, s, now, entry);
+        if steps.is_empty() && waiting.is_empty() {
+            return next.map_or(.Nothing, fn(b) => .Block(b));
+        }
+        mut all = steps;
+        // The last one was made last.
+        for v in waiting.reversed() {
+            val l = self.locals.add(Local {
+                name: "",
+                ty: f.values[v].ty,
+                owner: .Function,
+                variable: none,
+                starts_empty: false,
+                stands_for: none,
+            });
+            all.push(quiet(s, .Store(Place.whole(l), v)));
+            all.push(quiet(s, .Drop(Place.whole(l), [])));
+        }
+        .Block(self.cleaning(f, all, next))
+    }
+
+    /// The block that undoes this entry and all before it. `none` if nothing is left to do.
+    fn undone(mut self, f: Function, s: Step, now: Held, entry: Option<Id<InUse>>) -> Option<
+        Id<Block>,
+    > {
+        val u = try entry;
+        if self.cleanup.last.get(u) is some((held, known)) && held == now { return known; }
+        val found = match f.in_use[u].what {
+            // `own` has put the rest of the entries behind the action.
+            .Action(b) => some(b),
+            .Local(l) => {
+                val next = self.undone(f, s, now, f.in_use[u].before);
+                match self.paths.of_locals[l] {
+                    some(path) => {
+                        val drops = self.left_in(f, now, path, []);
+                        self.undoing(f, s, u, drops, next)
+                    }
+                    none => next,
+                }
+            }
+        };
+        self.cleanup.last[u] = (now.copy(), found);
+        found
+    }
+
+    /// The block with these drops that goes on at `next`.
+    fn undoing(
+        mut self,
+        f: Function,
+        s: Step,
+        u: Id<InUse>,
+        kinds: List<StepKind>,
+        next: Option<Id<Block>>,
+    ) -> Option<Id<Block>> {
+        if kinds.is_empty() { return next; }
+        val drops = kinds.filter_map(
+            fn(k) => match k {
+                .Drop(place, conditions) => some((place.copy(), conditions.copy())),
+                _ => none,
+            },
+        );
+        mut all = self.cleanup.made.remove(u) ?? [];
+        val block = match all.position(fn(x) => x.next == next && x.drops == drops) {
+            some(i) => all[i].block,
+            none => {
+                val new = self.cleaning(f, kinds.map(fn(k) => quiet(s, k.copy())), next);
+                all.push(Undoing { drops, next, block: new });
+                new
+            }
+        };
+        self.cleanup.made[u] = all;
+        some(block)
+    }
+}
+
+/// A step after a panic. If it panics too, the program ends (R2012).
+fn quiet(s: Step, own kind: StepKind) -> Planned => Planned {
+    step: Step { kind, after: .Nothing, ..s.copy() },
+    fills: none,
+};
+
+/// The values on their way to the step that uses them, after this step too. Nobody else would
+/// destroy them.
+fn on_the_way(f: Function, s: Step, mut waiting: List<Id<Value>>) -> () {
+    val used = s.kind.uses();
+    waiting.retain(fn(v) => !used.contains(v));
+    if s.kind is .Let(v, op) && !is_lent(op) && f.kind_of(f.values[v].ty) != .Plain {
+        waiting.push(v);
+    }
+}
+
+/// Whether the value of a step belongs to somebody else.
+fn is_lent(op: Op) -> Bool => op is .Borrow(_)
+    || op is .Lend(_)
+    || op is .Provided(_)
+    || op.lent_as_other().is_some();
+
+/// Puts the blocks together that ended only because a `defer` was waiting. What follows a panic
+/// stands at each step now.
+fn joined(own f: Function) -> Function {
+    val later = f.blocks.ids().filter_map(
+        fn(b) => match f.blocks[b].end {
+            .OrPanic(next, _) => some(next),
+            _ => none,
+        },
+    );
+    mut new = f;
+    if !later.is_empty() {
+        val inside = later.to_set();
+        for b in new.blocks.ids() {
+            if inside.contains(b) { continue; }
+            while new.blocks[b].end.copy() is .OrPanic(next, _) {
+                val rest = new.blocks[next].copy();
+                new.blocks[b].steps.extend(rest.steps);
+                new.blocks[b].end = rest.end;
+            }
+        }
+    }
+    new.without_unreached()
+}

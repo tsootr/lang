@@ -1,5 +1,6 @@
 import ~/check.{check_bodies};
 import ~/lower.{lower_bodies};
+import ~/sir.{Function};
 import ~/traits.{check_traits};
 import ~/types.{program_of};
 
@@ -50,7 +51,10 @@ fn errors_with_lists(body: Str) -> List<Str> {
 
 /// The function `f` with its drops, and its errors as `code rule part of the
 /// source`.
-fn owned(f: Str) -> (Str, List<Str>) {
+fn owned(f: Str) -> (Str, List<Str>) => owned_with(f, panics: true);
+
+/// The same, with or without what runs after a panic.
+fn owned_with(f: Str, panics: Bool) -> (Str, List<Str>) {
     mut (program, _) = program_of("{DECLARED}{f}");
     val known = check_traits(&program).0;
     val (bodies, checked, wrong) = check_bodies(program, known);
@@ -62,7 +66,12 @@ fn owned(f: Str) -> (Str, List<Str>) {
     val errors = problems.map(fn(d) => "{d.code} {d.rule} {program.text(d.at)}");
     val made = functions.codes().find(fn(of) => functions[of].name == "f")
         ?? panic("`f` has steps");
-    (functions[made].show(program), errors)
+    val shown = if panics {
+        functions[made].copy()
+    } else {
+        without_panics(functions[made].copy())
+    };
+    (shown.show(program), errors)
 }
 
 /// The errors of a function with this body and these variables.
@@ -74,8 +83,46 @@ fn errors(body: Str) -> List<Str> {
 
 /// Its drops, block by block.
 fn drops(body: Str) -> List<Str> {
-    val shown = owned("fn f(own p: P, own o: O, c: Bool) -> () \{ {body} \}").0;
+    val shown = owned_with("fn f(own p: P, own o: O, c: Bool) -> () \{ {body} \}", panics: false).0;
     shown.lines().map(fn(l) => l.trim()).filter(fn(l) => l.starts_with("drop"))
+}
+
+/// A function without the blocks that run only after a panic.
+fn without_panics(own f: Function) -> Function {
+    mut new = f;
+    for b in new.blocks.ids() {
+        for i in 0..new.blocks[b].steps.len() { new.blocks[b].steps[i].after = .Nothing; }
+    }
+    new.without_unreached()
+}
+
+/// The number of the block that follows a panic in this step.
+fn block_after(line: Str) -> Option<Str> {
+    val (_, after) = try line.split_once(", or block ");
+    val (number, _) = try after.split_once(" after a panic");
+    some(number)
+}
+
+/// What is destroyed after a panic in each step of `f` that can panic, in the order of the steps.
+fn after_panics(f: Str) -> List<Str> {
+    val (shown, wrong) = owned(f);
+    assert(wrong.is_empty(), "the text has an error of moves");
+    val lines = shown.lines().map(fn(l) => l.trim());
+    lines.filter_map(fn(l) {
+        mut at = block_after(l);
+        if at.is_none() { return none; }
+        mut found = [(l.split(", or block").first() ?? l).split(" = ").last() ?? l];
+        while at.copy() is some(n) {
+            at = none;
+            val start = lines.position(fn(x) => x == "block {n}:") ?? panic("there is block {n}");
+            for x in lines.slice(start + 1..lines.len()) {
+                if x.starts_with("block ") { break; }
+                if x.starts_with("goto block ") { at = x.split("block ").last(); }
+                if x.starts_with("drop ") || x.contains("look(") { found.push(x.copy()); }
+            }
+        }
+        some(found.join(", "))
+    })
 }
 
 /// The steps of `f` that take a value, or copy one that isn't plain.
@@ -189,6 +236,84 @@ test "R0325: a value that one way moves is destroyed at the end of its scope" fo
     expect(drops(body) == dropped);
 }
 
+test "R2009 and R2010: what a panic destroys" for (body, after) in [
+    // What a call gets is its own. The variables are destroyed in the reverse order.
+    (
+        "val a = make(); eat(p); look(a);",
+        ["make(), drop o, drop p", "eat(v2), drop a, drop o", "look(v4), drop a, drop o"],
+    ),
+    // A value that waits for a call is destroyed first.
+    ("two(p, make());", ["make(), drop tmp3, drop o", "two(v2, v3), drop o"]),
+    // Only the way that ran decides.
+    ("if c \{ eat(p); \} look(o.p);", ["eat(v2), drop o", "look(v5), drop o, drop p if tmp4"]),
+    // A part that is gone isn't destroyed again.
+    ("eat(o.p); make();", ["eat(v1), drop p", "make(), drop p"]),
+] {
+    expect(
+        after_panics(
+            "fn two(own a: P, own b: P) -> () \{\} fn f(own p: P, own o: O, c: Bool) -> () \{ {body} \}",
+        )
+            == after,
+    );
+}
+
+test "R2011: a panic while a value is destroyed" for (body, after) in [
+    // The value before is still destroyed.
+    (
+        "val a = d();  val b = d();",
+        ["d(), drop a", "make(), drop b, drop a", "drop b, drop tmp2, drop a", "drop a, drop tmp3"],
+    ),
+    // The new value is written.
+    (
+        "mut a = d(); a = d();",
+        ["d(), drop a", "drop a, drop a", "make(), drop a", "drop a, drop tmp1"],
+    ),
+    // The result that is on its way is destroyed, too.
+    ("val a = d(); return make();", ["make(), drop a", "drop a, drop tmp1"]),
+    // The other parts of a value of which one is gone.
+    (
+        "val a = Three \{ x: d(), y: d(), z: d() \}; finish(a.y);",
+        [
+            "d(), drop tmp1",
+            "d(), drop tmp2, drop tmp1",
+            "finish(v8), drop a.x, drop a.z",
+            "make(), drop a.x, drop a.z",
+            "drop a.x, drop a.z, drop tmp5",
+            "drop a.z, drop tmp6",
+        ],
+    ),
+] {
+    val f = "fn f() -> P \{ {body} make() \}";
+    expect(
+        after_panics(
+            "struct Three \{ x: D, y: D, z: D \} fn finish(own d: D) -> () \{\} fn d() -> D => D \{ p: make(), s: \"\" \}; {f}",
+        )
+            == after,
+    );
+}
+
+test "R2025: a deferred action runs between the values" for (body, after) in [
+    (
+        "val a = make(); defer \{ look(p); \} val b = make(); look(b);",
+        [
+            "make(), drop p",
+            "make(), v9 = look(v8), drop a, drop p",
+            "look(v2), drop b, v9 = look(v8), drop a, drop p",
+            "look(v5), drop a, drop p",
+        ],
+    ),
+    (
+        "defer \{ look(p); \} defer \{\} val b = make(); look(b);",
+        [
+            "make(), v8 = look(v7), drop p",
+            "look(v1), drop b, v8 = look(v7), drop p",
+            "look(v4), drop p",
+        ],
+    ),
+] {
+    expect(after_panics("fn f(own p: P) -> () \{ {body} \}") == after);
+}
+
 test "R0940: a value that waits for the tasks is destroyed if one of them fails" for (
     body,
     waits,
@@ -197,7 +322,7 @@ test "R0940: a value that waits for the tasks is destroyed if one of them fails"
     ("scope \{ spawn \{ _ = try load(make()); \}; return make(); \}", "tmp2"),
     ("loop \{ scope \{ spawn \{ _ = try load(make()); \}; break make(); \} \}", "tmp3"),
 ] {
-    val shown = owned("fn f() -> P fails Lost \{ {body} \}").0;
+    val shown = owned_with("fn f() -> P fails Lost \{ {body} \}", panics: false).0;
     // The steps of the task follow those of `f`.
     val (steps, _) = shown.split_once("fn task") ?? panic("`f` has a task");
     val ends = steps.lines().map(fn(l) => l.trim()).filter(fn(l) => l == "drop {waits}");
