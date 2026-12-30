@@ -1,11 +1,12 @@
 import ~/base.{Id, Span};
-import ~/check.{Body};
+import ~/check.{Body, NumberFunction};
 import ~/lower.{given_as};
 import ~/names.{DeclaredFunction};
 import ~/sir;
-import ~/sir.{FunctionValue, Local, Op, Place, Value};
+import ~/sir.{Block, FunctionValue, Literal, Local, Op, Place, Value};
 import ~/syntax.{Convention};
-import ~/types.{FunctionType, Program, Type};
+import ~/traits.{numbers_of};
+import ~/types.{FunctionType, Program, Type, WholeNumber};
 
 // Functions as values. The code of such a value gets the address of what it captured before its
 // arguments. So each of these is code of its own:
@@ -96,7 +97,11 @@ impl Collector {
             types: [],
             of_trait: none,
         })),
-        .Numbered(_) => .Later("the numbers of an enum as functions"),
+        .Numbered(f) => .Instance(self.instance(Instance {
+            of: .Numbering(t, f),
+            types: [],
+            of_trait: none,
+        })),
         .Provided(_, _) => .Later("capabilities"),
     };
 
@@ -137,6 +142,55 @@ impl Collector {
         w.code()
     }
 
+    /// The function between the variants of an enum and their numbers (R0524).
+    fn numbering_code(mut self, p: Program, t: Id<Type>, which: NumberFunction) -> Code {
+        val form = function_type(self, t);
+        val (param, result) = (form.params[0].1, form.result);
+        val on = if which == .ToInt { param } else { self.learned.of(p, result).variants[0][0] };
+        val numbers = match self.learned.solver.types[on] {
+            .Declared(d, _) => numbers_of(p, d) ?? panic("the enum has numbers"),
+            _ => panic("the enum has numbers"),
+        };
+        val int = p.types.known.int;
+        val facts = self.facts_about(p, [param, result, on, int, p.types.known.unit]);
+        val params = [local(param, given_as(.Borrow))];
+        mut w = Writer.new("\{number\}", params, result, facts, nowhere(p));
+        val first = w.block(.Missing);
+        val given = Place.whole(w.f.params[0]);
+        val v = w.make(
+            first,
+            if which == .ToInt { .Which(given) } else { .Copy(given) },
+            int,
+            .Nothing,
+        );
+        mut blocks: List<(Literal, Id<Block>)> = [];
+        for i, n in numbers.enumerate() {
+            val number: Literal = .Number(WholeNumber {
+                negative: n < 0,
+                size: UInt128(Int128(n).abs()),
+            });
+            val b = w.block(.Missing);
+            val made = if which == .ToInt {
+                blocks.push((.Number(whole_number(i)), b));
+                w.make(b, .Literal(number), int, .Nothing)
+            } else {
+                blocks.push((number, b));
+                val one = w.make(b, .Variant(i, []), on, .Nothing);
+                w.make(b, .Variant(0, [one]), result, .Nothing)
+            };
+            w.f.blocks[b].end = .Return(made);
+        }
+        mut other: Option<Id<Block>> = none;
+        if which == .FromInt {
+            val b = w.block(.Missing);
+            val nothing = w.make(b, .Variant(1, []), result, .Nothing);
+            w.f.blocks[b].end = .Return(nothing);
+            other = some(b);
+        }
+        w.f.blocks[first].end = .Switch(v, blocks, other);
+        w.code()
+    }
+
     /// The code that makes a function of the type `from` one of the type `to`, which has captured
     /// it. `none` if it is one already.
     fn fitting(mut self, p: Program, from: Id<Type>, to: Id<Type>, owned: Bool) -> Option<Target> {
@@ -145,10 +199,6 @@ impl Collector {
         val same_errors = a.errors == b.errors;
         val same_params = a.params.zip(b.params).all(fn((x, y)) => x.0 == y.0);
         if same_errors && same_params { return none; }
-        // Every error of a function that can't fail fits.
-        if !same_errors && a.errors != p.types.known.never {
-            return some(.Later("functions with other errors"));
-        }
         val id = self.instance(Instance {
             of: .Fitting(from, to, owned),
             types: [],
@@ -163,7 +213,9 @@ impl Collector {
         val (a, b) = (function_type(self, from), function_type(self, to));
         val (inside, result) = (self.whole(p, a), self.whole(p, b));
         mut every = b.params.map(fn(q) => q.1);
-        every.extend([from, inside, result, p.types.known.unit]);
+        every.extend([from, inside, result, p.types.known.unit, p.types.known.int]);
+        every.extend([a.result, a.errors, b.errors]);
+        val to_errors = b.errors;
         val facts = self.facts_about(p, every);
         val at = nowhere(p);
         mut params: List<Local> = [local(from, .Captured(false))];
@@ -194,12 +246,30 @@ impl Collector {
                 w.step(first, .Drop(Place.whole(l), []), .Nothing);
             }
         }
-        mut given_back = w.make(first, .Move(Place.whole(out)), inside, .Nothing);
-        // `ok(…)`
-        if inside != result {
-            given_back = w.make(first, .Variant(0, [given_back]), result, .Nothing);
+        if inside == result {
+            val given_back = w.moved(first, Place.whole(out), inside);
+            w.f.blocks[first].end = .Return(given_back);
+            return w.code();
         }
-        w.f.blocks[first].end = .Return(given_back);
+        // Every error of a function that can't fail fits.
+        if a.errors == p.types.known.never {
+            val given_back = w.moved(first, Place.whole(out), inside);
+            val whole = w.make(first, .Variant(0, [given_back]), result, .Nothing);
+            w.f.blocks[first].end = .Return(whole);
+            return w.code();
+        }
+        val tag = w.make(first, .Which(Place.whole(out)), p.types.known.int, .Nothing);
+        mut blocks: List<(Literal, Id<Block>)> = [];
+        for n, t in [a.result, a.errors].enumerate() {
+            val way = w.block(.Missing);
+            blocks.push((.Number(whole_number(n)), way));
+            val part = Place.whole(out).part(.Variant(n)).part(.Field(0));
+            mut part_of = w.moved(way, part, t);
+            if n == 1 { part_of = w.make(way, .Widen(part_of), to_errors, .Nothing); }
+            val whole = w.make(way, .Variant(n, [part_of]), result, .Nothing);
+            w.f.blocks[way].end = .Return(whole);
+        }
+        w.f.blocks[first].end = .Switch(tag, blocks, other: none);
         w.code()
     }
 
