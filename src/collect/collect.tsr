@@ -51,6 +51,8 @@ pub struct Collected {
     pub constants: Map<Id<Declared>, Id<Instance>>,
     /// The functions of `std/runtime` that machine code needs.
     pub helpers: Map<Helper, Id<Instance>>,
+    /// What the code of function values has captured. Nothing is there for code without this.
+    pub captures: Map<Id<Instance>, Captures>,
     /// What destroys the values of each type in a `drop`, if something has to be done.
     destroyers: Map<Id<Type>, Option<Target>>,
     /// What is known about the types, and about all types that lie in their values.
@@ -75,7 +77,7 @@ impl Collected {
     /// The module of the library in which some code stands. `none` for that of another package, and
     /// for what the compiler writes.
     pub fn library_module(self, id: Id<Instance>) -> Option<Str> {
-        if self.instances[id].of.body().is_none() { return none; }
+        if !self.is_written(id) { return none; }
         val at = try first_place(self.copies[id].function);
         val m = self.program.packages.files[self.program.packages.file_at(at)].module;
         if self.program.packages.modules[m].package != self.program.packages.library {
@@ -83,6 +85,16 @@ impl Collected {
         }
         some(self.program.packages.modules[m].path.copy())
     }
+
+    /// The code in the source that some code belongs to: for a closure, that around it.
+    pub fn around(self, id: Id<Instance>) -> Origin {
+        mut now = id;
+        while self.instances[now].of is .Closure(outside, _) { now = outside; }
+        self.instances[now].of
+    }
+
+    /// Whether it stands in the source.
+    pub fn is_written(self, id: Id<Instance>) -> Bool => self.around(id).body().is_some();
 
     /// What is known about a type of the program.
     pub fn facts_of(self, t: Id<Type>) -> Arc<Facts> {
@@ -123,6 +135,17 @@ pub enum Origin {
     Keeps(Id<DeclaredFunction>),
     /// It panics if the invariant of a value of this type doesn't hold.
     Invariant(Id<Type>, owns: Bool),
+    // The code of function values.
+    /// The closure with this number in the code of an instance.
+    Closure(Id<Instance>, Int),
+    /// It calls the function.
+    Value(Id<DeclaredFunction>),
+    /// It makes a tuple struct, or the variant with this number. The type is that of the function.
+    Making(Id<Type>, Option<Int>),
+    /// It calls a function of the first type, which it has captured, as one of the second type.
+    Fitting(Id<Type>, Id<Type>, owned: Bool),
+    /// It destroys what the code of a function value has captured.
+    Captured(Id<Instance>),
 }
 
 impl Origin {
@@ -144,6 +167,12 @@ impl Origin {
     /// that it gets first.
     pub fn writes_report(self) -> Bool => match self {
         .Reporting(_) | .Body(.Before(_)) | .Body(.Invariants(_)) => true,
+        _ => false,
+    };
+
+    /// Whether it is the code of a function value, which gets the address of what it captured.
+    pub fn is_value(self) -> Bool => match self {
+        .Closure(_, _) | .Value(_) | .Making(_, _) | .Fitting(_, _, _) => true,
         _ => false,
     };
 
@@ -223,6 +252,9 @@ pub enum Helper {
     Quoted,
     QuoteChar,
     ShowFloat,
+    /// Memory for a value that can leave the function that made it.
+    Allocate,
+    Free,
 }
 
 /// Those that every program needs.
@@ -268,6 +300,8 @@ impl Helper {
         .Quoted => "quoted",
         .QuoteChar => "quote_char",
         .ShowFloat => "show_float",
+        .Allocate => "allocate",
+        .Free => "free",
     };
 }
 
@@ -277,6 +311,7 @@ struct Collector {
     numbers: Map<Instance, Id<Instance>>,
     constants: Map<Id<Declared>, Id<Instance>>,
     helpers: Map<Helper, Id<Instance>>,
+    captures: Map<Id<Instance>, Captures>,
     destroyers: Map<Id<Type>, Option<Target>>,
     learned: Learned,
     /// The types of which everything is found that a program needs for them.
@@ -303,6 +338,7 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         numbers: [:],
         constants: [:],
         helpers: [:],
+        captures: [:],
         destroyers: [:],
         learned: Learned.new(p, bodies.implementations),
         known: Set.new(),
@@ -322,6 +358,16 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             .Requires(f) => some(c.requiring(p, f, i)),
             .Keeps(f) => some(c.keeping_code(p, f, i)),
             .Invariant(t, owns) => some(c.invariant_code(p, t, owns)),
+            .Value(g) => some(c.value_code(p, g, i)),
+            .Making(t, n) => some(c.making_code(p, t, n)),
+            .Fitting(from, to, _) => some(c.fitting_code(p, from, to)),
+            .Captured(_) => some(c.no_code(p)),
+            .Closure(around, n) => {
+                val f = copies[around].function.closures[n].copy();
+                mut code = c.copy_of(p, f, bodies, i);
+                code.function.name = "{copies[around].function.name}.\{closure {n}\}";
+                some(code)
+            }
             .Body(_) | .Reporting(_) => none,
         };
         if written is some(code) {
@@ -350,7 +396,7 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         copies.push(c.copy_of(p, functions[of], bodies, i));
     }
     problems.extend(c.later);
-    val Collector { instances, constants, helpers, destroyers, learned, .. } = c;
+    val Collector { instances, constants, helpers, captures, destroyers, learned, .. } = c;
     p.types = learned.solver.types.copy();
     (
         Collected {
@@ -361,6 +407,7 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             copies,
             constants,
             helpers,
+            captures,
             destroyers,
             facts: learned.everywhere(),
         },

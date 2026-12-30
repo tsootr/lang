@@ -1,0 +1,242 @@
+import ~/base.{Id, Span};
+import ~/check.{Body};
+import ~/lower.{given_as};
+import ~/names.{DeclaredFunction};
+import ~/sir;
+import ~/sir.{FunctionValue, Local, Op, Place, Value};
+import ~/syntax.{Convention};
+import ~/types.{FunctionType, Program, Type};
+
+// Functions as values. The code of such a value gets the address of what it captured before its
+// arguments. So each of these is code of its own:
+//
+//     fn(x) => x + n       a closure, which `lower` has made
+//     half                 a function around `half`, which has nothing captured
+//     some                 a function that makes the value
+//     half, as one that    a function that has captured the other one. It is only needed if a
+//     can fail             call of one isn't also right for the other
+
+/// What the code of a function value finds at the address that it gets.
+@derive(Copy)
+pub struct Captures {
+    /// Whether each captured value lies there itself. Otherwise it is the address of a variable, or
+    /// a word that nobody changes.
+    pub owned: List<Bool>,
+    /// What destroys it. `none` if nothing has to be done.
+    pub end: Option<Id<Instance>>,
+}
+
+impl Captures {
+    /// Whether it lies in memory of its own, so that the value can leave the function that made it.
+    /// Only then does it borrow nothing.
+    pub fn on_heap(self) -> Bool => !self.owned.contains(false);
+}
+
+impl Collector {
+    /// The code of the closure with the number `n` of the instance `around`. `values` are what it
+    /// captures.
+    fn closure(
+        mut self,
+        p: Program,
+        f: sir.Function,
+        around: Id<Instance>,
+        n: Int,
+        values: List<Id<Value>>,
+    ) -> Target {
+        val i = self.instances[around].copy();
+        val id = self.instance(Instance { of: .Closure(around, n), ..i.copy() });
+        if !self.captures.contains_key(id) && !values.is_empty() {
+            val types = values.map(fn(v) => self.concrete(p, f.values[v].ty, i));
+            self.captured(p, id, values.map(fn(v) => is_owned(f, v)), types);
+        }
+        .Instance(id)
+    }
+
+    /// Notes what some code finds at the address that it gets.
+    fn captured(
+        mut self,
+        p: Program,
+        id: Id<Instance>,
+        own owned: List<Bool>,
+        types: List<Id<Type>>,
+    ) -> () {
+        mut has_work = false;
+        for i, t in types.enumerate() {
+            if owned[i] && self.destroyer(p, t).is_some() { has_work = true; }
+        }
+        mut c = Captures { owned, end: none };
+        if c.on_heap() {
+            has_work = true;
+            _ = self.help(p, .Allocate);
+            _ = self.help(p, .Free);
+        }
+        if has_work {
+            val it = Instance { of: .Captured(id), types: [], of_trait: none };
+            c.end = some(self.instance(it));
+        }
+        self.captures[id] = c;
+    }
+
+    /// The code of a function that is used as a value of the type `t`.
+    fn function_value(
+        mut self,
+        p: Program,
+        value: FunctionValue,
+        body: Body,
+        t: Id<Type>,
+        i: Instance,
+    ) -> Target => match value {
+        .Declared(g, types) => {
+            val it = self.with_types(p, .Value(g), body.arguments[types], i);
+            .Instance(self.instance(it))
+        }
+        .Maker(variant) => .Instance(self.instance(Instance {
+            of: .Making(t, variant),
+            types: [],
+            of_trait: none,
+        })),
+        .Numbered(_) => .Later("the numbers of an enum as functions"),
+        .Provided(_, _) => .Later("capabilities"),
+    };
+
+    /// The function around a declared one that is used as a value.
+    fn value_code(mut self, p: Program, g: Id<DeclaredFunction>, i: Instance) -> Code {
+        val (writer, hows) = self.around(p, g, i, "value");
+        mut w = writer;
+        val first = w.block(.Missing);
+        val given = passed_on(&w, first, hows);
+        val v = w.make(first, .Run(.Function(g), given), w.f.result, .Nothing);
+        w.targets[v] = self.as_text(p, self.called_with(p, g, i));
+        w.f.blocks[first].end = .Return(v);
+        w.code()
+    }
+
+    /// The function that makes a value of a tuple struct or a variant (R0460).
+    fn making_code(mut self, p: Program, t: Id<Type>, variant: Option<Int>) -> Code {
+        val form = function_type(self, t);
+        val types = form.params.map(fn(q) => q.1);
+        mut every = types.copy();
+        every.push(form.result);
+        every.push(p.types.known.unit);
+        val facts = self.facts_about(p, every);
+        val at = nowhere(p);
+        val params = types.map(fn(x) => local(x, .Function));
+        mut w = Writer.new("\{make\}", params, form.result, facts, at);
+        val first = w.block(.Missing);
+        val given = passed_on(&w, first, types.map(fn(_) => Convention.Own));
+        val op: Op = match variant {
+            some(n) => .Variant(n, given),
+            none => .Make(given),
+        };
+        val v = w.make(first, op, form.result, .Nothing);
+        if variant.is_none() && self.learned.of(p, form.result).has_invariant {
+            w.targets[v] = self.invariant(form.result, owns: true);
+        }
+        w.f.blocks[first].end = .Return(v);
+        w.code()
+    }
+
+    /// The code that makes a function of the type `from` one of the type `to`, which has captured
+    /// it. `none` if it is one already.
+    fn fitting(mut self, p: Program, from: Id<Type>, to: Id<Type>, owned: Bool) -> Option<Target> {
+        if from == to { return none; }
+        val (a, b) = (function_type(self, from), function_type(self, to));
+        val same_errors = a.errors == b.errors;
+        val same_params = a.params.zip(b.params).all(fn((x, y)) => x.0 == y.0);
+        if same_errors && same_params { return none; }
+        // Every error of a function that can't fail fits.
+        if !same_errors && a.errors != p.types.known.never {
+            return some(.Later("functions with other errors"));
+        }
+        val id = self.instance(Instance {
+            of: .Fitting(from, to, owned),
+            types: [],
+            of_trait: none,
+        });
+        if !self.captures.contains_key(id) { self.captured(p, id, [owned], [from]); }
+        some(.Instance(id))
+    }
+
+    /// That code.
+    fn fitting_code(mut self, p: Program, from: Id<Type>, to: Id<Type>) -> Code {
+        val (a, b) = (function_type(self, from), function_type(self, to));
+        val (inside, result) = (self.whole(p, a), self.whole(p, b));
+        mut every = b.params.map(fn(q) => q.1);
+        every.extend([from, inside, result, p.types.known.unit]);
+        val facts = self.facts_about(p, every);
+        val at = nowhere(p);
+        mut params: List<Local> = [local(from, .Captured(false))];
+        params.extend(b.params.map(fn((how, t)) => local(t, given_as(how))));
+        mut w = Writer.new("\{fit\}", params, result, facts, at);
+        val first = w.block(.Missing);
+        val those = w.f.params.slice(1..w.f.params.len());
+        // What it owns and only lends is destroyed afterwards.
+        val left = those
+            .enumerate()
+            .filter(fn((i, _)) => b.params[i].0 == .Own && a.params[i].0 == .Borrow)
+            .map(fn((_, l)) => l);
+        val after = self.destroying_after(p, &w, left);
+        val f = w.make(first, .Borrow(Place.whole(w.f.params[0])), from, .Nothing);
+        val given = those.enumerate().map(fn((i, l)) {
+            val op: Op = match a.params[i].0 {
+                .Borrow => .Borrow(Place.whole(l)),
+                .Change => .Lend(Place.whole(l)),
+                .Own => .Move(Place.whole(l)),
+            };
+            w.make(first, op, w.f.locals[l].ty, .Nothing)
+        });
+        val v = w.make(first, .CallValue(f, given), inside, after);
+        val out = w.f.locals.add(local(inside, .Function));
+        w.step(first, .Store(Place.whole(out), v), .Nothing);
+        for l in left.reversed() {
+            if self.destroyer(p, w.f.locals[l].ty).is_some() {
+                w.step(first, .Drop(Place.whole(l), []), .Nothing);
+            }
+        }
+        mut given_back = w.make(first, .Move(Place.whole(out)), inside, .Nothing);
+        // `ok(…)`
+        if inside != result {
+            given_back = w.make(first, .Variant(0, [given_back]), result, .Nothing);
+        }
+        w.f.blocks[first].end = .Return(given_back);
+        w.code()
+    }
+
+    /// The type that a call of a function value gives, with its errors.
+    fn whole(mut self, p: Program, f: FunctionType) -> Id<Type> {
+        if f.errors == p.types.known.never { return f.result; }
+        val d = p.names.known.get(.Result) ?? panic("the library has `Result`");
+        self.learned.solver.types.add(.Declared(d, [f.result, f.errors]))
+    }
+
+    /// What destroys what some code has captured. `lir` writes it, because it knows where that
+    /// lies.
+    fn no_code(self, p: Program) -> Code {
+        val at = nowhere(p);
+        Writer.new("\{end\}", [], p.types.known.unit, [:], at).code()
+    }
+}
+
+/// What a function type of the program says.
+fn function_type(c: Collector, t: Id<Type>) -> FunctionType => match c.learned.solver.types[t] {
+    .Function(f) => f.copy(),
+    _ => panic("a function value has a function type"),
+};
+
+/// Whether a value belongs to the step that uses it. Otherwise it is only lent.
+fn is_owned(f: sir.Function, v: Id<Value>) -> Bool {
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            if s.kind is .Let(w, op) && w == v {
+                return match op {
+                    .Borrow(_) | .Lend(_) => false,
+                    _ => true,
+                };
+            }
+        }
+    }
+    panic("every value is made")
+}
+
+/// A place for code that no part of the source stands for. Nothing shows it.
+fn nowhere(p: Program) -> Span => p.functions[p.names.functions.ids()[0]].name.at;

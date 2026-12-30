@@ -62,6 +62,10 @@ struct Now {
     waiting: List<Id<sir.Block>>,
     /// What follows a panic in the step that is translated.
     after: AfterPanic,
+    /// The same for the parts of a step that a panic leaves in another way.
+    after_now: Option<Id<Block>>,
+    /// Whether a panic in the next call ends there.
+    catches: Bool,
     /// The number of the clause that the step belongs to.
     clause: Option<Int>,
     /// Where a panic in a clause goes first, by its number and by what follows.
@@ -91,6 +95,8 @@ impl Now {
             starts: [:],
             waiting: [],
             after: .Nothing,
+            after_now: none,
+            catches: false,
             clause: none,
             in_clauses: [:],
             is_shown: true,
@@ -124,21 +130,26 @@ impl Translator {
         val of = all.instances[id].of;
         // A stack trace shows only what the program itself has written. The report of a contract
         // can name a call in a clause of the library.
-        self.now.is_shown = of.is_clauses() || module.is_none() && of.body().is_some();
-        _ = self.body(all, all.copies[id], of.writes_report());
+        val is_hidden = all.around(id).is_clauses();
+        self.now.is_shown = is_hidden || module.is_none() && all.is_written(id);
+        _ = match of {
+            .Captured(c) => self.end_of_captured(all, c, somewhere_in(all)),
+            _ => self.body(all, id, all.copies[id]),
+        };
         Function {
             name: all.copies[id].function.name.copy(),
             slots: self.now.slots.take(),
             words: self.now.words.take(),
             blocks: self.now.blocks.take(),
             is_checked: module != some("runtime"),
-            is_hidden: of.is_clauses(),
+            is_hidden,
         }
     }
 
     /// The steps of a function. `none` if it can't become machine code yet.
-    fn body(mut self, all: Collected, code: Code, writes_report: Bool) -> Option<()> {
-        self.take_arguments(all, code.function, writes_report);
+    fn body(mut self, all: Collected, id: Id<Instance>, code: Code) -> Option<()> {
+        val writes_report = all.instances[id].of.writes_report();
+        self.take_arguments(all, id, code.function, writes_report);
         if code.report.is_some() && !writes_report {
             self.now.report = .At(self.new_memory(size: TEXT, align: 8));
         }
@@ -209,7 +220,12 @@ impl Translator {
             self.now.in_clauses[(n, after)] = b;
             after = some(b);
         }
-        CallSite { at: if self.now.is_shown { some(at) } else { none }, after }
+        if self.now.after_now is some(b) { after = some(b); }
+        CallSite {
+            at: if self.now.is_shown { some(at) } else { none },
+            after,
+            catches: self.now.catches,
+        }
     }
 
     /// Adds a step to the current block.
@@ -248,7 +264,13 @@ impl Translator {
     // ---- Arguments and results ---------------------------------------------------
 
     /// Puts the arguments where the locals are.
-    fn take_arguments(mut self, all: Collected, f: sir.Function, writes_report: Bool) -> () {
+    fn take_arguments(
+        mut self,
+        all: Collected,
+        id: Id<Instance>,
+        f: sir.Function,
+        writes_report: Bool,
+    ) -> () {
         mut words: List<Id<Word>> = [];
         mut stores: List<(Address, Id<Word>, Width)> = [];
         val result = self.layouts.of(all, f.result);
@@ -266,7 +288,14 @@ impl Translator {
             stores.push((at, w, .Eight));
             self.now.report = .Behind(at.slot() ?? panic("the memory is a slot"));
         }
+        val captured = if all.instances[id].of.is_value() {
+            some(self.new_word(.Whole))
+        } else {
+            none
+        };
+        if captured is some(w) { words.push(w); }
         for l in f.params {
+            if f.locals[l].owner is .Captured(_) { continue; }
             val layout = self.layouts.of(all, f.locals[l].ty);
             // Nothing is passed for a value without bytes.
             if layout.size == 0 {
@@ -294,6 +323,7 @@ impl Translator {
         }
         self.push(.Arguments(words));
         for (to, from, width) in stores { self.push(.Store(to, from, width)); }
+        if captured is some(w) { self.find_captured(all, id, w); }
     }
 
     /// Gives every other local its memory.
@@ -393,7 +423,10 @@ impl Translator {
                 val to = try self.address(all, code.function, place, s.at);
                 self.store(all, to, v, code.function.type_of(place));
             }
-            .Open(l, .Name(_)) | .Open(l, .Loop(_)) => {
+            .Open(l, .Name(_))
+                | .Open(l, .Loop(_))
+                | .Open(l, .Closure(_, _))
+                | .Open(l, .AsFunction) => {
                 val place = code.function.locals[l].stands_for.copy()
                     ?? panic("`sir` checks that it has a place");
                 val there = try self.address(all, code.function, place, s.at);
@@ -401,17 +434,8 @@ impl Translator {
             }
             .Open(_, _) => return self.refuse(s.at, "this borrow"),
             .Drop(place, conditions) => {
-                val t = code.function.type_of(place);
-                match all.destroyer(t) {
-                    some(.Instance(id)) => {
-                        try self.destroy(all, code.function, id, place, conditions, s.at);
-                    }
-                    some(.Later(what)) => return self.refuse(s.at, what),
-                    some(.OfValue) => {
-                        try self.destroy_function(all, code.function, place, conditions, s.at);
-                    }
-                    some(.Builtin(_, _, _)) => panic("`collect` writes what destroys a value"),
-                    none => {}
+                if all.destroyer(code.function.type_of(place)) is some(target) {
+                    try self.destroy(all, code.function, target, place, conditions, s.at);
                 }
             }
             .Yield(_) => return self.refuse(s.at, "`subscript`"),
@@ -426,7 +450,7 @@ impl Translator {
         mut self,
         all: Collected,
         f: sir.Function,
-        id: Id<Instance>,
+        target: Target,
         place: Place,
         conditions: List<Condition>,
         at: Span,
@@ -434,41 +458,12 @@ impl Translator {
         val done = if conditions.is_empty() { none } else { some(self.new_block()) };
         if done is some(other) { for c in conditions { try self.only_if(all, f, c, other, at); } }
         val from = try self.address(all, f, place, at);
-        val has_bytes = self.layouts.of(all, f.type_of(place)).size > 0;
-        val arguments = if has_bytes { [self.address_word(from)] } else { [] };
-        val site = self.site(at);
-        self.push(.Call(to: none, callee: .Instance(id), arguments, site));
+        val is_empty = self.layouts.of(all, f.type_of(place)).size == 0;
+        try self.end_value(all, target, from, is_empty, at);
         if done is some(next) {
             self.finish(.Goto(next));
             self.now.current = next;
         }
-        some(())
-    }
-
-    /// Destroys what a function value captured, if the conditions hold. The memory begins with the
-    /// address of the function that does it. Either address can be 0.
-    fn destroy_function(
-        mut self,
-        all: Collected,
-        f: sir.Function,
-        place: Place,
-        conditions: List<Condition>,
-        at: Span,
-    ) -> Option<()> {
-        val done = self.new_block();
-        for c in conditions { try self.only_if(all, f, c, done, at); }
-        val from = try self.address(all, f, place, at);
-        val captured = self.load(from.plus(8), .Eight, signed: false, kind: .Whole);
-        self.unless_zero(captured, done);
-        val memory = Address { base: .Word(captured), offset: 0 };
-        val code = self.load(memory, .Eight, signed: false, kind: .Whole);
-        self.unless_zero(code, done);
-        // The second argument is a list of what is left to destroy, if the stack is short.
-        val none_left = self.number(0);
-        val site = self.site(at);
-        self.push(.Call(to: none, callee: .At(code), arguments: [captured, none_left], site));
-        self.finish(.Goto(done));
-        self.now.current = done;
         some(())
     }
 
@@ -678,6 +673,18 @@ impl Translator {
                 arguments.extend(values.filter_map(fn(x) => self.argument(x)));
                 some(self.call(all, .At(to), arguments, ty, at))
             }
+            .Closure(_, values) => {
+                val target = code.targets.get(v) ?? panic("`collect` knows the code");
+                self.function_value(all, target, values, ty, at)
+            }
+            .Function(_) => {
+                val target = code.targets.get(v) ?? panic("`collect` knows the code");
+                self.function_value(all, target, [], ty, at)
+            }
+            .AsFunction(x) => match code.targets.get(v) {
+                some(target) => self.function_value(all, target, [x], ty, at),
+                none => some(self.held(x)),
+            }
             .Collection(.List, values) if all.program.types[ty] is .Array(item, _) => {
                 val (layout, one) = (self.layouts.of(all, ty), self.layouts.of(all, item));
                 val fields = List.from_fn(values.len(), fn(i) => i * one.size);
@@ -793,6 +800,9 @@ fn somewhere(f: sir.Function) -> Span {
     for b in f.blocks.ids() { if f.blocks[b].steps.first() is some(s) { return s.at; } }
     panic("a function without steps has nothing to refuse")
 }
+
+/// A place for code that no part of the source stands for. Nothing shows it.
+fn somewhere_in(all: Collected) -> Span => somewhere(all.copies[all.instances.ids()[0]].function);
 
 /// The simple type of a value.
 fn simple(p: Program, t: Id<Type>) -> Simple => match p.types[t] {
