@@ -1,0 +1,186 @@
+import ~/base.{Id};
+import ~/names.{DeclaredFunction};
+import ~/sir;
+import ~/sir.{Literal, Op, Place, Value};
+import ~/traits.{needs_the_type};
+import ~/types.{Parameter, Program, Type};
+
+// Trait types. A value of one has two words: the address of the value in memory of its own, as in a
+// `Box`, and the address of the table of its type:
+//
+//     Circle as Shape      value, table
+//                          |      |
+//                          r      size, destroys, area, name, …
+//
+// Every method that is called on a trait type has a number, which is the same in all tables. So
+// `collect` makes a function for each type with a table and each such method that it has. It gets
+// the address of the value, also if that is only a number. One that takes the value gets the address
+// of its first word instead, which is the `Box`.
+
+/// A method that is called on a trait type.
+@derive(Copy, Eq, Hash)
+struct Method {
+    f: Id<DeclaredFunction>,
+    trait_type: Id<Type>,
+    all: List<(Id<Parameter>, Id<Type>)>,
+    /// The trait type it is called on, if the method gives another `Self`.
+    gives: Option<Id<Type>>,
+}
+
+/// What is in the table of a type.
+@derive(Copy)
+pub struct TypeTable {
+    /// What destroys a value.
+    pub end: Option<Target>,
+    /// The function for each number. `none` if the type doesn't have that method.
+    pub methods: List<Option<Id<Instance>>>,
+}
+
+impl Collector {
+    /// What a call on a value of the trait type `on` runs. `none` if the trait has the only code.
+    fn through_table(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        on: Id<Type>,
+        trait_type: Id<Type>,
+        all: List<(Id<Parameter>, Id<Type>)>,
+    ) -> Option<Target> {
+        if needs_the_type(p, self.learned.solver.types, f).is_some() { return none; }
+        val takes = p.functions[f].receiver == some(.Own);
+        val result = p.functions[f].result;
+        val has_self = self.learned.solver.types.any_part(result, fn(t) => t is .SelfType)
+            || self.learned.solver.types[result] is .SelfType;
+        val gives = if has_self { some(on) } else { none };
+        val m = Method { f, trait_type, all: all.copy(), gives };
+        if self.methods.position(fn(x) => x == m) is some(n) { return some(.InTable(n, takes)); }
+        val n = self.methods.len();
+        self.methods.push(m.copy());
+        val those = self.tables.keys().map(fn(t) => t).to_list();
+        for t in those { self.add_method(p, t, m); }
+        some(.InTable(n, takes))
+    }
+
+    /// Values of this type become values of a trait type.
+    fn made_any(mut self, p: Program, t: Id<Type>) -> () {
+        val members = match self.learned.solver.types[t] {
+            .Any(_) => return,
+            .Errors(all) => some(all.copy()),
+            _ => none,
+        };
+        if members is some(all) {
+            for one in all { self.made_any(p, one); }
+            return;
+        }
+        if self.tables.contains_key(t) { return; }
+        self.learn(p, t);
+        self.tables[t] = TypeTable { end: self.destroyer(p, t), methods: [] };
+        for h in [Helper.Allocate, .Free] { _ = self.help(p, h); }
+        val known = self.methods.copy();
+        for m in known { self.add_method(p, t, m); }
+    }
+
+    /// Puts a method into the table of a type, if the type has its trait.
+    fn add_method(mut self, p: Program, t: Id<Type>, m: Method) -> () {
+        val has = self.learned.solver.implements(p, self.learned.all, t, m.trait_type) == .Yes;
+        val id = if has {
+            some(self.instance(Instance {
+                of: .OnAny(m.f, m.gives),
+                types: m.all.copy(),
+                of_trait: some((t, m.trait_type)),
+            }))
+        } else {
+            none
+        };
+        mut table = self.tables[t] ?? panic("the type has a table");
+        table.methods.push(id);
+        self.tables[t] = table;
+    }
+
+    /// The code of a method in a table.
+    fn on_any_code(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        gives: Option<Id<Type>>,
+        i: Instance,
+    ) -> Code {
+        val (t, trait_type) = i.of_trait ?? panic("the method of a trait has a type");
+        val (writer, hows) = self.around(p, f, i, "any");
+        mut w = writer;
+        val inside = w.f.result;
+        val this = w.f.params[0];
+        val is_taken = hows[0] == .Own;
+        val held = if is_taken {
+            // The memory is that of a `Box`, which gives it back.
+            val d = p.names.known.get(.Box) ?? panic("the library has `Box`");
+            val held = self.learned.solver.types.add(.Declared(d, [t]));
+            w.f.locals[this].ty = held;
+            held
+        } else {
+            // It always gets the address.
+            w.f.locals[this].owner = .Returned;
+            t
+        };
+        if gives is some(on) {
+            val outside = Instance { of_trait: some((on, trait_type)), ..i.copy() };
+            w.f.result = self.whole_result(p, f, outside);
+        }
+        for x, facts in self.facts_about(p, [held, w.f.result]) { w.f.facts[x] = facts.copy(); }
+        val now = w.block(.Missing);
+        mut d = Draft { w, f, now, owned: [], after: .Nothing };
+        // What the function owns is destroyed if taking the value out panics, which it can't.
+        mut values: List<Id<Value>> = [];
+        for n, how in hows.enumerate() {
+            if n == 0 && is_taken {
+                val v = d.passed(0, .Own);
+                values.push(d.call(&self, p, self.own_method(p, held, "into_inner"), [v], t));
+            } else {
+                values.push(d.passed(n, how));
+            }
+        }
+        val target = self.method(p, f, t, trait_type, i.types);
+        val v = d.call(&self, p, target, values, inside);
+        if gives is some(on) { d.gives_any(&self, p, v, on); } else { d.gives(v); }
+        d.w.code()
+    }
+}
+
+impl Draft {
+    /// Gives a value, or what is in an `Option` or a `Result`, as one of the trait type `on`.
+    fn gives_any(mut self, mut c: Collector, p: Program, v: Id<Value>, on: Id<Type>) -> () {
+        val (have, want) = (self.w.f.values[v].ty, self.w.f.result);
+        if have == want { return self.gives(v); }
+        if want == on {
+            c.made_any(p, have);
+            val made = self.make(.AsTrait(v), want);
+            return self.gives(made);
+        }
+        // An enum with the value in one of its variants.
+        val l = self.w.f.locals.add(local(have, .Function));
+        self.w.step(self.now, .Store(Place.whole(l), v), .Nothing);
+        val which = self.which(p, Place.whole(l));
+        val start = self.now;
+        val (from, to) = (self.w.f.facts_of(have).variants.copy(), c.learned.of(p, want));
+        mut cases: List<(Literal, Id<sir.Block>)> = [];
+        for n, fields in from.enumerate() {
+            self.now = self.w.block(.Missing);
+            cases.push((.Number(whole_number(n)), self.now));
+            mut parts: List<Id<Value>> = [];
+            for k, t in fields.enumerate() {
+                val place = Place.whole(l).part(.Variant(n)).part(.Field(k));
+                val is_plain = self.w.f.facts_of(t).kind == .Plain;
+                mut x = self.make(if is_plain { Op.Copy(place) } else { .Move(place) }, t);
+                if to.variants[n][k] != t {
+                    c.made_any(p, t);
+                    x = self.make(.AsTrait(x), to.variants[n][k]);
+                }
+                parts.push(x);
+            }
+            val whole = self.make(.Variant(n, parts), want);
+            self.gives(whole);
+        }
+        self.now = start;
+        self.ends(.Switch(which, cases, other: none));
+    }
+}

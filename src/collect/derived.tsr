@@ -1,0 +1,632 @@
+import ~/base.{Id, Table};
+import ~/check.{Comparison};
+import ~/names.{DeclaredFunction, Known};
+import ~/sir.{AfterPanic, Block, End, Literal, Local, Op, Place, Value};
+import ~/syntax.{Convention};
+import ~/traits.{ErrorCase, is_overlay};
+import ~/types.{Parameter, Program, Type};
+
+// The methods that no source has: those of the core traits for tuples and arrays, and what a
+// derive of the compiler gives a type. Each is written for one type:
+//
+//     @derive(Eq)                      <Eq for P>.eq:   eq(self.a, other.a), or `false`
+//     struct P { a: Str, b: Int }                       eq(self.b, other.b), or `false`
+//                                                       return `true`
+//
+// Those of arrays are functions of the library with a loop. A method of a set of errors calls the
+// one of the error that is there.
+
+/// What a value consists of.
+struct Shape {
+    /// The name of a struct.
+    name: Option<Str>,
+    /// The fields of a struct or a tuple, or those of each variant.
+    cases: List<Case>,
+    is_enum: Bool,
+}
+
+/// The fields of a struct, a tuple or a variant.
+@derive(Copy)
+struct Case { name: Str, fields: List<(Option<Str>, Id<Type>)> }
+
+/// A function while it is written: the block that comes next, and what it owns there.
+struct Draft {
+    w: Writer,
+    f: Id<DeclaredFunction>,
+    now: Id<Block>,
+    owned: List<Id<Local>>,
+    after: AfterPanic,
+}
+
+impl Collector {
+    /// The method `f` of a trait for a type that the compiler writes. `none` if `lir` has it.
+    fn derived(
+        mut self,
+        p: Program,
+        f: Id<DeclaredFunction>,
+        on: Id<Type>,
+        trait_type: Id<Type>,
+        all: List<(Id<Parameter>, Id<Type>)>,
+    ) -> Option<Target> {
+        val name = p.functions[f].name.text.copy();
+        val facts = self.learned.of(p, on);
+        match self.learned.solver.types[on] {
+            .Array(item, n) if name != "copy" || facts.kind != .Plain => {
+                val g = self.library_function(p, "prelude", "array_{name}", [item, n]);
+                return some(.Instance(g));
+            }
+            .Tuple(_) | .Array(_, _) | .Errors(_) => {}
+            .Declared(d, _) => match p.items[d] {
+                .Struct(_, _) | .Enum(_, _) => {}
+                _ => return none,
+            }
+            _ => return none,
+        }
+        // For these it is only a number.
+        val is_number = facts.variants.len() > 1 && facts.variants.all(fn(v) => v.is_empty());
+        if is_number && ["eq", "cmp", "hash"].contains(name) { return none; }
+        val of_trait = some((on, trait_type));
+        some(.Instance(self.instance(Instance { of: .Derived(f), types: all.copy(), of_trait })))
+    }
+
+    /// The code of such a method.
+    fn derived_code(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> Code {
+        val (on, trait_type) = i.of_trait ?? panic("the method of a trait has a type");
+        val (writer, hows) = self.around(p, f, i, "derived");
+        mut w = writer;
+        val known = p.types.known;
+        val shape = self.shape(p, on);
+        mut needed = [on, known.int, known.bool, known.unit];
+        for c in shape.cases { needed.extend(c.fields.map(fn(x) => x.1)); }
+        for t, facts in self.facts_about(p, needed) { w.f.facts[t] = facts.copy(); }
+        val now = w.block(.Missing);
+        mut d = Draft { w, f, now, owned: [], after: .Nothing };
+        val name = p.functions[f].name.text.copy();
+        val members = match self.learned.solver.types[on] {
+            .Errors(all) if name != "eq" => some(all.copy()),
+            _ => none,
+        };
+        if members is some(all) {
+            d.forward(&self, p, i, all, hows);
+            return d.w.code();
+        }
+        match name {
+            "eq" => d.eq(&self, p, shape, trait_type),
+            "cmp" => d.cmp(&self, p, shape, trait_type),
+            "hash" => d.hash(&self, p, shape, trait_type),
+            "copy" => d.copied(&self, p, shape, on, trait_type),
+            "default" => d.default(&self, p, shape, on, trait_type),
+            "show" if self.error_cases(p, on) is some(_) => d.message(&self, p, shape, on),
+            "show" => d.text(&self, p, shape, on, .Show),
+            "debug" => d.text(&self, p, shape, on, .Debug),
+            "code" => d.code_of(&self, p, shape, on),
+            "source" => d.source(&self, p, shape, on),
+            "from" => d.from_source(&self, p, on),
+            _ => panic("no derive writes `{name}`"),
+        }
+        d.w.code()
+    }
+
+    /// What `@derive(Error)` says about a type. `none` if it doesn't have that.
+    fn error_cases(self, p: Program, t: Id<Type>) -> Option<List<ErrorCase>> => match (
+        self.learned.solver.types[t]
+    ) {
+        .Declared(d, _) => self.learned.all.errors.get(d).map(fn(all) => all.copy()),
+        _ => none,
+    };
+
+    /// The parts of a value of this type.
+    fn shape(mut self, p: Program, t: Id<Type>) -> Shape {
+        self.learn(p, t);
+        val facts = self.learned.of(p, t);
+        val d = match self.learned.solver.types[t] {
+            .Declared(d, _) => d,
+            .Errors(_) => return Shape {
+                name: none,
+                cases: facts.variants.map(
+                    fn(v) => Case { name: "", fields: v.map(fn(x) => (none, x)) },
+                ),
+                is_enum: true,
+            },
+            _ => {
+                val fields = facts.fields.map(fn(x) => (Option<Str>.none, x));
+                return Shape { name: none, cases: [Case { name: "", fields }], is_enum: false };
+            }
+        };
+        match p.items[d] {
+            .Struct(_, all) => {
+                val names = all.map(fn(q) => named_field(q.name.text));
+                val fields = names.zip(facts.fields);
+                val name = some(p.names.declared[d].name.text.copy());
+                Shape { name, cases: [Case { name: "", fields }], is_enum: false }
+            }
+            .Enum(_, all) => {
+                mut cases: List<Case> = [];
+                for v, types in all.zip(facts.variants) {
+                    val names = v.fields.map(fn(q) => q.0.copy().map(fn(n) => n.text));
+                    cases.push(Case { name: v.name.text.copy(), fields: names.zip(types) });
+                }
+                Shape { name: none, cases, is_enum: true }
+            }
+            _ => panic("only a struct or an enum has parts"),
+        }
+    }
+
+    /// Whether all fields of a type have one place.
+    fn shares_place(self, p: Program, t: Id<Type>) -> Bool => match self.learned.solver.types[t] {
+        .Declared(d, _) => is_overlay(p, d),
+        _ => false,
+    };
+
+    /// The function of the value that stands in the declaration of a field.
+    fn written_default(mut self, p: Program, t: Id<Type>, n: Int) -> Option<Target> {
+        val (d, arguments) = match self.learned.solver.types[t].copy() {
+            .Declared(d, arguments) => (d, arguments),
+            _ => return none,
+        };
+        match p.names.declared[d].item {
+            .Struct(s) if s.fields[n].default.is_some() => {}
+            _ => return none,
+        }
+        val types = match p.items[d] {
+            .Struct(g, _) => named(g).zip(arguments),
+            _ => return none,
+        };
+        some(.Instance(self.instance(Instance { of: .Body(.Field(d, n)), types, of_trait: none })))
+    }
+}
+
+/// The name of a field, if it isn't the number of one of a tuple struct.
+fn named_field(name: Str) -> Option<Str> {
+    val is_number = name.chars().all(fn(c) => c >= '0' && c <= '9');
+    if is_number { none } else { some(name.copy()) }
+}
+
+impl Draft {
+    fn itself(self) -> Place => Place.whole(self.w.f.params[0]);
+
+    /// A value from a step that can panic.
+    fn make(mut self, own op: Op, ty: Id<Type>) -> Id<Value> {
+        self.w.make(self.now, op, ty, self.after)
+    }
+
+    /// Calls the method of another value that this one is for, or some other code.
+    fn call(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        own target: Target,
+        own values: List<Id<Value>>,
+        ty: Id<Type>,
+    ) -> Id<Value> {
+        c.learn(p, ty);
+        val v = self.make(.Call(self.f, Table.new().next(), values), ty);
+        self.w.targets[v] = c.prepared(p, target);
+        v
+    }
+
+    fn lent(mut self, own place: Place) -> Id<Value> {
+        val ty = self.w.f.type_of(place);
+        self.make(.Borrow(place), ty)
+    }
+
+    /// The parameter with this number, as it is passed on.
+    fn passed(mut self, n: Int, how: Convention) -> Id<Value> {
+        val l = self.w.f.params[n];
+        val op: Op = match how {
+            .Borrow => .Borrow(Place.whole(l)),
+            .Change => .Lend(Place.whole(l)),
+            .Own => .Move(Place.whole(l)),
+        };
+        self.make(op, self.w.f.locals[l].ty)
+    }
+
+    fn ends(mut self, own end: End) -> () {
+        self.w.f.blocks[self.now].end = end;
+    }
+
+    fn gives(mut self, v: Id<Value>) -> () {
+        self.ends(.Return(v));
+    }
+
+    /// Keeps a value until it is moved. A panic before that destroys it.
+    fn keep(mut self, mut c: Collector, p: Program, v: Id<Value>) -> () {
+        val ty = self.w.f.values[v].ty;
+        val l = self.w.f.locals.add(local(ty, .Function));
+        self.w.step(self.now, .Store(Place.whole(l), v), .Nothing);
+        self.owned.push(l);
+        if c.destroyer(p, ty).is_none() { return; }
+        val end: End = match self.after {
+            .Block(b) => .Goto(b),
+            _ => .Panicking(none, next: none),
+        };
+        val b = self.w.block(end);
+        self.w.step(b, .Drop(Place.whole(l), []), .Nothing);
+        self.after = .Block(b);
+    }
+
+    /// All values that were kept, in their order.
+    fn all_kept(mut self) -> List<Id<Value>> {
+        val all = self.owned.copy();
+        self.owned = [];
+        self.after = .Nothing;
+        all.map(fn(l) {
+            val ty = self.w.f.locals[l].ty;
+            self.make(
+                if self.w.f.facts_of(ty).kind == .Plain {
+                    Op.Copy(Place.whole(l))
+                } else {
+                    .Move(Place.whole(l))
+                },
+                ty,
+            )
+        })
+    }
+
+    /// Goes on in a new block if the value is `true`. Otherwise the function gives `false`.
+    fn need(mut self, p: Program, v: Id<Value>) -> () {
+        val (yes, no) = (self.w.block(.Missing), self.w.block(.Missing));
+        self.ends(.If(v, then: yes, other: no));
+        val bool = p.types.known.bool;
+        val f = self.w.make(no, .Literal(.Bool(false)), bool, .Nothing);
+        self.w.f.blocks[no].end = .Return(f);
+        self.now = yes;
+    }
+
+    /// The number of the variant in a place.
+    fn which(mut self, p: Program, own place: Place) -> Id<Value> {
+        self.make(.Which(place), p.types.known.int)
+    }
+
+    /// Writes some code for each case, which gets the place of the fields.
+    fn each(mut self, p: Program, shape: Shape, write: fn(mut Draft, Int, Case) -> ()) -> () {
+        if !shape.is_enum {
+            write(&self, 0, shape.cases[0]);
+            return;
+        }
+        // There is no value of an enum without variants.
+        if shape.cases.is_empty() {
+            self.ends(.Nowhere);
+            return;
+        }
+        val v = self.which(p, self.itself());
+        val start = self.now;
+        mut blocks: List<(Literal, Id<Block>)> = [];
+        for n, c in shape.cases.enumerate() {
+            self.now = self.w.block(.Missing);
+            blocks.push((.Number(whole_number(n)), self.now));
+            write(&self, n, c);
+        }
+        self.now = start;
+        self.ends(.Switch(v, blocks, other: none));
+    }
+
+    /// The place of a field of the parameter `of`, in this case.
+    fn field(self, shape: Shape, of: Int, n: Int, i: Int) -> Place {
+        val whole = Place.whole(self.w.f.params[of]);
+        if shape.is_enum { whole.part(.Variant(n)).part(.Field(i)) } else { whole.part(.Field(i)) }
+    }
+
+    fn eq(mut self, mut c: Collector, p: Program, shape: Shape, trait_type: Id<Type>) -> () {
+        val bool = p.types.known.bool;
+        if shape.cases.len() > 1 {
+            val a = self.which(p, self.itself());
+            val b = self.which(p, Place.whole(self.w.f.params[1]));
+            val same = self.make(.Compare(a, .Equal, b), bool);
+            self.need(p, same);
+        }
+        self.each(p, shape, fn(mut d, n, one) {
+            for i, (_, t) in one.fields.enumerate() {
+                val both = [
+                    d.lent(d.field(shape, of: 0, n, i)),
+                    d.lent(d.field(shape, of: 1, n, i)),
+                ];
+                val v = d.call(&c, p, c.method(p, d.f, t, trait_type, []), both, bool);
+                d.need(p, v);
+            }
+            val yes = d.make(.Literal(.Bool(true)), bool);
+            d.gives(yes);
+        });
+    }
+
+    fn cmp(mut self, mut c: Collector, p: Program, shape: Shape, trait_type: Id<Type>) -> () {
+        val (int, bool) = (p.types.known.int, p.types.known.bool);
+        val ordering = self.w.f.result;
+        if shape.cases.len() > 1 {
+            val a = self.which(p, self.itself());
+            val b = self.which(p, Place.whole(self.w.f.params[1]));
+            for (how, n) in [(Comparison.Less, 0), (.Greater, 2)] {
+                val v = self.make(.Compare(a, how, b), bool);
+                val (yes, no) = (self.w.block(.Missing), self.w.block(.Missing));
+                self.ends(.If(v, then: yes, other: no));
+                self.now = yes;
+                val o = self.make(.Variant(n, []), ordering);
+                self.gives(o);
+                self.now = no;
+            }
+        }
+        self.each(p, shape, fn(mut d, n, one) {
+            for i, (_, t) in one.fields.enumerate() {
+                val both = [
+                    d.lent(d.field(shape, of: 0, n, i)),
+                    d.lent(d.field(shape, of: 1, n, i)),
+                ];
+                val v = d.call(&c, p, c.method(p, d.f, t, trait_type, []), both, ordering);
+                val l = d.w.f.locals.add(local(ordering, .Function));
+                d.w.step(d.now, .Store(Place.whole(l), v), .Nothing);
+                val which = d.make(.Which(Place.whole(l)), int);
+                val (different, equal) = (d.w.block(.Missing), d.w.block(.Missing));
+                d.ends(.Switch(which, [(.Number(whole_number(1)), equal)], other: some(different)));
+                d.now = different;
+                val o = d.make(.Copy(Place.whole(l)), ordering);
+                d.gives(o);
+                d.now = equal;
+            }
+            val o = d.make(.Variant(1, []), ordering);
+            d.gives(o);
+        });
+    }
+
+    fn hash(mut self, mut c: Collector, p: Program, shape: Shape, trait_type: Id<Type>) -> () {
+        val (int, unit) = (p.types.known.int, p.types.known.unit);
+        if shape.is_enum {
+            val v = self.which(p, self.itself());
+            val h = self.passed(1, .Change);
+            _ = self.call(&c, p, c.method(p, self.f, int, trait_type, []), [v, h], unit);
+        }
+        self.each(p, shape, fn(mut d, n, one) {
+            for i, (_, t) in one.fields.enumerate() {
+                val x = d.lent(d.field(shape, of: 0, n, i));
+                val h = d.passed(1, .Change);
+                _ = d.call(&c, p, c.method(p, d.f, t, trait_type, []), [x, h], unit);
+            }
+            val done = d.make(.Literal(.Unit), unit);
+            d.gives(done);
+        });
+    }
+
+    fn copied(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        shape: Shape,
+        on: Id<Type>,
+        trait_type: Id<Type>,
+    ) -> () {
+        // The fields that share their place are plain, so the bytes are the whole value.
+        if self.w.f.facts_of(on).kind == .Plain || c.shares_place(p, on) {
+            val v = self.make(.Copy(self.itself()), on);
+            return self.gives(v);
+        }
+        self.each(p, shape, fn(mut d, n, one) {
+            for i, (_, t) in one.fields.enumerate() {
+                val x = d.lent(d.field(shape, of: 0, n, i));
+                val v = d.call(&c, p, c.method(p, d.f, t, trait_type, []), [x], t);
+                d.keep(&c, p, v);
+            }
+            val all = d.all_kept();
+            if shape.is_enum {
+                val v = d.make(.Variant(n, all), on);
+                d.gives(v);
+            } else {
+                d.whole(&c, p, all, on);
+            }
+        });
+    }
+
+    /// Gives a struct or a tuple of these fields, whose invariant is checked.
+    fn whole(mut self, mut c: Collector, p: Program, own all: List<Id<Value>>, on: Id<Type>) -> () {
+        val v = self.make(.Make(all), on);
+        if c.learned.of(p, on).has_invariant { self.w.targets[v] = c.invariant(on, owns: true); }
+        self.gives(v);
+    }
+
+    /// The first variant without fields, or the default value of each field.
+    fn default(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        shape: Shape,
+        on: Id<Type>,
+        trait_type: Id<Type>,
+    ) -> () {
+        if shape.is_enum {
+            val n = shape.cases.position(fn(one) => one.fields.is_empty()) ?? 0;
+            val v = self.make(.Variant(n, []), on);
+            return self.gives(v);
+        }
+        for i, (_, t) in shape.cases[0].fields.enumerate() {
+            val target = c.written_default(p, on, i) ?? c.method(p, self.f, t, trait_type, []);
+            val v = self.call(&c, p, target, [], t);
+            self.keep(&c, p, v);
+        }
+        val all = self.all_kept();
+        self.whole(&c, p, all, on);
+    }
+
+    // ---- Texts -----------------------------------------------------------------------
+
+    /// The value as a derived `Show` or `Debug` shows it.
+    fn text(mut self, mut c: Collector, p: Program, shape: Shape, on: Id<Type>, k: Known) -> () {
+        // A range is shown as it is written.
+        val is_range = match c.learned.solver.types[on] {
+            .Declared(d, _) => p.names.known_as(d) == some(.Range),
+            _ => false,
+        };
+        if is_range {
+            val closed = self.make(.Copy(self.itself().part(.Field(2))), p.types.known.bool);
+            val (yes, no) = (self.w.block(.Missing), self.w.block(.Missing));
+            self.ends(.If(closed, then: yes, other: no));
+            for (b, dots) in [(yes, "..="), (no, "..")] {
+                self.now = b;
+                for i in 0..2 { self.shown(&c, p, self.itself().part(.Field(i)), k); }
+                self.joined(&c, p, ["", dots.copy(), ""]);
+            }
+            return;
+        }
+        self.each(p, shape, fn(mut d, n, one) {
+            val is_named = one.fields.first().map_or(false, fn(x) => x.0.is_some());
+            val name = shape.name.map(fn(x) => x.copy()) ?? one.name.copy();
+            val (open, close) = match one.fields.len() {
+                0 if shape.is_enum => (name, ""),
+                0 if shape.name.is_some() => ("{name} \{\}", ""),
+                1 if shape.name.is_none() && !shape.is_enum => ("(", ",)"),
+                _ if is_named && !shape.is_enum => ("{name} \{ ", " \}"),
+                _ => ("{name}(", ")"),
+            };
+            mut (texts, before): (List<Str>, Str) = ([], open);
+            for i, (field, _) in one.fields.enumerate() {
+                if i > 0 { before += ", "; }
+                if field is some(x) { before += "{x}: "; }
+                texts.push(before);
+                before = "";
+                d.shown(&c, p, d.field(shape, of: 0, n, i), k);
+            }
+            texts.push(before + close);
+            d.joined(&c, p, texts);
+        });
+    }
+
+    /// Keeps the text of what is in a place.
+    fn shown(mut self, mut c: Collector, p: Program, own place: Place, k: Known) -> () {
+        val t = self.w.f.type_of(place);
+        val x = self.lent(place);
+        val name = if k == .Show { "show" } else { "debug" };
+        val target = c.method_of(p, k, name, t);
+        val v = self.call(&c, p, target, [x], self.w.f.result);
+        self.keep(&c, p, v);
+    }
+
+    /// Gives one text: the ones that were kept, between these.
+    fn joined(mut self, mut c: Collector, p: Program, own texts: List<Str>) -> () {
+        val all = self.all_kept();
+        val op: Op = if all.is_empty() {
+            .Literal(.Text(texts[0].copy()))
+        } else {
+            _ = c.help(p, .JoinTexts);
+            .Join(texts, all)
+        };
+        val v = self.make(op, self.w.f.result);
+        self.gives(v);
+    }
+
+    // ---- Errors ----------------------------------------------------------------------
+
+    /// `Show` of an error: its `msg`, which has the fields as its variables.
+    fn message(mut self, mut c: Collector, p: Program, shape: Shape, on: Id<Type>) -> () {
+        val (e, arguments) = match c.learned.solver.types[on].copy() {
+            .Declared(e, arguments) => (e, arguments),
+            _ => panic("only a declared type has a message"),
+        };
+        val types = match p.items[e] {
+            .Struct(g, _) | .Enum(g, _) => named(g).zip(arguments),
+            _ => panic("only a struct or an enum has a message"),
+        };
+        self.each(p, shape, fn(mut d, n, one) {
+            mut fields: List<Id<Value>> = [];
+            for i in 0..one.fields.len() { fields.push(d.lent(d.field(shape, of: 0, n, i))); }
+            val of: Origin = .Body(.Message(e, n));
+            val it = c.instance(Instance { of, types: types.copy(), of_trait: none });
+            val v = d.call(&c, p, .Instance(it), fields, d.w.f.result);
+            d.gives(v);
+        });
+    }
+
+    /// The code that is written, or the name in `snake_case` (R0745).
+    fn code_of(mut self, mut c: Collector, p: Program, shape: Shape, on: Id<Type>) -> () {
+        val written = c.error_cases(p, on) ?? [];
+        self.each(p, shape, fn(mut d, n, one) {
+            val name = shape.name.map(fn(x) => x.copy()) ?? one.name.copy();
+            val code = written.get(n).and_then(fn(w) => w.code.copy()) ?? snake_case(name);
+            d.joined(&c, p, [code]);
+        });
+    }
+
+    /// What `source` names: what can be read of that error, because this one keeps it.
+    fn source(mut self, mut c: Collector, p: Program, shape: Shape, on: Id<Type>) -> () {
+        val written = c.error_cases(p, on) ?? [];
+        val option = self.w.f.result;
+        val error = c.learned.of(p, option).variants[0][0];
+        self.each(p, shape, fn(mut d, n, one) {
+            val v = match written.get(n).and_then(fn(w) => w.source) {
+                some(i) => {
+                    val x = d.lent(d.field(shape, of: 0, n, i));
+                    val g = c.library_function(p, "prelude", "seen", [one.fields[i].1]);
+                    val e = d.call(&c, p, .Instance(g), [x], error);
+                    d.make(.Variant(0, [e]), option)
+                }
+                none => d.make(.Variant(1, []), option),
+            };
+            d.gives(v);
+        });
+    }
+
+    /// `From.from` of an error: the struct or the variant whose `source` has this type.
+    fn from_source(mut self, mut c: Collector, p: Program, on: Id<Type>) -> () {
+        val given = self.w.f.locals[self.w.f.params[0]].ty;
+        val shape = c.shape(p, on);
+        val cases = c.error_cases(p, on) ?? panic("the derive of the error is known");
+        val n = cases.enumerate().position(
+            fn((n, w)) => w.source.map_or(false, fn(i) => shape.cases[n].fields[i].1 == given),
+        )
+            ?? panic("a `source` has this type");
+        val x = self.passed(0, .Own);
+        val op: Op = if shape.is_enum { .Variant(n, [x]) } else { .Make([x]) };
+        val v = self.make(op, on);
+        if c.learned.of(p, on).has_invariant { self.w.targets[v] = c.invariant(on, owns: true); }
+        self.gives(v);
+    }
+
+    /// Calls the method of the error that is there.
+    fn forward(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        i: Instance,
+        members: List<Id<Type>>,
+        hows: List<Convention>,
+    ) -> () {
+        val (_, trait_type) = i.of_trait ?? panic("the method of a trait has a type");
+        val v = self.which(p, self.itself());
+        val start = self.now;
+        mut blocks: List<(Literal, Id<Block>)> = [];
+        for n, t in members.enumerate() {
+            self.now = self.w.block(.Missing);
+            blocks.push((.Number(whole_number(n)), self.now));
+            val place = self.itself().part(.Variant(n)).part(.Field(0));
+            val is_plain = self.w.f.facts_of(t).kind == .Plain;
+            val op: Op = match hows[0] {
+                .Borrow => .Borrow(place),
+                .Change => .Lend(place),
+                .Own => if is_plain { .Copy(place) } else { .Move(place) }
+            };
+            mut values = [self.make(op, t)];
+            for k in 1..hows.len() { values.push(self.passed(k, hows[k])); }
+            val target = c.method(p, self.f, t, trait_type, i.types);
+            // Its result is the one of the set, unless it is the error itself.
+            val inside = Instance { of_trait: some((t, trait_type)), ..i.copy() };
+            val result = c.whole_result(p, self.f, inside);
+            mut done = self.call(&c, p, target, values, result);
+            if result != self.w.f.result { done = self.make(.Widen(done), self.w.f.result); }
+            self.gives(done);
+        }
+        self.now = start;
+        self.ends(.Switch(v, blocks, other: none));
+    }
+}
+
+/// `InsufficientFunds` as `insufficient_funds`.
+fn snake_case(name: Str) -> Str {
+    val all = name.chars().to_list();
+    mut out = "";
+    for i, c in all.enumerate() {
+        if is_capital(c) && i > 0 {
+            val follows = all.get(i + 1).map_or(false, fn(n) => n >= 'a' && n <= 'z');
+            if (!is_capital(all[i - 1]) || follows) && !out.ends_with("_") { out += "_"; }
+        }
+        out += "{c.to_lower()}";
+    }
+    out
+}
+
+fn is_capital(c: Char) -> Bool => c >= 'A' && c <= 'Z';

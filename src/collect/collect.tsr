@@ -44,6 +44,8 @@ pub struct Collected {
     /// What the stages have made, now also for the library as far as it is used.
     bodies: Bodies,
     functions: Functions,
+    /// The code that the program begins with.
+    pub entry: Id<Instance>,
     /// All code that it uses, `main` first.
     pub instances: Table<Instance>,
     pub copies: Along<Instance, Code>,
@@ -53,6 +55,8 @@ pub struct Collected {
     pub helpers: Map<Helper, Id<Instance>>,
     /// What the code of function values has captured. Nothing is there for code without this.
     pub captures: Map<Id<Instance>, Captures>,
+    /// The table of each type whose values become values of a trait type.
+    pub tables: Map<Id<Type>, TypeTable>,
     /// What destroys the values of each type in a `drop`, if something has to be done.
     destroyers: Map<Id<Type>, Option<Target>>,
     /// What is known about the types, and about all types that lie in their values.
@@ -129,6 +133,8 @@ pub enum Origin {
     // The compiler writes the others.
     /// It destroys a value of this type.
     Destroy(Id<Type>),
+    /// It is this method of a trait for a type that doesn't write it.
+    Derived(Id<DeclaredFunction>),
     /// It checks `requires`, and runs the function.
     Requires(Id<DeclaredFunction>),
     /// It runs the function, and checks the invariant of `self`.
@@ -146,6 +152,13 @@ pub enum Origin {
     Fitting(Id<Type>, Id<Type>, owned: Bool),
     /// It destroys what the code of a function value has captured.
     Captured(Id<Instance>),
+    /// It runs `main`, with the arguments of the program, and writes its error.
+    Entry(Id<DeclaredFunction>),
+    // Those of trait types.
+    /// The method in the table of a type. It gives a value of the trait type instead of `Self`.
+    OnAny(Id<DeclaredFunction>, Option<Id<Type>>),
+    /// It destroys a value of any trait type.
+    EndAny,
 }
 
 impl Origin {
@@ -159,7 +172,7 @@ impl Origin {
     /// The function that it is for.
     pub fn function(self) -> Option<Id<DeclaredFunction>> => match self {
         .Body(.Function(f)) | .Body(.Before(f)) | .Body(.After(f)) => some(f),
-        .Reporting(f) | .Requires(f) | .Keeps(f) => some(f),
+        .Reporting(f) | .Requires(f) | .Keeps(f) | .Derived(f) | .OnAny(f, _) => some(f),
         _ => none,
     };
 
@@ -201,6 +214,8 @@ pub enum Target {
     Builtin(Id<DeclaredFunction>, List<Id<Type>>, on: Option<Id<Type>>),
     /// The function that a value brings along: it destroys what a closure captured.
     OfValue,
+    /// The function with this number in the table of the first argument, which it can take.
+    InTable(Int, takes: Bool),
     /// Something that can't become machine code yet, and what it is.
     Later(Str),
 }
@@ -252,6 +267,10 @@ pub enum Helper {
     Quoted,
     QuoteChar,
     ShowFloat,
+    // They bring a text into a format.
+    FormatFloat,
+    FormatInt,
+    FormatOther,
     /// One more handle to a shared value, or one more weak handle.
     KeepHandle,
     KeepWeak,
@@ -310,6 +329,9 @@ impl Helper {
         .Quoted => "quoted",
         .QuoteChar => "quote_char",
         .ShowFloat => "show_float",
+        .FormatFloat => "format_float",
+        .FormatInt => "format_int",
+        .FormatOther => "format_other",
         .Allocate => "allocate",
         .Free => "free",
     };
@@ -322,6 +344,9 @@ struct Collector {
     constants: Map<Id<Declared>, Id<Instance>>,
     helpers: Map<Helper, Id<Instance>>,
     captures: Map<Id<Instance>, Captures>,
+    tables: Map<Id<Type>, TypeTable>,
+    /// The methods that are called on trait types. The number of each is its position.
+    methods: List<Method>,
     /// The functions of library types that were looked up by their names.
     own_methods: Map<(Id<Declared>, Str), (Id<BlockOfItems>, Id<DeclaredFunction>)>,
     destroyers: Map<Id<Type>, Option<Target>>,
@@ -351,13 +376,19 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         constants: [:],
         helpers: [:],
         captures: [:],
+        tables: [:],
+        methods: [],
         own_methods: [:],
         destroyers: [:],
         learned: Learned.new(p, bodies.implementations),
         known: Set.new(),
         later: [],
     };
-    _ = c.checked(p, Instance { of: .Body(.Function(main)), types: [], of_trait: none });
+    val whole = Instance { of: .Body(.Function(main)), types: [], of_trait: none };
+    val entry = match c.checked(p, whole) {
+        .Instance(id) => c.entry(p, main, id),
+        _ => panic("`main` has a body"),
+    };
     for h in needed { _ = c.help(p, h); }
     mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
         Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
@@ -368,13 +399,16 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         val i = c.instances[id].copy();
         val written = match i.of {
             .Destroy(t) => some(c.destroying(p, t)),
+            .Derived(f) => some(c.derived_code(p, f, i)),
             .Requires(f) => some(c.requiring(p, f, i)),
             .Keeps(f) => some(c.keeping_code(p, f, i)),
             .Invariant(t, owns) => some(c.invariant_code(p, t, owns)),
             .Value(g) => some(c.value_code(p, g, i)),
             .Making(t, n) => some(c.making_code(p, t, n)),
             .Fitting(from, to, _) => some(c.fitting_code(p, from, to)),
-            .Captured(_) => some(c.no_code(p)),
+            .Entry(f) => some(c.entry_code(p, f, i)),
+            .Captured(_) | .EndAny => some(c.no_code(p)),
+            .OnAny(f, gives) => some(c.on_any_code(p, f, gives, i)),
             .Closure(around, n) => {
                 val f = copies[around].function.closures[n].copy();
                 mut code = c.copy_of(p, f, bodies, i);
@@ -409,18 +443,20 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         copies.push(c.copy_of(p, functions[of], bodies, i));
     }
     problems.extend(c.later);
-    val Collector { instances, constants, helpers, captures, destroyers, learned, .. } = c;
+    val Collector { instances, constants, helpers, captures, tables, destroyers, learned, .. } = c;
     p.types = learned.solver.types.copy();
     (
         Collected {
             program: p,
             bodies,
             functions,
+            entry,
             instances,
             copies,
             constants,
             helpers,
             captures,
+            tables,
             destroyers,
             facts: learned.everywhere(),
         },

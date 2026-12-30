@@ -1,0 +1,82 @@
+import ~/base.{Id};
+import ~/names.{DeclaredFunction};
+import ~/sir;
+import ~/sir.{Op, Place};
+import ~/types.{Program, Type};
+
+// What a program runs: `main`. If it takes the arguments of the program or can fail, a function
+// around it gets them from the system, and writes the error:
+//
+//     {entry}:   v0 = arguments()
+//                v1 = main(v0)
+//                switch which v1   0: return
+//                                  1: write_report(report_error(…)), end_process(1)
+
+impl Collector {
+    /// The code that a program begins with, where `main` is already an instance.
+    fn entry(mut self, p: Program, f: Id<DeclaredFunction>, main: Id<Instance>) -> Id<Instance> {
+        val is_plain = p.functions[f].params.is_empty()
+            && p.functions[f].errors == p.types.known.never;
+        if is_plain { return main; }
+        self.instance(Instance { of: .Entry(f), types: [], of_trait: none })
+    }
+
+    /// The code of that function.
+    fn entry_code(mut self, p: Program, f: Id<DeclaredFunction>, i: Instance) -> Code {
+        val known = p.types.known;
+        val inside = Instance { of: .Body(.Function(f)), ..i.copy() };
+        val result = self.whole_result(p, f, inside);
+        val errors = self.concrete(p, p.functions[f].errors, inside);
+        val types = self.param_types(p, f, inside);
+        mut all = [result, errors, known.unit, known.int];
+        all.extend(types.copy());
+        val facts = self.facts_about(p, all);
+        val name = "\{entry\}";
+        mut w = Writer.new(name, [], known.unit, facts, p.functions[f].name.at);
+        val now = w.block(.Missing);
+        mut d = Draft { w, f, now, owned: [], after: .Nothing };
+        mut values: List<Id<sir.Value>> = [];
+        if types.first() is some(t) {
+            val given = self.library_function(p, "runtime", "arguments", []);
+            val v = d.call(&self, p, .Instance(given), [], t);
+            // `main` only reads them, unless it says something else.
+            if p.functions[f].params[0].convention == .Own {
+                values.push(v);
+            } else {
+                d.keep(&self, p, v);
+                values.push(d.make(.Borrow(Place.whole(d.owned[0])), t));
+            }
+        }
+        val v = d.call(&self, p, self.checked(p, inside), values, result);
+        if errors != known.never {
+            val l = d.w.f.locals.add(local(result, .Function));
+            d.w.step(d.now, .Store(Place.whole(l), v), .Nothing);
+            val which = d.which(p, Place.whole(l));
+            val (failed, fine) = (d.w.block(.Missing), d.w.block(.Missing));
+            d.ends(.Switch(which, [(.Number(whole_number(1)), failed)], other: some(fine)));
+            d.now = failed;
+            val place = Place.whole(l).part(.Variant(1)).part(.Field(0));
+            val is_plain = d.w.f.facts_of(errors).kind == .Plain;
+            val e = d.make(if is_plain { Op.Copy(place) } else { .Move(place) }, errors);
+            val text_type = self.str_type(p);
+            val shown = self.library_function(p, "prelude", "report_error", [errors]);
+            val text = d.call(&self, p, .Instance(shown), [e], text_type);
+            val written = self.library_function(p, "runtime", "write_report", []);
+            _ = d.call(&self, p, .Instance(written), [text], known.unit);
+            val code = d.make(.Literal(.Number(whole_number(1))), known.int);
+            val end = self.library_function(p, "runtime", "end_process", []);
+            _ = d.call(&self, p, .Instance(end), [code], known.never);
+            d.ends(.Nowhere);
+            d.now = fine;
+        }
+        val done = d.make(.Literal(.Unit), known.unit);
+        d.gives(done);
+        d.w.code()
+    }
+
+    /// The type `Str`.
+    fn str_type(mut self, p: Program) -> Id<Type> {
+        val d = p.names.known.get(.Str) ?? panic("the library has `Str`");
+        self.learned.solver.types.add(.Declared(d, []))
+    }
+}

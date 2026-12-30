@@ -1,0 +1,260 @@
+import ~/base.{Id, Span};
+import ~/collect.{Collected};
+import ~/sir;
+import ~/types.{Type};
+
+// Values that carry their type: those of trait types, and errors of a set. `collect/tables.tsr`
+// says what a table is.
+
+/// Where the parts of a table are: the size of the value, what destroys it, and the methods.
+val TABLE_END: Int = 8;
+val TABLE_METHODS: Int = 16;
+
+/// The size of a value of a trait type.
+val ANY: Int = 16;
+
+impl Translator {
+    /// The table of a type.
+    fn table(mut self, all: Collected, t: Id<Type>) -> Id<Data> {
+        if self.tables.get(t) is some(known) { return known; }
+        val table = all.tables.get(t) ?? panic("`collect` makes a table for each type");
+        mut links: List<(Int, Linked)> = [];
+        if table.end is some(.Instance(id)) { links.push((TABLE_END, .Code(id))); }
+        for n, m in table.methods.enumerate() {
+            if m is some(id) { links.push((TABLE_METHODS + 8 * n, .Code(id))); }
+        }
+        for (_, to) in links { if to is .Code(id) { self.in_tables.push(id); } }
+        val size = TABLE_METHODS + 8 * table.methods.len();
+        mut memory: List<Byte> = List.from_fn(size, fn(_) => 0);
+        put(&memory, start: 0, size: 8, n: Int128(self.layouts.of(all, t).size));
+        val content: Content = .Bytes(Bytes.from(memory), links);
+        val d = self.data.add(Data { align: 8, content });
+        self.tables[t] = d;
+        d
+    }
+
+    /// A value as one of a trait type. It moves to memory of its own.
+    fn as_any(mut self, all: Collected, from: Id<Type>, held: Held, at: Span) -> Option<Held> {
+        match all.program.types[from].copy() {
+            .Any(_) => return some(held),
+            // The error itself becomes the value.
+            .Errors(members) => {
+                val to = self.new_memory(size: ANY, align: 8);
+                try self.each_error(all, from, held, fn(mut t, n, one) {
+                    val made = try t.as_any(all, members[n], one, at);
+                    t.copy_any(to, made);
+                    some(())
+                });
+                return some(.At(to));
+            }
+            _ => {}
+        }
+        val size = self.number(self.layouts.of(all, from).size);
+        val there = try self.help(all, .Allocate, [size], .Whole, at);
+        self.write(all, Address { base: .Word(there), offset: 0 }, held, from);
+        some(.At(self.new_any(all, from, there)))
+    }
+
+    /// The same for a value that is lent. Nothing owns what this makes.
+    fn lent_as_any(mut self, all: Collected, from: Id<Type>, held: Held) -> Option<Held> {
+        match all.program.types[from].copy() {
+            .Any(_) => return some(held),
+            .Errors(members) => {
+                val to = self.new_memory(size: ANY, align: 8);
+                try self.each_error(all, from, held, fn(mut t, n, one) {
+                    val made = try t.lent_as_any(all, members[n], one);
+                    t.copy_any(to, made);
+                    some(())
+                });
+                return some(.At(to));
+            }
+            _ => {}
+        }
+        val there = match held {
+            .At(a) => self.address_word(a),
+            .Word(_) => {
+                val slot = self.new_slot(self.layouts.of(all, from));
+                self.write(all, slot, held, from);
+                self.address_word(slot)
+            }
+            // Nobody reads it.
+            .Nothing => self.address_word(self.new_memory(size: 8, align: 8)),
+        };
+        some(.At(self.new_any(all, from, there)))
+    }
+
+    /// The two words of a value of a trait type.
+    fn new_any(mut self, all: Collected, from: Id<Type>, there: Id<Word>) -> Address {
+        val to = self.new_memory(size: ANY, align: 8);
+        val table = Address { base: .Data(self.table(all, from)), offset: 0 };
+        self.push(.Store(to, from: there, width: .Eight));
+        val w = self.address_word(table);
+        self.push(.Store(to: to.plus(8), from: w, width: .Eight));
+        to
+    }
+
+    /// Copies the two words of such a value.
+    fn copy_any(mut self, to: Address, made: Held) -> () {
+        val from = match made {
+            .At(a) => a,
+            _ => panic("a value of a trait type lies in memory"),
+        };
+        for at in [0, 8] {
+            val w = self.load(from.plus(at), .Eight, signed: false, kind: .Whole);
+            self.push(.Store(to: to.plus(at), from: w, width: .Eight));
+        }
+    }
+
+    /// Runs `write` in a block for each error of a set, with its number and the error, and goes on
+    /// behind all of them.
+    fn each_error(
+        mut self,
+        all: Collected,
+        set: Id<Type>,
+        held: Held,
+        write: fn(mut Translator, Int, Held) -> Option<()>,
+    ) -> Option<()> {
+        val from = match held {
+            .At(a) => a,
+            _ => panic("a set of errors lies in memory"),
+        };
+        val layout = self.layouts.of(all, set);
+        val tag = self.load(from, layout.tag, signed: false, kind: .Whole);
+        val (start, done) = (self.now.current, self.new_block());
+        mut cases: List<(Int, Id<Block>)> = [];
+        for n, fields in all.facts_of(set).variants.enumerate() {
+            val b = self.new_block();
+            cases.push((n, b));
+            self.now.current = b;
+            val one = self.read_at(all, from.plus(layout.variants[n][0]), fields[0]);
+            try write(&self, n, one);
+            self.finish(.Goto(done));
+        }
+        self.now.current = start;
+        val last = cases.pop() ?? panic("a set has errors");
+        self.finish(.Switch(tag, cases, other: last.1));
+        self.now.current = done;
+        some(())
+    }
+
+    /// An error, or one of a set, as one of a larger set.
+    fn widened(
+        mut self,
+        all: Collected,
+        from: Id<Type>,
+        want: Id<Type>,
+        held: Held,
+        at: Span,
+    ) -> Option<Held> {
+        if from == want { return some(held); }
+        if all.program.types[want] is .Any(_) { return self.as_any(all, from, held, at); }
+        val to = self.new_slot(self.layouts.of(all, want));
+        match all.program.types[from].copy() {
+            // Generic code for a function that can't fail. It never runs.
+            .Never => {}
+            .Errors(members) => {
+                try self.each_error(all, from, held, fn(mut t, n, one) {
+                    t.put_error(all, members[n], want, one, to);
+                    some(())
+                });
+            }
+            _ => self.put_error(all, from, want, held, to),
+        }
+        some(.At(to))
+    }
+
+    /// Writes one error as one of a set.
+    fn put_error(
+        mut self,
+        all: Collected,
+        one: Id<Type>,
+        set: Id<Type>,
+        held: Held,
+        to: Address,
+    ) -> () {
+        val n = all.facts_of(set).variants.position(fn(v) => v[0] == one)
+            ?? panic("the error is in the set");
+        val layout = self.layouts.of(all, set);
+        val tag = self.number(n);
+        self.push(.Store(to, from: tag, width: layout.tag));
+        self.write(all, to.plus(layout.variants[n][0]), held, one);
+    }
+
+    /// Calls the method with this number of the first value, which has a trait type.
+    fn call_in_table(
+        mut self,
+        all: Collected,
+        n: Int,
+        takes: Bool,
+        values: List<Id<sir.Value>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Held {
+        val (value, code) = self.method_of(values[0], n, takes);
+        mut given = [value];
+        for v in values[1..] { if self.argument(v) is some(w) { given.push(w); } }
+        self.call(all, .At(code), given, ty, at)
+    }
+
+    /// What a method gets for a value that has a trait type, and the address of the method with this
+    /// number.
+    fn method_of(mut self, v: Id<sir.Value>, n: Int, takes: Bool) -> (Id<Word>, Id<Word>) {
+        val this = match self.held(v) {
+            .At(a) => a,
+            // It is lent so that the method can change it.
+            .Word(w) => Address { base: .Word(w), offset: 0 },
+            .Nothing => panic("a value of a trait type lies in memory"),
+        };
+        val value = if takes {
+            self.address_word(this)
+        } else {
+            self.load(this, .Eight, signed: false, kind: .Whole)
+        };
+        val table = self.load(this.plus(8), .Eight, signed: false, kind: .Whole);
+        val place = Address { base: .Word(table), offset: TABLE_METHODS + 8 * n };
+        (value, self.load(place, .Eight, signed: false, kind: .Whole))
+    }
+
+    /// The function that destroys a value of any trait type: what its table says, and then the
+    /// memory, also after a panic.
+    fn end_of_any(mut self, all: Collected, at: Span) -> Option<()> {
+        val (this, list) = (self.new_word(.Whole), self.new_word(.Whole));
+        self.push(.Arguments([this, list]));
+        val home = self.new_memory(size: 8, align: 8);
+        self.push(.Store(to: home, from: this, width: .Eight));
+        val (rest, free) = (self.new_block(), self.new_block());
+        val (value, table) = self.parts_of_any(home);
+        val place = Address { base: .Word(table), offset: TABLE_END };
+        val end = self.load(place, .Eight, signed: false, kind: .Whole);
+        self.unless_zero(end, free);
+        self.now.after_now = some(rest);
+        val (none_left, site) = (self.number(0), self.site(at));
+        self.push(.Call(to: none, callee: .At(end), arguments: [value, none_left], site));
+        self.now.after_now = none;
+        self.finish(.Goto(free));
+        for b in [free, rest] {
+            self.now.current = b;
+            val (memory, its_table) = self.parts_of_any(home);
+            val whole = Address { base: .Word(its_table), offset: 0 };
+            val size = self.load(whole, .Eight, signed: false, kind: .Whole);
+            try self.run(all, .Free, [memory, size], none);
+            if b == rest {
+                try self.run(all, .GoOn, [], none);
+                self.finish(.Nowhere);
+            } else {
+                self.finish(.Return(none));
+            }
+        }
+        some(())
+    }
+
+    /// The addresses of the value and of its table, where `home` says where the value is.
+    fn parts_of_any(mut self, home: Address) -> (Id<Word>, Id<Word>) {
+        val this = self.load(home, .Eight, signed: false, kind: .Whole);
+        val at = Address { base: .Word(this), offset: 0 };
+        (
+            self.load(at, .Eight, signed: false, kind: .Whole),
+            self.load(at.plus(8), .Eight, signed: false, kind: .Whole),
+        )
+    }
+}
