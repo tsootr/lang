@@ -46,6 +46,10 @@
 //! No step panics. What can go wrong is a word that says so, and a block of its own that calls
 //! the runtime.
 //!
+//! So only a call can lead to a panic. If something has to be destroyed then, the call names the
+//! block that does it. The runtime goes on there, with the frame of the function as it was. At its
+//! end, the block calls `GoOn`, and the panic goes on in the caller.
+//!
 //! # Files
 //!
 //! `translate.tsr` goes through a function of SIR, and `places.tsr` knows where everything is.
@@ -135,7 +139,7 @@ pub enum Step {
     Extend(to: Id<Word>, of: Id<Word>, width: Width, signed: Bool),
     Convert(to: Id<Word>, of: Id<Word>, how: Conversion),
     /// `to` is `none` if the function gives nothing, or writes it into memory.
-    Call(to: Option<Id<Word>>, callee: Callee, arguments: List<Id<Word>>, at: Span),
+    Call(to: Option<Id<Word>>, callee: Callee, arguments: List<Id<Word>>, site: CallSite),
     /// A step for several threads. No other one can come between its parts.
     Shared(to: Id<Word>, at: Id<Word>, how: Shared, width: Width),
     /// What was written before is seen by all threads before what is read after.
@@ -144,6 +148,15 @@ pub enum Step {
     Frame(to: Id<Word>),
     /// Calls the system. The first argument is the number of the call.
     System(to: Id<Word>, arguments: List<Id<Word>>),
+}
+
+/// What a panic in a call has to know.
+@derive(Plain)
+pub struct CallSite {
+    /// The place in the source for the stack trace. `none` for code that the compiler wrote.
+    pub at: Option<Span>,
+    /// The block that destroys what the function has, before the panic goes on in the caller.
+    pub after: Option<Id<Block>>,
 }
 
 /// What two words can become.
@@ -202,6 +215,8 @@ pub enum Callee {
     SayNumber(signed: Bool),
     /// Writes the last part of the message, and where the program was. It doesn't come back.
     Panic,
+    /// The panic goes on in the caller. It doesn't come back either.
+    GoOn,
 }
 
 /// Where a block leads.
@@ -273,6 +288,15 @@ impl Content {
     };
 }
 
+impl Block {
+    /// The blocks that can run after it, also those after a panic in one of its calls.
+    pub fn leads_to(self) -> List<Id<Block>> {
+        mut all = self.end.next();
+        all.extend(self.steps.filter_map(fn(s) => s.after()));
+        all
+    }
+}
+
 impl Function {
     /// What its calls can run.
     fn calls(self) -> List<Id<Instance>> {
@@ -287,6 +311,12 @@ impl Function {
 }
 
 impl Step {
+    /// The block that runs after a panic in it.
+    pub fn after(self) -> Option<Id<Block>> => match self {
+        .Call(_, _, _, site) => site.after,
+        _ => none,
+    };
+
     /// The words that it makes.
     pub fn makes(self) -> List<Id<Word>> => match self {
         .Arguments(all) => all.copy(),
@@ -362,7 +392,7 @@ pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
     mut functions: List<(Id<Instance>, Function)> = [];
     while functions.len() < called.len() {
         val id = called[functions.len()];
-        val f = t.function(all, all.copies[id]);
+        val f = t.function(all, all.copies[id], is_shown: all.instances[id].of is .Body(_));
         for other in f.calls() { if seen.insert(other) { called.push(other); } }
         functions.push((id, f));
     }

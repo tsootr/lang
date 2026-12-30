@@ -1,0 +1,290 @@
+import ~/base.{Id, Span, Table};
+import ~/names.{DeclaredFunction, Known};
+import ~/sir;
+import ~/sir.{AfterPanic, Block, End, Facts, Literal, Local, Op, Place, StepKind, Value};
+import ~/types.{Program, Type, WholeNumber};
+
+// The function that destroys a value of a type:
+//
+//     struct P { a: D, b: D }          {drop P}:   drop x.a, or block 1 after a panic
+//                                                  drop x.b
+//                                                  return
+//                                      block 1:    drop x.b, panicking
+//
+// The `drop` of the type runs first, and then its parts are destroyed (R2005, R2060). If one of
+// them panics, the others still are (R2011). So all of this is there twice: on the way after a
+// panic, nothing follows another one (R2012).
+
+/// Writes the function for one type.
+struct Destroyer {
+    f: sir.Function,
+    /// The value. The caller lends it, and doesn't look at it again.
+    value: Id<Local>,
+    targets: Map<Id<Value>, Target>,
+    /// All steps come from here. No stack trace shows it.
+    at: Span,
+}
+
+impl Collector {
+    /// What destroys a value of this type. `none` if nothing has to be done.
+    fn destroyer(mut self, p: Program, t: Id<Type>) -> Option<Target> {
+        if self.destroyers.get(t) is some(known) { return known.copy(); }
+        // A type can have itself in it, behind something that isn't there yet.
+        self.destroyers[t] = none;
+        val found = self.find_destroyer(p, t);
+        self.destroyers[t] = found.copy();
+        found
+    }
+
+    /// The same for a type that nothing asked for before.
+    fn find_destroyer(mut self, p: Program, t: Id<Type>) -> Option<Target> {
+        self.learn(p, t);
+        val facts = self.learned.of(p, t);
+        if facts.kind == .Plain { return none; }
+        if self.is_later(p, t, facts) {
+            return some(.Later("the end of a `{self.learned.solver.types.show(p.names, t)}`"));
+        }
+        mut parts = facts.fields.copy();
+        for v in facts.variants { parts.extend(v.copy()); }
+        if facts.inside is some(item) { parts.push(item); }
+        mut has_parts = false;
+        for part in parts {
+            match self.destroyer(p, part) {
+                some(.Later(what)) => return some(.Later(what)),
+                some(_) => has_parts = true,
+                none => {}
+            }
+        }
+        if !facts.has_drop && !has_parts { return none; }
+        some(.Instance(self.instance(Instance { of: .Destroy(t), types: [], of_trait: none })))
+    }
+
+    /// Whether the runtime has to destroy it, which can't be compiled yet.
+    fn is_later(self, p: Program, t: Id<Type>, facts: Facts) -> Bool => match (
+        self.learned.solver.types[t]
+    ) {
+        .Array(_, _) => false,
+        .Any(_) | .Function(_) => true,
+        .Declared(d, _) => facts.inside.is_some()
+            || facts.key.is_some()
+            || p.names.known_as(d).map_or(
+                false,
+                fn(k) => [Known.Str, .Bytes, .Weak, .Cell, .OwnItems, .Task, .Spawner].contains(k),
+            ),
+        _ => false,
+    };
+
+    /// The code that destroys a value of this type.
+    fn destroying(mut self, p: Program, t: Id<Type>) -> Code {
+        val known = p.types.known;
+        mut facts: Map<Id<Type>, Arc<Facts>> = [:];
+        val whole = self.learned.of(p, t);
+        mut all = [t, known.unit, known.int, known.bool];
+        all.extend(whole.fields.copy());
+        for v in whole.variants { all.extend(v.copy()); }
+        if whole.inside is some(item) { all.push(item); }
+        for x in all { facts[x] = self.learned.of(p, x); }
+        val (drop_of, drop_trait) = self.drop_method(p);
+        mut locals: Table<Local> = Table.new();
+        val value = locals.add(local(t, .Returned));
+        mut d = Destroyer {
+            f: sir.Function {
+                name: "\{drop {self.learned.solver.types.show(p.names, t)}\}",
+                body: Table.new().next(),
+                kept: none,
+                params: [value],
+                result: known.unit,
+                locals,
+                values: Table.new(),
+                blocks: Table.new(),
+                in_use: Table.new(),
+                facts,
+                closures: [],
+            },
+            value,
+            targets: [:],
+            at: p.functions[drop_of].name.at,
+        };
+        val first = d.f.blocks.add(Block { steps: [], end: .Missing });
+        // After a panic in `drop`, the parts follow.
+        val rest = d.parts(&self, p, t, none);
+        if whole.has_drop {
+            val v = d.make(first, .Lend(Place.whole(value)), t, .Nothing);
+            val op: Op = .Call(drop_of, Table.new().next(), [v]);
+            val done = d.make(first, op, known.unit, rest.map_or(.Nothing, fn(b) => .Block(b)));
+            d.targets[done] = self.method(p, drop_of, t, drop_trait, []);
+        }
+        val end = d.returning(known.unit);
+        val next = d.parts(&self, p, t, some(end)) ?? end;
+        d.f.blocks[first].end = .Goto(next);
+        Code { function: d.f, targets: d.targets }
+    }
+
+    /// How many elements an array has.
+    fn length_of(self, t: Id<Type>) -> Int => match self.learned.solver.types[t] {
+        .Array(_, n) if self.learned.solver.types[n] is .Length(count) => count,
+        _ => panic("only arrays have elements here"),
+    };
+
+    /// The method of the trait `Drop`, and that trait.
+    fn drop_method(mut self, p: Program) -> (Id<DeclaredFunction>, Id<Type>) {
+        val d = p.names.known.get(.Drop) ?? panic("the library declares `Drop`");
+        val f = match p.items[d] {
+            .Trait(t) => t.members.functions.first(),
+            _ => none,
+        };
+        val of = self.learned.solver.known_traits(p, [.Drop])[0];
+        (f ?? panic("`Drop` has a method"), of)
+    }
+}
+
+impl Destroyer {
+    /// Adds a step that makes a value.
+    fn make(mut self, b: Id<Block>, own op: Op, ty: Id<Type>, after: AfterPanic) -> Id<Value> {
+        val v = self.f.values.add(Value { ty });
+        self.step(b, .Let(v, op), after);
+        v
+    }
+
+    /// Adds a step.
+    fn step(mut self, b: Id<Block>, own kind: StepKind, after: AfterPanic) -> () {
+        self.f.blocks[b].steps.push(sir.Step { kind, at: self.at, of: Table.new().next(), after });
+    }
+
+    /// A block that ends in this way.
+    fn block(mut self, own end: End) -> Id<Block> => self.f.blocks.add(Block { steps: [], end });
+
+    /// The block that ends the function.
+    fn returning(mut self, unit: Id<Type>) -> Id<Block> {
+        val b = self.block(.Missing);
+        val v = self.make(b, .Literal(Literal.Unit), unit, .Nothing);
+        self.f.blocks[b].end = .Return(v);
+        b
+    }
+
+    /// The first block of those that destroy the parts of the value, and then go on at `next`.
+    /// Without it, they run after a panic. `none` if there is nothing to destroy.
+    fn parts(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        t: Id<Type>,
+        next: Option<Id<Block>>,
+    ) -> Option<Id<Block>> {
+        val facts = self.f.facts[t] ?? panic("the facts of the type are there");
+        val whole = Place.whole(self.value);
+        if facts.inside is some(item) {
+            _ = try c.destroyer(p, item);
+            return some(self.items(p, c.length_of(t), next));
+        }
+        if facts.variants.is_empty() { return self.fields(&c, p, whole, facts.fields, next); }
+        mut cases: List<(Literal, Id<Block>)> = [];
+        for n, types in facts.variants.enumerate() {
+            val place = whole.part(.Variant(n));
+            if self.fields(&c, p, place, types, next) is some(b) {
+                cases.push((.Number(whole_number(n)), b));
+            }
+        }
+        if cases.is_empty() { return none; }
+        val b = self.block(.Missing);
+        val v = self.make(b, .Which(whole), p.types.known.int, .Nothing);
+        val other = next ?? self.block(.Panicking(none, next: none));
+        self.f.blocks[b].end = .Switch(v, cases, other: some(other));
+        some(b)
+    }
+
+    /// The same for fields. Each one has a block, which leads to that of the next one also if it
+    /// panics.
+    fn fields(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        place: Place,
+        types: List<Id<Type>>,
+        next: Option<Id<Block>>,
+    ) -> Option<Id<Block>> {
+        val those = types.enumerate().filter(fn((_, t)) => c.destroyer(p, t).is_some());
+        mut (now, panicked): (Option<Id<Block>>, Option<Id<Block>>) = (next, none);
+        for i, (n, _) in those.reversed().enumerate() {
+            val end: End = match now {
+                some(b) => .Goto(b),
+                none => .Panicking(none, next: none),
+            };
+            val b = self.block(end);
+            // After a panic, nothing follows another one.
+            val after: AfterPanic = match panicked {
+                some(x) if next.is_some() => .Block(x),
+                _ => .Nothing,
+            };
+            self.step(b, .Drop(place.part(.Field(n)), []), after);
+            now = some(b);
+            if next.is_some() && i + 1 < those.len() {
+                val again: End = match panicked {
+                    some(x) => .Goto(x),
+                    none => .Panicking(none, next: none),
+                };
+                val x = self.block(again);
+                self.step(x, .Drop(place.part(.Field(n)), []), .Nothing);
+                panicked = some(x);
+            }
+        }
+        if those.is_empty() { none } else { now }
+    }
+
+    /// The same for the elements of an array, from the front to the back (R2006).
+    fn items(mut self, p: Program, count: Int, next: Option<Id<Block>>) -> Id<Block> {
+        val (int, bool) = (p.types.known.int, p.types.known.bool);
+        val i = self.f.locals.add(local(int, .Function));
+        val start = self.block(.Missing);
+        val zero = self.make(start, .Literal(.Number(whole_number(0))), int, .Nothing);
+        self.step(start, .Store(Place.whole(i), zero), .Nothing);
+        // After a panic, the same loop goes on with the next element.
+        val again = if next.is_some() {
+            some(self.loop_over(i, int, bool, count, none, none))
+        } else {
+            none
+        };
+        val head = self.loop_over(i, int, bool, count, next, again);
+        self.f.blocks[start].end = .Goto(head);
+        start
+    }
+
+    /// The loop from the element `i` on. It counts before it destroys an element, so that `i` is
+    /// right if that panics.
+    fn loop_over(
+        mut self,
+        i: Id<Local>,
+        int: Id<Type>,
+        bool: Id<Type>,
+        count: Int,
+        next: Option<Id<Block>>,
+        panicked: Option<Id<Block>>,
+    ) -> Id<Block> {
+        val (head, body) = (self.block(.Missing), self.block(.Missing));
+        val now = self.make(head, .Copy(Place.whole(i)), int, .Nothing);
+        val end = self.make(head, .Literal(.Number(whole_number(count))), int, .Nothing);
+        val is_there = self.make(head, .Compare(now, .Less, end), bool, .Nothing);
+        val other = next ?? self.block(.Panicking(none, next: none));
+        self.f.blocks[head].end = .If(is_there, then: body, other);
+        val one = self.make(body, .Literal(.Number(whole_number(1))), int, .Nothing);
+        val more = self.make(body, .Arithmetic(now, .WrapAdd, one), int, .Nothing);
+        self.step(body, .Store(Place.whole(i), more), .Nothing);
+        val place = Place.whole(self.value).part(.At(now));
+        self.step(body, .Drop(place, []), panicked.map_or(.Nothing, fn(b) => .Block(b)));
+        self.f.blocks[body].end = .Goto(head);
+        head
+    }
+}
+
+/// A local of the function.
+fn local(ty: Id<Type>, owner: sir.Owner) -> Local => Local {
+    name: "",
+    ty,
+    owner,
+    variable: none,
+    starts_empty: false,
+    stands_for: none,
+};
+
+/// A number of a variant or an element.
+fn whole_number(n: Int) -> WholeNumber => WholeNumber { negative: false, size: UInt128(n) };

@@ -14,6 +14,7 @@
 //!
 //! 1. `resolve.tsr` finds what a call runs. For a method of a trait, the type decides it.
 //! 2. `copies.tsr` puts the types into the SIR of a function.
+//! 3. `destroy.tsr` writes the functions that destroy the values of a type.
 //!
 //! # The standard library
 //!
@@ -49,6 +50,8 @@ pub struct Collected {
     pub constants: Map<Id<Declared>, Id<Instance>>,
     /// The functions of `std/runtime` that machine code needs.
     pub helpers: Map<Helper, Id<Instance>>,
+    /// What destroys the values of each type in a `drop`, if something has to be done.
+    destroyers: Map<Id<Type>, Option<Target>>,
     /// What is known about the types, and about all types that lie in their values.
     pub facts: Map<Id<Type>, Arc<Facts>>,
 }
@@ -63,6 +66,11 @@ impl Collected {
     /// How a stack trace names some code (R1214).
     pub fn name(self, id: Id<Instance>) -> Str => self.copies[id].function.name.copy();
 
+    /// What destroys a value of this type. `none` if nothing has to be done.
+    pub fn destroyer(self, t: Id<Type>) -> Option<Target> {
+        self.destroyers.get(t).map(fn(d) => d.copy()) ?? panic("`collect` asks for each type")
+    }
+
     /// What is known about a type of the program.
     pub fn facts_of(self, t: Id<Type>) -> Arc<Facts> {
         self.facts.get(t) ?? panic("`collect` finds every type")
@@ -72,11 +80,20 @@ impl Collected {
 /// Some code, and the types that it is for.
 @derive(Copy, Eq, Hash)
 pub struct Instance {
-    pub of: BodyOf,
+    pub of: Origin,
     /// What each type parameter is, those of an `impl` block or a trait first.
     pub types: List<(Id<Parameter>, Id<Type>)>,
     /// For the code of a trait, what `Self` is, and the trait with its arguments.
     pub of_trait: Option<(Id<Type>, Id<Type>)>,
+}
+
+/// Where the code of an instance comes from.
+@derive(Plain, Eq, Hash)
+pub enum Origin {
+    /// The source.
+    Body(BodyOf),
+    /// The compiler writes it: it destroys a value of this type.
+    Destroy(Id<Type>),
 }
 
 /// The SIR of an instance.
@@ -117,6 +134,7 @@ struct Collector {
     numbers: Map<Instance, Id<Instance>>,
     constants: Map<Id<Declared>, Id<Instance>>,
     helpers: Map<Helper, Id<Instance>>,
+    destroyers: Map<Id<Type>, Option<Target>>,
     learned: Learned,
     /// What can't be done yet.
     later: List<Diagnostic>,
@@ -132,17 +150,25 @@ pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, 
         numbers: [:],
         constants: [:],
         helpers: [:],
+        destroyers: [:],
         learned: Learned.new(p, bodies.implementations),
         later: [],
     };
-    _ = c.instance(Instance { of: .Function(main), types: [], of_trait: none });
+    _ = c.instance(Instance { of: .Body(.Function(main)), types: [], of_trait: none });
     mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
         Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
         [],
     );
     while copies.len() < c.instances.len() {
         val id = c.instances.id(copies.len());
-        if !functions.has(c.instances[id].of) {
+        val of = match c.instances[id].of {
+            .Body(of) => of,
+            .Destroy(t) => {
+                copies.push(c.destroying(p, t));
+                continue;
+            }
+        };
+        if !functions.has(of) {
             val first = bodies.all.len();
             p.types = c.learned.solver.types.copy();
             val places = c.missing(functions, copies.len());
@@ -159,12 +185,12 @@ pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, 
             c.learned.solver.types = p.types.copy();
         }
         // The checks say what they can't do yet.
-        if !functions.has(c.instances[id].of) || !problems.is_empty() { break; }
+        if !functions.has(of) || !problems.is_empty() { break; }
         val i = c.instances[id].copy();
-        copies.push(c.copy_of(p, functions[i.of], bodies, i));
+        copies.push(c.copy_of(p, functions[of], bodies, i));
     }
     problems.extend(c.later);
-    val Collector { instances, constants, helpers, learned, .. } = c;
+    val Collector { instances, constants, helpers, destroyers, learned, .. } = c;
     p.types = learned.solver.types.copy();
     (
         Collected {
@@ -175,6 +201,7 @@ pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, 
             copies,
             constants,
             helpers,
+            destroyers,
             facts: learned.everywhere(),
         },
         problems,
@@ -196,15 +223,21 @@ impl Collector {
         val m = p.packages.module(p.packages.library, "runtime")
             ?? panic("the library has the module `std/runtime`");
         val f = p.names.function_in(m, h.name()) ?? panic("`std/runtime` has `{h.name()}`");
-        self.helpers[h] = self.instance(Instance { of: .Function(f), types: [], of_trait: none });
+        self.helpers[h] = self.instance(Instance {
+            of: .Body(.Function(f)),
+            types: [],
+            of_trait: none,
+        });
     }
 
     /// The declarations of the instances behind the first `done` ones that have no SIR yet.
     fn missing(self, functions: Functions, done: Int) -> List<Place> {
         mut places: List<Place> = [];
         for id in self.instances.ids_after(done) {
-            val of = self.instances[id].of;
-            if functions.has(of) { continue; }
+            val of = match self.instances[id].of {
+                .Body(of) if !functions.has(of) => of,
+                _ => continue,
+            };
             val place = place_of(of);
             if !places.contains(place) { places.push(place); }
         }

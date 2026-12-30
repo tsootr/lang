@@ -17,6 +17,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Corrected
 
+- When a field of a struct panics while it is destroyed, the other fields are still destroyed, also one that was moved on only some of the ways ([R2011](docs/rules/20-life-of-a-value.md#r2011-a-panic-in-drop-doesnt-stop-the-destruction)). The older compiler `bootstrap` forgets that one.
 - A stack trace names a module by its last part, also in a folder: `inner.f`, and not `deep/inner.f`. A function in a function is written in the same way, and not as `{f at 50}` ([R1214](docs/rules/12-modules.md#r1214-how-messages-name-a-module)).
 - An error about a variable that a closure captured marks the right place: the argument beside the closure, or the name in its capture list. It could mark a name inside the closure instead. For `fn[xs]`, the advice is `xs = xs.copy()`.
 - The names of one pattern of a list stand for different elements, so `[mut a, mut b]` can be used together, also by two tasks ([R0374](docs/rules/03-memory.md#r0374-two-elements-of-a-collection-count-as-the-same-value)). It was an error before.

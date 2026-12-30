@@ -12,6 +12,10 @@ val EXIT: Int = 60;
 
 /// The exit code after a panic.
 val PANICKED: Int = 101;
+/// The one after a second panic.
+val TWICE: Int = 134;
+/// What the program says then.
+val SECOND: Str = "error: a panic while another panic was cleaning up\n";
 
 /// The numbers of the files to which a program writes.
 val OUTPUT: Int = 1;
@@ -29,6 +33,9 @@ pub fn runtime(main: Id<Instance>) -> List<(Symbol, Piece)> => [
     (.SayNumber(signed: false), write_number(ERRORS, signed: false, new_line: false)),
     (.Write, write()),
     (.Panic, panicked()),
+    (.GoOn, go_on()),
+    (.Unwind, unwind()),
+    (.Second, Piece.text(SECOND)),
     (.True, Piece.text("true\n")),
     (.False, Piece.text("false\n")),
     (.NewLine, Piece.text("\n")),
@@ -151,28 +158,71 @@ fn print_bool() -> Piece {
     a.finish()
 }
 
-/// Ends the message of a panic, writes a line for each function that hasn't
-/// returned, and ends the program.
+/// Ends the message of a panic, and writes a line for each function that hasn't
+/// returned. Then the functions clean up, unless another panic is there already:
+/// that ends the program.
 ///
 /// It goes from frame to frame. For each one, `r12` is where the program would
-/// go on in it, and `rbp` is its frame. The table `Sites` has the line for each
-/// such place; `link` describes it. The start of the program isn't in the table,
-/// so the search ends there.
+/// go on in it, and `rbp` is its frame.
 fn panicked() -> Piece {
     mut a = Assembler.new();
-    val (frame, entry, found, end) = (a.label(), a.label(), a.label(), a.label());
+    val (frame, no_line, end, second) = (a.label(), a.label(), a.label(), a.label());
     a.load(.R12, base: .Rsp, offset: 0);
+    // The way through the frames begins here twice.
+    a.move(to: .R8, from: .R12);
+    a.move(to: .R9, from: .Rbp);
     a.address_of(.Rsi, .NewLine);
     a.number(.Rdx, 1);
     a.number(.Rdi, ERRORS);
     a.call(.Write);
 
     a.place(frame);
+    find_site(&a, end);
+    a.load_four(.Rdx, base: .Rbx, offset: 12);
+    a.number(.Rax, 0);
+    a.compare(.Rdx, .Rax);
+    a.jump_if(.Equal, no_line);
+    a.load_four(.Rsi, base: .Rbx, offset: 8);
+    a.add(.Rsi, .Rbx);
+    a.number(.Rdi, ERRORS);
+    a.call(.Write);
+    a.place(no_line);
+    a.load(.R12, base: .Rbp, offset: 8);
+    a.load(.Rbp, base: .Rbp, offset: 0);
+    a.jump(frame);
+
+    a.place(end);
+    a.move(to: .R12, from: .R8);
+    a.move(to: .Rbp, from: .R9);
+    a.address_of(.Rbx, .State);
+    a.load(.Rax, base: .Rbx, offset: 0);
+    a.number(.Rcx, 0);
+    a.compare(.Rax, .Rcx);
+    a.jump_if(.NotEqual, second);
+    a.number(.Rax, 1);
+    a.store(base: .Rbx, offset: 0, from: .Rax);
+    a.call(.Unwind);
+
+    a.place(second);
+    a.address_of(.Rsi, .Second);
+    a.number(.Rdx, SECOND.len());
+    a.number(.Rdi, ERRORS);
+    a.call(.Write);
+    a.number(.Rdi, TWICE);
+    a.number(.Rax, EXIT);
+    a.system_call();
+    a.finish()
+}
+
+/// Finds the entry of the table `Sites` for the address in `r12`, and puts its address into `rbx`.
+/// The start of the program isn't in the table, so the search leads to `end` there. `link`
+/// describes the table.
+fn find_site(mut a: Assembler, end: Id<Label>) -> () {
+    val (entry, found) = (a.label(), a.label());
     a.address_of(.Rbx, .Sites);
     // The number of entries that are left.
     a.load_four(.Rcx, base: .Rbx, offset: 0);
     a.address(.Rbx, base: .Rbx, offset: 4);
-
     a.place(entry);
     a.number(.Rax, 0);
     a.compare(.Rcx, .Rax);
@@ -182,16 +232,38 @@ fn panicked() -> Piece {
     a.add(.Rax, .Rbx);
     a.compare(.Rax, .R12);
     a.jump_if(.Equal, found);
-    a.address(.Rbx, base: .Rbx, offset: 12);
+    a.address(.Rbx, base: .Rbx, offset: 16);
     a.address(.Rcx, base: .Rcx, offset: -1);
     a.jump(entry);
-
     a.place(found);
-    a.load_four(.Rsi, base: .Rbx, offset: 4);
-    a.add(.Rsi, .Rbx);
-    a.load_four(.Rdx, base: .Rbx, offset: 8);
-    a.number(.Rdi, ERRORS);
-    a.call(.Write);
+}
+
+/// At the end of the steps after a panic: the panic goes on in the caller of the function whose
+/// frame is in `rbp`.
+fn go_on() -> Piece {
+    mut a = Assembler.new();
+    a.load(.R12, base: .Rbp, offset: 8);
+    a.load(.Rbp, base: .Rbp, offset: 0);
+    a.call(.Unwind);
+    a.finish()
+}
+
+/// Goes to the steps after a panic of the innermost function that has some. `r12` and `rbp` are as
+/// in `panicked`. If there is no such function, the program ends.
+fn unwind() -> Piece {
+    mut a = Assembler.new();
+    val (frame, next, end) = (a.label(), a.label(), a.label());
+    a.place(frame);
+    find_site(&a, end);
+    a.load_four(.Rax, base: .Rbx, offset: 4);
+    a.number(.Rcx, 0);
+    a.compare(.Rax, .Rcx);
+    a.jump_if(.Equal, next);
+    // These steps set `rsp` themselves.
+    a.add(.Rax, .Rbx);
+    a.push(.Rax);
+    a.give_back();
+    a.place(next);
     a.load(.R12, base: .Rbp, offset: 8);
     a.load(.Rbp, base: .Rbp, offset: 0);
     a.jump(frame);

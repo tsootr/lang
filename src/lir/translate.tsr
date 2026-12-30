@@ -1,9 +1,9 @@
 import ~/base.{Along, Id, Span, Table};
-import ~/collect.{Code, Collected, Helper, Target};
+import ~/collect.{Code, Collected, Helper, Instance, Target};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, Known};
+import ~/names.{Declared};
 import ~/sir;
-import ~/sir.{Literal, Op};
+import ~/sir.{AfterPanic, Condition, Literal, Op, Place};
 import ~/types.{Program, Simple, Type};
 
 /// Where a local lies.
@@ -52,6 +52,14 @@ struct Now {
     homes: Along<sir.Local, Home>,
     /// `none` for a value that isn't made yet.
     values: Along<sir.Value, Option<Held>>,
+    /// The block of each one of SIR to which something leads.
+    starts: Map<Id<sir.Block>, Id<Block>>,
+    /// Those of them that have no steps yet.
+    waiting: List<Id<sir.Block>>,
+    /// What follows a panic in the step that is translated.
+    after: AfterPanic,
+    /// Whether a stack trace shows the function.
+    is_shown: Bool,
     /// Where the address for the result is, if the function writes it into memory.
     result: Option<Id<Slot>>,
 }
@@ -68,6 +76,10 @@ impl Now {
             current,
             homes: Along.new(f.locals, fn(_, _) => Home.Nowhere),
             values: Along.new(f.values, fn(_, _) => none),
+            starts: [:],
+            waiting: [],
+            after: .Nothing,
+            is_shown: true,
             result: none,
         }
     }
@@ -85,11 +97,12 @@ impl Translator {
         now: Now.new(all.copies[all.instances.ids()[0]].function),
     };
 
-    /// One function. If something of it can't become machine code yet, it stays unfinished.
-    fn function(mut self, all: Collected, code: Code) -> Function
+    /// One function, which stack traces show or not. If something of it can't become machine code yet, it stays unfinished.
+    fn function(mut self, all: Collected, code: Code, is_shown: Bool) -> Function
         ensures !self.later.is_empty() || is_right(all, result)
     {
         self.now = Now.new(code.function);
+        self.now.is_shown = is_shown;
         _ = self.body(all, code);
         Function {
             name: code.function.name.copy(),
@@ -103,12 +116,21 @@ impl Translator {
     fn body(mut self, all: Collected, code: Code) -> Option<()> {
         self.take_arguments(all, code.function);
         try self.find_homes(all, code.function);
-        val starts = Along.new(code.function.blocks, fn(_, _) => self.new_block());
-        self.finish(.Goto(starts[code.function.blocks.ids()[0]]));
-        for b in code.function.blocks.ids() {
-            self.now.current = starts[b];
-            for s in code.function.blocks[b].steps { try self.step(all, code, s); }
-            val end = try self.end(all, code.function, code.function.blocks[b].end, starts);
+        val first = self.start_of(code.function.blocks.ids()[0]);
+        self.finish(.Goto(first));
+        // A block that destroys nothing in this instance isn't needed. So only those are translated
+        // to which something leads.
+        mut next = 0;
+        while next < self.now.waiting.len() {
+            val b = self.now.waiting[next];
+            next += 1;
+            self.now.current = self.start_of(b);
+            for s in code.function.blocks[b].steps {
+                self.now.after = s.after;
+                try self.step(all, code, s);
+            }
+            self.now.after = .Nothing;
+            val end = try self.end(all, code.function, code.function.blocks[b].end);
             self.finish(end);
         }
         some(())
@@ -136,6 +158,24 @@ impl Translator {
 
     /// A block without steps.
     fn new_block(mut self) -> Id<Block> => self.now.blocks.add(Block { steps: [], end: .Missing });
+
+    /// The block that a block of SIR becomes.
+    fn start_of(mut self, b: Id<sir.Block>) -> Id<Block> {
+        if self.now.starts.get(b) is some(known) { return known; }
+        val new = self.new_block();
+        self.now.starts[b] = new;
+        self.now.waiting.push(b);
+        new
+    }
+
+    /// What a panic has to know about a call at this place.
+    fn site(mut self, at: Span) -> CallSite {
+        val after = match self.now.after {
+            .Block(b) => some(self.start_of(b)),
+            .Nothing | .Undo(_) => none,
+        };
+        CallSite { at: if self.now.is_shown { some(at) } else { none }, after }
+    }
 
     /// Adds a step to the current block.
     fn push(mut self, own s: Step) -> () {
@@ -232,32 +272,34 @@ impl Translator {
     }
 
     /// How a block ends.
-    fn end(
-        mut self,
-        all: Collected,
-        f: sir.Function,
-        e: sir.End,
-        starts: Along<sir.Block, Id<Block>>,
-    ) -> Option<End> => match e {
-        .Goto(next) => some(.Goto(starts[next])),
-        .If(v, then, other) => { some(.If(self.word(v), then: starts[then], other: starts[other])) }
+    fn end(mut self, all: Collected, f: sir.Function, e: sir.End) -> Option<End> => match e {
+        .Goto(next) => some(.Goto(self.start_of(next))),
+        .If(v, then, other) => {
+            val (yes, no) = (self.start_of(then), self.start_of(other));
+            some(.If(self.word(v), then: yes, other: no))
+        }
         .Switch(v, cases, other) => {
             mut numbers: List<(Int, Id<Block>)> = [];
             for (literal, b) in cases {
                 val n = number_of(literal)
                     ?? return self.refuse(somewhere(f), "a `match` of these values");
-                numbers.push((n, starts[b]));
+                numbers.push((n, self.start_of(b)));
             }
             // Without another block, one of the numbers is always the right one.
             val last = match other {
-                some(b) => starts[b],
+                some(b) => self.start_of(b),
                 none => (numbers.pop() ?? panic("a `switch` leads somewhere")).1,
             };
             some(.Switch(self.word(v), numbers, other: last))
         }
         .Return(v) => some(.Return(self.give_back(all, f, v))),
         .Nowhere => some(.Nowhere),
-        .OrPanic(_, _) | .Panicking(_, _) => self.refuse(somewhere(f), "`defer`"),
+        .Panicking(_, _) => {
+            val site = CallSite { at: none, after: none };
+            self.push(.Call(to: none, callee: .GoOn, arguments: [], site));
+            some(.Nowhere)
+        }
+        .OrPanic(_, _) => panic("`own` puts these blocks together"),
         .OrStopped(_, _) => self.refuse(somewhere(f), "tasks"),
         .Broken(_) => self.refuse(somewhere(f), "contracts"),
         .Missing => panic("`sir` checks that every block has an end"),
@@ -287,7 +329,7 @@ impl Translator {
 
     /// Says at its name what `main` can't do yet.
     fn refuse_main(mut self, all: Collected, what: Str) -> () {
-        if all.instances[all.instances.ids()[0]].of is .Function(f) {
+        if all.instances[all.instances.ids()[0]].of is .Body(.Function(f)) {
             _ = self.refuse<()>(all.program.functions[f].name.at, what);
         }
     }
@@ -312,10 +354,15 @@ impl Translator {
                 self.now.homes[l] = .At(there);
             }
             .Open(_, _) => return self.refuse(s.at, "this borrow"),
-            .Drop(place, _) => {
+            .Drop(place, conditions) => {
                 val t = code.function.type_of(place);
-                if self.is_destroyed(all, t) {
-                    return self.refuse(s.at, "the end of a `{all.program.show(t)}`");
+                match all.destroyer(t) {
+                    some(.Instance(id)) => {
+                        try self.destroy(all, code.function, id, place, conditions, s.at);
+                    }
+                    some(.Later(what)) => return self.refuse(s.at, what),
+                    some(.Builtin(_, _, _)) => panic("`collect` writes what destroys a value"),
+                    none => {}
                 }
             }
             .Yield(_) => return self.refuse(s.at, "`subscript`"),
@@ -325,24 +372,59 @@ impl Translator {
         some(())
     }
 
-    /// Whether something happens when a value of the type is destroyed.
-    fn is_destroyed(self, all: Collected, t: Id<Type>) -> Bool {
-        val facts = all.facts_of(t);
-        if facts.kind == .Plain { return false; }
-        if facts.has_drop { return true; }
-        match all.program.types[t] {
-            .Array(item, _) => return self.is_destroyed(all, item),
-            _ if facts.inside.is_some() || facts.key.is_some() => return true,
-            .Any(_) | .Function(_) => return true,
-            .Declared(d, _) if all.program.names.known_as(d) is some(k) => {
-                if [Known.Str, .Bytes, .Weak, .Cell, .OwnItems, .Task, .Spawner].contains(k) {
-                    return true;
-                }
-            }
-            _ => {}
+    /// Destroys what is in a place with this function, if the conditions hold.
+    fn destroy(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        id: Id<Instance>,
+        place: Place,
+        conditions: List<Condition>,
+        at: Span,
+    ) -> Option<()> {
+        val done = if conditions.is_empty() { none } else { some(self.new_block()) };
+        if done is some(other) { for c in conditions { try self.only_if(all, f, c, other, at); } }
+        val from = try self.address(all, f, place, at);
+        val has_bytes = self.layouts.of(all, f.type_of(place)).size > 0;
+        val arguments = if has_bytes { [self.address_word(from)] } else { [] };
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(id), arguments, site));
+        if done is some(next) {
+            self.finish(.Goto(next));
+            self.now.current = next;
         }
-        facts.fields.any(fn(part) => self.is_destroyed(all, part))
-            || facts.variants.any(fn(v) => v.any(fn(part) => self.is_destroyed(all, part)))
+        some(())
+    }
+
+    /// Goes on in a new block if the condition holds, and at `other` if it doesn't.
+    fn only_if(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        c: Condition,
+        other: Id<Block>,
+        at: Span,
+    ) -> Option<()> {
+        val next = self.new_block();
+        match c {
+            .Flag(l) => {
+                val from = try self.address(all, f, Place.whole(l), at);
+                val is_set = self.load(from, .One, signed: false, kind: .Whole);
+                self.finish(.If(is_set, then: next, other));
+            }
+            .Has(of, those) => {
+                val layout = self.layouts.of(all, f.type_of(of));
+                val from = try self.address(all, f, of, at);
+                val n = if layout.same_as.is_some() {
+                    self.number(0)
+                } else {
+                    self.load(from, layout.tag, signed: false, kind: .Whole)
+                };
+                self.finish(.Switch(n, those.map(fn(variant) => (variant, next)), other));
+            }
+        }
+        self.now.current = next;
+        some(())
     }
 
     /// The steps for the operation that makes the value `v`, and where the value is afterwards.
@@ -462,7 +544,8 @@ impl Translator {
                     }
                     _ => return self.refuse(at, "texts"),
                 };
-                self.push(.Call(to: none, callee, arguments: [self.word(x)], at));
+                val site = self.site(at);
+                self.push(.Call(to: none, callee, arguments: [self.word(x)], site));
                 some(.Nothing)
             }
             .Collection(.List, values) if all.program.types[ty] is .Array(item, _) => {
@@ -533,18 +616,21 @@ impl Translator {
     ) -> Held {
         val layout = self.layouts.of(all, ty);
         if layout.size == 0 {
-            self.push(.Call(to: none, callee, arguments: arguments.copy(), at));
+            val site = self.site(at);
+            self.push(.Call(to: none, callee, arguments: arguments.copy(), site));
             return .Nothing;
         }
         if layout.scalar is some(s) {
             val to = self.new_word(s.kind());
-            self.push(.Call(to: some(to), callee, arguments: arguments.copy(), at));
+            val site = self.site(at);
+            self.push(.Call(to: some(to), callee, arguments: arguments.copy(), site));
             return .Word(to);
         }
         val result = self.new_slot(layout);
         mut given = [self.address_word(result)];
         given.extend(arguments.copy());
-        self.push(.Call(to: none, callee, arguments: given, at));
+        val site = self.site(at);
+        self.push(.Call(to: none, callee, arguments: given, site));
         .At(result)
     }
 
@@ -559,7 +645,8 @@ impl Translator {
     ) -> Option<Id<Word>> {
         val id = all.helpers.get(h) ?? return self.refuse(at, "this kind of float");
         val to = self.new_word(kind);
-        self.push(.Call(to: some(to), callee: .Instance(id), arguments: arguments.copy(), at));
+        val site = self.site(at);
+        self.push(.Call(to: some(to), callee: .Instance(id), arguments: arguments.copy(), site));
         some(to)
     }
 }
