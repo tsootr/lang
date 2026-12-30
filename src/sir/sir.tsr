@@ -258,7 +258,7 @@ pub enum StepKind {
 pub enum Borrower {
     /// A name in a pattern. With `changes`, it can change the place.
     Name(changes: Bool),
-    /// A `for` loop.
+    /// A `for` loop, or the row of a table that a test runs for.
     Loop(changes: Bool),
     /// `x[…]` with this `subscript` of a block. The first argument is `x`, and it is lent.
     Index(
@@ -273,6 +273,8 @@ pub enum Borrower {
     Closure(changes: Bool, in_chain: Bool),
     /// A call that gets the function in the place as one of another type.
     AsFunction,
+    /// `using`, which provides what is in the place for this capability.
+    Using(Id<Declared>),
 }
 
 impl Borrower {
@@ -280,7 +282,7 @@ impl Borrower {
     pub fn can_change(self) -> Bool => match self {
         .Name(changes) | .Loop(changes) | .Index(_, _, _, _, changes) => changes,
         .Closure(changes, _) => changes,
-        .AsFunction => false,
+        .AsFunction | .Using(_) => false,
     };
 }
 
@@ -336,6 +338,11 @@ pub enum Op {
     /// Adds the clause with this number to the report, with its text, which is lent.
     Report(Int, Option<Id<Value>>),
     Function(FunctionValue),
+    /// What the function with this number among the closures gives, which runs during
+    /// compilation.
+    Compiled(Int),
+    /// The implementation of a capability that is provided here. It is only lent.
+    Provided(Id<Declared>),
     /// A function as one of another type that it fits. It is taken or lent.
     AsFunction(Id<Value>),
     /// The call of a function value, which is lent. Each argument is as in `Call`.
@@ -351,8 +358,18 @@ pub enum Op {
     Widen(Id<Value>),
     /// A value as one of a trait type.
     AsTrait(Id<Value>),
+    /// The same for a value that is lent. The new one is lent as well.
+    LentAsTrait(Id<Value>),
+    /// A value that is lent as the `some` of an `Option`, which is lent as well.
+    LentAsOption(Id<Value>),
     /// An `Error` with a text, which is lent, about what the program was doing (R0750).
     Explain(Id<Value>, Id<Value>),
+    /// `expect_match` or `expect_err` with the value in this place.
+    Expect(Place),
+    /// A piece of code (R1335) with these values in it, which are lent.
+    Quote(List<Id<Value>>),
+    /// A text of another format (R1358), in the same way.
+    Template(List<Id<Value>>),
     /// How many elements the list or the array in the place has, or how many entries the map.
     Length(Place),
     /// The number of the entry with this key, which is lent, in the map in the place. It is -1
@@ -370,6 +387,8 @@ pub enum FunctionValue {
     Maker(Option<Int>),
     /// One that an enum has because of `@repr(Int)`.
     Numbered(NumberFunction),
+    /// One of the implementation that is provided here.
+    Provided(Id<DeclaredFunction>, Id<TypeArguments>),
 }
 
 /// What the language itself does with lists, maps and iterators.
@@ -435,6 +454,10 @@ pub enum Constant {
     OfTrait(Id<Declared>, Int, Id<TypeArguments>),
     /// A length, or another `comptime` parameter that stands between `<` and `>`.
     Length(Id<Parameter>),
+    /// The file that this expression embeds (R1304).
+    File(Id<Expr>),
+    /// A type or a trait (R1316).
+    Type(Id<Type>),
 }
 
 /// The operators with one operand.
@@ -650,6 +673,8 @@ impl Op {
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) | .LeftOut(_) => [],
         .Constant(_) | .Which(_) | .Length(_) => [],
+        .Compiled(_) | .Provided(_) | .Expect(_) => [],
+        .Quote(values) | .Template(values) => values.copy(),
         .Find(_, key) => [key],
         .Collection(_, values) | .Closure(_, values) => values.copy(),
         .Function(_) | .IsReported => [],
@@ -660,7 +685,7 @@ impl Op {
             all
         }
         .AsFunction(v) => [v],
-        .Widen(v) | .AsTrait(v) => [v],
+        .Widen(v) | .AsTrait(v) | .LentAsTrait(v) | .LentAsOption(v) => [v],
         .Explain(e, text) => [e, text],
         .Make(values)
             | .Variant(_, values)
@@ -672,22 +697,37 @@ impl Op {
         .Compare(left, _, right) => [left, right],
     };
 
+    /// The value that is lent, if this is the same one as a value of another type, lent as well.
+    pub fn lent_as_other(self) -> Option<Id<Value>> => match self {
+        .Collection(.AsList, [v]) | .LentAsTrait(v) | .LentAsOption(v) => some(v),
+        _ => none,
+    };
+
     /// The place that it reads.
     pub fn place(self) -> Option<Place> => match self {
         .Use(place) | .Copy(place) | .Move(place) | .Borrow(place) | .Lend(place) => {
             some(place.copy())
         }
-        .Which(place) | .Length(place) | .Find(place, _) => some(place.copy()),
+        .Which(place) | .Length(place) | .Find(place, _) | .Expect(place) => { some(place.copy()) }
         _ => none,
     };
 
     /// Whether it can panic. What a call does isn't known here.
     pub fn can_panic(self) -> Bool => match self {
+        .Compiled(_) | .Provided(_) => false,
+        // They run code of the program: `Debug`, and what makes the text.
+        .Expect(_) | .Quote(_) | .Template(_) => true,
         .Length(_) | .Collection(.List, _) | .Collection(.AsList, _) => false,
         .Find(_, _) | .Collection(_, _) => true,
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
         .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
-        .Constant(_) | .Which(_) | .Widen(_) | .AsTrait(_) | .Explain(_, _) => false,
+        .Constant(_)
+            | .Which(_)
+            | .Widen(_)
+            | .AsTrait(_)
+            | .LentAsTrait(_)
+            | .LentAsOption(_)
+            | .Explain(_, _) => false,
         .Closure(_, _) | .Function(_) | .AsFunction(_) | .IsReported | .Report(_, _) => false,
         .Single(operator, _) => operator == .Negate || operator == .Convert,
         .Arithmetic(_, operator, _) => match operator {

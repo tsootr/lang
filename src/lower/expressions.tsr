@@ -16,8 +16,9 @@ enum Waiting {
     Read(Place),
     /// A place that a call can change.
     Changed(Place),
-    /// The place of an array of this type, which a call reads as a list (R0630).
-    AsList(Place, Id<Type>),
+    /// A place of this type, which a call reads as a value of another one: an array as a list
+    /// (R0630), or any value as one of a trait type or as an `Option` (R0346).
+    Converted(Place, Id<Type>),
 }
 
 /// An argument of a call or of a literal: its position among all of them, its expression, and
@@ -197,6 +198,36 @@ impl Builder {
             .TryOption(of) => try self.there(p, body, of, e),
             .OrElse(left, right) => try self.or_else(p, body, left, right, e),
             .IfSome(of, value, wraps) => try self.if_some(p, body, of, value, wraps, e),
+            .Compiled(value) => self.compiled(p, body, value, e),
+            .Embedded(_, _) => self.make(.Constant(.File(e)), ty, at, e),
+            .Type(t) => self.make(.Constant(.Type(t)), ty, at, e),
+            .Quote(values) => {
+                val v = try self.all_lent(p, body, values);
+                self.make(.Quote(v), ty, at, e)
+            }
+            .Template(_, _, values) => {
+                val v = try self.all_lent(p, body, values.map(fn(x) => x.0.value));
+                self.make(.Template(v), ty, at, e)
+            }
+            .Implementation(d) => self.make(.Provided(d), ty, at, e),
+            .Provided(f, types) => self.make(.Function(.Provided(f, types)), ty, at, e),
+            .Using(all, block) => try self.using(p, body, all, block),
+            .AsTrait(of) => {
+                val v = try self.value(p, body, of);
+                self.make(.AsTrait(v), ty, at, e)
+            }
+            .AsOption(of) => {
+                val v = try self.value(p, body, of);
+                self.make(.Variant(SOME, [v]), ty, at, e)
+            }
+            .Rows(r) => {
+                try self.rows(p, body, r, e);
+                self.unit(p, at, e)
+            }
+            .Captured(call) => try self.captured(p, body, call, e),
+            .ExpectMatch(value, _) | .ExpectError(value, _) => {
+                try self.expected(p, body, value, e)
+            }
             .AllHold(all) => try self.all_hold(p, body, all, e),
             .Wrong(_) => panic("a program with errors isn't lowered"),
             _ => panic("`later` leaves this out"),
@@ -407,9 +438,17 @@ impl Builder {
             .AsFunction(of) if how == .Borrow && is_place(body.exprs[of].kind) => {
                 return some(.Read(try self.lent_function(p, body, of, e)));
             }
+            .AsTrait(_) | .AsOption(_) if how == .Borrow && lent_part(body, e) is some(of) => {
+                val place = match body.exprs[of].kind {
+                    .AsFunction(f) => try self.lent_function(p, body, f, of),
+                    _ => try self.place(p, body, of),
+                };
+                return some(.Converted(place, body.exprs[of].ty));
+            }
+            .Implementation(_) => false,
             .AsList(of) => {
                 val place = try self.place(p, body, of);
-                return some(.AsList(place, body.exprs[of].ty));
+                return some(.Converted(place, body.exprs[of].ty));
             }
             _ => how == .Change || !self.is_plain(p, body.exprs[e].ty),
         };
@@ -435,11 +474,29 @@ impl Builder {
             .In(l) => self.make(.Use(Place.whole(l)), ty, at, e),
             .Read(place) => self.make(.Borrow(place.copy()), ty, at, e),
             .Changed(place) => self.make(.Lend(place.copy()), ty, at, e),
-            .AsList(place, array) => {
-                self.learn(p, array);
-                val whole = self.make(.Borrow(place.copy()), array, at, e);
-                self.on_collection(.AsList, [whole], ty, at, e)
+            .Converted(place, from) => {
+                self.learn(p, from);
+                val whole = self.make(.Borrow(place.copy()), from, at, e);
+                self.lent_as(p, body, e, whole)
             }
+        }
+    }
+
+    /// A value that is lent, as the conversions of this expression make it.
+    fn lent_as(mut self, p: Program, body: Body, e: Id<Expr>, v: Id<Value>) -> Id<Value> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        self.learn(p, ty);
+        match body.exprs[e].kind {
+            .AsList(_) => self.on_collection(.AsList, [v], ty, at, e),
+            .AsTrait(of) => {
+                val inside = self.lent_as(p, body, of, v);
+                self.make(.LentAsTrait(inside), ty, at, e)
+            }
+            .AsOption(of) => {
+                val inside = self.lent_as(p, body, of, v);
+                self.make(.LentAsOption(inside), ty, at, e)
+            }
+            _ => v,
         }
     }
 
@@ -477,7 +534,7 @@ impl Builder {
         val at = body.exprs[e].at;
         val (place, ty) = match w {
             .Read(place) => (place.copy(), body.exprs[e].ty),
-            .AsList(place, array) => (place.copy(), array),
+            .Converted(place, from) => (place.copy(), from),
             .Value(_) | .In(_) | .Changed(_) => return w,
         };
         self.learn(p, ty);
@@ -485,7 +542,7 @@ impl Builder {
         val v = self.make(.Use(place), ty, at, e);
         if w is .Read(_) && self.is_plain(p, ty) { return .Value(v); }
         val new = Place.whole(self.put(v, ty, at, e));
-        if w is .Read(_) { .Read(new) } else { .AsList(new, ty) }
+        if w is .Read(_) { .Read(new) } else { .Converted(new, ty) }
     }
 
     /// The value that a declaration has for what the expression `e` leaves out. It waits like
@@ -526,9 +583,9 @@ impl Builder {
         if !changed.is_empty() {
             waiting = waiting.map(
                 fn((i, e, w)) => match w {
-                    .Read(place) | .AsList(place, _) if changed.any(fn(c) => c.overlaps(place)) => {
-                        (i, e, self.copied(p, body, e, w.copy()))
-                    }
+                    .Read(place) | .Converted(place, _) if changed.any(
+                        fn(c) => c.overlaps(place),
+                    ) => { (i, e, self.copied(p, body, e, w.copy())) }
                     _ => (i, e, w.copy()),
                 },
             );
@@ -673,6 +730,15 @@ impl Builder {
         }
         val fields = self.all_now(p, body, waiting);
         some(self.make(.Make(fields), ty, at, e))
+    }
+
+    /// Values that something only looks at, in their order.
+    fn all_lent(mut self, p: Program, body: Body, values: List<Id<Expr>>) -> Option<
+        List<Id<Value>>,
+    > {
+        val all = values.enumerate().map(fn((i, x)) => (i, x, Convention.Borrow));
+        val waiting = try self.waiting(p, body, all);
+        some(self.all_now(p, body, waiting))
     }
 
     /// Both sides of an operator. It reads them, so a text is lent to it.
@@ -907,6 +973,13 @@ impl Builder {
 fn missing(params: List<Param>, arguments: List<(Int, Id<Expr>)>) -> List<Int> {
     (0..params.len()).to_list().filter(fn(i) => !arguments.any(fn(a) => a.0 == i))
 }
+
+/// The place, or the function, that only has other types because of conversions that nobody wrote.
+fn lent_part(body: Body, e: Id<Expr>) -> Option<Id<Expr>> => match body.exprs[e].kind {
+    .AsTrait(of) | .AsOption(of) => lent_part(body, of),
+    .AsFunction(of) => if is_place(body.exprs[of].kind) { some(e) } else { none }
+    kind => if is_place(kind) { some(e) } else { none }
+};
 
 /// Whether an expression names a place, and makes no value.
 fn is_place(e: ExprKind) -> Bool => match e {

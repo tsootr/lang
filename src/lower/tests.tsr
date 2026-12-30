@@ -1,0 +1,90 @@
+import ~/base.{Id};
+import ~/check.{Body, Expr, Rows};
+import ~/sir.{Block, Place, Value};
+import ~/types.{Program};
+
+// Tests and assertions. A test is a function like any other (R2407). With a table, it lends one
+// row to the names, because each row is a test of its own (R2418, R2421):
+//
+//     test "even" for (n, name) in cases() { … }
+//
+//         tmp = cases()
+//         open row: borrow tmp[…]
+impl Builder {
+    /// A test that runs for several inputs.
+    fn rows(mut self, p: Program, body: Body, r: Rows, e: Id<Expr>) -> Option<()> {
+        val (outside, at) = (self.now.in_use.len(), body.patterns[r.pattern].at);
+        val (from, ty) = match r.inputs {
+            .Table(of, _) | .Generator(of) => (try self.place(p, body, of), body.exprs[of].ty),
+            .Any => {
+                val nothing = self.unit(p, at, e);
+                val unit = p.types.known.unit;
+                (Place.whole(self.put(nothing, unit, at, e)), unit)
+            }
+        };
+        val item = body.patterns[r.pattern].ty;
+        self.learn(p, item);
+        val place = self.part(p, from, ty, .Lent(item));
+        val row = self.borrow(p, place, item, .Loop(changes: false), at, e);
+        val length = self.now.in_use.len();
+        _ = self.take_apart(p, body, Place.whole(row), r.pattern, e)
+            ?? panic("the pattern takes every row");
+        mut after: Option<Id<Block>> = none;
+        val is_run = match r.condition {
+            some(c) => self.test(p, body, c, &after, length).is_some(),
+            none => true,
+        };
+        if is_run && self.effect(p, body, r.body).is_some() {
+            self.end_since(p, body, length, body.exprs[e].at, e);
+            self.go_to(&after);
+        }
+        self.open(try after, length);
+        self.end_since(p, body, outside, body.exprs[e].at, e);
+        some(())
+    }
+
+    /// A call that can fail as an argument of an assertion, which gets its `Result` (R0717).
+    fn captured(mut self, p: Program, body: Body, call: Id<Expr>, e: Id<Expr>) -> Option<
+        Id<Value>,
+    > {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val errors = self.learned.of(p, ty).variants[ERR][0];
+        self.learn(p, errors);
+        val result = self.temporary(ty);
+        val length = self.now.in_use.len();
+        val error = self.new_local(errors);
+        self.now.handlers.push(.Catch(Caught { error, block: none, length }));
+        mut join: Option<Id<Block>> = none;
+        if self.value(p, body, call) is some(v) {
+            val made = self.make(.Variant(OK, [v]), ty, at, e);
+            self.step(.Store(Place.whole(result), made), at, e);
+            self.end_since(p, body, length, at, e);
+            self.go_to(&join);
+        }
+        val block = match self.now.handlers.pop() {
+            some(.Catch(c)) => c.block,
+            _ => panic("each form takes its own handler away"),
+        };
+        if block is some(b) {
+            self.open(b, length);
+            self.now.in_use.push(.Local(error));
+            val v = self.make(.Use(Place.whole(error)), errors, at, e);
+            val made = self.make(.Variant(ERR, [v]), ty, at, e);
+            self.step(.Store(Place.whole(result), made), at, e);
+            self.end_since(p, body, length, at, e);
+            self.go_to(&join);
+        }
+        self.open(try join, length);
+        some(self.make(.Use(Place.whole(result)), ty, at, e))
+    }
+
+    /// `expect_match` and `expect_err`. The pattern only looks at the value (R2415).
+    fn expected(mut self, p: Program, body: Body, value: Id<Expr>, e: Id<Expr>) -> Option<
+        Id<Value>,
+    > {
+        val place = try self.place(p, body, value);
+        val unit = p.types.known.unit;
+        self.learn(p, unit);
+        some(self.make(.Expect(place), unit, body.exprs[e].at, e))
+    }
+}
