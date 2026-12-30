@@ -32,6 +32,8 @@ pub enum Kept {
     /// It is a part of a chain that is used up in place. It borrows them to read, until that has
     /// happened (R0450, R0451).
     Chained,
+    /// It isn't a closure but what a task runs, which borrows only what outlives its scope (R0917).
+    Task,
 }
 
 /// A variable that a closure uses and that is declared around it.
@@ -134,21 +136,30 @@ impl Body {
         here.first() != self.closures_around(closures, self.locals[l].at).first()
     }
 
-    /// Those of these closures, and of these `comptime`, that something at this place is in, the
-    /// innermost first.
+    /// The part of an expression that is a function of its own: all of a closure or a `comptime`,
+    /// and what a task runs. `none` if it has none.
+    pub fn code_of(self, e: Id<Expr>) -> Option<Id<Expr>> => match self.exprs[e].kind {
+        .Closure(_) | .Compiled(_) => some(e),
+        .Spawn(s) => some(s.value),
+        .Timeout(_, value, _) => some(value),
+        .For(l) if l.parallel.is_some() => some(l.body),
+        _ => none,
+    };
+
+    /// Those of these expressions with a function of their own that something at this place is in,
+    /// the innermost first.
     fn closures_around(self, closures: List<Id<Expr>>, at: Span) -> List<Id<Expr>> {
-        mut found = closures.filter(
-            fn(e) => match self.exprs[e].kind {
+        mut found = closures.filter(fn(e) {
+            val code = self.code_of(e) ?? return false;
+            if !self.exprs[code].at.contains(at) { return false; }
+            match self.exprs[e].kind {
                 // The function around the closure computes the values of a capture list.
-                .Closure(c) => self.exprs[e].at.contains(at)
-                    && !c.captures.any(
-                        fn((l, given)) => self.exprs[given].at.contains(at)
-                            && self.locals[l].at != at,
-                    ),
-                .Compiled(_) => self.exprs[e].at.contains(at),
-                _ => false,
-            },
-        );
+                .Closure(c) => !c.captures.any(
+                    fn((l, given)) => self.exprs[given].at.contains(at) && self.locals[l].at != at,
+                ),
+                _ => true,
+            }
+        });
         found.sort_by_key(fn(e) => self.exprs[e].at.end - self.exprs[e].at.start);
         found
     }
@@ -191,6 +202,14 @@ fn in_chain(p: Program, body: Body, last: Id<Expr>, mut found: Set<Id<Expr>>) ->
     }
     in_chain(p, body, of, &found);
 }
+
+/// Whether an expression is a call of `enumerate`, which counts items. A type of the program can
+/// have a method with this name that counts differently.
+pub fn counts_items(p: Program, body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Call(f, _, _, _, _) => p.functions[f].name.text == "enumerate"
+        && p.packages.package_of(p.names.functions[f].file) == p.packages.library,
+    _ => false,
+};
 
 /// Whether a function is a method of `Iterator` that gives another iterator (R0447).
 pub fn is_adapter(p: Program, f: Id<DeclaredFunction>) -> Bool {

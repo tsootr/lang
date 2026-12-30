@@ -1,0 +1,634 @@
+import ~/base.{Id, Span};
+import ~/check;
+import ~/check.{Body, counts_items, Expr, ForLoop, Kept, SelectArm, Spawn, used_from_outside};
+import ~/names.{Known};
+import ~/sir.{
+    Block,
+    Function,
+    Kind,
+    Literal,
+    Local,
+    OnTasks,
+    Op,
+    Owner,
+    Place,
+    StepKind,
+    TaskKind,
+    Value,
+};
+import ~/types.{Program, Type};
+
+// Tasks. A scope is opened, and is left like one with a `defer`: on every way out of it, the
+// function waits for the tasks.
+//
+//     scope {                       v0 = open scope
+//         spawn work(n);            v1 = start 0 (…)      a function of its own, like a closure
+//         if done { return; }       wait, return
+//         rest();                   rest()                if a task fails, it is cut off here
+//     }                             wait
+
+/// A scope for tasks.
+@derive(Plain)
+struct TaskScope {
+    /// Where its `Spawner` is.
+    spawner: Id<Local>,
+    /// What it fails with if a task does.
+    errors: Id<Type>,
+    /// How many entries were in use when it began. A variable among them outlives the tasks.
+    length: Int,
+    /// How many handlers there are around it. Its errors go to the last one of them.
+    handlers: Int,
+    /// Where the scope ends after a task has failed. The first step that can be cut off makes the
+    /// block.
+    stopped: Option<Id<Block>>,
+}
+
+/// A way out of a scope, from a step that was cut off to the end of the scope.
+@derive(Copy)
+struct AfterStop {
+    /// What ends the scope.
+    of_scope: Id<Action>,
+    block: Id<Block>,
+    in_use: List<InUse>,
+    variables: List<Option<Id<Local>>>,
+    at: Span,
+    of: Id<Expr>,
+}
+
+/// What a task runs, and what it gives.
+struct Code {
+    /// The expression that has the code in it, and the code.
+    of: Id<Expr>,
+    value: Id<Expr>,
+    kind: TaskKind,
+    result: Id<Type>,
+    errors: Id<Type>,
+}
+
+/// A `parallel for`, before it begins.
+@derive(Copy)
+struct Passes { of: Id<Expr>, options: List<(Int, Id<Value>)>, errors: Id<Type> }
+
+impl Builder {
+    // ---- Scopes ----------------------------------------------------------------------
+
+    /// Opens a scope whose tasks can fail with these errors. `options` are those of a `parallel
+    /// for`.
+    fn open_scope(
+        mut self,
+        p: Program,
+        options: List<(Int, Id<Value>)>,
+        errors: Id<Type>,
+        at: Span,
+        of: Id<Expr>,
+    ) -> Id<Action> {
+        val ty = self.known_with(p, .Spawner, []);
+        self.learn(p, ty);
+        val (chunk, workers) = (value_at(options, 0), value_at(options, 1));
+        val what = OnTasks.Open(chunk: chunk.is_some(), workers: workers.is_some());
+        val values = [chunk, workers].filter_map(fn(v) => v);
+        val spawner = self.put(self.make(.Tasks(what, values), ty, at, of), ty, at, of);
+        val a = self.now.actions.add(
+            .Tasks(TaskScope {
+                spawner,
+                errors: self.learned.settled(p, errors),
+                length: self.now.in_use.len(),
+                handlers: self.now.handlers.len(),
+                stopped: none,
+            }),
+        );
+        self.now.in_use.push(.Action(a));
+        a
+    }
+
+    /// The scope that this action ends.
+    fn scope_at(self, a: Id<Action>) -> TaskScope => match self.now.actions[a] {
+        .Tasks(t) => t,
+        .Deferred(_, _) => panic("the action ends a scope"),
+    };
+
+    /// The `Spawner` of a scope.
+    fn spawner_of(mut self, p: Program, t: TaskScope, at: Span, of: Id<Expr>) -> Id<Value> {
+        val ty = self.known_with(p, .Spawner, []);
+        self.make(.Use(Place.whole(t.spawner)), ty, at, of)
+    }
+
+    /// Leaves the block of a scope at its end, where its `Spawner` ends as well.
+    fn end_scope(mut self, p: Program, body: Body, a: Id<Action>, at: Span, of: Id<Expr>) -> () {
+        self.end_since(p, body, self.scope_at(a).length - 1, at, of);
+        self.end_after_stop(p, body, a, at, of);
+    }
+
+    /// The end of a scope whose block was cut off, if it can be. The block that is open stays so.
+    fn end_after_stop(
+        mut self,
+        p: Program,
+        body: Body,
+        a: Id<Action>,
+        at: Span,
+        of: Id<Expr>,
+    ) -> () {
+        val t = self.scope_at(a);
+        val b = t.stopped ?? return;
+        val (block, in_use) = (self.now.block, self.now.in_use.copy());
+        self.open(b, t.length - 1);
+        self.now.in_use.push(.Local(t.spawner));
+        self.end_of_tasks(p, body, t, at, of, .Normal);
+        // A task has failed, so the scope does.
+        self.finish(.Nowhere);
+        self.now.block = block;
+        self.now.in_use = in_use;
+    }
+
+    /// Waits for the tasks of a scope, whose error goes to the handler around it. An error in the
+    /// block cancels them first (R0914).
+    fn end_of_tasks(
+        mut self,
+        p: Program,
+        body: Body,
+        t: TaskScope,
+        at: Span,
+        of: Id<Expr>,
+        why: Leaving,
+    ) -> () {
+        val unit = p.types.known.unit;
+        self.learn(p, unit);
+        val spawner = self.spawner_of(p, t, at, of);
+        if why == .WithError {
+            _ = self.make(.Tasks(.Cancel, [spawner]), unit, at, of);
+            return;
+        }
+        val both = self.with_errors(p, unit, t.errors);
+        self.learn(p, both);
+        val v = self.make(.Tasks(.Wait, [spawner]), both, at, of);
+        if t.errors == p.types.known.never { return; }
+        val length = self.now.in_use.len();
+        // Those in the block don't get its errors.
+        val inside = self.now.handlers.slice(t.handlers..self.now.handlers.len());
+        self.now.handlers.truncate(t.handlers);
+        _ = self.succeeded(p, body, v, t.errors, unit, of);
+        self.now.handlers.extend(inside);
+        self.end_since(p, body, length, at, of);
+    }
+
+    /// `scope { … }` and `scope as name { … }`
+    fn scope_of_tasks(
+        mut self,
+        p: Program,
+        body: Body,
+        name: Option<Id<check.Local>>,
+        value: Id<Expr>,
+        errors: Id<Type>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val outside = self.now.in_use.len();
+        val a = self.open_scope(p, [], errors, at, e);
+        if name is some(l) {
+            val spawner = self.spawner_of(p, self.scope_at(a), at, e);
+            val to = self.local_of(l);
+            self.step(.Store(Place.whole(to), spawner), body.locals[l].at, e);
+            self.now.in_use.push(.Local(to));
+        }
+        val made = if ty != p.types.known.unit {
+            self.value(p, body, value)
+        } else {
+            self.effect(p, body, value).map(fn(_) => self.unit(p, at, e))
+        };
+        val v = made.map(fn(v) => self.undo_behind(p, body, v, outside, at, e, .Normal));
+        self.end_after_stop(p, body, a, at, e);
+        v
+    }
+
+    // ---- When a task fails -----------------------------------------------------------
+
+    /// Ends the block behind a step that is cut off when a task fails (R0938), if that can happen
+    /// here. The next block is open.
+    fn or_stopped(mut self, at: Span, of: Id<Expr>) -> () {
+        if self.now.in_panic || self.now.is_cleaning { return; }
+        val a = self.now.in_use
+            .reversed()
+            .filter_map(
+                fn(x) => match x {
+                    .Action(y) if self.can_fail(y) => some(y),
+                    _ => none,
+                },
+            )
+            .first()
+            ?? return;
+        val known = self.now.stopped.find(
+            fn(x) => x.of_scope == a
+                && x.in_use == self.now.in_use
+                && x.variables == self.now.variables,
+        ).map(fn(x) => x.block);
+        val way = known ?? self.new_way_out(a, at, of);
+        val next = self.new_block();
+        self.finish(.OrStopped(next, stopped: way));
+        self.now.block = next;
+    }
+
+    /// Whether the action ends a scope whose tasks can fail.
+    fn can_fail(self, a: Id<Action>) -> Bool => match self.now.actions[a] {
+        .Tasks(t) => self.learned.solver.types[t.errors] != .Never,
+        .Deferred(_, _) => false,
+    };
+
+    /// The block where the scope is left from here after a task has failed.
+    fn new_way_out(mut self, a: Id<Action>, at: Span, of: Id<Expr>) -> Id<Block> {
+        val block = self.new_block();
+        val (in_use, variables) = (self.now.in_use.copy(), self.now.variables.copy());
+        self.now.stopped.push(AfterStop { of_scope: a, block, in_use, variables, at, of });
+        if self.scope_at(a).stopped.is_none() {
+            val end = self.new_block();
+            if &self.now.actions[a] is .Tasks(mut t) { t.stopped = some(end); }
+        }
+        block
+    }
+
+    /// The steps of these ways, when all others of the function are done.
+    fn finish_after_stops(mut self, p: Program, body: Body) -> () {
+        // What runs there isn't cut off, so no new ones come.
+        self.now.is_cleaning = true;
+        val all = self.now.stopped;
+        self.now.stopped = [];
+        for x in own all {
+            val t = self.scope_at(x.of_scope);
+            self.now.block = x.block;
+            self.now.in_use = x.in_use;
+            self.now.variables = x.variables;
+            self.undo(p, body, t.length + 1, x.at, x.of, .WithError, waiting: none);
+            self.finish(.Goto(t.stopped ?? panic("the scope ends there")));
+        }
+        self.now.is_cleaning = false;
+    }
+
+    // ---- Tasks -----------------------------------------------------------------------
+
+    /// `spawn value`, or `s.spawn value`
+    fn spawned(mut self, p: Program, body: Body, s: Spawn, e: Id<Expr>) -> Option<Id<Value>> {
+        val at = body.exprs[e].at;
+        val (known, given) = match s.on {
+            none => (self.innermost_scope(), none),
+            some(on) => match self.scope_named(body, on) {
+                some(t) => (some(t), none),
+                none => (none, some(try self.value(p, body, on))),
+            }
+        };
+        val (result, errors) = self.parts_of_task(p, body.exprs[e].ty);
+        val code = Code { of: e, value: s.value, kind: .Spawned(s.is_joined), result, errors };
+        val spawner = given
+            ?? self.spawner_of(p, known ?? panic("a `spawn` has a scope (R0903)"), at, e);
+        some(self.start(p, body, code, spawner, known.map(fn(t) => t.length), e))
+    }
+
+    /// The scope around this place.
+    fn innermost_scope(self) -> Option<TaskScope> => self.now.in_use
+        .reversed()
+        .filter_map(
+            fn(x) => match x {
+                .Action(a) if self.now.actions[a] is .Tasks(t) => some(t),
+                _ => none,
+            },
+        )
+        .first();
+
+    /// The scope of this function that a `Spawner` belongs to, if it is the name of one.
+    fn scope_named(self, body: Body, spawner: Id<Expr>) -> Option<TaskScope> {
+        val l = match body.exprs[spawner].kind {
+            .Local(l) => l,
+            _ => return none,
+        };
+        val to = self.local_of(l);
+        val i = try self.now.in_use.position(fn(x) => x == .Local(to));
+        val is_name = body.exprs.ids().any(
+            fn(e) => body.exprs[e].kind is .Scope(some(name), _, _) && name == l,
+        );
+        if !is_name || i == 0 { return none; }
+        // The name follows its scope.
+        match self.now.in_use[i - 1] {
+            .Action(a) => some(self.scope_at(a)),
+            .Local(_) => none,
+        }
+    }
+
+    /// What a task of this type gives, and what it fails with.
+    fn parts_of_task(self, p: Program, task: Id<Type>) -> (Id<Type>, Id<Type>) {
+        match self.learned.solver.types[task] {
+            .Declared(d, parts) if p.names.known.get(.Task) == some(d) => (parts[0], parts[1]),
+            _ => panic("a `spawn` gives a `Task`"),
+        }
+    }
+
+    /// Starts a task. The variables among the first `outside` entries in use are there until it
+    /// has ended. `none` if nothing is known about that.
+    ///
+    /// Such a variable is only lent to the task, unless that gives it away (R0917). Everything
+    /// else is given to it (R0918, R0920).
+    fn start(
+        mut self,
+        p: Program,
+        body: Body,
+        own code: Code,
+        spawner: Id<Value>,
+        outside: Option<Int>,
+        e: Id<Expr>,
+    ) -> Id<Value> {
+        val at = body.exprs[e].at;
+        val used = used_from_outside(body, code.value, body.exprs[code.value].at);
+        val locals = used.map(fn(u) => self.local_of(u.0));
+        mut is_lent = locals.map(
+            fn(l) => outside.map_or(false, fn(length) => self.is_among(l, length)),
+        );
+        mut inside = self.function_of_task(p, body, code, used, is_lent);
+        val given = inside.params.map(fn(l) => given_away(body, inside, l));
+        val stays = is_lent.enumerate().map(fn((i, lent)) => lent && given[i].is_none());
+        if stays != is_lent {
+            is_lent = stays;
+            inside = self.function_of_task(p, body, code, used, is_lent);
+        }
+        mut values = [spawner];
+        for i, (l, named) in used.enumerate() {
+            val ty = body.locals[l].ty;
+            self.learn(p, ty);
+            val place = Place.whole(locals[i]);
+            val param = inside.params[i];
+            val changes = inside.changes(param);
+            if is_lent[i] { inside.locals[param].owner = .Captured(changes); }
+            val op: Op = if !is_lent[i] {
+                .Use(place)
+            } else if changes {
+                .Lend(place)
+            } else {
+                .Borrow(place)
+            };
+            // A mistake is shown where the task gives the variable away.
+            val shown = given[i] ?? named;
+            values.push(self.make(op, ty, body.exprs[shown].at, shown));
+        }
+        val number = self.now.closures.len();
+        self.now.closures.push(inside);
+        val task = self.known_with(p, .Task, [code.result, code.errors]);
+        self.learn(p, task);
+        self.make(.Tasks(.Start(number, code.kind), values), task, at, e)
+    }
+
+    /// Whether a local, or what it stands for a part of, is one of the first `length` entries in
+    /// use, or belongs to the caller.
+    fn is_among(self, l: Id<Local>, length: Int) -> Bool {
+        mut now = l;
+        while self.now.locals[now].stands_for is some(place) { now = place.local; }
+        self.now.in_use.position(fn(x) => x == .Local(now)).map_or(true, fn(i) => i < length)
+    }
+
+    /// The function that a task runs. Its parameters are what it uses, and those that `is_lent`
+    /// says are only lent to it.
+    fn function_of_task(
+        mut self,
+        p: Program,
+        body: Body,
+        code: Code,
+        used: List<(Id<check.Local>, Id<Expr>)>,
+        is_lent: List<Bool>,
+    ) -> Function {
+        val new = self.begin_function(p, self.now.body, code.result, code.errors);
+        val number = self.now.closures.len();
+        val around = self.now;
+        self.now = new;
+        self.declare(p, body, some(code.of));
+        mut params: List<Id<Local>> = [];
+        for i, (l, _) in used.enumerate() {
+            val owner = if is_lent[i] { Owner.Captured(false) } else { .Function };
+            val to = self.variable(p, body, l, owner);
+            self.now.variables[l.index()] = some(to);
+            params.push(to);
+        }
+        self.function_body(p, body, params, [], code.value);
+        val made = self.now;
+        self.now = around;
+        made.function("task {number}", some(Kept.Task), params)
+    }
+
+    /// A pass of a `parallel for` as a task of its scope (R0968).
+    fn start_pass(
+        mut self,
+        p: Program,
+        body: Body,
+        form: ForLoop,
+        of: Id<Expr>,
+        a: Id<Action>,
+    ) -> () {
+        val t = self.scope_at(a);
+        val outside = self.now.in_use.len();
+        val (e, unit) = (form.body, p.types.known.unit);
+        val used = used_from_outside(body, e, body.exprs[e].at);
+        val number = number_of_pass(p, body, form).and_then(
+            fn(l) => used.position(fn(u) => u.0 == l),
+        );
+        val code = Code { of, value: e, kind: .Pass(number), result: unit, errors: t.errors };
+        val spawner = self.spawner_of(p, t, body.exprs[e].at, e);
+        val v = self.start(p, body, code, spawner, some(t.length), e);
+        val ty = self.now.values[v].ty;
+        _ = self.put(v, ty, body.exprs[e].at, e);
+        self.end_since(p, body, outside, body.exprs[e].at, e);
+    }
+
+    // ---- `timeout` and `race` --------------------------------------------------------
+
+    /// `timeout(time) { … }`: the block is a task, for which the function waits until the time is
+    /// over (R0950, R0951).
+    fn timed(
+        mut self,
+        p: Program,
+        body: Body,
+        time: Id<Expr>,
+        value: Id<Expr>,
+        errors: Id<Type>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val limit = try self.value(p, body, time);
+        val a = self.open_scope(p, [], p.types.known.never, at, e);
+        val t = self.scope_at(a);
+        val spawner = self.spawner_of(p, t, at, e);
+        val own_errors = self.learned.settled(p, errors);
+        val code = Code { of: e, value, kind: .Limited, result: ty, errors: own_errors };
+        val task = self.start(p, body, code, spawner, some(t.length), e);
+        val late = self.known_with(p, .TimedOut, []);
+        val all = self.learned.solver.types.errors(p.names, [own_errors, late]);
+        val both = self.with_errors(p, ty, all);
+        self.learn(p, both);
+        val v = self.make(.Tasks(.Within, [task, limit]), both, at, e);
+        self.succeeded(p, body, v, all, ty, e)
+    }
+
+    /// `race { spawn a; spawn b }`: the first task that succeeds gives the value (R0954).
+    fn race(mut self, p: Program, body: Body, tasks: List<Id<Expr>>, e: Id<Expr>) -> Option<
+        Id<Value>,
+    > {
+        val (at, ty, int) = (body.exprs[e].at, body.exprs[e].ty, p.types.known.int);
+        val result = if ty == p.types.known.never { none } else { some(self.temporary(ty)) };
+        val length = self.now.in_use.len();
+        val a = self.open_scope(p, [], p.types.known.never, at, e);
+        mut handles: List<Id<Local>> = [];
+        for t in tasks { handles.push(self.stored(try self.value(p, body, t), body, t)); }
+        self.learn(p, int);
+        val spawner = self.spawner_of(p, self.scope_at(a), at, e);
+        val first = self.make(.Tasks(.First, [spawner]), int, at, e);
+        val now = self.now.in_use.copy();
+        val blocks = self.for_each_number(first, tasks.len());
+        mut join: Option<Id<Block>> = none;
+        for i, l in handles.enumerate() {
+            self.now.block = blocks[i];
+            self.now.in_use = now.copy();
+            val task_type = self.now.locals[l].ty;
+            val (given, errors) = self.parts_of_task(p, task_type);
+            val task = self.make(.Use(Place.whole(l)), task_type, at, e);
+            val both = self.with_errors(p, given, errors);
+            self.learn(p, both);
+            val v = self.make(.Tasks(.Join, [task]), both, at, e);
+            val made = if errors == p.types.known.never {
+                some(v)
+            } else {
+                self.succeeded(p, body, v, errors, given, e)
+            };
+            val found = made ?? continue;
+            val to = result
+                ?? {
+                    self.finish(.Nowhere);
+                    continue;
+                };
+            self.step(.Store(Place.whole(to), found), at, e);
+            self.go_out(p, body, &join, length, at, e, .Normal);
+        }
+        self.open(try join, length);
+        val to = try result;
+        some(self.make(.Use(Place.whole(to)), ty, at, e))
+    }
+
+    /// Ends the block with a way for each number below `count`.
+    fn for_each_number(mut self, v: Id<Value>, count: Int) -> List<Id<Block>> {
+        val blocks = (0..count).to_list().map(fn(_) => self.new_block());
+        val cases = blocks.enumerate().map(fn((i, b)) => (Literal.Number(whole_number(i)), b));
+        self.finish(.Switch(v, cases, other: none));
+        blocks
+    }
+
+    // ---- `select` --------------------------------------------------------------------
+
+    /// `select { x = rx.recv() => …, after(time) => …, default => … }`: the channels, the values
+    /// and the times are computed first, in their order (R0967). The operation of the arm that is
+    /// ready runs in that arm.
+    fn selected(mut self, p: Program, body: Body, arms: List<SelectArm>, e: Id<Expr>) -> Option<
+        Id<Value>,
+    > {
+        val (at, ty, int) = (body.exprs[e].at, body.exprs[e].ty, p.types.known.int);
+        val result = if ty == p.types.known.unit { none } else { some((self.temporary(ty), ty)) };
+        val length = self.now.in_use.len();
+        mut waits: List<(Id<Expr>, Waiting)> = [];
+        mut order: List<SelectArm> = [];
+        for a in arms {
+            match a.waits {
+                .Operation(_, operation) => {
+                    val call = call_in(body, operation);
+                    val held = try self.prepare(p, body, call);
+                    val channel = held.find(fn(h) => h.0 == 0) ?? panic("a channel has a method");
+                    waits.push((channel.1, channel.2.copy()));
+                    self.now.prepared[call] = held;
+                }
+                .After(time) => waits.push((time, .Value(try self.value(p, body, time)))),
+                .Nothing => continue,
+            }
+            order.push(a.copy());
+        }
+        val can_wait = order.len() == arms.len();
+        // R0964: it runs if no other one is ready.
+        order.extend(arms.filter(fn(a) => a.waits is .Nothing));
+        val values = waits.map(
+            fn((x, w)) => match w {
+                .Changed(place) => self.now(p, body, x, .Read(place.copy())),
+                _ => self.now(p, body, x, w),
+            },
+        );
+        self.learn(p, int);
+        val ready = self.make(.Tasks(.Select(can_wait), values), int, at, e);
+        val now = self.now.in_use.copy();
+        val blocks = self.for_each_number(ready, order.len());
+        mut join: Option<Id<Block>> = none;
+        for i, a in order.enumerate() {
+            self.now.block = blocks[i];
+            self.now.in_use = now.copy();
+            if a.waits is .Operation(q, operation) {
+                if self.let_be(p, body, q, operation).is_none() { continue; }
+            }
+            if self.branch(p, body, some(a.body), result.copy()).is_none() { continue; }
+            self.go_out(p, body, &join, length, body.exprs[a.body].at, a.body, .Normal);
+        }
+        self.open(try join, length);
+        some(self.result_of_ways(p, body, result, e))
+    }
+
+    /// Computes the channel and the value of an operation before its call.
+    fn prepare(mut self, p: Program, body: Body, call: Id<Expr>) -> Option<List<Held>> {
+        match body.exprs[call].kind {
+            .Call(f, types, _, receiver, arguments) => {
+                self.waiting_arguments(p, body, f, types, receiver, arguments, call)
+            }
+            _ => panic("an arm of `select` calls `recv` or `send` (R0964)"),
+        }
+    }
+}
+
+/// The option of a `parallel for` with this position.
+fn value_at(options: List<(Int, Id<Value>)>, n: Int) -> Option<Id<Value>> {
+    options.find(fn(o) => o.0 == n).map(fn(o) => o.1)
+}
+
+/// Whether a step runs code that can wait, where a failed task cuts it off.
+fn can_be_stopped(s: StepKind) -> Bool => match s {
+    .Let(_, op) => op.can_be_stopped(),
+    .Open(_, by) => by is .Index(_, _, _, _, _),
+    _ => false,
+};
+
+/// Where a function first moves what is in this local, or a part of it, to somewhere else. A part
+/// that something else always owns can't be moved, so it isn't a reason to give away the local.
+fn given_away(body: Body, f: Function, l: Id<Local>) -> Option<Id<Expr>> => f.blocks
+    .ids()
+    .flat_map(fn(b) => f.blocks[b].steps.copy())
+    .filter(
+        fn(s) => match s.kind {
+            .Let(v, .Use(place)) => {
+                val of = f.whole(place);
+                f.kind_of(f.values[v].ty) == Kind.Moved
+                    && of.local == l
+                    && !of.parts.any(fn(part) => part.is_borrowed())
+            }
+            _ => false,
+        },
+    )
+    .map(fn(s) => s.of)
+    .min_by_key(fn(e) => body.exprs[e].at.start);
+
+/// The call of an operation, without what deals with its error.
+fn call_in(body: Body, e: Id<Expr>) -> Id<Expr> => match body.exprs[e].kind {
+    .Try(of, _, _) | .Catch(of, _, _) => call_in(body, of),
+    _ => e,
+};
+
+/// The variable that has another number in each pass of a loop: that of a range, or the first
+/// one of `enumerate` (R0971).
+fn number_of_pass(p: Program, body: Body, form: ForLoop) -> Option<Id<check.Local>> {
+    val ty = body.exprs[form.values].ty;
+    val is_range = p.types[ty] is .Declared(d, _) && p.names.known.get(Known.Range) == some(d);
+    val q = match body.patterns[form.pattern].kind {
+        .Fields(fields) if counts_items(p, body, form.values) => try fields.first().map(
+            fn(f) => f.1,
+        ),
+        _ if is_range => form.pattern,
+        _ => return none,
+    };
+    match body.patterns[q].kind {
+        .Name(l) => some(l),
+        _ => none,
+    }
+}

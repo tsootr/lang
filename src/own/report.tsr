@@ -58,7 +58,13 @@ impl Report {
                 } else {
                     val line = p.packages.sources.start(again).line;
                     val message = "`{name}` is used later (line {line})";
-                    val rule = if closure_with(f, taken).is_some() { "R0440" } else { "R0322" };
+                    val rule = if closure_with(f, taken).is_some() {
+                        "R0440"
+                    } else if is_for_task(f, taken) {
+                        "R0918"
+                    } else {
+                        "R0322"
+                    };
                     Diagnostic.error("E0302", rule, at, message).note(again, "used here")
                 };
                 match (lends, read_before(p, body, f, taken)) {
@@ -93,6 +99,10 @@ impl Report {
 
     /// R0326, R0331 and R2037: a value is taken out of a place that has to keep it.
     fn fixed(mut self, p: Program, body: Body, f: Function, s: Step, why: Fixed) -> () {
+        if is_for_task(f, s) {
+            self.needed_by_task(p, body, f, s, why);
+            return;
+        }
         val place = place_of(s);
         val name = f.written(p, place);
         val root = f.written(p, Place.whole(place.local));
@@ -173,16 +183,88 @@ impl Report {
         self.add(problem.with_help("give `{name}` a new value before {before}"));
     }
 
+    // ---- Tasks ---------------------------------------------------------------------
+
+    /// R0923, R0924 and R0971: a place is used that a task has. `is_again` says that the same
+    /// `spawn` or `parallel for` starts another task that uses it.
+    fn shared(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Function,
+        s: Step,
+        u: Use,
+        other: LentToTask,
+        is_again: Bool,
+    ) -> () {
+        val is_loop = other.kind is .Pass(_);
+        val is_task = s.kind is .Let(_, .Tasks(.Start(_, _), _));
+        if !is_task || u.how == .Move {
+            val who = if is_loop { "the loop" } else { "a task" };
+            self.in_use(p, body, f, u, who, other.changes, "R0924", other.at);
+            return;
+        }
+        val name = f.written(p, u.place);
+        val message = if is_again && is_loop {
+            "`{name}` is mutated by several passes of this `parallel for`"
+        } else if is_again {
+            "`{name}` is mutated by several tasks: this `spawn` runs more than once"
+        } else if other.changes && u.how == .Change {
+            "`{name}` is mutated by two tasks in the same scope"
+        } else {
+            "`{name}` is mutated by one task and used by another in the same scope"
+        };
+        val ty = f.type_of(u.place);
+        val shown = p.show(ty);
+        val is_number = p.types[ty] is .Simple(simple) && simple.is_whole();
+        val lock = if is_number { "Atomic<{shown}>" } else { "Mutex<{shown}>" };
+        val rule = if is_loop { "R0971" } else { "R0923" };
+        mut problem = Diagnostic.error("E0901", rule, root_of(body, u.of), message);
+        if !is_again { problem = problem.note(other.at, "the other task starts here"); }
+        self.add(problem.with_help(
+            if is_loop {
+                "a pass may change only `list[i]`, where `i` is the index of the loop, or the variable of `for mut`; otherwise use `{lock}`"
+            } else {
+                "use `{lock}`, a channel, or return values with `join()`"
+            },
+        ));
+    }
+
+    /// R0921: a task changes its copy of a variable, which this step gives it.
+    fn changes_copy(mut self, p: Program, body: Body, f: Function, s: Step) -> () {
+        val name = f.written(p, place_of(s));
+        val at = root_of(body, s.of);
+        val message = "this task gets a copy of `{name}`, so it can't change `{name}`";
+        self.add(Diagnostic.error("E0305", "R0921", at, message).note(
+            at,
+            "a task borrows only variables declared outside its scope",
+        ).with_help("return the value from the task, and use it with `join()`"));
+    }
+
+    /// R0920: a task has to own a value that has another owner.
+    fn needed_by_task(mut self, p: Program, body: Body, f: Function, s: Step, why: Fixed) -> () {
+        val place = place_of(s);
+        val name = f.written(p, place);
+        val at = root_of(body, s.of);
+        val message = "this task has to own `{name}`, which is borrowed";
+        val problem = Diagnostic.error("E0303", "R0920", at, message).note(
+            at,
+            "a task borrows only variables declared outside its scope",
+        );
+        val help = if f.facts_of(f.type_of(place)).can_copy {
+            "copy it before the `spawn`: `val {name} = {name}.copy();`"
+        } else if why is .Borrowed && f.params.contains(place.local) {
+            "declare the parameter as `own {name}`"
+        } else {
+            "write `in own` in the loop that gives `{name}`, to take the items out"
+        };
+        self.add(problem.with_help(help));
+    }
+
     // ---- Borrows -------------------------------------------------------------------
 
     /// R0370 and R0371: a place is used while something borrows it.
     fn borrowed(mut self, p: Program, body: Body, f: Function, u: Use, loan: Loan) -> () {
-        val name = f.written(p, u.place);
-        val verb = match u.how {
-            .Change => "mutate",
-            .Move => "move",
-            .Look => "use",
-        };
         val changes = loan.by.can_change();
         val who = match loan.by {
             .Name(_) => "`{f.locals[loan.local].name}`",
@@ -200,7 +282,33 @@ impl Report {
             && self.problems.any(fn(d) => d.at == loan.at && d.code == "E0310") {
             return;
         }
-        val line = p.packages.sources.start(loan.at).line;
+        val rule = match loan.by {
+            .Closure(_, in_chain) => if in_chain { "R0451" } else { "R0438" }
+            _ => if changes { "R0370" } else { "R0371" }
+        };
+        self.in_use(p, body, f, u, who, changes, rule, loan.at);
+    }
+
+    /// A place is used while `who` borrows it, since `since`.
+    fn in_use(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Function,
+        u: Use,
+        who: Str,
+        changes: Bool,
+        rule: Str,
+        since: Span,
+    ) -> () {
+        val name = f.written(p, u.place);
+        val verb = match u.how {
+            .Change => "mutate",
+            .Move => "move",
+            .Look => "use",
+        };
+        val at = root_of(body, u.of);
+        val line = p.packages.sources.start(since).line;
         val where_it_is = if line == p.packages.sources.start(at).line {
             ""
         } else {
@@ -208,11 +316,7 @@ impl Report {
         };
         val how = if changes { " as `mut`" } else { "" };
         val message = "cannot {verb} `{name}` while it is borrowed{how} by {who}{where_it_is}";
-        val rule = match loan.by {
-            .Closure(_, in_chain) => if in_chain { "R0451" } else { "R0438" }
-            _ => if changes { "R0370" } else { "R0371" }
-        };
-        self.add(Diagnostic.error("E0310", rule, at, message).note(loan.at, "borrowed here"));
+        self.add(Diagnostic.error("E0310", rule, at, message).note(since, "borrowed here"));
     }
 
     /// R0370 and R0372: a call gets two places that can be the same one, and changes this one.
@@ -342,6 +446,19 @@ fn closure_with(f: Function, taken: Step) -> Option<Int> {
         )
         .first()
 }
+
+/// Whether a task gets the value of a step.
+fn is_for_task(f: Function, given: Step) -> Bool => match given.kind {
+    .Let(v, _) => f.blocks.ids().any(
+        fn(b) => f.blocks[b].steps.any(
+            fn(s) => match s.kind {
+                .Let(_, .Tasks(.Start(_, _), values)) => values.contains(v),
+                _ => false,
+            },
+        ),
+    ),
+    _ => false,
+};
 
 /// The advice for a closure that takes a variable and only reads one plain field of it: to read
 /// the field before the closure.

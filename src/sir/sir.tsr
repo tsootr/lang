@@ -377,6 +377,8 @@ pub enum Op {
     Find(Place, Id<Value>),
     /// Something that lists, maps or iterators do, with what it needs.
     Collection(OnCollection, List<Id<Value>>),
+    /// Something that tasks do, with what it needs.
+    Tasks(OnTasks, List<Id<Value>>),
 }
 
 /// A function that is used as a value.
@@ -417,6 +419,43 @@ pub enum OnCollection {
     Iterate,
     /// The next item of an iterator, which it changes.
     Next,
+}
+
+/// What the language itself does with tasks. A scope is known by its `Spawner`.
+@derive(Plain, Eq, Debug)
+pub enum OnTasks {
+    /// Opens a scope, and gives its `Spawner`. A `parallel for` can say how many of its passes a
+    /// worker takes at once, and how many workers there are.
+    Open(chunk: Bool, workers: Bool),
+    /// Starts a task in the scope of the first value. It runs the function with this number among
+    /// the closures, which gets the other values. What is only lent to it stays lent until the
+    /// scope ends.
+    Start(Int, TaskKind),
+    /// Waits until all tasks of the scope have ended. It can fail with their errors.
+    Wait,
+    /// Cancels the tasks of the scope, and waits until they have ended.
+    Cancel,
+    /// Waits until a task of the scope succeeds, or all have failed, and cancels the others. It
+    /// gives the number of the task that decides.
+    First,
+    /// The result of a task, for which it waits.
+    Join,
+    /// The same, if it is there in this time.
+    Within,
+    /// Waits until one of these is ready, and gives its number: channels, which are lent, and
+    /// times. If it can't wait and none is ready, the number is how many there are.
+    Select(can_wait: Bool),
+}
+
+/// What a task is.
+@derive(Plain, Eq, Debug)
+pub enum TaskKind {
+    /// A `spawn`. If it is surely joined, its errors go there.
+    Spawned(is_joined: Bool),
+    /// A pass of a `parallel for`, and which of the captured values is the number of the pass.
+    Pass(Option<Int>),
+    /// The block of a `timeout`.
+    Limited,
 }
 
 /// A value that stands in the source.
@@ -483,6 +522,9 @@ pub enum End {
     /// The last step of the block can panic. After it, the program goes on at `next`, or at
     /// `panic`, where a deferred action runs.
     OrPanic(next: Id<Block>, panic: Id<Block>),
+    /// The last step before it can be cut off, because a task of a scope around it failed. Then
+    /// the program goes on at `stopped`, where that scope is left.
+    OrStopped(next: Id<Block>, stopped: Id<Block>),
     /// A deferred action has run after a panic, which goes on.
     Panicking,
     /// A clause after `ensures` doesn't hold, which panics (R1734).
@@ -601,6 +643,14 @@ impl Function {
         }
     }
 
+    /// Whether a step changes this local or a part of it, or lends it to something that can.
+    pub fn changes(self, l: Id<Local>) -> Bool => self.blocks.ids().any(
+        fn(b) => self.blocks[b].steps.any(
+            fn(s) => s.kind.is_change()
+                && s.kind.place().map_or(false, fn(place) => self.whole(place).local == l),
+        ),
+    );
+
     /// The place itself, for one that begins with another name for it.
     pub fn whole(self, place: Place) -> Place => match self.locals[place.local].stands_for {
         some(other) => {
@@ -676,7 +726,7 @@ impl Op {
         .Compiled(_) | .Provided(_) | .Expect(_) => [],
         .Quote(values) | .Template(values) => values.copy(),
         .Find(_, key) => [key],
-        .Collection(_, values) | .Closure(_, values) => values.copy(),
+        .Collection(_, values) | .Tasks(_, values) | .Closure(_, values) => values.copy(),
         .Function(_) | .IsReported => [],
         .Report(_, text) => text.map_or([], fn(v) => [v]),
         .CallValue(f, values) => {
@@ -719,6 +769,7 @@ impl Op {
         .Expect(_) | .Quote(_) | .Template(_) => true,
         .Length(_) | .Collection(.List, _) | .Collection(.AsList, _) => false,
         .Find(_, _) | .Collection(_, _) => true,
+        .Tasks(what, _) => what.waits(),
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
         .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
         .Constant(_)
@@ -741,6 +792,23 @@ impl Op {
             | .Show(_, _)
             | .Print(_) => true,
     };
+
+    /// Whether it runs code that can wait, where a failed task cuts it off (R0943).
+    pub fn can_be_stopped(self) -> Bool => match self {
+        .Call(_, _, _) | .CallValue(_, _) => true,
+        .Collection(what, _) => what == .Iterate || what == .Next,
+        .Tasks(what, _) => what.waits(),
+        _ => false,
+    };
+}
+
+impl OnTasks {
+    /// Whether it waits for something. While it does, a task can fail or panic. A scope that
+    /// cancels its tasks is left already.
+    fn waits(self) -> Bool => match self {
+        .Open(_, _) | .Start(_, _) | .Cancel => false,
+        .Wait | .First | .Join | .Within | .Select(_) => true,
+    };
 }
 
 impl StepKind {
@@ -751,6 +819,13 @@ impl StepKind {
         .Open(_, .Index(_, _, _, arguments, _)) => arguments.copy(),
         .Open(_, _) | .Close(_) | .Yield(_) => [],
         .End(_) | .Has(_, _) | .Drop(_, _) => [],
+    };
+
+    /// Whether it changes the place that it names, or lends it to something that can.
+    pub fn is_change(self) -> Bool => match self {
+        .Store(_, _) | .Let(_, .Lend(_)) => true,
+        .Open(_, by) => by.can_change(),
+        _ => false,
     };
 
     /// The place that it names.
@@ -765,7 +840,8 @@ impl End {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .If(v, _, _) | .Return(v) | .Switch(v, _, _) => [v],
-        .Goto(_) | .OrPanic(_, _) | .Panicking | .Broken | .Nowhere | .Missing => [],
+        .Goto(_) | .OrPanic(_, _) | .OrStopped(_, _) => [],
+        .Panicking | .Broken | .Nowhere | .Missing => [],
     };
 
     /// The blocks that can come next.
@@ -777,8 +853,15 @@ impl End {
             if other is some(b) { all.push(b); }
             all
         }
-        .OrPanic(next, panic) => [next, panic],
+        .OrPanic(next, other) | .OrStopped(next, other) => [next, other],
         .Return(_) | .Panicking | .Broken | .Nowhere | .Missing => [],
+    };
+
+    /// The block that goes on with the steps of this one, if it ends only because its last step
+    /// has a second way.
+    pub fn rest(self) -> Option<Id<Block>> => match self {
+        .OrPanic(next, _) | .OrStopped(next, _) => some(next),
+        _ => none,
     };
 
     /// The same end, with another number for each block.
@@ -791,6 +874,7 @@ impl End {
             other: other.map(fn(b) => new(b)),
         ),
         .OrPanic(next, panic) => .OrPanic(next: new(next), panic: new(panic)),
+        .OrStopped(next, stopped) => .OrStopped(next: new(next), stopped: new(stopped)),
         .Return(_) | .Panicking | .Broken | .Nowhere | .Missing => self.copy(),
     };
 }

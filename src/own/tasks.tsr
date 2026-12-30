@@ -1,0 +1,244 @@
+import ~/base.{Bits, flow, Id, Run, Span};
+import ~/check.{Body};
+import ~/sir.{Function, Local, Place, Step, TaskKind, Value};
+import ~/types.{Program};
+
+/// A place that a task borrows until its scope ends.
+@derive(Copy)
+struct LentToTask {
+    /// The step that starts the task.
+    start: Position,
+    /// Where the `Spawner` of the scope is.
+    spawner: Id<Local>,
+    place: Place,
+    changes: Bool,
+    kind: TaskKind,
+    /// The `for` loops of which it is an item, or a part of one.
+    items_of: List<Id<Value>>,
+    /// Whether the task is a pass of a `parallel for` that uses only the element with its own
+    /// number (R0971).
+    is_own_element: Bool,
+    at: Span,
+}
+
+/// Checks that nothing else uses what a task changes, and that nothing changes what a task uses,
+/// until its scope ends (R0923, R0924).
+///
+/// ```text
+/// scope {
+///     for mut x in xs { spawn change(x); }        fine: each task has another item (R0925)
+///     spawn show(xs);                             E0901
+///     xs.clear();                                 E0310
+/// }
+/// ```
+///
+/// A `spawn` in a loop starts several tasks, so the blocks are gone through forwards until nothing
+/// new comes. What is known at a step is which of these places a task can have, and which of them
+/// can be the item that the loop is at now.
+fn check_tasks(p: Program, body: Body, f: Function, mut report: Report) -> () {
+    val all = lent_to_tasks(f);
+    if all.is_empty() { return; }
+    val s = Shared { loops: loops_of(all), lent: lent_in(f), all };
+    val before = flow(f.blocks, Bits.new(s.all.len() * s.width()), next: fn(b) => f.blocks[
+        b,
+    ].end.next(), through: fn(b, now) {
+        mut out = now.copy();
+        for i in 0..f.blocks[b].steps.len() { s.step(f, (b, i), &out); }
+        out
+    }, both: fn(a, b) {
+        mut out = a.copy();
+        _ = out.add(b);
+        out
+    });
+    for b in f.blocks.ids() {
+        mut now = before[b].copy() ?? continue;
+        for i, step in f.blocks[b].steps.enumerate() {
+            for u in uses_of(f, step, s.lent) {
+                if s.forbids(body, f, now, (b, i), u) is some(n) {
+                    report.shared(
+                        p,
+                        body,
+                        f,
+                        step,
+                        u,
+                        s.all[n],
+                        is_again: s.all[n].start == (b, i),
+                    );
+                }
+            }
+            s.step(f, (b, i), &now);
+        }
+    }
+}
+
+/// What the pass needs for each step.
+struct Shared {
+    all: List<LentToTask>,
+    /// The loops with items that tasks borrow, each by the value that says which item it is.
+    loops: List<Id<Value>>,
+    lent: List<(Id<Value>, Use)>,
+}
+
+// For each place, the set has one number that says whether a task can have it, and then one for
+// each loop: whether it can be the item that the loop is at.
+impl Shared {
+    /// How many numbers a place has.
+    fn width(self) -> Int => 1 + self.loops.len();
+
+    /// The number of a place that says whether a task can have it.
+    fn is_with_task(self, n: Int) -> Run => one(n * self.width());
+
+    /// The number that says whether it can be the item of this loop.
+    fn is_same_item(self, n: Int, of_loop: Int) -> Run => one(n * self.width() + 1 + of_loop);
+
+    /// From what is known before a step to what is known after it.
+    fn step(self, f: Function, at: Position, mut now: Bits) -> () {
+        val (v, op) = match f.blocks[at.0].steps[at.1].kind {
+            .Let(v, op) => (v, op.copy()),
+            _ => return,
+        };
+        if self.loops.position(fn(i) => i == v) is some(k) {
+            // The loop goes on to another item.
+            for n in 0..self.all.len() { now.set(self.is_same_item(n, k), is_in: false); }
+            return;
+        }
+        match op {
+            .Tasks(.Start(_, _), _) => {
+                for n, l in self.all.enumerate() {
+                    if l.start == at {
+                        val first = n * self.width();
+                        now.set(Run { first, end: first + self.width() }, is_in: true);
+                    }
+                }
+            }
+            .Tasks(.Wait, [spawner]) | .Tasks(.Cancel, [spawner]) => {
+                val left = local_with(f, spawner);
+                for n, l in self.all.enumerate() {
+                    if some(l.spawner) == left { now.set(self.is_with_task(n), is_in: false); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The first place that a task can have here and that doesn't allow this use.
+    fn forbids(self, body: Body, f: Function, now: Bits, at: Position, u: Use) -> Option<Int> {
+        val names = names_of(f, u.place);
+        (0..self.all.len()).find(fn(n) {
+            val l = self.all[n].copy();
+            val is_other_item = l.items_of.any(
+                fn(i) => self.loops.position(fn(x) => x == i).map_or(
+                    false,
+                    fn(k) => !now.has_any(self.is_same_item(n, k)),
+                )
+                    && item_of(f, names).contains(i),
+            );
+            now.has_any(self.is_with_task(n))
+                && (u.how != .Look || l.changes)
+                && !is_other_item
+                && !(l.is_own_element && l.start == at && l.place == u.place)
+                && can_be_one(body, f, l.place, u.place)
+        })
+    }
+}
+
+/// Only this number.
+fn one(n: Int) -> Run => Run { first: n, end: n + 1 };
+
+/// The places that the tasks of a function borrow, in the order of the steps.
+fn lent_to_tasks(f: Function) -> List<LentToTask> {
+    val lent = lent_in(f);
+    mut found: List<LentToTask> = [];
+    for b in f.blocks.ids() {
+        for i, s in f.blocks[b].steps.enumerate() {
+            val (number, kind, values) = match s.kind {
+                .Let(_, .Tasks(.Start(number, kind), values)) => (number, kind, values.copy()),
+                _ => continue,
+            };
+            for n, v in values.slice(1..values.len()).enumerate() {
+                val u = match lent.find(fn(x) => x.0 == v) {
+                    some((_, u)) => u.copy(),
+                    none => continue,
+                };
+                found.push(LentToTask {
+                    start: (b, i),
+                    spawner: local_with(f, values[0]) ?? panic("it lends only to its own scope"),
+                    items_of: item_of(f, names_of(f, u.place)),
+                    changes: u.how == .Change,
+                    is_own_element: match kind {
+                        .Pass(some(by)) => uses_only_element(f.closures[number], n, by),
+                        _ => false,
+                    },
+                    place: u.place,
+                    kind,
+                    at: s.at,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The loops of these places, each once.
+fn loops_of(all: List<LentToTask>) -> List<Id<Value>> {
+    mut found: List<Id<Value>> = [];
+    for l in all { for i in l.items_of { if !found.contains(i) { found.push(i); } } }
+    found
+}
+
+/// For names that stand for an item of a `for` loop, or for a part of one, the values that say
+/// which item it is.
+fn item_of(f: Function, names: List<Id<Local>>) -> List<Id<Value>> => names.filter_map(
+    fn(l) => match (try f.locals[l].stands_for.copy()).parts.first() {
+        some(.At(i)) | some(.Key(i)) | some(.Entry(i)) => some(i),
+        _ => none,
+    },
+);
+
+/// The local from which a value comes.
+fn local_with(f: Function, v: Id<Value>) -> Option<Id<Local>> {
+    val place = try (try step_of(f, v)).kind.place();
+    if place.parts.is_empty() { some(place.local) } else { none }
+}
+
+/// Whether a task uses one of the values that it captured only through the element with the
+/// number that is in another one: `list[index]`, or `list.field[index]`.
+fn uses_only_element(f: Function, list: Int, index: Int) -> Bool {
+    val (whole, number) = (f.params[list], f.params[index]);
+    f.blocks.ids().all(
+        fn(b) => f.blocks[b].steps.all(fn(s) {
+            val place = s.kind.place().map(fn(named) => f.whole(named)) ?? return true;
+            if place.local != whole { return true; }
+            match place.parts.find(fn(part) => !(part is .Field(_))) {
+                some(.Element(v)) => local_with(f, v) == some(number),
+                _ => false,
+            }
+        }),
+    )
+}
+
+/// The places of plain or shared values that a task gets a copy of and changes. Nobody would see
+/// the change (R0921). Each is the step that uses the place.
+fn changed_copies(f: Function) -> List<Step> {
+    mut found: List<Step> = [];
+    for s in f.blocks.ids().flat_map(fn(b) => f.blocks[b].steps.copy()) {
+        val (number, values) = match s.kind {
+            .Let(_, .Tasks(.Start(number, _), values)) => (number, values.copy()),
+            _ => continue,
+        };
+        val task = f.closures[number].copy();
+        for n, v in values.slice(1..values.len()).enumerate() {
+            if f.kind_of(f.values[v].ty) == .Moved || !task.changes(task.params[n]) { continue; }
+            val given = step_of(f, v) ?? continue;
+            if given.kind is .Let(_, .Lend(_)) { continue; }
+            found.push(given);
+        }
+    }
+    found
+}
+
+/// The step that makes a value.
+fn step_of(f: Function, v: Id<Value>) -> Option<Step> => f.blocks
+    .ids()
+    .flat_map(fn(b) => f.blocks[b].steps.copy())
+    .find(fn(s) => s.kind is .Let(made, _) && made == v);

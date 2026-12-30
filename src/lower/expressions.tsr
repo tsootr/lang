@@ -1,5 +1,5 @@
 import ~/base.{Id, Span};
-import ~/check.{Body, Expr, ExprKind, Statement, TextValue, TypeArguments};
+import ~/check.{Body, Expr, ExprKind, Pattern, Statement, TextValue, TypeArguments};
 import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction};
 import ~/sir.{Block, Borrower, Facts, LeftOut, Local, Op, Place, Single, Value};
 import ~/syntax.{Convention};
@@ -229,8 +229,13 @@ impl Builder {
                 try self.expected(p, body, value, e)
             }
             .AllHold(all) => try self.all_hold(p, body, all, e),
+            .Scope(name, value, errors) => try self.scope_of_tasks(p, body, name, value, errors, e),
+            .Spawn(s) => try self.spawned(p, body, s, e),
+            .Race(tasks) => try self.race(p, body, tasks, e),
+            .Timeout(time, value, errors) => try self.timed(p, body, time, value, errors, e),
+            .Select(arms) => try self.selected(p, body, arms, e),
+            .AsList(_) => panic("an array is only lent as a list (R0630)"),
             .Wrong(_) => panic("a program with errors isn't lowered"),
-            _ => panic("`later` leaves this out"),
         };
         // R0451: what the closures of a chain borrow is borrowed until it is used up.
         val kept = if keeps_closures(p, body, e) {
@@ -260,7 +265,7 @@ impl Builder {
             val both = self.with_errors(p, ty, errors);
             self.learn(p, both);
             val v = self.make(call, both, at, e);
-            return self.succeeded(p, body, v, errors, e);
+            return self.succeeded(p, body, v, errors, ty, e);
         }
         val v = self.make(call, ty, at, e);
         if ty == p.types.known.never {
@@ -314,21 +319,7 @@ impl Builder {
         for s in all {
             val outside = self.now.in_use.len();
             match s {
-                .Let(q, e) => {
-                    val l = match body.patterns[q].kind {
-                        .Name(l) => l,
-                        _ => {
-                            // R0332: the names stand for parts of the value.
-                            val whole = try self.place(p, body, e);
-                            try self.take_apart(p, body, whole, q, e);
-                            continue;
-                        }
-                    };
-                    val v = try self.value(p, body, e);
-                    val to = self.local_of(l);
-                    self.step(.Store(Place.whole(to), v), body.locals[l].at, e);
-                    self.now.in_use.push(.Local(to));
-                }
+                .Let(q, e) => try self.let_be(p, body, q, e),
                 .Later(l) => {
                     val to = self.local_of(l);
                     self.now.locals[to].starts_empty = true;
@@ -377,6 +368,23 @@ impl Builder {
                 .Expression(e) | .Discard(e) => try self.effect(p, body, e),
             }
         }
+        some(())
+    }
+
+    /// The names of a pattern get a value, or stand for parts of it.
+    fn let_be(mut self, p: Program, body: Body, q: Id<Pattern>, e: Id<Expr>) -> Option<()> {
+        val l = match body.patterns[q].kind {
+            .Name(l) => l,
+            _ => {
+                // R0332
+                val whole = try self.place(p, body, e);
+                return self.take_apart(p, body, whole, q, e);
+            }
+        };
+        val v = try self.value(p, body, e);
+        val to = self.local_of(l);
+        self.step(.Store(Place.whole(to), v), body.locals[l].at, e);
+        self.now.in_use.push(.Local(to));
         some(())
     }
 
@@ -612,6 +620,22 @@ impl Builder {
         arguments: List<(Int, Id<Expr>)>,
         e: Id<Expr>,
     ) -> Option<List<Id<Value>>> {
+        if self.now.prepared.get(e) is some(held) { return some(self.all_now(p, body, held)); }
+        val waiting = try self.waiting_arguments(p, body, f, types, receiver, arguments, e);
+        some(self.all_now(p, body, waiting))
+    }
+
+    /// The same, before the call needs them.
+    fn waiting_arguments(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
+        receiver: Option<Id<Expr>>,
+        arguments: List<(Int, Id<Expr>)>,
+        e: Id<Expr>,
+    ) -> Option<List<Held>> {
         mut all: List<Operand> = [];
         if p.functions[f].receiver is some(how) && receiver is some(r) { all.push((0, r, how)); }
         val first = all.len();
@@ -622,7 +646,7 @@ impl Builder {
             val of = LeftOut.Parameter(f, i);
             waiting.push(self.left_out_param(p, body, of, params[i], first + i, types, e));
         }
-        some(self.all_now(p, body, waiting))
+        some(waiting)
     }
 
     /// The default value of a parameter, as the argument with this position.

@@ -42,7 +42,7 @@ struct Builder {
     shares: Set<Id<check.Local>>,
     /// The closures of this body.
     captures: Map<Id<Expr>, Captures>,
-    /// The closure or the `comptime` in which each variable of this body is declared.
+    /// The closure, the task or the `comptime` in which each variable of this body is declared.
     declared_in: Along<check.Local, Option<Id<Expr>>>,
     /// The function that is made: the body itself, or a closure in it.
     now: InWork,
@@ -64,7 +64,7 @@ struct InWork {
     /// What is undone when its scope is left, in the order in which it began. It ends in reverse
     /// (R2003, R2004).
     in_use: List<InUse>,
-    /// The actions of all `defer` that were reached.
+    /// The actions of all `defer` and all scopes for tasks that were reached.
     actions: Table<Action>,
     /// The block where each action runs after a panic, if there is one.
     after_panic: Map<Id<Action>, Id<Block>>,
@@ -72,6 +72,12 @@ struct InWork {
     unfinished: List<AfterPanic>,
     /// Whether the steps run after a panic. Another one ends the program (R2012).
     in_panic: Bool,
+    /// Whether the steps belong to a `defer`.
+    is_cleaning: Bool,
+    /// The ways out of scopes whose tasks have failed. They have no steps yet.
+    stopped: List<AfterStop>,
+    /// The operands of the operations in a `select`, which were computed before it.
+    prepared: Map<Id<Expr>, List<Held>>,
     /// Whether there can be blocks to which no way leads.
     has_unreached: Bool,
     /// Those of them through which closures borrow.
@@ -114,6 +120,9 @@ impl InWork {
             after_panic: [:],
             unfinished: [],
             in_panic: false,
+            is_cleaning: false,
+            stopped: [],
+            prepared: [:],
             has_unreached: false,
             borrowed: Set.new(),
             variables: [],
@@ -166,7 +175,7 @@ impl Builder {
         self.shares = names_lent(bodies.all[id]);
         self.captures = closures_of(p, bodies.all[id]);
         val functions = bodies.all[id].exprs.ids().filter(
-            fn(e) => bodies.all[id].exprs[e].kind is .Closure(_) | .Compiled(_),
+            fn(e) => bodies.all[id].code_of(e).is_some(),
         );
         self.declared_in = bodies.all[id].closures_of_locals(functions);
         val errors = match bodies.all[id].of {
@@ -187,7 +196,7 @@ impl Builder {
                 self.now.locals[params[i]].owner = given_as(how);
             }
             self.ensured(p, bodies.all[id], f, params);
-            self.finish_after_panics(p, bodies.all[id]);
+            self.finish_other_ways(p, bodies.all[id]);
         } else {
             self.function_body(p, bodies.all[id], params, [], bodies.all[id].value);
         }
@@ -210,8 +219,8 @@ impl Builder {
         InWork.new(body, success, all, self.with_errors(p, success, all))
     }
 
-    /// Adds the variables that are declared in this closure or `comptime`, or in none, as the locals of the
-    /// new function.
+    /// Adds the variables that are declared in this closure, task or `comptime`, or in none, as the
+    /// locals of the new function.
     fn declare(mut self, p: Program, body: Body, closure: Option<Id<Expr>>) -> () {
         // `own` can add variables of this type.
         self.learn(p, p.types.known.bool);
@@ -277,7 +286,7 @@ impl Builder {
         if self.value(p, body, of) is some(v) {
             self.leave(p, body, v, body.exprs[of].at, of, .Normal);
         }
-        self.finish_after_panics(p, body);
+        self.finish_other_ways(p, body);
     }
 
     // ---- Types -------------------------------------------------------------------
@@ -310,9 +319,12 @@ impl Builder {
 
     /// Adds a step to the block that is being filled.
     fn step(mut self, own kind: StepKind, at: Span, of: Id<Expr>) -> () {
-        val is_risky = self.now.actions.len() > 0 && self.can_panic(kind);
+        val has_actions = self.now.actions.len() > 0;
+        val is_risky = has_actions && self.can_panic(kind);
+        val can_stop = has_actions && can_be_stopped(kind);
         self.now.blocks[self.now.block].steps.push(Step { kind, at, of });
         if is_risky { self.or_panic(); }
+        if can_stop { self.or_stopped(at, of); }
     }
 
     /// The value that a new step makes. Its type is known already.
@@ -376,10 +388,11 @@ impl Builder {
 
     /// Undoes what came into use since there were `length` entries, at the end of a scope.
     fn end_since(mut self, p: Program, body: Body, length: Int, at: Span, of: Id<Expr>) -> () {
-        self.undo(p, body, length, at, of, .Normal);
+        self.undo(p, body, length, at, of, .Normal, waiting: none);
     }
 
-    /// The same for a scope that is left in this way.
+    /// The same for a scope that is left in this way. While an action runs, the value in `waiting`
+    /// is in use, so a way out of the action destroys it.
     fn undo(
         mut self,
         p: Program,
@@ -388,13 +401,17 @@ impl Builder {
         at: Span,
         of: Id<Expr>,
         why: Leaving,
+        waiting: Option<Id<Local>>,
     ) -> () {
         while self.now.in_use.len() > length {
             match self.now.in_use.pop() {
                 some(.Local(l)) => self.end(l, at, of),
                 some(.Action(a)) => {
-                    if why == .WithError || !self.now.actions[a].on_error {
-                        self.run_action(p, body, a);
+                    if self.now.actions[a].is_done(why) {
+                        val outside = self.now.in_use.len();
+                        if waiting is some(l) { self.now.in_use.push(.Local(l)); }
+                        self.run_action(p, body, a, at, of, why);
+                        self.now.in_use.truncate(outside);
                     }
                 }
                 none => {}
@@ -441,7 +458,7 @@ impl Builder {
         why: Leaving,
     ) -> () {
         val in_use = self.now.in_use.copy();
-        self.undo(p, body, length, at, of, why);
+        self.undo(p, body, length, at, of, why, waiting: none);
         self.now.in_use = in_use;
         self.go_to(&to);
     }
