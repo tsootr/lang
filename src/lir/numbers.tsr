@@ -165,6 +165,31 @@ impl Translator {
         }
     }
 
+    /// A `Duration` times a number, or divided by a number or another `Duration` (R2161).
+    fn scaled(
+        mut self,
+        all: Collected,
+        left: Id<Word>,
+        operator: Arithmetic,
+        right: Id<Word>,
+        by: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        if by == .Duration {
+            val x = self.convert(left, .ToFloat(signed: true), .Float64);
+            val y = self.convert(right, .ToFloat(signed: true), .Float64);
+            return self.of_floats(all, x, .Divide, y, .Float, at);
+        }
+        // Not every `UInt` is an `Int`.
+        if by.size() > 8 || by.is_whole() && by.size() == 8 && !by.is_signed() {
+            return self.refuse(at, "a `Duration` and a `{by:?}`");
+        }
+        val times = self.number(if operator == .Multiply { 1 } else { 0 });
+        if by.is_whole() { return self.help(all, .ScaleInt, [left, right, times], .Whole, at); }
+        val number = try self.converted(all, right, by, .Float, at);
+        self.help(all, .ScaleFloat, [left, number, times], .Whole, at)
+    }
+
     /// The result without the bits that the type doesn't have.
     fn wrapped(mut self, left: Id<Word>, operation: Operation, right: Id<Word>, s: Simple) -> Id<
         Word,
@@ -355,6 +380,57 @@ impl Translator {
         self.help(all, .ShrinkFloat, [x, which], .Whole, at)
     }
 
+    /// The whole number that is left of a `Float` without its fraction, with a panic if the type
+    /// doesn't have it (R2118).
+    fn without_fraction(
+        mut self,
+        all: Collected,
+        x: Id<Word>,
+        from: Simple,
+        to: Simple,
+        at: Span,
+    ) -> Option<Id<Word>> {
+        // Both ends are a `Float`. The number below the least one isn't for 64 bits.
+        val least = Float(least_of(to));
+        val is_exact = to.has_sign() && to.size() == 8;
+        val low = self.float(if is_exact { least } else { least - 1.0 });
+        val above: Comparison = if is_exact { .GreaterEqual } else { .Greater };
+        val high = self.float(Float(largest_of(to)) + 1.0);
+        // `NaN` is neither.
+        val is_above = self.compare(x, above, low, signed: true);
+        val is_below = self.compare(x, .Less, high, signed: true);
+        val fits = self.compute(is_above, .And, is_below);
+        val (rare, next) = (self.new_block(), self.new_block());
+        self.finish(.If(fits, then: next, other: rare));
+        self.now.current = rare;
+        val single = self.number(if from == .Float { 0 } else { 1 });
+        val number = try self.text_from(all, .ShowFloat, [x, single], at);
+        val end = " doesn't fit `{to:?}`";
+        val message = try self.joined(all, [.Value(number), .Literal(end)], at);
+        val start = self.address_word(message);
+        try self.run(all, .StartPanic, [start], some(at));
+        self.finish(.Nowhere);
+        self.now.current = next;
+        if to.has_sign() || to.size() < 8 { return some(self.convert(x, .ToWhole, .Whole)); }
+        // The processor only gives numbers with a sign. So the upper half is moved down before, and
+        // back up by its highest bit.
+        val half = self.float(9223372036854775808.0);
+        val is_large = self.compare(x, .GreaterEqual, half, signed: true);
+        val times = self.convert(is_large, .ToFloat(signed: true), .Float64);
+        val less = self.compute(times, .Multiply, half);
+        val small = self.compute(x, .Subtract, less);
+        val whole = self.convert(small, .ToWhole, .Whole);
+        val places = self.number(63);
+        val bit = self.compute(is_large, .ShiftLeft, places);
+        some(self.compute(whole, .Xor, bit))
+    }
+
+    /// A word with this `Float`.
+    fn float(mut self, x: Float) -> Id<Word> {
+        val bits = self.number(bits_as_int(x.to_bits()));
+        self.convert(bits, .Bits, .Float64)
+    }
+
     /// `Int32(x)`: a number as one of another type.
     fn converted(
         mut self,
@@ -374,8 +450,10 @@ impl Translator {
                 val near = self.convert(x, .ToFloat(signed: from.has_sign()), .Float64);
                 self.rounded(all, near, to, at)
             }
-            // The message has the float in it.
-            (true, false) => self.refuse(at, "a float as a whole number"),
+            (true, false) => {
+                val exact = try self.as_float(all, x, from, at);
+                self.without_fraction(all, exact, from, to, at)
+            }
             (false, false) => {
                 val end = " doesn't fit `{to:?}`";
                 val (least, least_wanted) = (least_of(from), least_of(to));
