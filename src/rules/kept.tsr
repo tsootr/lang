@@ -1,30 +1,9 @@
 import ~/base.{Id, Span};
-import ~/check.{Body, Closure, Expr, Local, Pattern};
+import ~/check.{Body, captured_by, chained, Expr, Local, Pattern, used_from_outside};
 import ~/diag.{Diagnostic};
-import ~/names.{DeclaredFunction};
 import ~/syntax.{Convention};
 import ~/traits.{Implementations, NotSend, Solver};
 import ~/types.{Program, Type};
-
-/// The methods of `Iterator` that give another iterator, which keeps what they get (R0447).
-val ADAPTERS: List<Str> = [
-    "map",
-    "filter",
-    "filter_map",
-    "flat_map",
-    "take",
-    "skip",
-    "take_while",
-    "skip_while",
-    "step_by",
-    "enumerate",
-    "zip",
-    "chain",
-    "chunks",
-    "inspect",
-    "peekable",
-    "rev",
-];
 
 /// Why a function value may hold something that isn't `Send`.
 @derive(Copy)
@@ -50,49 +29,6 @@ fn kept_closures(p: Program, all: Implementations, mut s: Solver, body: Body) ->
     f.check(p, s, body);
     f.problems
 }
-
-/// The closures in chains that are used up in place, which keep nothing (R0450).
-fn chained(p: Program, body: Body) -> Set<Id<Expr>> {
-    mut found: Set<Id<Expr>> = Set.new();
-    for e in body.exprs.ids() {
-        match body.exprs[e].kind {
-            .Call(f, _, _, some(of), _) => {
-                val name = iterator_method(p, f) ?? continue;
-                if !ADAPTERS.contains(name) { in_chain(p, body, of, &found); }
-            }
-            .For(l) => in_chain(p, body, l.values, &found),
-            _ => {}
-        }
-    }
-    found
-}
-
-/// Collects the closures of the chain that ends with `last`.
-fn in_chain(p: Program, body: Body, last: Id<Expr>, mut found: Set<Id<Expr>>) -> () {
-    val (f, of, arguments) = match body.exprs[last].kind {
-        .Call(f, _, _, some(of), arguments) => (f, of, arguments.copy()),
-        _ => return,
-    };
-    val name = iterator_method(p, f) ?? return;
-    if !ADAPTERS.contains(name) { return; }
-    for (_, a) in arguments {
-        // `zip` and `chain` take another iterator (R0449).
-        if body.exprs[a].kind is .Closure(_) {
-            _ = found.insert(a);
-        } else {
-            in_chain(p, body, a, &found);
-        }
-    }
-    in_chain(p, body, of, &found);
-}
-
-/// The name of a method of the trait `Iterator`.
-fn iterator_method(p: Program, f: Id<DeclaredFunction>) -> Option<Str> => match p.names.functions[
-    f,
-].owner {
-    .Trait(d) if p.names.known.get(.Iterator) == some(d) => some(p.functions[f].name.text.copy()),
-    _ => none,
-};
 
 /// What is known about the function values of a body.
 struct Follower {
@@ -125,7 +61,8 @@ impl Follower {
             if self.chained.contains(e) { continue; }
             val used = captured_by(body, e, c);
             mut found: Option<Doubt> = none;
-            for (l, at) in used {
+            for (l, x) in used {
+                val at = body.exprs[x].at;
                 val why = s.not_send(p, all, body.locals[l].ty) ?? continue;
                 found = some(
                     .Captured(name: body.locals[l].name.copy(), ty: body.locals[l].ty, why, at),
@@ -202,6 +139,7 @@ impl Follower {
 
     /// Reports every place that keeps a function value which may not be kept.
     fn check(mut self, p: Program, s: Solver, body: Body) -> () {
+        val closures = body.exprs.ids().filter(fn(e) => body.exprs[e].kind is .Closure(_));
         self.moved(p, s, body, body.value);
         for e in body.exprs.ids() {
             match body.exprs[e].kind {
@@ -247,9 +185,8 @@ impl Follower {
                 .Block(statements, _) => {
                     for x in statements {
                         match x {
-                            .Assign(to, v) if !is_own_variable(body, to) => {
-                                self.moved(p, s, body, v);
-                            }
+                            .Assign(to, v) if !is_own_variable(body, to)
+                                || body.is_captured(closures, to) => { self.moved(p, s, body, v); }
                             .Put(_, k, v) => {
                                 self.moved(p, s, body, k);
                                 self.moved(p, s, body, v);
@@ -266,7 +203,8 @@ impl Follower {
     /// Reports the variables from outside that a task uses, and that may hold a closure which isn't
     /// `Send` (R0931, R0932).
     fn shared(mut self, p: Program, s: Solver, body: Body, task: Id<Expr>) -> () {
-        for (l, at) in used_from_outside(body, task, body.exprs[task].at) {
+        for (l, x) in used_from_outside(body, task, body.exprs[task].at) {
+            val at = body.exprs[x].at;
             val name = body.locals[l].name.copy();
             match self.doubts.get(l) {
                 some(.Lent(_)) => self.report(lent(name, "used in a task", "R0932", at)),
@@ -349,29 +287,3 @@ fn is_own_variable(body: Body, place: Id<Expr>) -> Bool => match body.exprs[plac
     .Local(l) => body.locals[l].kind != .Lent,
     _ => false,
 };
-
-/// The variables that a closure captures, each with where its body names it first.
-fn captured_by(body: Body, e: Id<Expr>, c: Closure) -> List<(Id<Local>, Span)> {
-    if c.captures.is_empty() { return used_from_outside(body, c.value, body.exprs[e].at); }
-    val used = variables_used(body, c.value);
-    c.captures.map(fn((l, _)) => used.find(fn(u) => u.0 == l) ?? (l, body.locals[l].at))
-}
-
-/// The variables that an expression uses and that are declared outside of `around`, each with
-/// where it stands first.
-fn used_from_outside(body: Body, e: Id<Expr>, around: Span) -> List<(Id<Local>, Span)> {
-    variables_used(body, e).filter(fn(u) => !around.contains(body.locals[u.0].at))
-}
-
-/// The variables that an expression uses, each with where it stands first.
-fn variables_used(body: Body, e: Id<Expr>) -> List<(Id<Local>, Span)> {
-    mut found: List<(Id<Local>, Span)> = [];
-    mut open = [e];
-    while open.pop() is some(x) {
-        if body.exprs[x].kind is .Local(l) && !found.any(fn(f) => f.0 == l) {
-            found.push((l, body.exprs[x].at));
-        }
-        open.extend(body.exprs[x].parts().reversed());
-    }
-    found
-}

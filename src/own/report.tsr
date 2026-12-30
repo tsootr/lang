@@ -2,7 +2,7 @@ import ~/base.{Id, Span};
 import ~/check.{Body, Expr};
 import ~/diag.{Diagnostic, Edit};
 import ~/names.{Known};
-import ~/sir.{Function, Place, Step};
+import ~/sir.{Function, Kind, Local, Place, Step};
 import ~/types.{Program, Type};
 
 /// Writes the errors of one function, in the words of the program.
@@ -51,11 +51,13 @@ impl Report {
                 } else {
                     val line = p.packages.sources.start(again).line;
                     val message = "`{name}` is used later (line {line})";
-                    Diagnostic.error("E0302", "R0322", at, message).note(again, "used here")
+                    val rule = if closure_with(f, taken).is_some() { "R0440" } else { "R0322" };
+                    Diagnostic.error("E0302", rule, at, message).note(again, "used here")
                 };
-                match lends {
-                    some(edit) => with_lent(problem, edit),
-                    none => copied(
+                match (lends, read_before(p, body, f, taken)) {
+                    (some(edit), _) => with_lent(problem, edit),
+                    (none, some(help)) => problem.with_help(help),
+                    (none, none) => copied(
                         p,
                         body,
                         problem,
@@ -73,9 +75,10 @@ impl Report {
                     val message = "`{name}` was moved on line {line}";
                     Diagnostic.error("E0301", "R0323", again, message).note(at, "moved here")
                 };
-                match lends {
-                    some(edit) => with_lent(problem, edit),
-                    none => problem,
+                match (lends, read_before(p, body, f, taken)) {
+                    (some(edit), _) => with_lent(problem, edit),
+                    (none, some(help)) => problem.with_help(help),
+                    (none, none) => problem,
                 }
             },
         );
@@ -94,6 +97,7 @@ impl Report {
                 ("R0326", "cannot move an element out of `{around}`")
             }
             .Borrowed => ("R0326", "cannot move out of `{root}`: it is borrowed"),
+            .Captured => ("R0326", "cannot move out of `{root}`: the closure captured it"),
             .Wrapped(wrapper, ty) => {
                 val around = f.written(p, wrapper);
                 val what = if around == name { "the value" } else { "`{name}`" };
@@ -112,7 +116,9 @@ impl Report {
         mut problem = Diagnostic.error("E0303", rule, at, message);
         val is_param = why is .Borrowed && f.params.contains(place.local);
         val advice = "declare the parameter as `own {root}`";
-        if can_copy {
+        if read_before(p, body, f, s) is some(help) {
+            problem = problem.with_help(help);
+        } else if can_copy {
             val more = if is_param { ", or {advice}" } else { "" };
             problem = copied(p, body, problem, name, s.of, more);
         } else if is_param {
@@ -171,10 +177,17 @@ impl Report {
             .Name(_) => "`{f.locals[loan.local].name}`",
             .Loop(_) => "the `for` loop",
             .Index(_, _, _, _, _) => "this index",
+            .Closure(_, _) => "the closure",
+            .AsFunction => "the same call",
         };
         val at = root_of(body, u.of);
         // The call that lends it as well is reported (R0379).
         if u.how == .Move && self.problems.any(fn(d) => d.at == at && d.rule == "R0379") { return; }
+        // What the closure borrows is wrong already.
+        if loan.by is .Closure(_, _)
+            && self.problems.any(fn(d) => d.at == loan.at && d.code == "E0310") {
+            return;
+        }
         val line = p.packages.sources.start(loan.at).line;
         val where_it_is = if line == p.packages.sources.start(at).line {
             ""
@@ -183,7 +196,10 @@ impl Report {
         };
         val how = if changes { " as `mut`" } else { "" };
         val message = "cannot {verb} `{name}` while it is borrowed{how} by {who}{where_it_is}";
-        val rule = if changes { "R0370" } else { "R0371" };
+        val rule = match loan.by {
+            .Closure(_, in_chain) => if in_chain { "R0451" } else { "R0438" }
+            _ => if changes { "R0370" } else { "R0371" }
+        };
         self.add(Diagnostic.error("E0310", rule, at, message).note(loan.at, "borrowed here"));
     }
 
@@ -200,6 +216,27 @@ impl Report {
                 Diagnostic.error("E0310", "R0370", at, message)
             },
         );
+    }
+
+    /// R0441 and R0452: a closure that runs later changes this variable, which it captured.
+    fn outlives(mut self, p: Program, body: Body, f: Function, s: Step, l: Id<Local>) -> () {
+        val in_chain = f.kept == some(.Chained);
+        val (rule, why, help) = if in_chain {
+            (
+                "R0452",
+                "the chain runs this closure later",
+                "write a `for` loop, or combine the values with `fold`",
+            )
+        } else {
+            (
+                "R0441",
+                "this closure outlives the call",
+                "return the value from the closure, or share it with `Rc<Cell<T>>`",
+            )
+        };
+        val message = "{why}, so it can't change `{f.locals[l].name}`";
+        val at = root_of(body, s.of);
+        self.add(Diagnostic.error("E0305", rule, at, message).with_help(help));
     }
 
     // ---- Variables without a value -------------------------------------------------
@@ -273,6 +310,61 @@ fn is_lent_to_same_call(body: Body, f: Function, t: TakenTwice) -> Bool {
     steps.any(fn(s) => body.exprs[s.of].at.contains(body.exprs[step_at(f, t.taken).of].at))
 }
 
+/// The closure that gets the value of a step, with its number in the function.
+fn closure_with(f: Function, taken: Step) -> Option<Int> {
+    val v = match taken.kind {
+        .Let(v, _) => v,
+        _ => return none,
+    };
+    f.blocks
+        .ids()
+        .flat_map(fn(b) => f.blocks[b].steps.copy())
+        .filter_map(
+            fn(s) => match s.kind {
+                .Let(_, .Closure(n, values)) if values.contains(v) => some(n),
+                _ => none,
+            },
+        )
+        .first()
+}
+
+/// The advice for a closure that takes a variable and only reads one plain field of it: to read
+/// the field before the closure.
+fn read_before(p: Program, body: Body, f: Function, taken: Step) -> Option<Str> {
+    val n = try closure_with(f, taken);
+    val l = match body.exprs[taken.of].kind {
+        .Local(l) => l,
+        _ => return none,
+    };
+    val closures = body.exprs.ids().filter(
+        fn(e) => body.exprs[e].kind is .Closure(_)
+            && body.exprs[e].at.contains(body.exprs[taken.of].at),
+    );
+    val around = try closures.max_by_key(fn(e) => body.exprs[e].at.start);
+    val inside = body.exprs.ids().filter(fn(e) => body.exprs[around].at.contains(body.exprs[e].at));
+    val uses = inside.filter(fn(e) => body.exprs[e].kind is .Local(x) && x == l);
+    val fields = inside.filter(fn(e) => body.exprs[e].kind is .Field(of, _) && uses.contains(of));
+    val first = try fields.first();
+    val position = field_of(body, first);
+    if fields.len() != uses.len() || !fields.all(fn(e) => field_of(body, e) == position) {
+        return none;
+    }
+    val facts = f.closures[n].facts[body.exprs[first].ty];
+    if !facts.map_or(false, fn(known) => known.kind == Kind.Plain) { return none; }
+    val path = p.text(body.exprs[first].at);
+    val name = path.split(".").last() ?? path;
+    val field = if name == "{position ?? 0}" { "part" } else { name };
+    some(
+        "the closure only reads `{path}`: write `val {field} = {path};` before it, and use `{field}` inside",
+    )
+}
+
+/// Which field an expression names.
+fn field_of(body: Body, e: Id<Expr>) -> Option<Int> => match body.exprs[e].kind {
+    .Field(_, position) => some(position),
+    _ => none,
+};
+
 /// The edit that lends a value to a pattern, for a step that moves a part of it into a name with
 /// `mut` (R0217). `none` for every other step, and for a value that can't change.
 fn lends_instead(p: Program, body: Body, f: Function, taken: Step) -> Option<Edit> {
@@ -315,9 +407,12 @@ fn copied(
     more: Str,
 ) -> Diagnostic {
     val at = body.exprs[e].at;
-    // `T { name }` needs the name of the field as well.
+    // `T { name }` needs the name of the field as well, and `fn[name]()` that of the captured
+    // variable, which is declared there.
     val text = if body.short_fields.contains(at) {
         "{name}: {name}.copy()"
+    } else if body.locals.ids().any(fn(l) => body.locals[l].at == at) {
+        "{name} = {name}.copy()"
     } else {
         "{name}.copy()"
     };

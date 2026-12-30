@@ -68,11 +68,16 @@ impl Builder {
     /// Leaves the function with a value, or with an error.
     fn leave(mut self, p: Program, v: Id<Value>, at: Span, of: Id<Expr>, is_error: Bool) -> () {
         mut out = v;
-        if self.fails != p.types.known.never {
-            out = self.make(.Variant(if is_error { ERR } else { OK }, [v]), self.result, at, of);
+        if self.now.fails != p.types.known.never {
+            out = self.make(
+                .Variant(if is_error { ERR } else { OK }, [v]),
+                self.now.result,
+                at,
+                of,
+            );
         }
         // The list stays for the other branches.
-        for l in self.in_use.reversed() { self.end(l, at, of); }
+        for l in self.now.in_use.reversed() { self.end(l, at, of); }
         self.finish(.Return(out));
     }
 
@@ -87,9 +92,9 @@ impl Builder {
         e: Id<Expr>,
     ) -> Option<Id<Value>> {
         val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
-        val both = self.values[call].ty;
+        val both = self.now.values[call].ty;
         val whole = Place.whole(self.put(call, both, at, e));
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         val (blocks, _) = self.apart(p, whole, both, [OK, ERR], body, e);
         self.open(blocks[1], length);
         val error = self.make(.Use(self.in_variant(p, whole, both, ERR)), errors, at, e);
@@ -112,10 +117,10 @@ impl Builder {
     /// Sends an error to the innermost `try` or `catch`. Afterwards no block is open.
     fn handle(mut self, p: Program, body: Body, v: Id<Value>, from: Id<Type>, e: Id<Expr>) -> () {
         val at = body.exprs[e].at;
-        val handler = self.handlers.pop() ?? panic("a call that can fail has a mark (R0715)");
+        val handler = self.now.handlers.pop() ?? panic("a call that can fail has a mark (R0715)");
         match handler.copy() {
             .Leave(ways, context) => {
-                val error = self.as_error(p, body, v, from, self.fails, ways, e);
+                val error = self.as_error(p, body, v, from, self.now.fails, ways, e);
                 // The text isn't in the `try`: its own errors go to the handler around it.
                 match context {
                     some(text) => {
@@ -125,15 +130,15 @@ impl Builder {
                     }
                     none => self.leave(p, error, at, e, is_error: true),
                 }
-                self.handlers.push(handler);
+                self.now.handlers.push(handler);
             }
             .Catch(c) => {
-                val ty = self.locals[c.error].ty;
+                val ty = self.now.locals[c.error].ty;
                 val error = if from == ty { v } else { self.make(.Widen(v), ty, at, e) };
                 self.step(.Store(Place.whole(c.error), error), at, e);
                 mut block = c.block;
                 self.go_out(&block, c.length, at, e);
-                self.handlers.push(.Catch(Caught { block, ..c }));
+                self.now.handlers.push(.Catch(Caught { block, ..c }));
             }
         }
     }
@@ -148,7 +153,7 @@ impl Builder {
         e: Id<Expr>,
     ) -> Option<Id<Value>> {
         val at = body.exprs[e].at;
-        val ty = self.values[error].ty;
+        val ty = self.now.values[error].ty;
         val whole = self.put(error, ty, at, e);
         val waiting = try self.lent(p, body, text, .Borrow);
         val now = self.make(.Use(Place.whole(whole)), ty, at, e);
@@ -183,7 +188,7 @@ impl Builder {
         if own_ways.len() == 1 { return self.one_error(p, v, own_ways[0], want, at, e); }
         val whole = Place.whole(self.put(v, from, at, e));
         val changed = self.temporary(want);
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         val all = (0..members.len()).to_list();
         val (blocks, _) = self.apart(p, whole, from, all, body, e);
         mut join: Option<Id<Block>> = none;
@@ -228,9 +233,9 @@ impl Builder {
         ways: List<Way>,
         context: Option<Id<Expr>>,
     ) -> Option<Id<Value>> {
-        self.handlers.push(.Leave(ways.copy(), context));
+        self.now.handlers.push(.Leave(ways.copy(), context));
         val v = self.value(p, body, value);
-        _ = self.handlers.pop();
+        _ = self.now.handlers.pop();
         v
     }
 
@@ -244,7 +249,7 @@ impl Builder {
         e: Id<Expr>,
     ) -> () {
         val v = self.value(p, body, error) ?? return;
-        val new = self.as_error(p, body, v, body.exprs[error].ty, self.fails, ways, e);
+        val new = self.as_error(p, body, v, body.exprs[error].ty, self.now.fails, ways, e);
         self.leave(p, new, body.exprs[e].at, e, is_error: true);
     }
 
@@ -263,19 +268,19 @@ impl Builder {
         if errors == p.types.known.never { return self.value(p, body, value); }
         val ty = body.exprs[e].ty;
         val result = if ty == p.types.known.unit { none } else { some((self.temporary(ty), ty)) };
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         self.learn(p, errors);
         val error = self.new_local(errors);
-        self.handlers.push(.Catch(Caught { error, block: none, length }));
+        self.now.handlers.push(.Catch(Caught { error, block: none, length }));
         mut join: Option<Id<Block>> = none;
         if self.branch(p, body, some(value), result).is_some() { self.go_to(&join); }
-        val block = match self.handlers.pop() {
+        val block = match self.now.handlers.pop() {
             some(.Catch(c)) => c.block,
             _ => panic("each form takes its own handler away"),
         };
         if block is some(b) {
             self.open(b, length);
-            self.in_use.push(error);
+            self.now.in_use.push(error);
             if self.recovered(p, body, error, handler, result, length, e).is_some() {
                 self.end_since(length, body.exprs[e].at, e);
                 self.go_to(&join);
@@ -305,7 +310,7 @@ impl Builder {
                 self.branch(p, body, some(other), result)
             }
             .Named(l, block) => {
-                if self.locals[error].ty == body.locals[l].ty {
+                if self.now.locals[error].ty == body.locals[l].ty {
                     _ = self.bind(p, body, l, place, e, none);
                 } else {
                     _ = self.bind_error(p, body, l, place, e, none);
@@ -334,7 +339,7 @@ impl Builder {
         length: Int,
         e: Id<Expr>,
     ) -> Option<Id<Value>> {
-        val set = self.learned.solver.types.members(self.locals[place.local].ty).copy();
+        val set = self.learned.solver.types.members(self.now.locals[place.local].ty).copy();
         mut rows: List<Row> = [];
         mut cases: List<Case> = [];
         for i, a in arms.enumerate() {
@@ -373,8 +378,12 @@ impl Builder {
         known: Option<Id<Local>>,
     ) -> Id<Local> {
         val to = known ?? self.new_name(l);
-        val (at, from, want) = (body.locals[l].at, self.locals[error.local].ty, body.locals[l].ty);
-        val length = self.in_use.len();
+        val (at, from, want) = (
+            body.locals[l].at,
+            self.now.locals[error.local].ty,
+            body.locals[l].ty,
+        );
+        val length = self.now.in_use.len();
         val ways = self.learned.solver.types.members(from).map(
             fn(t) => Way { from: t, to: want, by: if t == want { .Same } else { .AsTrait } },
         );
@@ -382,8 +391,8 @@ impl Builder {
         val new = self.as_error(p, body, v, from, want, ways, e);
         self.step(.Store(Place.whole(to), new), at, e);
         self.end_since(length, at, e);
-        self.in_use.push(to);
-        self.variables[l.index()].1 = to;
+        self.now.in_use.push(to);
+        self.now.variables[l.index()] = some(to);
         to
     }
 
@@ -404,7 +413,9 @@ impl Builder {
         self.learn(p, ty);
         mut now = value;
         while body.exprs[now].kind.part_of() is some(of) {
-            if body.exprs[now].kind is .Held(_) { return self.facts[ty].map_or(false, is_moved); }
+            if body.exprs[now].kind is .Held(_) {
+                return self.now.facts[ty].map_or(false, is_moved);
+            }
             now = of;
         }
         false
@@ -414,11 +425,11 @@ impl Builder {
     fn there(mut self, p: Program, body: Body, value: Id<Expr>, e: Id<Expr>) -> Option<Id<Value>> {
         val (at, ty) = (body.exprs[e].at, body.exprs[value].ty);
         val whole = Place.whole(self.stored(try self.value(p, body, value), body, value));
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         val (yes, no) = self.if_there(p, body, whole, ty, e);
         self.open(no, length);
-        self.learn(p, self.success);
-        val nothing = self.make(.Variant(NONE, []), self.success, at, e);
+        self.learn(p, self.now.success);
+        val nothing = self.make(.Variant(NONE, []), self.now.success, at, e);
         self.leave(p, nothing, at, e, is_error: false);
         self.open(yes, length);
         some(self.make(.Use(self.in_variant(p, whole, ty, SOME)), body.exprs[e].ty, at, e))
@@ -436,7 +447,7 @@ impl Builder {
         val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
         val result = self.temporary(ty);
         val whole = Place.whole(self.stored(try self.value(p, body, left), body, left));
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         val (yes, no) = self.if_there(p, body, whole, body.exprs[left].ty, e);
         mut join: Option<Id<Block>> = none;
         self.open(yes, length);
@@ -469,7 +480,7 @@ impl Builder {
         } else {
             try self.place(p, body, of)
         };
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         val (yes, no) = if is_entry {
             self.if_entry(p, whole, body, of)
         } else {
@@ -482,9 +493,9 @@ impl Builder {
         };
         mut join: Option<Id<Block>> = none;
         self.open(yes, length);
-        self.held_in.push((of, inside));
+        self.now.held_in.push((of, inside));
         val found = self.value(p, body, value);
-        _ = self.held_in.pop();
+        _ = self.now.held_in.pop();
         if found is some(v) {
             val new = if wraps { self.make(.Variant(SOME, [v]), ty, at, e) } else { v };
             self.step(.Store(result.copy(), new), at, e);

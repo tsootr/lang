@@ -53,6 +53,28 @@
 //! What a `subscript` lends is a part of its first argument, but only the `subscript` knows
 //! which one. So it counts as every part of it.
 //!
+//! # Closures
+//!
+//! A closure is a function of its own, with what it captures as its first parameters. It stands
+//! in the function around it, and a step makes a value of it:
+//!
+//! ```text
+//! each(xs, fn(x) { n += x; });
+//!
+//!     open tmp1: lend n
+//!     v0 = lend tmp1
+//!     v1 = closure 0 (v0)
+//!     tmp2 = v1
+//!     v2 = borrow xs
+//!     v3 = borrow tmp2
+//!     v4 = each(v2, v3)
+//!     end tmp2
+//!     close tmp1
+//! ```
+//!
+//! One that outlives the expression around it takes the values, with a `use` of each. Any other
+//! borrows the variables, up to the `close` behind its call or its chain.
+//!
 //! # Two forms
 //!
 //! `lower` writes `use p` where the program needs the value of a place, and an
@@ -85,7 +107,7 @@
 
 import ~/base.{Id, Span, Table};
 import ~/check;
-import ~/check.{Arithmetic, Body, Comparison, Expr, Format, TypeArguments};
+import ~/check.{Arithmetic, Body, Comparison, Expr, Format, Kept, NumberFunction, TypeArguments};
 import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction};
 import ~/types.{Type, WholeNumber};
 
@@ -95,7 +117,10 @@ pub struct Function {
     pub name: Str,
     /// The tree that it comes from.
     pub body: Id<Body>,
-    /// The locals for the parameters, in their order.
+    /// For a closure, what becomes of it.
+    pub kept: Option<Kept>,
+    /// The locals for the parameters, in their order. For a closure, what it captures comes
+    /// first.
     pub params: List<Id<Local>>,
     pub result: Id<Type>,
     pub locals: Table<Local>,
@@ -106,6 +131,8 @@ pub struct Function {
     /// What is known about the type of each local, each value and each place, and
     /// about the parts of a type of which a part is used.
     pub facts: Map<Id<Type>, Facts>,
+    /// The closures in it, without those in another one of them.
+    pub closures: List<Function>,
 }
 
 /// What the steps of a function depend on in a type. The bounds of the function decide it for
@@ -167,6 +194,9 @@ pub enum Owner {
     /// The caller, who gets it back with its changes (R0337). So it can be moved out only if
     /// a new value follows (R0327).
     Returned,
+    /// The closure that captured it, or the variable that the closure borrows. The next call
+    /// needs it again, so it can't be moved out (R0326).
+    Captured(changes: Bool),
 }
 
 /// What one step makes and others use. It never changes.
@@ -226,12 +256,19 @@ pub enum Borrower {
         arguments: List<Id<Value>>,
         changes: Bool,
     ),
+    /// A closure that uses this variable. In a chain, it borrows the variable until the chain
+    /// is used up.
+    Closure(changes: Bool, in_chain: Bool),
+    /// A call that gets the function in the place as one of another type.
+    AsFunction,
 }
 
 impl Borrower {
     /// Whether the place can change through it.
     pub fn can_change(self) -> Bool => match self {
         .Name(changes) | .Loop(changes) | .Index(_, _, _, _, changes) => changes,
+        .Closure(changes, _) => changes,
+        .AsFunction => false,
     };
 }
 
@@ -275,6 +312,13 @@ pub enum Op {
     /// An argument for each parameter, `self` first. What is only lent comes from `Borrow` or
     /// `Lend`, except for a plain value without a place.
     Call(Id<DeclaredFunction>, Id<TypeArguments>, List<Id<Value>>),
+    /// The closure with this number in the function, and what it captures.
+    Closure(Int, List<Id<Value>>),
+    Function(FunctionValue),
+    /// A function as one of another type that it fits. It is taken or lent.
+    AsFunction(Id<Value>),
+    /// The call of a function value, which is lent. Each argument is as in `Call`.
+    CallValue(Id<Value>, List<Id<Value>>),
     /// The text of a value that is lent.
     Show(Id<Value>, Format),
     /// One text of these parts, with a value between each two of them.
@@ -295,6 +339,16 @@ pub enum Op {
     Find(Place, Id<Value>),
     /// Something that lists, maps or iterators do, with what it needs.
     Collection(OnCollection, List<Id<Value>>),
+}
+
+/// A function that is used as a value.
+@derive(Plain, Eq, Debug)
+pub enum FunctionValue {
+    Declared(Id<DeclaredFunction>, Id<TypeArguments>),
+    /// A tuple struct, or the variant with this position.
+    Maker(Option<Int>),
+    /// One that an enum has because of `@repr(Int)`.
+    Numbered(NumberFunction),
 }
 
 /// What the language itself does with lists, maps and iterators.
@@ -530,7 +584,14 @@ impl Op {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) | .LeftOut(_) => [],
         .Which(_) | .Length(_) => [],
         .Find(_, key) => [key],
-        .Collection(_, values) => values.copy(),
+        .Collection(_, values) | .Closure(_, values) => values.copy(),
+        .Function(_) => [],
+        .CallValue(f, values) => {
+            mut all = [f];
+            all.extend(values.copy());
+            all
+        }
+        .AsFunction(v) => [v],
         .Widen(v) | .AsTrait(v) => [v],
         .Explain(e, text) => [e, text],
         .Make(values) | .Variant(_, values) | .Call(_, _, values) | .Join(_, values) => {
@@ -557,12 +618,13 @@ impl Op {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
         .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
         .Which(_) | .Widen(_) | .AsTrait(_) | .Explain(_, _) => false,
+        .Closure(_, _) | .Function(_) | .AsFunction(_) => false,
         .Single(operator, _) => operator == .Negate || operator == .Convert,
         .Arithmetic(_, operator, _) => match operator {
             .WrapAdd | .WrapSubtract | .WrapMultiply | .And | .Or | .Xor => false,
             _ => true,
         }
-        .LeftOut(_) | .Call(_, _, _) | .Show(_, _) | .Print(_) => true,
+        .LeftOut(_) | .Call(_, _, _) | .CallValue(_, _) | .Show(_, _) | .Print(_) => true,
     };
 }
 

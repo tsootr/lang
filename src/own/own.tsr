@@ -42,8 +42,7 @@
 //!
 //! # What isn't here yet
 //!
-//! What closures capture (E0305), what tasks
-//! share (E0901), and what a panic destroys (R2009).
+//! What tasks share (E0901), and what a panic destroys (R2009).
 
 import ~/check.{Bodies, Body};
 import ~/diag.{Diagnostic};
@@ -65,13 +64,21 @@ pub fn check_ownership(p: Program, bodies: Bodies, own functions: Functions) -> 
     (Functions { all, ..functions }, problems)
 }
 
-/// Checks one function, and gives it with its drops.
+/// Checks one function and the closures in it. If all of them are right, it gets its drops.
 fn check_function(p: Program, body: Body, own f: Function) -> (Function, List<Diagnostic>) {
-    mut report = Report { problems: [] };
-    val paths = Paths.of(f);
-    mut effects = effects_of(f, paths);
-    check_owners(p, body, f, &report);
-    val (decided, twice) = decide_uses(f, paths, &effects);
+    mut problems: List<Diagnostic> = [];
+    mut new = f;
+    new.closures = new.closures.map(fn(c) {
+        val (checked, found) = check_function(p, body, c.copy());
+        problems.extend(found);
+        checked
+    });
+    mut report = Report { problems };
+    val paths = Paths.of(new);
+    mut effects = effects_of(new, paths);
+    check_owners(p, body, new, &report);
+    check_captures(p, body, new, &report);
+    val (decided, twice) = decide_uses(new, paths, &effects);
     for t in twice { report.taken_twice(p, body, decided, t); }
     check_borrows(p, body, decided, &report);
     if !report.problems.is_empty() { return (decided, report.problems); }
@@ -90,6 +97,24 @@ fn check_owners(p: Program, body: Body, f: Function, mut report: Report) -> () {
                 && why_fixed(f, place) is some(why) {
                 report.fixed(p, body, f, s, why);
             }
+        }
+    }
+}
+
+/// R0441 and R0452: a closure that runs later can't change the variables around it.
+fn check_captures(p: Program, body: Body, f: Function, mut report: Report) -> () {
+    if f.kept.is_none() { return; }
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            val changes = match s.kind {
+                .Store(_, _) | .Let(_, .Lend(_)) => true,
+                .Open(_, by) => by.can_change(),
+                _ => false,
+            };
+            if !changes { continue; }
+            val place = s.kind.place() ?? continue;
+            val l = f.whole(place).local;
+            if f.locals[l].owner is .Captured(false) { report.outlives(p, body, f, s, l); }
         }
     }
 }

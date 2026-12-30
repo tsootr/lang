@@ -1,6 +1,17 @@
-import ~/base.{Id, Span, Table};
+import ~/base.{Along, Id, Span, Table};
 import ~/check;
-import ~/check.{Bodies, Body, BodyOf, count_params, Expr, LocalKind};
+import ~/check.{
+    Bodies,
+    Body,
+    BodyOf,
+    Captures,
+    closures_of,
+    count_params,
+    Expr,
+    Kept,
+    LocalKind,
+    Pattern,
+};
 import ~/sir.{
     Block,
     End,
@@ -18,30 +29,45 @@ import ~/sir.{
     StepKind,
     Value,
 };
-import ~/traits.{Implementations};
 import ~/types.{Program, Type};
 
 /// Makes the SIR of one function after the other.
 struct Builder {
     /// What was found out about types so far.
     learned: Learned,
-    /// The same for the types of this function.
+    /// The names of patterns in this body that stand for their part also if it is plain: those
+    /// that a `for mut` changes in its place, and those that a `subscript` lends.
+    shares: Set<Id<check.Local>>,
+    /// The closures of this body.
+    captures: Map<Id<Expr>, Captures>,
+    /// The closure in which each variable of this body is declared.
+    declared_in: Along<check.Local, Option<Id<Expr>>>,
+    /// The function that is made: the body itself, or a closure in it.
+    now: InWork,
+}
+
+/// A function that isn't finished.
+struct InWork {
+    /// The tree that it comes from.
+    body: Id<Body>,
+    /// The facts about the types in it.
     facts: Map<Id<Type>, Facts>,
     locals: Table<Local>,
     values: Table<Value>,
     blocks: Table<Block>,
+    /// The closures in it that are finished.
+    closures: List<Function>,
     /// The block that gets the next step.
     block: Id<Block>,
     /// The locals in use, in the order in which they were filled. They are
     /// destroyed in reverse (R2003).
     in_use: List<Id<Local>>,
-    /// The local of each variable.
-    variables: List<(Id<check.Local>, Id<Local>)>,
+    /// Those of them through which closures borrow.
+    borrowed: Set<Id<Local>>,
+    /// The local of each variable of the body, if this function has it.
+    variables: List<Option<Id<Local>>>,
     /// The names of patterns that have used this local.
     named: Set<Id<check.Local>>,
-    /// The names of patterns that stand for their part also if it is plain: those that a
-    /// `for mut` changes in its place, and those that a `subscript` lends.
-    shares: Set<Id<check.Local>>,
     /// The loops around this place. The last one is the innermost.
     loops: List<Around>,
     /// The type that the function gives if it succeeds, what it can fail with, and both as one.
@@ -54,84 +80,148 @@ struct Builder {
     held_in: List<(Id<Expr>, Place)>,
 }
 
-impl Builder {
-    /// Before the first body.
-    fn new(p: Program, implementations: Implementations) -> Builder {
+impl InWork {
+    /// A function that gives values of the type `success` or fails with these errors. The type `result` is both as one.
+    fn new(body: Id<Body>, success: Id<Type>, errors: Id<Type>, result: Id<Type>) -> InWork {
         mut blocks: Table<Block> = Table.new();
         val block = blocks.add(Block { steps: [], end: .Missing });
-        Builder {
-            learned: Learned.new(p, implementations),
+        InWork {
+            body,
             facts: [:],
             locals: Table.new(),
             values: Table.new(),
             blocks,
+            closures: [],
             block,
             in_use: [],
+            borrowed: Set.new(),
             variables: [],
             named: Set.new(),
-            shares: Set.new(),
             loops: [],
-            success: p.types.known.unit,
-            fails: p.types.known.never,
-            result: p.types.known.unit,
+            success,
+            fails: errors,
+            result,
             handlers: [],
             held_in: [],
         }
     }
 
-    /// Lowers one body. The variables of the tree are its first locals, and the parameters are
-    /// the first of them.
+    /// The finished function.
+    fn function(
+        own self,
+        name: Str,
+        kept: Option<Kept>,
+        own params: List<Id<Local>>,
+    ) -> Function => Function {
+        name,
+        body: self.body,
+        kept,
+        params,
+        result: self.result,
+        locals: self.locals,
+        values: self.values,
+        blocks: self.blocks,
+        facts: self.facts,
+        closures: self.closures,
+    };
+}
+
+impl Builder {
+    /// Before the first body.
+    fn new(p: Program, bodies: Bodies) -> Builder => Builder {
+        learned: Learned.new(p, bodies.implementations),
+        shares: Set.new(),
+        captures: [:],
+        declared_in: Along.new(Table.new(), fn(_, _) => none),
+        now: nothing(p, bodies),
+    };
+
+    /// Lowers one body. The parameters are the first variables of the tree.
     fn body(mut self, p: Program, bodies: Bodies, id: Id<Body>) -> Function
         ensures is_right(p, result)
     {
         self.learned.at(p, bodies.all[id].place);
-        self.facts.clear();
-        // `own` can add variables of this type.
-        self.learn(p, p.types.known.bool);
-        self.values = Table.new();
-        self.blocks = Table.new();
-        self.block = self.blocks.add(Block { steps: [], end: .Missing });
-        self.locals = Table.new();
-        self.variables.clear();
-        self.named = Set.new();
         self.shares = names_lent(bodies.all[id]);
-        for l in bodies.all[id].locals.ids() {
-            val now = self.locals.add(Local {
-                name: bodies.all[id].locals[l].name.copy(),
-                ty: bodies.all[id].locals[l].ty,
-                owner: owner_of(bodies.all[id].locals[l].kind),
-                variable: some(l),
-                starts_empty: false,
-                stands_for: none,
-            });
-            self.variables.push((l, now));
-            self.learn(p, bodies.all[id].locals[l].ty);
-        }
-        val params = self.variables.slice(0..count_params(p, bodies.all[id])).map(fn(v) => v.1);
-        self.in_use = params.filter(fn(l) => self.locals[l].owner == .Function);
-        val of = bodies.all[id].value;
-        self.success = self.learned.settled(p, result_of(p, bodies.all[id]));
+        self.captures = closures_of(p, bodies.all[id]);
+        self.declared_in = bodies.all[id].closures_of_locals(self.captures.keys().to_list());
         val errors = match bodies.all[id].of {
             .Function(f) => p.functions[f].errors,
             // R2407
             .Test(_) => self.any_error(p),
             _ => p.types.known.never,
         };
-        self.fails = self.learned.settled(p, errors);
-        self.result = self.with_errors(p, self.success, self.fails);
-        self.learn(p, self.result);
-        if self.value(p, bodies.all[id], of) is some(v) {
-            self.leave(p, v, bodies.all[id].exprs[of].at, of, is_error: false);
+        self.now = self.begin_function(p, id, result_of(p, bodies.all[id]), errors);
+        self.declare(p, bodies.all[id], none);
+        val count = count_params(p, bodies.all[id]);
+        val params = bodies.all[id].locals.ids().slice(0..count).map(fn(l) => self.local_of(l));
+        self.function_body(p, bodies.all[id], params, [], bodies.all[id].value);
+        val next = nothing(p, bodies);
+        val made = self.now;
+        self.now = next;
+        made.function(name_of(p, bodies.all[id].of), none, params)
+    }
+
+    /// The beginning of a function with this result and these errors.
+    fn begin_function(
+        mut self,
+        p: Program,
+        body: Id<Body>,
+        result: Id<Type>,
+        errors: Id<Type>,
+    ) -> InWork {
+        val success = self.learned.settled(p, result);
+        val all = self.learned.settled(p, errors);
+        InWork.new(body, success, all, self.with_errors(p, success, all))
+    }
+
+    /// Adds the variables that are declared in this closure, or in none, as the locals of the
+    /// new function.
+    fn declare(mut self, p: Program, body: Body, closure: Option<Id<Expr>>) -> () {
+        // `own` can add variables of this type.
+        self.learn(p, p.types.known.bool);
+        self.learn(p, self.now.result);
+        for l in body.locals.ids() {
+            val is_here = self.declared_in[l] == closure;
+            self.now.variables.push(
+                if is_here {
+                    some(self.variable(p, body, l, owner_of(body.locals[l].kind)))
+                } else {
+                    none
+                },
+            );
         }
-        Function {
-            name: name_of(p, bodies.all[id].of),
-            body: id,
-            params,
-            result: self.result,
-            locals: self.locals.take(),
-            values: self.values.take(),
-            blocks: self.blocks.take(),
-            facts: self.facts.copy(),
+    }
+
+    /// A new local for a variable.
+    fn variable(mut self, p: Program, body: Body, l: Id<check.Local>, owner: Owner) -> Id<Local> {
+        self.learn(p, body.locals[l].ty);
+        self.now.locals.add(Local {
+            name: body.locals[l].name.copy(),
+            ty: body.locals[l].ty,
+            owner,
+            variable: some(l),
+            starts_empty: false,
+            stands_for: none,
+        })
+    }
+
+    /// The steps of a whole function, whose parameters are there. These patterns take some of them
+    /// apart.
+    fn function_body(
+        mut self,
+        p: Program,
+        body: Body,
+        params: List<Id<Local>>,
+        patterns: List<(Id<Pattern>, Id<Local>)>,
+        of: Id<Expr>,
+    ) -> () {
+        self.now.in_use.extend(params.filter(fn(l) => self.now.locals[l].owner == .Function));
+        for (q, whole) in patterns {
+            _ = self.take_apart(p, body, Place.whole(whole), q, of)
+                ?? panic("a parameter takes every value (R0434)");
+        }
+        if self.value(p, body, of) is some(v) {
+            self.leave(p, v, body.exprs[of].at, of, is_error: false);
         }
     }
 
@@ -139,14 +229,14 @@ impl Builder {
 
     /// Notes the facts about a type of the function.
     fn learn(mut self, p: Program, t: Id<Type>) -> () {
-        if self.facts.contains_key(t) { return; }
-        self.facts[t] = self.learned.of(p, t);
+        if self.now.facts.contains_key(t) { return; }
+        self.now.facts[t] = self.learned.of(p, t);
     }
 
     /// Whether a value of the type needs nothing when it is left alone.
     fn is_plain(mut self, p: Program, t: Id<Type>) -> Bool {
         self.learn(p, t);
-        self.facts[t].map_or(false, fn(facts) => facts.kind == Kind.Plain)
+        self.now.facts[t].map_or(false, fn(facts) => facts.kind == Kind.Plain)
     }
 
     /// A part of a place whose type is `t`. What is left beside it is destroyed later, so all
@@ -165,12 +255,12 @@ impl Builder {
 
     /// Adds a step to the block that is being filled.
     fn step(mut self, own kind: StepKind, at: Span, of: Id<Expr>) -> () {
-        self.blocks[self.block].steps.push(Step { kind, at, of });
+        self.now.blocks[self.now.block].steps.push(Step { kind, at, of });
     }
 
     /// The value that a new step makes. Its type is known already.
     fn make(mut self, own op: Op, ty: Id<Type>, at: Span, of: Id<Expr>) -> Id<Value> {
-        val v = self.values.add(Value { ty });
+        val v = self.now.values.add(Value { ty });
         self.step(.Let(v, op), at, of);
         v
     }
@@ -184,35 +274,36 @@ impl Builder {
     // ---- Blocks ------------------------------------------------------------------
 
     /// A block that something will lead to.
-    fn new_block(mut self) -> Id<Block> => self.blocks.add(Block { steps: [], end: .Missing });
+    fn new_block(mut self) -> Id<Block> => self.now.blocks.add(Block { steps: [], end: .Missing });
 
     /// Ends the open block.
     fn finish(mut self, own end: End) -> () {
-        self.blocks[self.block].end = end;
+        self.now.blocks[self.now.block].end = end;
     }
 
     /// Opens a block. The one before is finished. `length` is how many locals
     /// are in use on the way to it: a branch that left the function hasn't
     /// taken its own out of the list.
     fn open(mut self, b: Id<Block>, length: Int) -> () {
-        self.block = b;
-        self.in_use.truncate(length);
+        self.now.block = b;
+        self.now.in_use.truncate(length);
     }
 
     // ---- Locals ------------------------------------------------------------------
 
     /// The local of a variable.
-    fn local_of(self, l: Id<check.Local>) -> Id<Local> => self.variables[l.index()].1;
+    fn local_of(self, l: Id<check.Local>) -> Id<Local> => self.now.variables[l.index()]
+        ?? panic("the function around a closure lends or gives it its variables");
 
     /// A new local that is in use from now on. The caller fills it.
     fn temporary(mut self, ty: Id<Type>) -> Id<Local> {
         val l = self.new_local(ty);
-        self.in_use.push(l);
+        self.now.in_use.push(l);
         l
     }
 
     /// One that comes into use later.
-    fn new_local(mut self, ty: Id<Type>) -> Id<Local> => self.locals.add(Local {
+    fn new_local(mut self, ty: Id<Type>) -> Id<Local> => self.now.locals.add(Local {
         name: "",
         ty,
         owner: .Function,
@@ -223,25 +314,25 @@ impl Builder {
 
     /// Ends the locals that came into use since there were `length` of them.
     fn end_since(mut self, length: Int, at: Span, of: Id<Expr>) -> () {
-        while self.in_use.len() > length {
-            if self.in_use.pop() is some(l) { self.end(l, at, of); }
+        while self.now.in_use.len() > length {
+            if self.now.in_use.pop() is some(l) { self.end(l, at, of); }
         }
     }
 
     /// Ends one local. A loop or a `subscript` ends its borrow.
     fn end(mut self, l: Id<Local>, at: Span, of: Id<Expr>) -> () {
-        val is_borrow = self.locals[l].stands_for.is_some();
+        val is_borrow = self.now.locals[l].stands_for.is_some();
         self.step(if is_borrow { .Close(l) } else { .End(l) }, at, of);
     }
 
     /// Ends the borrows among the locals that came into use since there were `length` of them,
     /// except the last ones, which came after there were `last`.
     fn close_since(mut self, length: Int, last: Int, at: Span, of: Id<Expr>) -> () {
-        val all = self.in_use.slice(length..last);
+        val all = self.now.in_use.slice(length..last);
         for l in all.reversed() {
-            if self.locals[l].stands_for.is_none() { continue; }
+            if self.now.locals[l].stands_for.is_none() { continue; }
             self.end(l, at, of);
-            self.in_use.retain(fn(x) => x != l);
+            self.now.in_use.retain(fn(x) => x != l);
         }
     }
 
@@ -257,10 +348,16 @@ impl Builder {
     /// The same for a way out of a part of the code: the locals that came into use since there
     /// were `length` of them end. The list stays for the other ways.
     fn go_out(mut self, mut to: Option<Id<Block>>, length: Int, at: Span, of: Id<Expr>) -> () {
-        val ended = self.in_use.slice(length..self.in_use.len());
+        val ended = self.now.in_use.slice(length..self.now.in_use.len());
         for l in ended.reversed() { self.end(l, at, of); }
         self.go_to(&to);
     }
+}
+
+/// What the builder makes before the first body and after each one.
+fn nothing(p: Program, bodies: Bodies) -> InWork {
+    val known = p.types.known;
+    InWork.new(bodies.all.id(0), known.unit, known.never, known.unit)
 }
 
 /// Who destroys the value of a variable.

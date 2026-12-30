@@ -1,0 +1,171 @@
+import ~/base.{Id, Span};
+import ~/check;
+import ~/check.{Body, Captures, Closure, Expr, is_adapter, variables_in};
+import ~/sir.{Borrower, Function, Local, Op, Owner, Place, Value};
+import ~/syntax.{Convention};
+import ~/types.{FunctionType, Program, Type};
+
+// Closures and functions as values. A closure is lowered to a function of its own, whose first
+// parameters are what it captures. How it gets that depends on what becomes of it:
+//
+//     keep(fn() => xs.len())     v0 = use xs        it takes the list
+//                                v1 = closure 0 (v0)
+//
+//     ask(fn() => xs.len())      open tmp1: borrow xs
+//                                v0 = borrow tmp1   it borrows the list up to `close tmp1`
+//                                v1 = closure 0 (v0)
+impl Builder {
+    /// A closure as a value. In the function around it, the borrows stay open: they end with the
+    /// call or the chain that the closure is for.
+    fn closure(mut self, p: Program, body: Body, c: Closure, e: Id<Expr>) -> Option<Id<Value>> {
+        val captures = self.captures.get(e) ?? panic("every closure of the body is known");
+        val given = if !c.captures.is_empty() {
+            // R0442
+            try self.taken(p, body, c.captures.enumerate().map(fn((i, x)) => (i, x.1)))
+        } else if captures.kept == .Escapes {
+            // R0440
+            captures.all.map(fn(x) {
+                val ty = body.locals[x.local].ty;
+                self.learn(p, ty);
+                val place = Place.whole(self.local_of(x.local));
+                self.make(.Use(place), ty, body.exprs[x.named].at, x.named)
+            })
+        } else {
+            self.lent_to_closure(p, body, captures)
+        };
+        val number = self.now.closures.len();
+        val inside = self.function_of_closure(p, body, c, captures, number, e);
+        self.now.closures.push(inside);
+        some(self.make(.Closure(number, given), body.exprs[e].ty, body.exprs[e].at, e))
+    }
+
+    /// Lends the variables that a closure uses to it (R0438, R0450).
+    fn lent_to_closure(mut self, p: Program, body: Body, captures: Captures) -> List<Id<Value>> {
+        val in_chain = captures.kept == .Chained;
+        val lent = captures.all.map(fn(x) {
+            val ty = body.locals[x.local].ty;
+            self.learn(p, ty);
+            // R0452: in a chain, no change is allowed.
+            val by = Borrower.Closure(changes: x.changes && !in_chain, in_chain);
+            val place = Place.whole(self.local_of(x.local));
+            (self.kept_open(p, place, ty, by, body.exprs[x.named].at, x.named), x.copy())
+        });
+        lent.map(fn((l, x)) {
+            val place = Place.whole(l);
+            val op = if x.changes && !in_chain { Op.Lend(place) } else { .Borrow(place) };
+            self.make(op, body.locals[x.local].ty, body.exprs[x.named].at, x.named)
+        })
+    }
+
+    /// Borrows a place for a function value, for as long as somebody can call it.
+    fn kept_open(
+        mut self,
+        p: Program,
+        place: Place,
+        ty: Id<Type>,
+        own by: Borrower,
+        at: Span,
+        of: Id<Expr>,
+    ) -> Id<Local> {
+        val l = self.borrow(p, place, ty, by, at, of);
+        _ = self.now.borrowed.insert(l);
+        l
+    }
+
+    /// The function that a closure is.
+    fn function_of_closure(
+        mut self,
+        p: Program,
+        body: Body,
+        c: Closure,
+        captures: Captures,
+        number: Int,
+        e: Id<Expr>,
+    ) -> Function {
+        val form = self.function_type(body.exprs[e].ty);
+        val new = self.begin_function(p, self.now.body, form.result, form.errors);
+        val around = self.now;
+        self.now = new;
+        self.declare(p, body, some(e));
+        mut params: List<Id<Local>> = [];
+        for x in captures.all {
+            val changes = x.changes && captures.kept == .Lent && c.captures.is_empty();
+            val l = self.variable(p, body, x.local, .Captured(changes));
+            self.now.variables[x.local.index()] = some(l);
+            params.push(l);
+        }
+        mut apart: List<(Id<check.Pattern>, Id<Local>)> = [];
+        for (q, (how, ty)) in c.params.zip(form.params) {
+            val owner: Owner = match how {
+                .Borrow => .Caller,
+                .Change => .Returned,
+                .Own => .Function,
+            };
+            val l = match body.patterns[q].kind {
+                .Name(l) => self.local_of(l),
+                _ => {
+                    self.learn(p, ty);
+                    val whole = self.new_local(ty);
+                    apart.push((q, whole));
+                    if how == .Change {
+                        // R0434: they change the parts of the argument.
+                        for x in variables_in(body.patterns, q) { _ = self.shares.insert(x); }
+                    }
+                    whole
+                }
+            };
+            self.now.locals[l].owner = owner;
+            params.push(l);
+        }
+        self.function_body(p, body, params, apart, c.value);
+        val made = self.now;
+        self.now = around;
+        made.function("closure {number}", some(captures.kept), params)
+    }
+
+    // ---- Functions as values ---------------------------------------------------------
+
+    /// What a function type says.
+    fn function_type(self, t: Id<Type>) -> FunctionType => match self.learned.solver.types[t] {
+        .Function(f) => f.copy(),
+        _ => panic("a function value has a function type"),
+    };
+
+    /// A function in a place, lent to a call as one of another type.
+    fn lent_function(mut self, p: Program, body: Body, of: Id<Expr>, e: Id<Expr>) -> Option<Place> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[of].ty);
+        val place = try self.place(p, body, of);
+        self.learn(p, ty);
+        val l = self.kept_open(p, place, ty, .AsFunction, at, of);
+        val lent = self.make(.Borrow(Place.whole(l)), ty, at, of);
+        self.learn(p, body.exprs[e].ty);
+        val v = self.make(.AsFunction(lent), body.exprs[e].ty, at, e);
+        some(Place.whole(self.stored(v, body, e)))
+    }
+
+    /// The call of a function value.
+    fn call_value(
+        mut self,
+        p: Program,
+        body: Body,
+        function: Id<Expr>,
+        arguments: List<(Convention, Id<Expr>)>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        mut all: List<Operand> = [(0, function, .Borrow)];
+        for i, (how, a) in arguments.enumerate() { all.push((i + 1, a, how)); }
+        val waiting = try self.waiting(p, body, all);
+        val values = self.all_now(p, body, waiting);
+        val op = Op.CallValue(values[0], values.slice(1..values.len()));
+        val errors = self.function_type(body.exprs[function].ty).errors;
+        self.called(p, body, op, errors, body.exprs[e].at, e)
+    }
+}
+
+/// Whether what closures borrow in an expression goes on behind it: the expression is a closure,
+/// or an iterator that keeps some.
+fn keeps_closures(p: Program, body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Closure(_) | .AsFunction(_) => true,
+    .Call(f, _, _, _, _) => is_adapter(p, f),
+    _ => false,
+};

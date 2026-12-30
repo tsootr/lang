@@ -1,0 +1,228 @@
+import ~/base.{Along, Id, Span};
+import ~/names.{DeclaredFunction};
+import ~/types.{Program};
+
+/// The methods of `Iterator` that give another iterator, which keeps what they get (R0447).
+val ADAPTERS: List<Str> = [
+    "map",
+    "filter",
+    "filter_map",
+    "flat_map",
+    "take",
+    "skip",
+    "take_while",
+    "skip_while",
+    "step_by",
+    "enumerate",
+    "zip",
+    "chain",
+    "chunks",
+    "inspect",
+    "peekable",
+    "rev",
+];
+
+/// What becomes of a closure, which decides how it gets the variables that it uses.
+@derive(Plain, Eq, Debug)
+pub enum Kept {
+    /// It outlives the expression around it, so it takes their values (R0440).
+    Escapes,
+    /// It is given to a parameter that borrows it. It borrows them until the call ends (R0438).
+    Lent,
+    /// It is a part of a chain that is used up in place. It borrows them to read, until that has
+    /// happened (R0450, R0451).
+    Chained,
+}
+
+/// A variable that a closure uses and that is declared around it.
+@derive(Copy)
+pub struct Capture {
+    pub local: Id<Local>,
+    /// Where the closure names it first.
+    pub named: Id<Expr>,
+    /// Whether the closure changes it, itself or in one that it lends to a call.
+    pub changes: Bool,
+}
+
+/// A closure of a body.
+@derive(Copy)
+pub struct Captures {
+    pub kept: Kept,
+    /// With a capture list, the variables of the list.
+    pub all: List<Capture>,
+}
+
+/// All closures of a body.
+pub fn closures_of(p: Program, body: Body) -> Map<Id<Expr>, Captures> {
+    mut found: Map<Id<Expr>, Captures> = [:];
+    val all = body.exprs.ids().filter(fn(e) => body.exprs[e].kind is .Closure(_));
+    if all.is_empty() { return found; }
+    val (in_chains, lent) = (chained(p, body), lent_closures(p, body));
+    for e in all {
+        val kept: Kept = if in_chains.contains(e) {
+            .Chained
+        } else if lent.contains(e) {
+            .Lent
+        } else {
+            .Escapes
+        };
+        val used = match body.exprs[e].kind {
+            .Closure(c) => captured_by(body, e, c),
+            _ => [],
+        };
+        val captures = used.map(fn((local, named)) => Capture { local, named, changes: false });
+        found[e] = Captures { kept, all: captures };
+    }
+    for place in body.changed_places(p) {
+        val l = body.root_variable(place) ?? continue;
+        for e in body.closures_around(all, body.exprs[place].at) {
+            if body.exprs[e].at.contains(body.locals[l].at) { break; }
+            mut c = found[e] ?? break;
+            for i in 0..c.all.len() { if c.all[i].local == l { c.all[i].changes = true; } }
+            val goes_on = c.kept == .Lent;
+            found[e] = c;
+            // Any other closure has the variable for itself.
+            if !goes_on { break; }
+        }
+    }
+    found
+}
+
+/// The closures that stand as an argument of a parameter that borrows (R0437).
+fn lent_closures(p: Program, body: Body) -> Set<Id<Expr>> {
+    mut found: Set<Id<Expr>> = Set.new();
+    for e in body.exprs.ids() {
+        val lent = match body.exprs[e].kind {
+            .Call(f, _, _, receiver, arguments) => {
+                mut all = arguments.filter(
+                    fn(a) => p.functions[f].params[a.0].convention == .Borrow,
+                ).map(fn(a) => a.1);
+                if p.functions[f].receiver == some(.Borrow) && receiver is some(r) { all.push(r); }
+                all
+            }
+            .CallValue(_, arguments) => {
+                arguments.filter(fn(a) => a.0 == .Borrow).map(fn(a) => a.1)
+            }
+            _ => continue,
+        };
+        for a in lent { if closure_in(body, a) is some(c) { _ = found.insert(c); } }
+    }
+    found
+}
+
+/// The closure that an expression is, also if it is used as a function of another type.
+fn closure_in(body: Body, e: Id<Expr>) -> Option<Id<Expr>> => match body.exprs[e].kind {
+    .Closure(_) => some(e),
+    .AsFunction(of) => closure_in(body, of),
+    _ => none,
+};
+
+impl Body {
+    /// The variable with which a place begins.
+    pub fn root_variable(self, place: Id<Expr>) -> Option<Id<Local>> {
+        match self.exprs[place].kind {
+            .Local(l) => some(l),
+            .Entry(of, _) | .AsList(of) => self.root_variable(of),
+            kind => self.root_variable(try kind.part_of()),
+        }
+    }
+
+    /// Whether a place begins with a variable that the closure around it captured.
+    pub fn is_captured(self, closures: List<Id<Expr>>, place: Id<Expr>) -> Bool {
+        val l = self.root_variable(place) ?? return false;
+        val here = self.closures_around(closures, self.exprs[place].at);
+        here.first() != self.closures_around(closures, self.locals[l].at).first()
+    }
+
+    /// Those of these closures that something at this place is in, the innermost first.
+    fn closures_around(self, closures: List<Id<Expr>>, at: Span) -> List<Id<Expr>> {
+        mut found = closures.filter(
+            fn(e) => match self.exprs[e].kind {
+                // The function around the closure computes the values of a capture list.
+                .Closure(c) => self.exprs[e].at.contains(at)
+                    && !c.captures.any(
+                        fn((l, given)) => self.exprs[given].at.contains(at)
+                            && self.locals[l].at != at,
+                    ),
+                _ => false,
+            },
+        );
+        found.sort_by_key(fn(e) => self.exprs[e].at.end - self.exprs[e].at.start);
+        found
+    }
+
+    /// The innermost of these closures in which each variable is declared.
+    pub fn closures_of_locals(self, closures: List<Id<Expr>>) -> Along<Local, Option<Id<Expr>>> {
+        Along.new(self.locals, fn(_, l) => self.closures_around(closures, l.at).first())
+    }
+}
+
+/// The closures in chains that are used up in place, which keep nothing (R0450).
+pub fn chained(p: Program, body: Body) -> Set<Id<Expr>> {
+    mut found: Set<Id<Expr>> = Set.new();
+    for e in body.exprs.ids() {
+        match body.exprs[e].kind {
+            .Call(f, _, _, some(of), _) => {
+                val name = iterator_method(p, f) ?? continue;
+                if !ADAPTERS.contains(name) { in_chain(p, body, of, &found); }
+            }
+            .For(l) => in_chain(p, body, l.values, &found),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Collects the closures of the chain that ends with `last`.
+fn in_chain(p: Program, body: Body, last: Id<Expr>, mut found: Set<Id<Expr>>) -> () {
+    val (f, of, arguments) = match body.exprs[last].kind {
+        .Call(f, _, _, some(of), arguments) => (f, of, arguments.copy()),
+        _ => return,
+    };
+    if !is_adapter(p, f) { return; }
+    for (_, a) in arguments {
+        match closure_in(body, a) {
+            some(c) => { _ = found.insert(c); }
+            // `zip` and `chain` take another iterator (R0449).
+            none => in_chain(p, body, a, &found),
+        }
+    }
+    in_chain(p, body, of, &found);
+}
+
+/// Whether a function is a method of `Iterator` that gives another iterator (R0447).
+pub fn is_adapter(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    iterator_method(p, f).map_or(false, fn(name) => ADAPTERS.contains(name))
+}
+
+/// The name of a method of the trait `Iterator`.
+fn iterator_method(p: Program, f: Id<DeclaredFunction>) -> Option<Str> => match p.names.functions[
+    f,
+].owner {
+    .Trait(d) if p.names.known.get(.Iterator) == some(d) => some(p.functions[f].name.text.copy()),
+    _ => none,
+};
+
+/// The variables that a closure captures, each with where its body names it first.
+pub fn captured_by(body: Body, e: Id<Expr>, c: Closure) -> List<(Id<Local>, Id<Expr>)> {
+    if c.captures.is_empty() { return used_from_outside(body, c.value, body.exprs[e].at); }
+    val used = variables_used(body, c.value);
+    c.captures.map(fn((l, given)) => used.find(fn(u) => u.0 == l) ?? (l, given))
+}
+
+/// The variables that an expression uses and that are declared outside of `around`, each with
+/// where it stands first.
+pub fn used_from_outside(body: Body, e: Id<Expr>, around: Span) -> List<(Id<Local>, Id<Expr>)> {
+    variables_used(body, e).filter(fn(u) => !around.contains(body.locals[u.0].at))
+}
+
+/// The variables that an expression uses, each with where it stands first.
+fn variables_used(body: Body, e: Id<Expr>) -> List<(Id<Local>, Id<Expr>)> {
+    mut found: List<(Id<Local>, Id<Expr>)> = [];
+    mut open = [e];
+    while open.pop() is some(x) {
+        if body.exprs[x].kind is .Local(l) && !found.any(fn(f) => f.0 == l) { found.push((l, x)); }
+        open.extend(body.exprs[x].parts().reversed());
+    }
+    found
+}

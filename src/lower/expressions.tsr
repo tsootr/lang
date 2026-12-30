@@ -1,6 +1,5 @@
 import ~/base.{Id, Span};
-import ~/check;
-import ~/check.{Body, Expr, Statement, TextValue, TypeArguments};
+import ~/check.{Body, Expr, ExprKind, Statement, TextValue, TypeArguments};
 import ~/names.{Block as BlockOfItems, Declared, DeclaredFunction};
 import ~/sir.{Block, Borrower, Facts, LeftOut, Local, Op, Place, Single, Value};
 import ~/syntax.{Convention};
@@ -32,13 +31,23 @@ impl Builder {
     /// The steps that compute an expression, and its value.
     ///
     /// Afterwards the same locals are in use: every temporary one that the
-    /// expression needed has ended.
+    /// expression needed has ended. Only what a closure borrows can stay open behind the closure
+    /// itself and behind an iterator that keeps it.
     fn value(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Id<Value>> {
         val at = body.exprs[e].at;
         val ty = body.exprs[e].ty;
         self.learn(p, ty);
-        val outside = self.in_use.len();
+        val outside = self.now.in_use.len();
         val v = match body.exprs[e].kind {
+            .Closure(c) => try self.closure(p, body, c, e),
+            .Function(f, types) => self.make(.Function(.Declared(f, types)), ty, at, e),
+            .Maker(variant) => self.make(.Function(.Maker(variant)), ty, at, e),
+            .Numbered(f) => self.make(.Function(.Numbered(f)), ty, at, e),
+            .AsFunction(of) => {
+                val v = try self.value(p, body, of);
+                self.make(.AsFunction(v), ty, at, e)
+            }
+            .CallValue(f, arguments) => try self.call_value(p, body, f, arguments, e),
             .Unit => self.unit(p, at, e),
             .Number(n) => self.make(.Literal(.Number(n)), ty, at, e),
             .Fraction(x) => self.make(.Literal(.Fraction(x)), ty, at, e),
@@ -108,21 +117,7 @@ impl Builder {
             .Call(f, types, name, receiver, arguments) => {
                 val v = try self.arguments(p, body, f, types, receiver, arguments, e);
                 val errors = self.instance(p, p.functions[f].errors, body.arguments[types]);
-                if errors != p.types.known.never {
-                    val both = self.with_errors(p, ty, errors);
-                    self.learn(p, both);
-                    val call = self.make(.Call(f, types, v), both, name, e);
-                    val found = try self.succeeded(p, body, call, errors, e);
-                    self.end_since(outside, at, e);
-                    return some(found);
-                }
-                val result = self.make(.Call(f, types, v), ty, name, e);
-                // Such a call doesn't come back.
-                if ty == p.types.known.never {
-                    self.finish(.Nowhere);
-                    return none;
-                }
-                result
+                try self.called(p, body, .Call(f, types, v), errors, name, e)
             }
             .CallKnown(_, name, argument) => {
                 val v = try self.lent(p, body, argument, .Borrow);
@@ -196,7 +191,43 @@ impl Builder {
             .Wrong(_) => panic("a program with errors isn't lowered"),
             _ => panic("`later` leaves this out"),
         };
+        // R0451: what the closures of a chain borrow is borrowed until it is used up.
+        val kept = if keeps_closures(p, body, e) {
+            self.now.in_use.slice(outside..self.now.in_use.len()).filter(
+                fn(l) => self.now.borrowed.contains(l),
+            )
+        } else {
+            []
+        };
+        self.now.in_use.retain(fn(l) => !kept.contains(l));
         self.end_since(outside, at, e);
+        self.now.in_use.extend(kept);
+        some(v)
+    }
+
+    /// Calls something that can fail with these errors, which go to the innermost handler. `none`
+    /// if the call doesn't come back.
+    fn called(
+        mut self,
+        p: Program,
+        body: Body,
+        own call: Op,
+        errors: Id<Type>,
+        at: Span,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val ty = body.exprs[e].ty;
+        if errors != p.types.known.never {
+            val both = self.with_errors(p, ty, errors);
+            self.learn(p, both);
+            val v = self.make(call, both, at, e);
+            return self.succeeded(p, body, v, errors, e);
+        }
+        val v = self.make(call, ty, at, e);
+        if ty == p.types.known.never {
+            self.finish(.Nowhere);
+            return none;
+        }
         some(v)
     }
 
@@ -204,7 +235,7 @@ impl Builder {
     /// and what is made is destroyed.
     fn effect(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<()> {
         val at = body.exprs[e].at;
-        val outside = self.in_use.len();
+        val outside = self.now.in_use.len();
         match body.exprs[e].kind {
             .Local(_)
                 | .Field(_, _)
@@ -240,7 +271,7 @@ impl Builder {
         (),
     > {
         for s in all {
-            val outside = self.in_use.len();
+            val outside = self.now.in_use.len();
             match s {
                 .Let(q, e) => {
                     val l = match body.patterns[q].kind {
@@ -255,12 +286,12 @@ impl Builder {
                     val v = try self.value(p, body, e);
                     val to = self.local_of(l);
                     self.step(.Store(Place.whole(to), v), body.locals[l].at, e);
-                    self.in_use.push(to);
+                    self.now.in_use.push(to);
                 }
                 .Later(l) => {
                     val to = self.local_of(l);
-                    self.locals[to].starts_empty = true;
-                    self.in_use.push(to);
+                    self.now.locals[to].starts_empty = true;
+                    self.now.in_use.push(to);
                 }
                 .Assign(to, e) => {
                     // R0207: what the place needs is computed first.
@@ -337,7 +368,7 @@ impl Builder {
                 val whole = try self.place_for(p, body, of, changes);
                 self.lent_by_index(p, body, b, i, types, whole, of, arguments, changes, e)
             }
-            .Held(of) => self.held_in.find(fn(h) => h.0 == of).map(fn(h) => h.1.copy()),
+            .Held(of) => self.now.held_in.find(fn(h) => h.0 == of).map(fn(h) => h.1.copy()),
             _ => some(Place.whole(self.stored(try self.value(p, body, e), body, e))),
         }
     }
@@ -360,8 +391,10 @@ impl Builder {
     /// the call.
     fn lent(mut self, p: Program, body: Body, e: Id<Expr>, how: Convention) -> Option<Waiting> {
         val has_place = match body.exprs[e].kind {
-            .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => true,
-            .Element(_, _) | .Subscript(_, _, _, _, _) => true,
+            kind if is_place(kind) => true,
+            .AsFunction(of) if how == .Borrow && is_place(body.exprs[of].kind) => {
+                return some(.Read(try self.lent_function(p, body, of, e)));
+            }
             .AsList(of) => {
                 val place = try self.place(p, body, of);
                 return some(.AsList(place, body.exprs[of].ty));
@@ -378,8 +411,10 @@ impl Builder {
         val at = body.exprs[e].at;
         // A value that a declaration has for what `e` leaves out has another type than `e`.
         val ty = match w {
-            .In(l) => self.locals[l].ty,
-            .Read(place) | .Changed(place) if place.parts.is_empty() => self.locals[place.local].ty,
+            .In(l) => self.now.locals[l].ty,
+            .Read(place) | .Changed(place) if place.parts.is_empty() => self.now.locals[
+                place.local,
+            ].ty,
             _ => body.exprs[e].ty,
         };
         self.learn(p, ty);
@@ -398,23 +433,25 @@ impl Builder {
 
     /// Computes operands, from left to right (R0203). They wait until all are there.
     fn waiting(mut self, p: Program, body: Body, all: List<Operand>) -> Option<List<Held>> {
-        val changed = all.filter(fn(o) => o.2 == .Change).filter_map(fn(o) => root_of(body, o.1));
+        val changed = all.filter(fn(o) => o.2 == .Change).filter_map(
+            fn(o) => body.root_variable(o.1),
+        );
         mut found: List<Held> = [];
         for (position, e, how) in all {
             if how == .Own {
                 found.push((position, e, try self.held(p, body, e)));
                 continue;
             }
-            val before = self.in_use.len();
+            val before = self.now.in_use.len();
             mut w = try self.lent(p, body, e, how);
             // R0310: what a `subscript` lends of a variable that the call changes is copied here,
             // so that the borrow ends before the call.
-            val is_changed = root_of(body, e).map_or(false, fn(l) => changed.contains(l));
-            val borrows = self.in_use.slice(before..self.in_use.len()).any(
-                fn(l) => self.locals[l].stands_for.is_some(),
+            val is_changed = body.root_variable(e).map_or(false, fn(l) => changed.contains(l));
+            val borrows = self.now.in_use.slice(before..self.now.in_use.len()).any(
+                fn(l) => self.now.locals[l].stands_for.is_some(),
             );
             if how == .Borrow && is_changed && borrows {
-                val length = self.in_use.len();
+                val length = self.now.in_use.len();
                 w = self.copied(p, body, e, w);
                 self.close_since(before, length, body.exprs[e].at, e);
             }
@@ -432,7 +469,7 @@ impl Builder {
             .Value(_) | .In(_) | .Changed(_) => return w,
         };
         self.learn(p, ty);
-        if self.facts[ty].map_or(true, is_moved) { return w; }
+        if self.now.facts[ty].map_or(true, is_moved) { return w; }
         val v = self.make(.Use(place), ty, at, e);
         if w is .Read(_) && self.is_plain(p, ty) { return .Value(v); }
         val new = Place.whole(self.put(v, ty, at, e));
@@ -562,7 +599,7 @@ impl Builder {
         val values = self.all_now(p, body, waiting);
         val lent = self.part(p, whole, body.exprs[of].ty, .Lent(ty));
         val l = self.borrow(p, lent, ty, .Index(block, position, types, values, changes), at, e);
-        self.locals[l].owner = .Caller;
+        self.now.locals[l].owner = .Caller;
         some(Place.whole(l))
     }
 
@@ -578,9 +615,9 @@ impl Builder {
     ) -> Id<Local> {
         self.learn(p, ty);
         val l = self.temporary(ty);
-        val owner = self.locals[place.local].owner;
-        self.locals[l].owner = owner;
-        self.locals[l].stands_for = some(place.copy());
+        val owner = self.now.locals[place.local].owner;
+        self.now.locals[l].owner = owner;
+        self.now.locals[l].stands_for = some(place.copy());
         self.step(.Open(l, by), at, e);
         l
     }
@@ -702,7 +739,7 @@ impl Builder {
             _ => {}
         }
         val c = try self.value(p, body, condition);
-        val now = self.in_use.len();
+        val now = self.now.in_use.len();
         val yes = self.new_block();
         // Without anything to end, the way needs no block of its own.
         val other = if now == length { no ?? self.new_block() } else { self.new_block() };
@@ -721,7 +758,7 @@ impl Builder {
     fn truth(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Id<Value>> {
         val (at, bool) = (body.exprs[e].at, p.types.known.bool);
         val result = Place.whole(self.temporary(bool));
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         mut (no, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
         if self.test(p, body, e, &no, length).is_some() {
             val v = self.make(.Literal(.Bool(true)), bool, at, e);
@@ -744,17 +781,17 @@ impl Builder {
     fn guarded(mut self, p: Program, body: Body, condition: Id<Expr>, other: Id<Expr>) -> Option<
         (),
     > {
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         mut no: Option<Id<Block>> = none;
         val goes_on = self.test(p, body, condition, &no, length);
-        val (block, in_use) = (self.block, self.in_use.copy());
+        val (block, in_use) = (self.now.block, self.now.in_use.copy());
         if no is some(b) {
             self.open(b, length);
             if self.effect(p, body, other).is_some() { panic("it leaves the block (R0221)"); }
         }
         try goes_on;
-        self.block = block;
-        self.in_use = in_use;
+        self.now.block = block;
+        self.now.in_use = in_use;
         some(())
     }
 
@@ -777,7 +814,7 @@ impl Builder {
         } else {
             into.map(fn(ty) => (self.temporary(ty), ty))
         };
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         mut (no, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
         if self.test(p, body, condition, &no, length).is_some()
             && self.branch(p, body, some(then), result).is_some() {
@@ -826,7 +863,7 @@ impl Builder {
     ) -> Option<Id<Value>> {
         val (at, bool) = (body.exprs[e].at, p.types.known.bool);
         val result = self.temporary(bool);
-        val length = self.in_use.len();
+        val length = self.now.in_use.len();
         mut (skip, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
         val is_right_next = if goes_on {
             self.test(p, body, left, &skip, length).is_some()
@@ -859,14 +896,12 @@ fn missing(params: List<Param>, arguments: List<(Int, Id<Expr>)>) -> List<Int> {
     (0..params.len()).to_list().filter(fn(i) => !arguments.any(fn(a) => a.0 == i))
 }
 
-/// The variable with which a place begins.
-fn root_of(body: Body, e: Id<Expr>) -> Option<Id<check.Local>> {
-    match body.exprs[e].kind {
-        .Local(l) => some(l),
-        .AsList(of) => root_of(body, of),
-        kind => root_of(body, try kind.part_of()),
-    }
-}
+/// Whether an expression names a place, and makes no value.
+fn is_place(e: ExprKind) -> Bool => match e {
+    .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => true,
+    .Element(_, _) | .Subscript(_, _, _, _, _) => true,
+    _ => false,
+};
 
 /// Whether a use of a value of this kind moves it.
 fn is_moved(facts: Facts) -> Bool => facts.kind == .Moved;
