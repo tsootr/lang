@@ -1,0 +1,154 @@
+import ~/base.{Id};
+import ~/check;
+import ~/check.{Body, Expr, TypeArguments};
+import ~/names.{DeclaredFunction};
+import ~/sir.{Block, LeftOut, Local, Place, Value};
+import ~/syntax.{Convention};
+import ~/traits.{has_attribute};
+import ~/types.{Program};
+
+// The calls of a function with `@tailrec` to itself (R0409). Each gives the parameters new values
+// and goes back to the start. `check_rules` made sure that nothing is left to do after it:
+//
+//     @tailrec
+//     fn sum(n: Int, own seen: List<Int>) -> Int {
+//         if n == 0 { return seen.len(); }
+//         val next = seen.map(half);
+//         sum(n - 1, next)              →   `next` moves, the variables end, `n` and `seen` get
+//     }                                     their new values, and the function begins again
+
+/// Where the calls of a function to itself go.
+@derive(Plain)
+struct Again {
+    function: Id<DeclaredFunction>,
+    /// The first block after the parameters are there.
+    start: Id<Block>,
+    /// How many things are in use there.
+    length: Int,
+}
+
+impl Builder {
+    /// Gives each parameter that is only lent, but gets a new value for the next call, a variable
+    /// for that. They end after the parameters.
+    fn own_params(mut self, p: Program, body: Body) -> () {
+        val f = match body.of {
+            .Function(f) if has_attribute(p.names.functions[f].attributes, "tailrec") => f,
+            _ => return,
+        };
+        val hows = conventions(p.functions[f]);
+        mut changed: Set<Int> = Set.new();
+        for e in body.exprs.ids() {
+            if body.exprs[e].kind is .Call(g, _, _, receiver, arguments) && g == f {
+                val (given, left_out) = next_arguments(p, body, f, receiver, arguments);
+                for (i, _, _) in given { _ = changed.insert(i); }
+                for i in left_out { _ = changed.insert(i); }
+            }
+        }
+        for i, l in body.locals.ids().slice(0..hows.len()).enumerate() {
+            if hows[i] == .Own || !changed.contains(i) { continue; }
+            val (at, ty) = (p.functions[f].name.at, body.locals[l].ty);
+            val param = self.local_of(l);
+            val new = self.variable(p, body, l, .Function);
+            self.now.in_use.push(.Local(new));
+            self.now.begun[new] = at;
+            val v = self.make(.Use(Place.whole(param)), ty, at, body.value);
+            self.step(.Store(Place.whole(new), v), at, body.value);
+            self.now.variables[l.index()] = some(new);
+        }
+    }
+
+    /// Opens the block where the function begins again, if it calls itself.
+    fn begin_again(mut self, p: Program, body: Body) -> () {
+        if body.of is .Function(f) && has_attribute(p.names.functions[f].attributes, "tailrec") {
+            val start = self.new_block();
+            self.finish(.Goto(start));
+            self.now.block = start;
+            self.now.again = some(Again { function: f, start, length: self.now.in_use.len() });
+        }
+    }
+
+    /// A call of the function to itself. Afterwards no block is open. `none` if an argument leaves
+    /// the function.
+    fn jump_back(
+        mut self,
+        p: Program,
+        body: Body,
+        to: Again,
+        types: Id<TypeArguments>,
+        receiver: Option<Id<Expr>>,
+        arguments: List<(Int, Id<Expr>)>,
+        e: Id<Expr>,
+    ) -> Option<()> {
+        val at = body.exprs[e].at;
+        val f = to.function;
+        val first = if p.functions[f].receiver.is_some() { 1 } else { 0 };
+        val (given, left_out) = next_arguments(p, body, f, receiver, arguments);
+        mut waiting = try self.waiting(p, body, given);
+        for i in left_out {
+            val of = LeftOut.Parameter(f, i - first, types);
+            val param = p.functions[f].params[i - first].copy();
+            val ty = self.instance(p, param.ty, body.arguments[types]);
+            waiting.push((i, e, self.left_out(p, body, of, ty, .Own, e)));
+        }
+        waiting.sort_by_key(fn(w) => w.0);
+        // The new values are in use while the variables end, so that a panic destroys them too.
+        val in_use = self.now.in_use.copy();
+        mut (plain, others): (List<(Int, Id<Value>)>, List<(Int, Id<Local>)>) = ([], []);
+        for (i, of, w) in waiting {
+            val v = self.now(p, body, of, w);
+            val ty = self.now.values[v].ty;
+            if self.is_plain(p, ty) {
+                plain.push((i, v));
+                continue;
+            }
+            val l = self.new_local(ty);
+            self.step(.Store(Place.whole(l), v), at, e);
+            self.now.in_use.insert(.Local(l), to.length + others.len());
+            others.push((i, l));
+        }
+        val length = to.length + others.len();
+        self.undo(p, body, length, at, e, .Normal, waiting: none);
+        for (i, v) in plain { self.next_value(body, i, v, e); }
+        for (i, l) in others {
+            val v = self.make(.Use(Place.whole(l)), self.now.locals[l].ty, at, e);
+            self.next_value(body, i, v, e);
+        }
+        self.undo(p, body, to.length, at, e, .Normal, waiting: none);
+        // The list stays for the other branches.
+        self.now.in_use = in_use;
+        self.finish(.Goto(to.start));
+        some(())
+    }
+
+    /// Gives the parameter with this number its value for the next call.
+    fn next_value(mut self, body: Body, i: Int, v: Id<Value>, e: Id<Expr>) -> () {
+        val param = self.local_of(body.locals.ids()[i]);
+        self.step(.Store(Place.whole(param), v), body.exprs[e].at, e);
+    }
+}
+
+/// What a call of the function to itself gives anew, `self` first, and which parameters get their
+/// default value. A parameter that is lent and passed on stays as it is. Each other one becomes a
+/// value of its own, because the variables are gone after the jump (R0412).
+fn next_arguments(
+    p: Program,
+    body: Body,
+    f: Id<DeclaredFunction>,
+    receiver: Option<Id<Expr>>,
+    arguments: List<(Int, Id<Expr>)>,
+) -> (List<Operand>, List<Int>) {
+    val hows = conventions(p.functions[f]);
+    val first = if p.functions[f].receiver.is_some() { 1 } else { 0 };
+    mut all = arguments.map(fn((i, a)) => (first + i, a));
+    if receiver is some(r) { all.insert((0, r), 0); }
+    val given: List<Operand> = all.filter(
+        fn((i, a)) => hows[i] == .Own || !is_param(body, a, body.locals.ids()[i]),
+    ).map(fn((i, a)) => (i, a, Convention.Own));
+    (given, missing(p.functions[f].params, arguments).map(fn(i) => first + i))
+}
+
+/// Whether an expression is this parameter.
+fn is_param(body: Body, e: Id<Expr>, l: Id<check.Local>) -> Bool => match body.exprs[e].kind {
+    .Local(m) => m == l,
+    _ => false,
+};
