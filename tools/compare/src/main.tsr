@@ -6,10 +6,9 @@
 //! that use each other, the one in `app/` is compared. A folder that is a package itself
 //! is compared as it is.
 //!
-//! A folder with pages is one with the rules of the repository `tests`. Their examples
-//! are only checked, and those that this compiler can't do yet are counted. The answers
-//! of `bootstrap` about them stay in the folder `work`, sealed with a hash of all that
-//! they depend on, because it needs minutes for all of them.
+//! A folder with pages is one with the rules of the repository `tests`. The answers
+//! of `bootstrap` about their examples stay in the folder `work`, sealed with a hash of all
+//! that they depend on, because it needs minutes for all of them.
 //!
 //! Some packages have more in them than this compiler can do yet. Of those, only the
 //! errors of `tsootr.toml` and of the imports are compared.
@@ -117,8 +116,8 @@ enum Checked {
 enum Case {
     Files(List<(Str, Str)>),
     Package(Path),
-    /// An example of a rule, which is only checked.
-    Example(Str),
+    /// An example of a rule, and whether it runs to an end.
+    Example(Str, Bool),
 }
 
 /// How the two compilers see a program.
@@ -140,7 +139,7 @@ fn main() -> () fails Error {
     val cases = if is_package {
         [(args.programs.stem(), Case.Package(args.programs.copy()))]
     } else if has_pages {
-        (try read_examples(args.programs)).map(fn((name, text)) => (name, Case.Example(text)))
+        try read_examples(args.programs)
     } else {
         try read_cases(args.programs)
     };
@@ -236,16 +235,17 @@ fn read_cases(folder: Path) -> List<(Str, Case)> fails Error with Fs {
             cases.push((entry.path.stem(), .Files([("program.tsr", text)])));
             continue;
         }
-        for package in text.split("== ").slice(1..text.split("== ").len()) {
+        val packages = "\n{text}".split("\n== ");
+        for package in packages.slice(1..packages.len()) {
             val (name, rest) = package.split_once("\n") ?? panic("a package has no files");
-            val parts = rest.split("-- ");
+            val parts = "\n{rest}".split("\n-- ");
             mut files = parts.slice(1..parts.len()).map(
                 fn(f) => f.split_once("\n") ?? panic("a file has no name"),
             );
             if !files.any(fn(f) => f.0.ends_with("tsootr.toml")) {
                 files.push(("tsootr.toml", MANIFEST));
             }
-            cases.push(("{entry.path.stem()}: {name}", .Files(files)));
+            cases.push(("{entry.path.stem()}/{name}", .Files(files)));
         }
     }
     cases
@@ -271,7 +271,7 @@ fn compare(args: Args, seal: UInt, name: Str, case: Case) -> Verdict
     };
     val (fits, verdict): (Bool, Verdict) = match new.checked {
         .All => (old == new, .Same),
-        .Unbuilt => (old.errors == new.errors && old.warnings == new.warnings, .Same),
+        .Unbuilt => (old.errors == new.errors && old.warnings == new.warnings, .Partial),
         .AllButValues => (
             old.errors.filter(fn(e) => !OF_VALUES.any(fn(code) => e.starts_with(code)))
                 == new.errors,
@@ -282,30 +282,44 @@ fn compare(args: Args, seal: UInt, name: Str, case: Case) -> Verdict
     if fits { verdict } else { .Different("  old: {old.show()}\n  new: {new.show()}") }
 }
 
-/// Checks an example, or reads what the compiler said about it before if that has the
-/// same seal.
-fn check_example(compiler: Path, seal: Option<UInt>, text: Str, work: Path) -> Output
+/// What `make` gives, or what it gave before if that has the same seal. `name` is that of the
+/// answer in the folder `work`.
+fn remembered(
+    seal: Option<UInt>,
+    work: Path,
+    name: Str,
+    make: fn() -> Output fails Error,
+) -> Output
     fails Error
     with  Env, Fs, Programs
 {
-    val stored = work / "answer";
-    val sealed = seal.map(fn(s) {
-        mut h = Hasher.fixed();
-        s.hash(&h);
-        text.hash(&h);
-        "{h.finish()}"
-    });
-    if sealed is some(first) && fs.exists(stored) {
-        val parts = (try fs.read_to_str(stored)).splitn("\n", 3);
-        if parts[0] == first {
-            return Output { status: number(parts[1]), stdout: parts[2].to_bytes(), stderr: b"" };
+    val first = seal ?? return try make();
+    val stored = work / name;
+    if fs.exists(stored) {
+        val parts = (try fs.read_to_str(stored)).splitn("\n", 4);
+        if parts[0] == "{first}" {
+            val all = parts[3].to_bytes();
+            val end = number(parts[2]);
+            return Output {
+                status: number(parts[1]),
+                stdout: all.slice(0..end),
+                stderr: all.slice(end..all.len()),
+            };
         }
     }
-    val o = try run(compiler, ["check", "program.tsr"], work);
-    if sealed is some(first) {
-        try fs.write(stored, "{first}\n{o.status}\n{o.stdout_str()}{o.stderr_str()}".to_bytes());
-    }
+    val o = try make();
+    val (out, err) = (o.stdout_str(), o.stderr_str());
+    val length = out.to_bytes().len();
+    try fs.write(stored, "{first}\n{o.status}\n{length}\n{out}{err}".to_bytes());
     o
+}
+
+/// The seal of the answers about an example.
+fn seal_with(seal: UInt, text: Str) -> UInt {
+    mut h = Hasher.fixed();
+    seal.hash(&h);
+    text.hash(&h);
+    h.finish()
 }
 
 /// Checks a program and runs it, in a folder of its own.
@@ -314,7 +328,7 @@ fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcom
     with  Env, Fs, Programs
 {
     val (folder, target) = match case {
-        .Example(text) => {
+        .Example(text, _) => {
             try fs.create_dir_all(work);
             try fs.write(work / "program.tsr", text.to_bytes());
             (work.copy(), "program.tsr")
@@ -335,10 +349,16 @@ fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcom
             )
         }
     };
-    val checked = match case {
-        .Example(text) => try check_example(compiler, seal, text, folder),
-        .Files(_) | .Package(_) => try run(compiler, ["check", target], folder),
+    val sealed = match case {
+        .Example(text, _) => seal.map(fn(first) => seal_with(first, text)),
+        .Files(_) | .Package(_) => none,
     };
+    val checked = try remembered(
+        sealed,
+        work,
+        "checked",
+        fn() => try run(compiler, ["check", target], folder),
+    );
     val said = "{checked.stdout_str()}{checked.stderr_str()}";
     val errors = first_of_syntax(reported(said, "error"));
     // A compiler that breaks down isn't one that finds an error. One that can't start
@@ -353,22 +373,41 @@ fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcom
     val without_values = said.contains("values aren't computed yet");
     val checked_all: Checked = if without_values { .AllButValues } else { .All };
     val warnings = reported(said, "warning");
-    if !(case is .Files(_)) {
+    if case is .Package(_) | .Example(_, false) {
         return Outcome { errors, warnings, checked: checked_all, run: none };
     }
-    val built = try run(compiler, ["build", target], folder);
+    val ran = try remembered(
+        sealed,
+        work,
+        "ran",
+        fn() => try build_and_run(compiler, target, folder),
+    );
     // What the program does can't be compared if there is no machine code for it yet.
+    if ran.stderr_str().contains("[not-yet]") {
+        val so_far: Checked = if without_values { .AllButValues } else { .Unbuilt };
+        return Outcome { errors, warnings, checked: so_far, run: none };
+    }
+    Outcome { errors, warnings, checked: checked_all, run: some(ran) }
+}
+
+/// Builds a program and runs it. If it can't be built, only what this says and the exit
+/// code are there.
+fn build_and_run(compiler: Path, target: Str, folder: Path) -> Output
+    fails Error
+    with  Env, Fs, Programs
+{
+    val built = try run(compiler, ["build", target], folder);
     if "{built.stdout_str()}{built.stderr_str()}".contains("[not-yet]") {
-        return Outcome { errors, warnings, checked: .Unbuilt, run: none };
+        return Output { status: built.status, stdout: b"", stderr: b"[not-yet]" };
     }
-    if built.status != 0 {
-        return Outcome { errors, warnings, checked: checked_all, run: some(only_code(built)) };
-    }
+    if built.status != 0 { return only_code(built); }
     val programs = (try fs.read_dir(folder / "target/debug")).filter(
         fn(e) => e.path.extension().is_none() && e.kind == .File,
     );
     val first = programs.map(fn(e) => e.path.copy()).sorted().first() ?? panic("nothing was built");
-    Outcome { errors, warnings, checked: checked_all, run: some(try run(first, [], folder)) }
+    val o = try run(first, [], folder);
+    try fs.remove_all(folder / "target");
+    o
 }
 
 /// The words of a compiler may differ, its exit code may not.
