@@ -82,6 +82,8 @@ struct Now {
     report: Home,
     /// The texts that the contracts in clauses have written, for the value of each call.
     asked: Map<Id<sir.Value>, Address>,
+    /// The memory that a `subscript` keeps while the local borrows what it lends.
+    lent: Map<Id<sir.Local>, Address>,
 }
 
 impl Now {
@@ -107,6 +109,7 @@ impl Now {
             result: none,
             report: .Nowhere,
             asked: [:],
+            lent: [:],
         }
     }
 }
@@ -132,8 +135,8 @@ impl Translator {
         ensures !self.later.is_empty() || is_right(all, result)
     {
         val module = all.library_module(id);
-        self.now = Now.new(all.copies[id].function);
         val of = all.instances[id].of;
+        self.now = Now.new(all.copies[if of is .Rest(first) { first } else { id }].function);
         // A stack trace shows only what the program itself has written. The report of a contract
         // can name a call in a clause of the library.
         val is_hidden = all.around(id).is_clauses();
@@ -146,15 +149,22 @@ impl Translator {
             .StepOf(t) => self.step_of_parts(all, t, whole: true),
             .StepParts(t) => self.step_of_parts(all, t, whole: false),
             .Either(t) => self.either(all, t),
+            .Rest(first) => self.body(all, first, all.copies[first]),
             _ => self.body(all, id, all.copies[id]),
         };
-        Function {
+        val made = Function {
             name: all.copies[id].function.name.copy(),
             slots: self.now.slots.take(),
             words: self.now.words.take(),
             blocks: self.now.blocks.take(),
             is_checked: module != some("runtime"),
             is_hidden,
+        };
+        if !self.later.is_empty() { return made; }
+        match of {
+            .Rest(_) => part_of(all, made, .Second, goes_on: true),
+            _ if of.is_subscript() => part_of(all, made, .First, all.goes_on(id)),
+            _ => made,
         }
     }
 
@@ -295,6 +305,7 @@ impl Translator {
         f: sir.Function,
         writes_report: Bool,
     ) -> () {
+        val of = all.instances[id].of;
         mut words: List<Id<Word>> = [];
         mut stores: List<(Address, Id<Word>, Width)> = [];
         val result = self.layouts.of(all, f.result);
@@ -332,7 +343,8 @@ impl Translator {
                 continue;
             }
             val own_word = match layout.scalar {
-                some(s) if f.locals[l].owner != .Returned => some(s),
+                // A `subscript` gets addresses, because it can lend a part of each argument.
+                some(s) if f.locals[l].owner != .Returned && !of.is_subscript() => some(s),
                 _ => none,
             };
             val at = if own_word.is_some() {
@@ -443,6 +455,9 @@ impl Translator {
                 val there = try self.address(all, code.function, place, s.at);
                 self.now.homes[l] = .At(there);
             }
+            .Open(l, .Index(_, _, _, values, changes)) => {
+                try self.open_lent(all, code, l, values, changes, s.at);
+            }
             .Open(_, _) => return self.refuse(s.at, "this borrow"),
             .Drop(place, conditions) => {
                 if all.destroyer(code.function.type_of(place)) is some(target) {
@@ -450,9 +465,13 @@ impl Translator {
                 }
             }
             .Check(place) => _ = try self.address(all, code.function, place, s.at),
-            .Yield(_) => return self.refuse(s.at, "`subscript`"),
+            .Yield(place) => {
+                val there = try self.address(all, code.function, place, s.at);
+                self.lend(there);
+            }
+            .Close(l) => self.close_lent(code, l, s.at),
             // The memory of a local is there for the whole function.
-            .End(_) | .Has(_, _) | .Close(_) => {}
+            .End(_) | .Has(_, _) => {}
         }
         some(())
     }

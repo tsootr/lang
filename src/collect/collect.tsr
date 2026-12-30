@@ -31,7 +31,7 @@ import ~/names.{Block as BlockOfItems, collect_names, Declared, DeclaredFunction
 import ~/own.{check_ownership};
 import ~/package.{load_texts};
 import ~/sir;
-import ~/sir.{Facts, Value};
+import ~/sir.{Facts, Local, Value};
 import ~/traits.{check_traits};
 import ~/types.{declare_types, Parameter, Program, Type};
 
@@ -107,8 +107,55 @@ impl Collected {
     /// The code in the source that some code belongs to: for a closure, that around it.
     pub fn around(self, id: Id<Instance>) -> Origin {
         mut now = id;
-        while self.instances[now].of is .Closure(outside, _) { now = outside; }
-        self.instances[now].of
+        loop {
+            match self.instances[now].of {
+                .Closure(outside, _) | .Rest(outside) => now = outside,
+                of => return of,
+            }
+        }
+    }
+
+    /// Whether a `subscript` has something to do after its `yield`.
+    pub fn goes_on(self, id: Id<Instance>) -> Bool => self.goes_on_in(id, [id]);
+
+    /// The same. Those around it are looked at already: one that only ends itself does nothing.
+    fn goes_on_in(self, id: Id<Instance>, around: List<Id<Instance>>) -> Bool {
+        mut waiting: List<(Id<sir.Block>, Int)> = [];
+        for b in self.copies[id].function.blocks.ids() {
+            for i, s in self.copies[id].function.blocks[b].steps.enumerate() {
+                if s.kind is .Yield(_) { waiting.push((b, i + 1)); }
+            }
+        }
+        mut seen: Set<Id<sir.Block>> = Set.new();
+        while waiting.pop() is some((b, start)) {
+            if start == 0 && !seen.insert(b) { continue; }
+            for s in self.copies[id].function.blocks[b].steps.slice(
+                start..self.copies[id].function.blocks[b].steps.len(),
+            ) {
+                val is_nothing = match s.kind {
+                    .Let(_, .Literal(_)) | .End(_) | .Has(_, _) | .Open(_, .Name(_)) => true,
+                    .Drop(place, _) => self.destroyer(self.copies[id].function.type_of(
+                        place,
+                    )).is_none(),
+                    .Close(l) => match self.copies[id].lent.get(l) {
+                        some((inner, _)) if !around.contains(inner) => {
+                            mut all = around.copy();
+                            all.push(inner);
+                            !self.goes_on_in(inner, all)
+                        }
+                        _ => true,
+                    }
+                    _ => false,
+                };
+                if !is_nothing { return true; }
+            }
+            match self.copies[id].function.blocks[b].end {
+                .Goto(next) => waiting.push((next, 0)),
+                .Return(_) | .Nowhere => {}
+                _ => return true,
+            }
+        }
+        false
     }
 
     /// Whether it stands in the source.
@@ -158,6 +205,9 @@ pub enum Origin {
     // The code of function values.
     /// The closure with this number in the code of an instance.
     Closure(Id<Instance>, Int),
+    /// It does the rest of a `subscript`, after the borrow of what it lends has ended. A stack
+    /// trace names it like the `subscript`.
+    Rest(Id<Instance>),
     /// It calls the function.
     Value(Id<DeclaredFunction>),
     /// It makes a tuple struct, or the variant with this number. The type is that of the function.
@@ -207,6 +257,9 @@ impl Origin {
         _ => false,
     };
 
+    /// Whether it lends a place until its `yield`.
+    pub fn is_subscript(self) -> Bool => self is .Body(.Subscript(_, _));
+
     /// Whether it is the code of a function value, which gets the address of what it captured.
     pub fn is_value(self) -> Bool => match self {
         .Closure(_, _) | .Value(_) | .Making(_, _) | .Numbering(_, _) | .Fitting(_, _, _) => true,
@@ -225,6 +278,9 @@ pub struct Code {
     pub function: sir.Function,
     /// What runs for each value that a call or a default value makes.
     pub targets: Map<Id<Value>, Target>,
+    /// For each local that borrows what a `subscript` lends: the `subscript`, and what does its
+    /// rest.
+    pub lent: Map<Id<Local>, (Id<Instance>, Id<Instance>)>,
     /// For code that can find a broken contract.
     pub report: Option<Report>,
 }
@@ -447,6 +503,11 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
                 p,
             )),
             .Captured(_) | .EndAny(_) => some(c.no_code(p)),
+            .Rest(first) => {
+                mut code = c.no_code(p);
+                code.function.name = "{functions[c.instances[first].of.body() ?? continue].name}";
+                some(code)
+            }
             .OnAny(f, gives) => some(c.on_any_code(p, f, gives, i)),
             .Closure(around, n) => {
                 val f = copies[around].function.closures[n].copy();
@@ -577,7 +638,7 @@ fn place_of(of: BodyOf) -> Place => match of {
         | .TraitConstant(d, _)
         | .Field(d, _)
         | .Message(d, _) => .Declared(d),
-    .BlockConstant(b, _) | .Subscript(b, _) => .Block(b),
+    .BlockConstant(b, _) | .Subscript(b, _) | .IndexDefault(b, _, _) => .Block(b),
     .Test(t) => .Test(t),
 };
 

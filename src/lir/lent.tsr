@@ -1,0 +1,359 @@
+import ~/base.{Id, Span, Table};
+import ~/collect.{Code, Collected, Helper, Instance};
+import ~/sir;
+
+// A `subscript` lends a place, and goes on when nobody uses the place any more. So it becomes one
+// or two functions:
+//
+//     subscript(mut self, i: Int) -> Int {       the first part ends at the `yield`, and gives the
+//         yield self.xs[i];                      address
+//         self.count += 1;                       the second part does the rest
+//     }
+//
+// If there is a rest, the slots of the function are in memory from the heap, where the second part
+// finds them. The caller keeps the address of this memory, and passes it back.
+
+/// Which part of a `subscript` a function is.
+@derive(Plain, Eq)
+enum Half { First, Second }
+
+impl Translator {
+    /// Begins the borrow of the local `l`: calls the `subscript` with these values.
+    fn open_lent(
+        mut self,
+        all: Collected,
+        code: Code,
+        l: Id<sir.Local>,
+        values: List<Id<sir.Value>>,
+        changes: Bool,
+        at: Span,
+    ) -> Option<()> {
+        val (id, _) = match code.lent.get(l) {
+            some(found) => found,
+            none => return self.refuse(at, "this borrow"),
+        };
+        val params = all.copies[id].function.params.copy();
+        mut given: List<Id<Word>> = [];
+        for i, v in values.enumerate() {
+            val layout = self.layouts.of(all, code.function.values[v].ty);
+            val is_lent = i == 0 && changes
+                || all.copies[id].function.locals[params[i]].owner == .Returned;
+            // What it lends can be a part of any argument, so it gets the address of each.
+            match self.held(v) {
+                .Word(w) if !is_lent => {
+                    val to = self.new_slot(layout);
+                    val scalar = layout.scalar ?? panic("only a simple value is a word");
+                    self.push(.Store(to, from: w, width: Width.of(scalar.size())));
+                    given.push(self.address_word(to));
+                }
+                _ => { if self.argument(v) is some(w) { given.push(w); } }
+            }
+        }
+        if all.goes_on(id) {
+            val memory = self.new_memory(size: 8, align: 8);
+            given.push(self.address_word(memory));
+            self.now.lent[l] = memory;
+        }
+        val to = self.new_word(.Whole);
+        val site = self.site(at);
+        self.push(.Call(to: some(to), callee: .Instance(id), arguments: given, site));
+        self.now.homes[l] = .At(Address { base: .Word(to), offset: 0 });
+        some(())
+    }
+
+    /// Ends it: the `subscript` does the rest.
+    fn close_lent(mut self, code: Code, l: Id<sir.Local>, at: Span) -> () {
+        val memory = self.now.lent.get(l) ?? return;
+        val (_, rest) = code.lent.get(l) ?? return;
+        val w = self.load(memory, .Eight, signed: false, kind: .Whole);
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(rest), arguments: [w], site));
+    }
+
+    /// `yield`: the first part ends here with the address, and the second one goes on.
+    fn lend(mut self, address: Address) -> () {
+        val w = self.address_word(address);
+        val next = self.new_block();
+        self.finish(.Lend(w, next));
+        self.now.current = next;
+    }
+}
+
+/// One part of the function `f` of a `subscript`. `goes_on` says whether there are two.
+fn part_of(all: Collected, own f: Function, half: Half, goes_on: Bool) -> Function {
+    mut s = Split {
+        f,
+        memory: none,
+        size: 0,
+        helpers: [Helper.Allocate, .Free, .GoOn].filter_map(
+            fn(h) => all.helpers.get(h).map(fn(id) => (h, id)),
+        ).to_map(),
+    };
+    val yields = s.yields();
+    if goes_on { s.divide(half, yields); } else { s.only_lends(yields); }
+    s.f.without_unreached()
+}
+
+/// A function that is divided.
+struct Split {
+    f: Function,
+    /// The address of the memory with its slots, and the size of it.
+    memory: Option<Id<Word>>,
+    size: Int,
+    helpers: Map<Helper, Id<Instance>>,
+}
+
+impl Split {
+    /// The blocks that end with a `yield`: what each lends, and where it goes on.
+    fn yields(self) -> List<(Id<Block>, Id<Word>, Id<Block>)> => self.f.blocks.ids().filter_map(
+        fn(b) => match self.f.blocks[b].end {
+            .Lend(w, next) => some((b, w, next)),
+            _ => none,
+        },
+    );
+
+    /// Nothing is left to do after a `yield`.
+    fn only_lends(mut self, yields: List<(Id<Block>, Id<Word>, Id<Block>)>) -> () {
+        for (b, w, _) in yields { self.f.blocks[b].end = .Return(some(w)); }
+    }
+
+    fn divide(mut self, half: Half, yields: List<(Id<Block>, Id<Word>, Id<Block>)>) -> () {
+        // The memory has the number of the `yield`, then the slots, then the words that the second
+        // part needs.
+        val saved = yields.map(fn((_, _, next)) => self.f.needed_from(next));
+        mut size = 8;
+        mut slots: Map<Id<Slot>, Int> = [:];
+        for x in self.f.slots.ids() {
+            val align = self.f.slots[x].align.max(1);
+            size = (size + align - 1) / align * align;
+            slots[x] = size;
+            size += self.f.slots[x].size;
+        }
+        size = (size + 7) / 8 * 8;
+        mut places: Map<Id<Word>, Int> = [:];
+        for those in saved {
+            for w in those {
+                if places.contains_key(w) { continue; }
+                places[w] = size;
+                size += 8;
+            }
+        }
+        self.size = size;
+        val memory = self.f.words.add(Word { kind: .Whole });
+        self.memory = memory;
+        val whole = Address { base: .Word(memory), offset: 0 };
+        for b in self.f.blocks.ids() {
+            val steps = self.f.blocks[b].steps.map(
+                fn(s) => s.with_addresses(
+                    fn(a) => match a.base {
+                        .Slot(x) => whole.plus((slots[x] ?? 0) + a.offset),
+                        _ => a.copy(),
+                    },
+                ),
+            );
+            self.f.blocks[b].steps = steps;
+        }
+        self.f.slots = Table.new();
+        self.free_at_ends();
+        match half {
+            .First => {
+                for n, (b, w, _) in yields.enumerate() {
+                    val number = self.f.words.add(Word { kind: .Whole });
+                    mut steps = self.f.blocks[b].steps.copy();
+                    steps.push(.Number(number, n));
+                    steps.push(.Store(whole, from: number, width: .Eight));
+                    for x in saved[n] {
+                        val to = whole.plus(places[x] ?? 0);
+                        steps.push(.Store(to, from: x, width: self.f.words[x].kind.width()));
+                    }
+                    self.f.blocks[b].steps = steps;
+                    self.f.blocks[b].end = .Return(some(w));
+                }
+                self.begin_first();
+            }
+            .Second => {
+                mut steps: List<Step> = [.Arguments([memory])];
+                for (x, at) in places {
+                    val kind = self.f.words[x].kind;
+                    steps.push(.Load(x, whole.plus(at), kind.width(), signed: false));
+                }
+                val number = self.f.words.add(Word { kind: .Whole });
+                steps.push(.Load(number, whole, .Eight, signed: false));
+                mut cases = yields.enumerate().map(fn((n, y)) => (n, y.2));
+                // One that never gets to a `yield` isn't gone on with.
+                val end: End = match cases.pop() {
+                    some(last) => .Switch(number, cases, other: last.1),
+                    none => .Nowhere,
+                };
+                // The function begins in its first block, which only the first part needs.
+                self.f.blocks[self.f.blocks.ids()[0]] = Block { steps, end };
+            }
+        }
+    }
+
+    /// The first part gets the place for the address of the memory as its last argument.
+    fn begin_first(mut self) -> () {
+        val memory = self.memory ?? panic("there is memory");
+        val start = self.f.blocks.ids()[0];
+        val size = self.f.words.add(Word { kind: .Whole });
+        val to = self.f.words.add(Word { kind: .Whole });
+        mut steps: List<Step> = [];
+        for s in self.f.blocks[start].steps {
+            if s is .Arguments(all) {
+                mut more = all.copy();
+                more.push(to);
+                steps.push(.Arguments(more));
+                steps.push(.Number(size, self.size));
+                steps.push(self.call(.Allocate, some(memory), [size]));
+                val there = Address { base: .Word(to), offset: 0 };
+                steps.push(.Store(there, from: memory, width: .Eight));
+                continue;
+            }
+            steps.push(s.copy());
+        }
+        self.f.blocks[start].steps = steps;
+    }
+
+    /// Gives the memory back wherever the function ends, also after a panic.
+    fn free_at_ends(mut self) -> () {
+        val go_on = self.helpers.get(.GoOn) ?? panic("every program has it");
+        mut after: Option<Id<Block>> = none;
+        for b in self.f.blocks.ids() {
+            mut steps: List<Step> = [];
+            for s in self.f.blocks[b].steps.copy() {
+                match s {
+                    .Call(_, .Instance(id), _, _) if id == go_on => {
+                        steps.extend(self.free());
+                        steps.push(s.copy());
+                    }
+                    .Call(to, callee, arguments, site) if site.after.is_none() => {
+                        val end = after ?? self.freeing(go_on);
+                        after = some(end);
+                        steps.push(
+                            .Call(
+                                to,
+                                callee,
+                                arguments: arguments.copy(),
+                                site: CallSite { after: some(end), ..site },
+                            ),
+                        );
+                    }
+                    _ => steps.push(s.copy()),
+                }
+            }
+            if self.f.blocks[b].end is .Return(_) { steps.extend(self.free()); }
+            self.f.blocks[b].steps = steps;
+        }
+    }
+
+    /// The block for a panic after which nothing else is destroyed.
+    fn freeing(mut self, go_on: Id<Instance>) -> Id<Block> {
+        mut steps = self.free();
+        val site = CallSite { at: none, after: none, catches: false };
+        steps.push(.Call(to: none, callee: .Instance(go_on), arguments: [], site));
+        self.f.blocks.add(Block { steps, end: .Nowhere })
+    }
+
+    fn free(mut self) -> List<Step> {
+        val memory = self.memory ?? panic("there is memory");
+        val size = self.f.words.add(Word { kind: .Whole });
+        [.Number(size, self.size), self.call(.Free, none, [memory, size])]
+    }
+
+    /// A call of the runtime that never panics.
+    fn call(self, h: Helper, to: Option<Id<Word>>, arguments: List<Id<Word>>) -> Step {
+        val id = self.helpers.get(h) ?? panic("`collect` finds each function of the runtime");
+        val site = CallSite { at: none, after: none, catches: false };
+        .Call(to, callee: .Instance(id), arguments: arguments.copy(), site)
+    }
+}
+
+impl Function {
+    /// The words that the blocks from this one on need, and others make.
+    fn needed_from(self, start: Id<Block>) -> List<Id<Word>> {
+        mut made: Set<Id<Word>> = Set.new();
+        mut needed: Set<Id<Word>> = Set.new();
+        for b in self.reached_from(start) {
+            for s in self.blocks[b].steps {
+                for w in s.makes() { _ = made.insert(w); }
+                for w in s.uses() { _ = needed.insert(w); }
+            }
+            for w in self.blocks[b].end.uses() { _ = needed.insert(w); }
+        }
+        mut all = needed.to_list().filter(fn(w) => !made.contains(w));
+        all.sort_by_key(fn(w) => w.index());
+        all
+    }
+
+    /// The blocks that can run from this one on, in the order in which they are found.
+    fn reached_from(self, start: Id<Block>) -> List<Id<Block>> {
+        mut seen = Set.of([start]);
+        mut order = [start];
+        mut next = 0;
+        while next < order.len() {
+            val b = order[next];
+            next += 1;
+            mut all = self.blocks[b].end.next();
+            for s in self.blocks[b].steps { if s.after() is some(to) { all.push(to); } }
+            for to in all { if seen.insert(to) { order.push(to); } }
+        }
+        order
+    }
+
+    /// The function without the blocks to which no way leads.
+    fn without_unreached(own self) -> Function {
+        mut blocks: Table<Block> = Table.new();
+        val order = self.reached_from(self.blocks.ids()[0]);
+        val numbers = order.enumerate().map(fn((n, b)) => (b, n)).to_map();
+        for b in order { _ = blocks.add(self.blocks[b].copy()); }
+        val ids = blocks.ids();
+        val blocks_at = ids.copy();
+        val new = fn(b: Id<Block>) -> Id<Block> {
+            blocks_at[numbers.get(b) ?? panic("a way leads to the block")]
+        };
+        for b in ids {
+            val steps = blocks[b].steps.map(
+                fn(s) => match s {
+                    .Call(to, callee, arguments, site) => Step.Call(
+                        to,
+                        callee,
+                        arguments: arguments.copy(),
+                        site: CallSite { after: site.after.map(new), ..site },
+                    ),
+                    _ => s.copy(),
+                },
+            );
+            val end: End = match blocks[b].end {
+                .Goto(to) => .Goto(new(to)),
+                .If(w, then, other) => .If(w, then: new(then), other: new(other)),
+                .Switch(w, cases, other) => {
+                    .Switch(w, cases.map(fn((n, to)) => (n, new(to))), other: new(other))
+                }
+                .Lend(w, next) => .Lend(w, new(next)),
+                .Return(w) => .Return(w),
+                .Nowhere => .Nowhere,
+                .Missing => .Missing,
+            };
+            blocks[b] = Block { steps, end };
+        }
+        mut out = self;
+        out.blocks = blocks;
+        out
+    }
+}
+
+impl Step {
+    /// The same step with other addresses.
+    fn with_addresses(self, new: fn(Address) -> Address) -> Step => match self {
+        .AddressOf(to, address) => .AddressOf(to, new(address)),
+        .Load(to, from, width, signed) => .Load(to, new(from), width, signed),
+        .Store(to, from, width) => .Store(new(to), from, width),
+        .Copy(to, from, size) => .Copy(new(to), new(from), size),
+        _ => self.copy(),
+    };
+}
+
+impl Kind {
+    /// How many bytes of memory such a word needs.
+    fn width(self) -> Width => if self == .Float32 { .Four } else { .Eight };
+}
