@@ -101,13 +101,16 @@ Not through other contracts either.
 
 ### R1719 `result` is the value that the function returned
 
-It exists in `ensures`.
+It exists in `ensures`. The clause only borrows it.
+
+- Error: E0303
+- See: R0326
 
 ### R1720 `old(e)` is the value from the start of the function
 
-`e` is evaluated before the body. `old` exists in `ensures`, and takes one expression.
+`e` is evaluated before the body. `old` exists in `ensures`, and takes one expression. The clause only borrows its value.
 
-- Error: E0203
+- Error: E0203, E0303
 
 ### R1721 `old(e)` uses only parameters
 

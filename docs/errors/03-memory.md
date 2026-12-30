@@ -38,7 +38,7 @@ error[E0303]: cannot move out of `user`: it is borrowed
   help: write `user.copy()`, or declare the parameter as `own user`
 ```
 
-- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R0920, R1713, R1723, R2037, R2421
+- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R0920, R1713, R1719, R1720, R1723, R2037, R2421
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#only-an-owner-can-give-a-value-away)
 
 ### E0304
