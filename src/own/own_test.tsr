@@ -17,19 +17,35 @@ val DECLARED: Str = """
     fn keep(own s: Str) -> () \{\}
     fn hold(own k: C) -> () \{\}
     fn read(s: Str) -> () \{\}
+    enum E \{ A(P, Int), B(P), Z \}
+    @derive(Error, Debug) @\{ msg: "lost" \} struct Lost(Int);
+    @derive(Error, Debug) @\{ msg: "gone" \} struct Gone(Int);
+    fn load(own p: P) -> P fails Lost => p;
+    fn find(own p: P) -> P fails Lost, Gone => p;
 
     """;
+
+/// The same for a function with an enum, an `Option` and errors.
+fn errors_with_ways(body: Str) -> List<Str> {
+    owned(
+        "fn f(own e: E, own p: P, own o: Option<P>, lent: E, mut m: E, c: Bool) -> Option<P> \{ {body} none \}",
+    ).1
+}
 
 /// The function `f` with its drops, and its errors as `code rule part of the
 /// source`.
 fn owned(f: Str) -> (Str, List<Str>) {
-    val (program, _) = program_of("{DECLARED}{f}");
-    val (bodies, _, wrong) = check_bodies(program, check_traits(program).0);
+    mut (program, _) = program_of("{DECLARED}{f}");
+    val (bodies, checked, wrong) = check_bodies(program, check_traits(program).0);
     assert(wrong.is_empty(), "the text has an error of types");
-    val (functions, problems) = check_ownership(program, bodies, lower_bodies(program, bodies).0);
-    val last = functions.all.ids().last() ?? panic("there are functions");
+    program.types = checked;
+    val (steps, all) = lower_bodies(program, bodies);
+    program.types = all;
+    val (functions, problems) = check_ownership(program, bodies, steps);
     val errors = problems.map(fn(d) => "{d.code} {d.rule} {program.text(d.at)}");
-    (functions.all[last].show(program), errors)
+    val made = functions.all.ids().find(fn(id) => functions.all[id].name == "f")
+        ?? panic("`f` has steps");
+    (functions.all[made].show(program), errors)
 }
 
 /// The errors of a function with this body and these variables.
@@ -154,4 +170,70 @@ test "R0325: a value that one way moves is destroyed at the end of its scope" fo
     ("while c \{ eat(p); return; \}", ["drop o", "drop o", "drop p"]),
 ] {
     expect(drops(body) == dropped);
+}
+
+test "R0332 to R0334: a pattern moves only the parts that are used up" for (body, wrong) in [
+    ("match e \{ .A(a, _) => \{ look(a); \} _ => \{\} \} val b = e;", []),
+    ("match e \{ .A(a, _) => \{ eat(a); \} _ => \{\} \}", []),
+    ("match e \{ .A(a, _) => \{ eat(a); \} _ => \{\} \} val b = e;", ["E0301 R0323 e"]),
+    ("match e \{ .A(a, _) => \{ eat(a); look(a); \} _ => \{\} \}", ["E0301 R0323 a"]),
+    ("match lent \{ .B(a) => \{ eat(a); \} _ => \{\} \}", ["E0303 R0326 a"]),
+    (
+        "match lent \{ .B(mut a) => \{ look(a); \} _ => \{\} \}",
+        ["E0303 R0326 .B(mut a) => \{ look(a); \}"],
+    ),
+    ("while e is .B(a) \{ eat(a); \}", ["E0301 R0323 e"]),
+    ("guard e is .B(a) else \{ eat(p); return none; \} eat(a); eat(p);", []),
+    ("match m \{ .B(a) => \{ eat(a); m = .Z; \} _ => \{\} \}", ["E0303 R0328 a"]),
+    ("if &m is .B(mut a) \{ change(&a); \}", []),
+    ("val (a, b) = (p, 1); eat(a);", []),
+] {
+    expect(errors_with_ways(body) == wrong);
+}
+
+test "R0335: a guard only borrows the names of its pattern" for (body, wrong) in [
+    ("match e \{ .B(a) if eat(a) == 1 => \{\} _ => \{\} \}", ["E0303 R0326 a"]),
+    ("match e \{ .B(a) if look(a) == 1 => \{ eat(a); \} .B(b) => \{ eat(b); \} _ => \{\} \}", []),
+    (
+        "match e \{ .B(mut a) if look(a) == 1 => \{ change(&a); \} .B(b) => \{ eat(b); \} _ => \{\} \}",
+        [],
+    ),
+] {
+    expect(errors_with_ways(body) == wrong);
+}
+
+test "moves on the ways of `Option` and errors" for (body, wrong) in [
+    ("val a = o ?? p; eat(a);", []),
+    ("val a = o ?? p; eat(p);", ["E0301 R0323 p"]),
+    ("val a = try o; val b = o;", ["E0301 R0323 o"]),
+    ("val a = o?.x; val b = o;", []),
+    ("val a = load(p) catch make(); eat(p);", ["E0301 R0323 p"]),
+    ("val a = load(make()) catch p; eat(p);", ["E0301 R0323 p"]),
+    ("val a = load(make()) catch \{ _ => return none \}; eat(p);", []),
+    ("val a = find(make()) catch \{ Gone(_) => p, _ => make() \}; eat(a);", []),
+] {
+    expect(errors_with_ways(body) == wrong);
+}
+
+test "R0334: the parts that no arm moved are destroyed" {
+    val (shown, wrong) = owned(
+        "fn f(own e: E) -> () \{ match e \{ .A(a, _) => \{ eat(a); \} _ => \{\} \} \}",
+    );
+    expect(wrong == []);
+    val dropped = shown.lines().map(fn(l) => l.trim()).filter(fn(l) => l.starts_with("drop"));
+    expect(dropped == ["drop e if e is B"]);
+}
+
+test "R0217: a name with `mut` that takes a part gets the advice to lend the value" for body in [
+    "if m is .B(mut a) \{ change(&a); \}",
+    "if e is .B(mut a) \{ change(&a); \} val b = e;",
+] {
+    mut (program, _) = program_of("{DECLARED}fn f(own e: E, mut m: E) -> () \{ {body} \}");
+    val (bodies, checked, _) = check_bodies(program, check_traits(program).0);
+    program.types = checked;
+    val (steps, all) = lower_bodies(program, bodies);
+    program.types = all;
+    val problems = check_ownership(program, bodies, steps).1;
+    val helps = problems.map(fn(d) => d.help.copy() ?? "");
+    expect(helps.len() == 1 && helps[0].starts_with("write `&"));
 }

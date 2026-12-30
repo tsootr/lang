@@ -1,9 +1,19 @@
 import ~/base.{Along, Id, Run, Table};
-import ~/sir.{Block, Function, is_owned, is_right, Literal, Local, Place, Step, StepKind, Value};
+import ~/sir.{
+    Block,
+    Condition,
+    Facts,
+    Function,
+    is_owned,
+    is_right,
+    Literal,
+    Local,
+    Place,
+    Step,
+    StepKind,
+    Value,
+};
 import ~/types.{Program, Type};
-
-/// A flag has to have this value, for a value to be destroyed.
-type Condition = (Id<Local>, Bool);
 
 /// Writes a function with its drops.
 struct Dropper {
@@ -32,7 +42,7 @@ fn with_drops(
     effects: Effects,
     held: Along<Block, Held>,
 ) -> Function
-    ensures is_right(p, result) && is_owned(p, result)
+    ensures is_right(p, result), is_owned(p, result)
 {
     mut d = Dropper {
         paths,
@@ -65,19 +75,19 @@ impl Dropper {
         mut next = 0;
         for i, s in f.blocks[b].steps.enumerate() {
             val left = match s.kind {
-                .Store(place, _) => match self.paths.find(place) {
+                .Store(place, _) => match self.paths.find(f, place) {
                     some(path) if path.is_exact => self.left_in(f, now, path.path, []),
                     _ => if f.kind_of(f.type_of(place)) == .Plain {
                         []
                     } else {
-                        [StepKind.Drop(place.copy(), [])]
+                        [drop_of(place, [])]
                     }
                 }
                 .End(l) => match self.paths.of_locals[l] {
                     some(path) => self.left_in(f, now, path, []),
                     none => [],
                 }
-                .Let(_, _) | .Drop(_, _) => [],
+                .Let(_, _) | .Has(_, _) | .Drop(_, _) => [],
             };
             for d in own left { found.push((i, d)); }
             while next < effects.len() && effects[next].0 == i {
@@ -97,30 +107,90 @@ impl Dropper {
         if f.kind_of(ty) == .Plain { return []; }
         match now.content(self.paths.run(path)) {
             .Empty => return [],
-            .Full => return [.Drop(place, when.copy())],
+            .Full => return [drop_of(place, when)],
             .Mixed => {}
         }
-        val rest = Run { first: path, end: path + 1 };
-        mut conditions = when.copy();
-        match now.content(rest) {
-            // Taking the whole value takes its parts.
-            .Empty => return [],
-            .Full => {}
-            .Mixed => conditions.push((self.flag(path), true)),
-        }
+        val facts = f.facts_of(ty);
+        if !facts.variants.is_empty() { return self.left_in_enum(f, now, path, facts, when); }
+        self.left_in_fields(f, now, path, facts.fields, when)
+    }
+
+    /// The same for the fields of a struct, a tuple or a variant, of which something is gone.
+    fn left_in_fields(
+        mut self,
+        f: Function,
+        now: Held,
+        path: Int,
+        fields: List<Id<Type>>,
+        when: List<Condition>,
+    ) -> List<StepKind> {
+        val place = self.paths.all[path].place.copy();
+        // Taking the whole value takes its parts.
+        val conditions = self.if_there(now, path, when) ?? return [];
         val inside = self.paths.inside(path);
-        if inside.is_empty() { return [.Drop(place, conditions)]; }
+        if inside.is_empty() && place.variant().is_none() { return [drop_of(place, conditions)]; }
         mut found: List<StepKind> = [];
-        for i, part in f.facts_of(ty).fields.enumerate() {
+        for i, part in fields.enumerate() {
             val here = place.part(.Field(i));
             match inside.find(fn(n) => self.paths.all[n].place == here) {
                 some(n) => found.extend(self.left_in(f, now, n, when)),
-                none => {
-                    if f.kind_of(part) != .Plain { found.push(.Drop(here, conditions.copy())); }
-                }
+                none => { if f.kind_of(part) != .Plain { found.push(drop_of(here, conditions)); } }
             }
         }
         found
+    }
+
+    /// The same for an enum, of which one variant has lost something: the rest of each such
+    /// variant, and the whole value if it has another one.
+    fn left_in_enum(
+        mut self,
+        f: Function,
+        now: Held,
+        path: Int,
+        facts: Facts,
+        when: List<Condition>,
+    ) -> List<StepKind> {
+        val place = self.paths.all[path].place.copy();
+        val inside = self.paths.inside(path);
+        if inside.is_empty() {
+            return [drop_of(place, self.if_there(now, path, when) ?? return [])];
+        }
+        mut found: List<StepKind> = [];
+        val rest = Run { first: path, end: path + 1 };
+        val others = facts.variants
+            .enumerate()
+            .filter(
+                fn((n, _)) => !inside.any(fn(x) => self.paths.all[x].place.variant() == some(n)),
+            )
+            .filter(fn((_, fields)) => fields.any(fn(t) => f.kind_of(t) != .Plain))
+            .map(fn((n, _)) => n);
+        if !others.is_empty() && self.if_there(now, path, when) is some(conditions) {
+            mut all = conditions;
+            all.push(.Has(place.copy(), others));
+            found.push(drop_of(place, all));
+        }
+        for x in inside {
+            if now.content(self.paths.run(x)) == .Empty { continue; }
+            val n = self.paths.all[x].place.variant() ?? panic("an enum has only variants in it");
+            mut all = when.copy();
+            // Nothing has to be asked where only this variant is possible.
+            val is_known = !now.full.has_any(rest)
+                && inside.all(fn(y) => y == x || !now.full.has_any(self.paths.run(y)));
+            if !is_known { all.push(.Has(place.copy(), [n])); }
+            found.extend(self.left_in_fields(f, now, x, facts.variants[n], all));
+        }
+        found
+    }
+
+    /// The conditions for the rest of a path to be there. `none` if it never is.
+    fn if_there(mut self, now: Held, path: Int, when: List<Condition>) -> Option<List<Condition>> {
+        mut conditions = when.copy();
+        match now.content(Run { first: path, end: path + 1 }) {
+            .Empty => return none,
+            .Full => {}
+            .Mixed => conditions.push(.Flag(self.flag(path))),
+        }
+        some(conditions)
     }
 
     /// The flag of a path.
@@ -132,6 +202,7 @@ impl Dropper {
             owner: .Function,
             variable: none,
             starts_empty: false,
+            stands_for: none,
         });
         self.flags.push((path, l));
         l
@@ -167,7 +238,7 @@ impl Dropper {
                 match effects[next_effect].1 {
                     .Take(run) | .Clear(run) => { self.set_all(run, s, &steps, is_full: false); }
                     .Fill(run) => after.push(run),
-                    .Read(_) => {}
+                    .Read(_) | .Change(_) | .Without(_) => {}
                 }
                 next_effect += 1;
             }
@@ -190,4 +261,12 @@ impl Dropper {
         steps.push(Step { kind: .Let(v, .Literal(Literal.Bool(is_full))), ..s.copy() });
         steps.push(Step { kind: .Store(Place.whole(flag), v), ..s.copy() });
     }
+}
+
+/// Destroys a place under these conditions. The flags are asked first: without a value, there is
+/// no variant to ask for.
+fn drop_of(place: Place, conditions: List<Condition>) -> StepKind {
+    mut all = conditions.filter(fn(c) => c is .Flag(_));
+    all.extend(conditions.filter(fn(c) => !(c is .Flag(_))));
+    .Drop(place.copy(), all)
 }

@@ -94,12 +94,26 @@ impl Checker {
             .End(l) => {
                 if f.locals[l].owner != .Function { self.here.push("ends what the caller owns"); }
             }
-            .Drop(place, flags) => {
+            .Has(place, those) => self.variants(f, place, those),
+            .Drop(place, conditions) => {
                 if f.kind_of(f.type_of(place)) == .Plain {
                     self.here.push("destroys a plain value");
                 }
-                for (flag, _) in flags { self.same(p, f.locals[flag].ty, p.types.known.bool); }
+                for c in conditions {
+                    match c {
+                        .Flag(l) => self.same(p, f.locals[l].ty, p.types.known.bool),
+                        .Has(of, those) => self.variants(f, of, those),
+                    }
+                }
             }
+        }
+    }
+
+    /// The type of a place has these variants.
+    fn variants(mut self, f: Function, place: Place, those: List<Int>) -> () {
+        val count = f.facts_of(f.type_of(place)).variants.len();
+        if those.is_empty() || those.any(fn(n) => n >= count) {
+            self.here.push("names a variant that doesn't exist");
         }
     }
 
@@ -121,16 +135,9 @@ impl Checker {
                 if f.kind_of(ty) == .Plain { self.here.push("moves what is plain"); }
             }
             .Make(values) => self.all_same(p, f, values, f.facts_of(ty).fields),
-            .Variant(n, values) => {
-                val needed = match p.types[ty] {
-                    .Declared(d, _) if p.items[d] is .Enum(_, variants) => {
-                        variants.get(n).map(fn(v) => v.fields.len())
-                    }
-                    _ => none,
-                };
-                if needed != some(values.len()) {
-                    self.here.push("isn't a variant of {p.show(ty)}");
-                }
+            .Variant(n, values) => match f.facts_of(ty).variants.get(n) {
+                some(fields) => self.all_same(p, f, values, fields),
+                none => self.here.push("isn't a variant of {p.show(ty)}"),
             }
             .Single(.Not, v) => {
                 self.same(p, f.values[v].ty, known.bool);
@@ -153,6 +160,20 @@ impl Checker {
                 }
             }
             .Print(_) => self.same(p, ty, known.unit),
+            .Which(place) => {
+                self.variants(f, place, [0]);
+                self.same(p, ty, known.int);
+            }
+            .Widen(v) => {
+                val set = p.types.members(ty);
+                if !p.types.members(f.values[v].ty).all(fn(t) => set.contains(t)) {
+                    self.here.push("isn't an error of {p.show(ty)}");
+                }
+            }
+            .AsTrait(_) => {
+                if !(p.types[ty] is .Any(_)) { self.here.push("{p.show(ty)} isn't a trait type"); }
+            }
+            .Explain(e, _) => self.same(p, f.values[e].ty, ty),
         }
     }
 
@@ -175,7 +196,10 @@ impl Checker {
         for i, q in p.functions[g].params.enumerate() {
             if is_fixed(p, q.ty) { self.same(p, f.values[values[i + with_self]].ty, q.ty); }
         }
-        if is_fixed(p, p.functions[g].result) { self.same(p, ty, p.functions[g].result); }
+        val can_fail = p.functions[g].errors != p.types.known.never;
+        if !can_fail && is_fixed(p, p.functions[g].result) {
+            self.same(p, ty, p.functions[g].result);
+        }
     }
 
     /// Each value has the type at its position.
@@ -200,24 +224,30 @@ impl Checker {
             .Return(v) => self.same(p, f.values[v].ty, f.result),
             .Missing => self.wrong.push("a block has no end"),
             .Goto(_) | .Nowhere => {}
+            .Switch(_, cases, _) => {
+                if cases.is_empty() { self.wrong.push("a `switch` has no cases"); }
+            }
         }
     }
 
     /// A value that isn't plain is used once, by the next step that isn't an
-    /// `end` or a `drop`. Other moves can stand between, because a call needs
-    /// all its arguments at the same time.
+    /// `end`, a `drop` or the change of a flag. Other moves can stand between, because a call
+    /// needs all its arguments at the same time.
     fn direct_uses(mut self, f: Function, b: Id<Block>) -> () {
         mut waiting: List<Id<Value>> = [];
         for s in f.blocks[b].steps {
             for v in s.kind.uses() { waiting.retain(fn(w) => w != v); }
             match s.kind {
-                .End(_) | .Drop(_, _) => {}
+                .End(_) | .Has(_, _) | .Drop(_, _) => {}
                 .Let(v, op) => {
                     val is_lent = op is .Borrow(_) || op is .Lend(_);
-                    if op.place().is_none() { self.still_waiting(waiting); }
+                    val is_flag = op is .Literal(.Bool(_));
+                    if op.place().is_none() && !is_flag { self.still_waiting(waiting); }
                     if !is_lent && f.kind_of(f.values[v].ty) != .Plain { waiting.push(v); }
                 }
-                .Store(_, _) => self.still_waiting(waiting),
+                .Store(_, v) => {
+                    if f.kind_of(f.values[v].ty) != .Plain { self.still_waiting(waiting); }
+                }
             }
         }
         for v in f.blocks[b].end.uses() { waiting.retain(fn(w) => w != v); }

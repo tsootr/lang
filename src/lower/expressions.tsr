@@ -43,7 +43,7 @@ impl Builder {
             .Duration(n) => self.make(.Literal(.Duration(n)), ty, at, e),
             .Bytes(b) => self.make(.Literal(.Bytes(b)), ty, at, e),
             .Text(parts, values) => try self.text(p, body, parts, values, e),
-            .Local(_) | .Field(_, _) | .Inside(_) => {
+            .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => {
                 val place = try self.place(p, body, e);
                 self.make(.Use(place), ty, at, e)
             }
@@ -79,6 +79,15 @@ impl Builder {
             .Either(left, right) => try self.shortened(p, body, left, right, goes_on: false, e),
             .Call(f, types, name, receiver, arguments) => {
                 val v = try self.arguments(p, body, f, types, receiver, arguments, e);
+                val errors = self.instance(p, p.functions[f].errors, body.arguments[types]);
+                if errors != p.types.known.never {
+                    val both = self.with_errors(p, ty, errors);
+                    self.learn(p, both);
+                    val call = self.make(.Call(f, types, v), both, name, e);
+                    val found = try self.succeeded(p, body, call, errors, e);
+                    self.end_since(outside, at, e);
+                    return some(found);
+                }
                 val result = self.make(.Call(f, types, v), ty, name, e);
                 // Such a call doesn't come back.
                 if ty == p.types.known.never {
@@ -115,9 +124,29 @@ impl Builder {
                     some(v) => try self.value(p, body, v),
                     none => self.unit(p, at, e),
                 };
-                self.leave(v, at, e);
+                self.leave(p, v, at, e, is_error: false);
                 return none;
             }
+            .Match(value, arms, _) => {
+                val into = if ty == p.types.known.unit { none } else { some(ty) };
+                try self.matched(p, body, value, arms, into, e)
+            }
+            .Is(_, _, _) => try self.truth(p, body, e),
+            .Try(value, ways, context) => try self.passed_on(p, body, value, ways, context),
+            .Fail(error, ways) => {
+                self.failed(p, body, error, ways, e);
+                return none;
+            }
+            .Catch(value, errors, handler) => {
+                try self.caught(p, body, value, errors, handler, e)
+            }
+            .AsErrors(of) => {
+                val v = try self.value(p, body, of);
+                self.make(.Widen(v), ty, at, e)
+            }
+            .TryOption(of) => try self.there(p, body, of, e),
+            .OrElse(left, right) => try self.or_else(p, body, left, right, e),
+            .IfSome(of, value, wraps) => try self.if_some(p, body, of, value, wraps, e),
             .Wrong(_) => panic("a program with errors isn't lowered"),
             _ => panic("`later` leaves this out"),
         };
@@ -131,7 +160,7 @@ impl Builder {
         val at = body.exprs[e].at;
         val outside = self.in_use.len();
         match body.exprs[e].kind {
-            .Local(_) | .Field(_, _) | .Inside(_) => {
+            .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => {
                 // Nothing is read, so this isn't a use of a variable (R0323).
                 _ = try self.place(p, body, e);
             }
@@ -142,6 +171,7 @@ impl Builder {
             .If(condition, then, other) => {
                 _ = try self.condition(p, body, condition, then, other, into: none, e);
             }
+            .Match(value, arms, _) => { _ = try self.matched(p, body, value, arms, none, e); }
             _ => { _ = try self.held(p, body, e); }
         }
         self.end_since(outside, at, e);
@@ -158,7 +188,12 @@ impl Builder {
                 .Let(q, e) => {
                     val l = match body.patterns[q].kind {
                         .Name(l) => l,
-                        _ => panic("`later` leaves the other patterns out"),
+                        _ => {
+                            // R0332: the names stand for parts of the value.
+                            val whole = try self.place(p, body, e);
+                            try self.take_apart(p, body, whole, q, e);
+                            continue;
+                        }
                     };
                     val v = try self.value(p, body, e);
                     val to = self.local_of(l);
@@ -207,9 +242,8 @@ impl Builder {
                     self.step(.Store(place, new), body.exprs[to].at, to);
                     self.end_since(outside, body.exprs[to].at, to);
                 }
-                .Put(_, _, _) | .Guard(_, _) | .Defer(_, _, _) => {
-                    panic("`later` leaves this out")
-                }
+                .Guard(condition, other) => try self.guarded(p, body, condition, other),
+                .Put(_, _, _) | .Defer(_, _, _) => { panic("`later` leaves this out") }
                 .Expression(e) | .Discard(e) => try self.effect(p, body, e),
             }
         }
@@ -231,6 +265,7 @@ impl Builder {
                 val whole = try self.place(p, body, of);
                 some(self.part(p, whole, body.exprs[of].ty, .Inside))
             }
+            .Held(of) => self.held_in.find(fn(h) => h.0 == of).map(fn(h) => h.1.copy()),
             _ => some(Place.whole(self.stored(try self.value(p, body, e), body, e))),
         }
     }
@@ -253,7 +288,7 @@ impl Builder {
     /// the call.
     fn lent(mut self, p: Program, body: Body, e: Id<Expr>, how: Convention) -> Option<Waiting> {
         val has_place = match body.exprs[e].kind {
-            .Local(_) | .Field(_, _) | .Inside(_) => true,
+            .Local(_) | .Field(_, _) | .Inside(_) | .Held(_) => true,
             _ => how == .Change || !self.is_plain(p, body.exprs[e].ty),
         };
         if !has_place { return some(.Value(try self.value(p, body, e))); }
@@ -452,7 +487,8 @@ impl Builder {
 
     /// Goes on in a new block where a condition is true, and to `no` where it is false. Each
     /// part of `a && b` has a way of its own to `no`, so nothing is computed after a part that
-    /// is false (R0215).
+    /// is false (R0215). The names of patterns in it are in use where it is true. On the way to
+    /// `no`, the locals end that came into use since there were `length` of them.
     ///
     /// `none` if it is never true. `no` stays `none` if it is never false.
     fn test(
@@ -461,25 +497,71 @@ impl Builder {
         body: Body,
         condition: Id<Expr>,
         mut no: Option<Id<Block>>,
+        length: Int,
     ) -> Option<()> {
-        if body.exprs[condition].kind is .Both(left, right) {
-            try self.test(p, body, left, &no);
-            return self.test(p, body, right, &no);
+        match body.exprs[condition].kind {
+            .Both(left, right) => {
+                try self.test(p, body, left, &no, length);
+                return self.test(p, body, right, &no, length);
+            }
+            .Is(value, q, _) => return self.is_match(p, body, value, q, &no, length),
+            _ => {}
         }
         val c = try self.value(p, body, condition);
+        val now = self.in_use.len();
         val yes = self.new_block();
-        val other = no ?? self.new_block();
-        no = some(other);
+        // Without anything to end, the way needs no block of its own.
+        val other = if now == length { no ?? self.new_block() } else { self.new_block() };
         self.finish(.If(c, then: yes, other));
-        self.open(yes, self.in_use.len());
+        if now == length {
+            no = some(other);
+        } else {
+            self.open(other, now);
+            self.go_out(&no, length, body.exprs[condition].at, condition);
+        }
+        self.open(yes, now);
         some(())
     }
 
-    /// Ends a way that leads to `join`, which the first of these ways makes.
-    fn go_to(mut self, mut join: Option<Id<Block>>) -> () {
-        val next = join ?? self.new_block();
-        join = some(next);
-        self.finish(.Goto(next));
+    /// The value of a condition with a pattern in it.
+    fn truth(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Id<Value>> {
+        val (at, bool) = (body.exprs[e].at, p.types.known.bool);
+        val result = Place.whole(self.temporary(bool));
+        val length = self.in_use.len();
+        mut (no, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
+        if self.test(p, body, e, &no, length).is_some() {
+            val v = self.make(.Literal(.Bool(true)), bool, at, e);
+            self.step(.Store(result.copy(), v), at, e);
+            self.end_since(length, at, e);
+            self.go_to(&join);
+        }
+        if no is some(b) {
+            self.open(b, length);
+            val v = self.make(.Literal(.Bool(false)), bool, at, e);
+            self.step(.Store(result.copy(), v), at, e);
+            self.go_to(&join);
+        }
+        self.open(try join, length);
+        some(self.make(.Use(result), bool, at, e))
+    }
+
+    /// `guard`: goes on where the condition is true, with the names of its patterns, which
+    /// exist until the block ends (R0222).
+    fn guarded(mut self, p: Program, body: Body, condition: Id<Expr>, other: Id<Expr>) -> Option<
+        (),
+    > {
+        val length = self.in_use.len();
+        mut no: Option<Id<Block>> = none;
+        val goes_on = self.test(p, body, condition, &no, length);
+        val (block, in_use) = (self.block, self.in_use.copy());
+        if no is some(b) {
+            self.open(b, length);
+            if self.effect(p, body, other).is_some() { panic("it leaves the block (R0221)"); }
+        }
+        try goes_on;
+        self.block = block;
+        self.in_use = in_use;
+        some(())
     }
 
     /// `if`. With `into`, both branches have a value of this type, and it is
@@ -503,8 +585,9 @@ impl Builder {
         };
         val length = self.in_use.len();
         mut (no, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
-        if self.test(p, body, condition, &no).is_some()
+        if self.test(p, body, condition, &no, length).is_some()
             && self.branch(p, body, some(then), result).is_some() {
+            self.end_since(length, at, e);
             self.go_to(&join);
         }
         if no is some(block) {
@@ -552,8 +635,9 @@ impl Builder {
         self.finish(.Goto(head));
         self.open(head, length);
         mut after: Option<Id<Block>> = none;
-        if self.test(p, body, condition, &after).is_some()
+        if self.test(p, body, condition, &after, length).is_some()
             && self.effect(p, body, block).is_some() {
+            self.end_since(length, body.exprs[block].at, block);
             self.finish(.Goto(head));
         }
         self.open(try after, length);
@@ -576,7 +660,7 @@ impl Builder {
         val length = self.in_use.len();
         mut (skip, join): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
         val is_right_next = if goes_on {
-            self.test(p, body, left, &skip).is_some()
+            self.test(p, body, left, &skip, length).is_some()
         } else {
             val l = try self.value(p, body, left);
             val (yes, no) = (self.new_block(), self.new_block());
@@ -587,6 +671,7 @@ impl Builder {
         };
         if is_right_next && self.value(p, body, right) is some(r) {
             self.step(.Store(Place.whole(result), r), at, e);
+            self.end_since(length, at, e);
             self.go_to(&join);
         }
         if skip is some(block) {

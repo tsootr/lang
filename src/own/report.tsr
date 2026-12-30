@@ -22,7 +22,7 @@ impl Report {
         val (taken, later) = (step_at(f, t.taken), step_at(f, t.later));
         val place = place_of(taken);
         val name = f.written(p, place);
-        val at = body.exprs[taken.of].at;
+        val at = taken_at(body, taken);
         val can_copy = f.facts_of(f.type_of(place)).can_copy;
         val again = root_of(body, later.of);
         if is_lent_to_same_call(body, f, t) {
@@ -42,6 +42,7 @@ impl Report {
         }
         // R0324: the same step comes again only in a loop.
         val is_next_pass = t.taken == t.later;
+        val lends = lends_instead(p, body, f, taken);
         self.add(
             if can_copy {
                 val problem = if is_next_pass {
@@ -52,14 +53,30 @@ impl Report {
                     val message = "`{name}` is used later (line {line})";
                     Diagnostic.error("E0302", "R0322", at, message).note(again, "used here")
                 };
-                copied(p, body, problem, name, taken.of, " to keep an independent copy")
-            } else if is_next_pass {
-                val message = "`{name}` was moved in the previous pass of the loop";
-                Diagnostic.error("E0301", "R0324", at, message)
+                match lends {
+                    some(edit) => with_lent(problem, edit),
+                    none => copied(
+                        p,
+                        body,
+                        problem,
+                        name,
+                        taken.of,
+                        " to keep an independent copy",
+                    ),
+                }
             } else {
-                val line = p.packages.sources.start(at).line;
-                val message = "`{name}` was moved on line {line}";
-                Diagnostic.error("E0301", "R0323", again, message).note(at, "moved here")
+                val problem = if is_next_pass {
+                    val message = "`{name}` was moved in the previous pass of the loop";
+                    Diagnostic.error("E0301", "R0324", at, message)
+                } else {
+                    val line = p.packages.sources.start(at).line;
+                    val message = "`{name}` was moved on line {line}";
+                    Diagnostic.error("E0301", "R0323", again, message).note(at, "moved here")
+                };
+                match lends {
+                    some(edit) => with_lent(problem, edit),
+                    none => problem,
+                }
             },
         );
     }
@@ -69,7 +86,7 @@ impl Report {
         val place = place_of(s);
         val name = f.written(p, place);
         val root = f.written(p, Place.whole(place.local));
-        val at = body.exprs[s.of].at;
+        val at = taken_at(body, s);
         val can_copy = f.facts_of(f.type_of(place)).can_copy;
         val (rule, message) = match why {
             .Borrowed => ("R0326", "cannot move out of `{root}`: it is borrowed"),
@@ -120,20 +137,19 @@ impl Report {
         val name = f.written(p, place);
         val root = f.written(p, Place.whole(place.local));
         val message = "cannot move out of `{root}`: it is borrowed";
-        val at = body.exprs[s.of].at;
-        self.add(
-            match panics {
-                some(other) => {
-                    val problem = Diagnostic.error("E0303", "R0328", at, message);
-                    val help = "give `{name}` a new value before anything that can panic";
-                    problem.note(other, "this may panic").with_help(help)
-                }
-                none => {
-                    val problem = Diagnostic.error("E0303", "R0327", at, message);
-                    problem.with_help("give `{name}` a new value before the function ends")
-                }
-            },
-        );
+        val at = taken_at(body, s);
+        val (problem, before) = match panics {
+            some(other) => (
+                Diagnostic.error("E0303", "R0328", at, message).note(other, "this may panic"),
+                "anything that can panic",
+            ),
+            none => (Diagnostic.error("E0303", "R0327", at, message), "the function ends"),
+        };
+        if lends_instead(p, body, f, s) is some(edit) {
+            self.add(with_lent(problem, edit));
+            return;
+        }
+        self.add(problem.with_help("give `{name}` a new value before {before}"));
     }
 
     // ---- Variables without a value -------------------------------------------------
@@ -163,9 +179,27 @@ fn step_at(f: Function, at: Position) -> Step => f.blocks[at.0].steps[at.1].copy
 /// The place that a step reads or fills.
 fn place_of(s: Step) -> Place => match s.kind {
     .Let(_, op) => op.place() ?? panic("the step has a place"),
-    .Store(place, _) | .Drop(place, _) => place.copy(),
+    .Store(place, _) | .Has(place, _) | .Drop(place, _) => place.copy(),
     .End(l) => Place.whole(l),
 };
+
+/// Where a step takes a value. A name with `mut` in a `match` takes it in its arm, which says
+/// which of the arms does it.
+fn taken_at(body: Body, s: Step) -> Span {
+    val whole = body.exprs[s.of].at;
+    if whole.contains(s.at) { return whole; }
+    for e in body.exprs.ids() {
+        val arms = match body.exprs[e].kind {
+            .Match(value, arms, _) if value == s.of => arms.copy(),
+            _ => continue,
+        };
+        for a in arms {
+            val arm = body.patterns[a.pattern].at.to(body.exprs[a.body].at);
+            if arm.contains(s.at) { return arm; }
+        }
+    }
+    whole
+}
 
 /// The variable with which a place begins, as it is written.
 fn root_of(body: Body, e: Id<Expr>) -> Span => match body.exprs[e].kind.part_of() {
@@ -187,6 +221,31 @@ fn is_lent_to_same_call(body: Body, f: Function, t: TakenTwice) -> Bool {
     };
     val steps = f.blocks[t.later.0].steps.filter(fn(s) => s.kind.uses().contains(lent));
     steps.any(fn(s) => body.exprs[s.of].at.contains(body.exprs[step_at(f, t.taken).of].at))
+}
+
+/// The edit that lends a value to a pattern, for a step that moves a part of it into a name with
+/// `mut` (R0217). `none` for every other step, and for a value that can't change.
+fn lends_instead(p: Program, body: Body, f: Function, taken: Step) -> Option<Edit> {
+    val name = try body.locals.ids().find(fn(l) => body.locals[l].at == taken.at);
+    if body.locals[name].kind != .Mut { return none; }
+    val is_matched = body.exprs.ids().any(
+        fn(e) => match body.exprs[e].kind {
+            .Match(value, _, _) | .Is(value, _, _) => value == taken.of,
+            _ => false,
+        },
+    );
+    val variable = try f.locals[place_of(taken).local].variable;
+    if !is_matched || !body.locals[variable].kind.can_change() { return none; }
+    val at = body.exprs[taken.of].at;
+    some(Edit { at, text: "&{p.text(at)}" })
+}
+
+/// The error with this edit as its advice.
+fn with_lent(own problem: Diagnostic, edit: Edit) -> Diagnostic {
+    problem.with_help("write `{edit.text}` to change the value in its place").with_fix(
+        "lend the value",
+        [edit.copy()],
+    )
 }
 
 /// Which one a `Box`, an `Rc` or an `Arc` is.

@@ -30,6 +30,19 @@
 //! What two branches both compute goes through a local. So a block needs no
 //! parameters, and the way from a block to the next one has no other effect.
 //!
+//! # Enums, and what can fail
+//!
+//! `which p` gives the number of the variant in a place, and a `switch` goes on with it. Each
+//! block that it leads to begins with `has p`, which says what is known there. The fields of a
+//! variant are parts of the place, like those of a struct: `p.some.0`. An error set is the same:
+//! each error is a variant with one field.
+//!
+//! A function that can fail gives a `Result`. So a call of it, `try` and `catch` have no steps
+//! of their own.
+//!
+//! A name in a pattern is a local that *stands for* a part of the value: it is another way to
+//! write this place. If it is a variable of its own, the part is copied or moved into it.
+//!
 //! # Two forms
 //!
 //! `lower` writes `use p` where the program needs the value of a place, and an
@@ -47,9 +60,10 @@
 //! `check.tsr` checks this after both stages, in every debug build:
 //!
 //! - every value is made once, before all its uses, and has the right type;
-//! - a value that isn't plain is used once, and directly: only an `end` or a
-//!   `drop` can stand between. So nothing that has to be destroyed waits in a
-//!   value: what waits is in a local, where `own` sees it.
+//! - a value that isn't plain is used once, and directly: only an `end`, a
+//!   `drop` or the change of a flag can stand between. So nothing that has to
+//!   be destroyed waits in a value: what waits is in a local, where `own`
+//!   sees it.
 //!
 //! `owned.tsr` checks the form of `own`: on every way through the function, no
 //! place is used without a value, and everything is destroyed exactly once.
@@ -97,6 +111,8 @@ pub struct Facts {
     pub drops_quietly: Bool,
     /// The types of the fields of a struct or a tuple.
     pub fields: List<Id<Type>>,
+    /// Those of each variant of an enum. For an error set, each error is one.
+    pub variants: List<List<Id<Type>>>,
     /// What a `Box`, an `Rc` or an `Arc` has in it.
     pub inside: Option<Id<Type>>,
 }
@@ -123,6 +139,8 @@ pub struct Local {
     pub variable: Option<Id<check.Local>>,
     /// Whether it is declared without a value, as in `val x: T;`.
     pub starts_empty: Bool,
+    /// The place that it is another name for, as a name in a pattern is. It has no memory then.
+    pub stands_for: Option<Place>,
 }
 
 /// Who destroys the value of a local.
@@ -167,9 +185,20 @@ pub enum StepKind {
     /// The local isn't used after this, or is filled again. `own` puts a `Drop`
     /// before it for what is still inside.
     End(Id<Local>),
-    /// Destroys what is in the place, if each of these flags has this value. Only `own` makes
-    /// it.
-    Drop(Place, List<(Id<Local>, Bool)>),
+    /// The enum in the place has one of these variants from here on, because a `switch` led here.
+    Has(Place, List<Int>),
+    /// Destroys what is in the place, if all these conditions hold. Only `own` makes it.
+    Drop(Place, List<Condition>),
+}
+
+/// When something is destroyed. They are asked in their order, up to the first one that doesn't
+/// hold.
+@derive(Copy)
+pub enum Condition {
+    /// The flag is `true`.
+    Flag(Id<Local>),
+    /// The enum in the place has one of these variants.
+    Has(Place, List<Int>),
 }
 
 /// What makes a value.
@@ -207,10 +236,18 @@ pub enum Op {
     /// One text of these parts, with a value between each two of them.
     Join(List<Str>, List<Id<Value>>),
     Print(Id<Value>),
+    /// The number of the variant in a place.
+    Which(Place),
+    /// An error, or one of an error set, as one of a larger set.
+    Widen(Id<Value>),
+    /// A value as one of a trait type.
+    AsTrait(Id<Value>),
+    /// An `Error` with a text, which is lent, about what the program was doing (R0750).
+    Explain(Id<Value>, Id<Value>),
 }
 
 /// A value that stands in the source.
-@derive(Copy)
+@derive(Copy, Eq)
 pub enum Literal {
     Unit,
     /// A whole number of any type.
@@ -249,6 +286,9 @@ pub enum Single {
 pub enum End {
     Goto(Id<Block>),
     If(Id<Value>, then: Id<Block>, other: Id<Block>),
+    /// It goes on at the block of the literal that equals the value. Without `other`, one of them
+    /// always does.
+    Switch(Id<Value>, List<(Literal, Id<Block>)>, other: Option<Id<Block>>),
     Return(Id<Value>),
     /// Never reached, because the call before it doesn't come back.
     Nowhere,
@@ -263,8 +303,10 @@ pub struct Place { pub local: Id<Local>, pub parts: List<Part> }
 /// The way from a value to a part of it.
 @derive(Plain, Eq, Debug, Hash)
 pub enum Part {
-    /// The field of a struct or a tuple, by its position.
+    /// The field of a struct or a tuple, by its position. After a `Variant`, it is one of that.
     Field(Int),
+    /// The fields of this variant.
+    Variant(Int),
     /// What is in a `Box`, an `Rc` or an `Arc`.
     Inside,
 }
@@ -279,6 +321,12 @@ impl Place {
         out.parts.push(part);
         out
     }
+
+    /// The variant whose fields it is, if it ends with one.
+    pub fn variant(self) -> Option<Int> => match self.parts.last() {
+        some(.Variant(n)) => some(n),
+        _ => none,
+    };
 
     /// Whether `other` is this place or a part of it.
     pub fn contains(self, other: Place) -> Bool {
@@ -304,19 +352,37 @@ impl Function {
         }
     }
 
-    /// The type of what is in a place.
+    /// The place itself, for one that begins with another name for it.
+    pub fn whole(self, place: Place) -> Place => match self.locals[place.local].stands_for {
+        some(other) => {
+            mut parts = other.parts.copy();
+            parts.extend(place.parts.copy());
+            self.whole(Place { local: other.local, parts })
+        }
+        none => place.copy(),
+    };
+
+    /// The type of what is in a place. For the fields of a variant, it is the enum.
     pub fn type_of(self, place: Place) -> Id<Type> {
         mut ty = self.locals[place.local].ty;
-        for part in place.parts { ty = self.type_of_part(ty, part); }
+        mut now = Place.whole(place.local);
+        for part in place.parts {
+            ty = self.type_of_part(ty, now.variant(), part);
+            now = now.part(part);
+        }
         ty
     }
 
-    /// The type of a part of a value.
-    pub fn type_of_part(self, t: Id<Type>, part: Part) -> Id<Type> {
-        val found = match (self.facts[t], part) {
-            (some(facts), .Field(position)) => facts.fields.get(position),
-            (some(facts), .Inside) => facts.inside,
-            (none, _) => none,
+    /// The type of a part of a value, or of a part of this variant of it.
+    pub fn type_of_part(self, t: Id<Type>, variant: Option<Int>, part: Part) -> Id<Type> {
+        val facts = self.facts_of(t);
+        val found = match part {
+            .Field(position) => match variant {
+                some(n) => facts.variants.get(n).and_then(fn(fields) => fields.get(position)),
+                none => facts.fields.get(position),
+            }
+            .Variant(n) => if n < facts.variants.len() { some(t) } else { none }
+            .Inside => facts.inside,
         };
         found ?? panic("a place names a part that doesn't exist")
     }
@@ -326,6 +392,9 @@ impl Op {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) | .LeftOut(_) => [],
+        .Which(_) => [],
+        .Widen(v) | .AsTrait(v) => [v],
+        .Explain(e, text) => [e, text],
         .Make(values) | .Variant(_, values) | .Call(_, _, values) | .Join(_, values) => {
             values.copy()
         }
@@ -339,6 +408,7 @@ impl Op {
         .Use(place) | .Copy(place) | .Move(place) | .Borrow(place) | .Lend(place) => {
             some(place.copy())
         }
+        .Which(place) => some(place.copy()),
         _ => none,
     };
 
@@ -346,6 +416,7 @@ impl Op {
     pub fn can_panic(self) -> Bool => match self {
         .Literal(_) | .Use(_) | .Copy(_) | .Move(_) | .Borrow(_) | .Lend(_) => false,
         .Make(_) | .Variant(_, _) | .Join(_, _) | .Compare(_, _, _) | .Order(_, _) => false,
+        .Which(_) | .Widen(_) | .AsTrait(_) | .Explain(_, _) => false,
         .Single(operator, _) => operator == .Negate || operator == .Convert,
         .Arithmetic(_, operator, _) => match operator {
             .WrapAdd | .WrapSubtract | .WrapMultiply | .And | .Or | .Xor => false,
@@ -360,14 +431,14 @@ impl StepKind {
     pub fn uses(self) -> List<Id<Value>> => match self {
         .Let(_, op) => op.uses(),
         .Store(_, v) => [v],
-        .End(_) | .Drop(_, _) => [],
+        .End(_) | .Has(_, _) | .Drop(_, _) => [],
     };
 }
 
 impl End {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
-        .If(v, _, _) | .Return(v) => [v],
+        .If(v, _, _) | .Return(v) | .Switch(v, _, _) => [v],
         .Goto(_) | .Nowhere | .Missing => [],
     };
 
@@ -375,6 +446,11 @@ impl End {
     pub fn next(self) -> List<Id<Block>> => match self {
         .Goto(b) => [b],
         .If(_, then, other) => [then, other],
+        .Switch(_, cases, other) => {
+            mut all = cases.map(fn(c) => c.1);
+            if other is some(b) { all.push(b); }
+            all
+        }
         .Return(_) | .Nowhere | .Missing => [],
     };
 }

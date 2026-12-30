@@ -24,27 +24,40 @@ impl Function {
     /// The place, with a `*` for what is in a `Box`, an `Rc` or an `Arc`.
     pub fn show_place(self, p: Program, place: Place) -> Str {
         mut out = self.name_of(place.local);
-        mut ty = self.locals[place.local].ty;
+        mut now = Place.whole(place.local);
         for part in place.parts {
             out.push_str(
                 match part {
-                    .Field(position) => ".{field_name(p, ty, position)}",
+                    .Field(position) => ".{self.field_name(p, now, position)}",
+                    .Variant(n) => ".{variant_name(p, self.type_of(now), n)}",
                     .Inside => ".*",
                 },
             );
-            ty = self.type_of_part(ty, part);
+            now = now.part(part);
         }
         out
     }
 
-    /// The place as the source writes it. A temporary value has no name.
+    /// What the field of a place is called: its name, or its position in a tuple and in a
+    /// variant.
+    fn field_name(self, p: Program, place: Place, position: Int) -> Str {
+        if place.variant().is_some() { return "{position}"; }
+        p.field(self.type_of(place), position).map(fn(f) => f.0) ?? "{position}"
+    }
+
+    /// The place as the source writes it. A temporary value has no name, and neither has a part
+    /// of a variant: then it is the enum.
     pub fn written(self, p: Program, place: Place) -> Str {
         val name = self.locals[place.local].name.copy();
         mut out = if name.is_empty() { "this value" } else { name };
-        mut ty = self.locals[place.local].ty;
+        mut now = Place.whole(place.local);
         for part in place.parts {
-            if part is .Field(position) { out.push_str(".{field_name(p, ty, position)}"); }
-            ty = self.type_of_part(ty, part);
+            match part {
+                .Field(position) => out.push_str(".{self.field_name(p, now, position)}"),
+                .Variant(_) => return out,
+                .Inside => {}
+            }
+            now = now.part(part);
         }
         out
     }
@@ -63,14 +76,25 @@ impl Function {
         .Let(v, op) => "{value(v)} = {self.show_op(p, op, self.values[v].ty)}",
         .Store(place, v) => "{self.show_place(p, place)} = {value(v)}",
         .End(l) => "end {self.name_of(l)}",
-        .Drop(place, flags) => {
-            val conditions = flags.map(
-                fn((flag, is_set)) => "{if is_set { "" } else { "!" }}{self.name_of(flag)}",
+        .Has(place, those) => "has {self.show_variants(p, place, those)}",
+        .Drop(place, conditions) => {
+            val shown = conditions.map(
+                fn(c) => match c {
+                    .Flag(l) => self.name_of(l),
+                    .Has(of, those) => self.show_variants(p, of, those),
+                },
             );
-            val when = if conditions.is_empty() { "" } else { " if {conditions.join(" && ")}" };
+            val when = if shown.is_empty() { "" } else { " if {shown.join(" && ")}" };
             "drop {self.show_place(p, place)}{when}"
         }
     };
+
+    /// These variants of a place: `x is A | B`.
+    fn show_variants(self, p: Program, place: Place, those: List<Int>) -> Str {
+        val ty = self.type_of(place);
+        val names = those.map(fn(n) => variant_name(p, ty, n));
+        "{self.show_place(p, place)} is {names.join(" | ")}"
+    }
 
     /// What makes a value of this type.
     fn show_op(self, p: Program, op: Op, ty: Id<Type>) -> Str => match op {
@@ -84,12 +108,7 @@ impl Function {
             .Declared(d, _) => "{p.names.declared[d].name.text} \{ {values_of(values)} \}",
             _ => "({values_of(values)})",
         }
-        .Variant(n, values) => match p.types[ty] {
-            .Declared(d, _) if p.items[d] is .Enum(_, variants) => {
-                ".{variants[n].name.text}({values_of(values)})"
-            }
-            _ => ".{n}({values_of(values)})",
-        }
+        .Variant(n, values) => ".{variant_name(p, ty, n)}({values_of(values)})",
         .LeftOut(.Field(d, n)) => {
             val field = match p.items[d] {
                 .Struct(_, fields) => fields[n].name.text.copy(),
@@ -117,13 +136,19 @@ impl Function {
             "{out}\""
         }
         .Print(v) => "println({value(v)})",
+        .Which(place) => "which {self.show_place(p, place)}",
+        .Widen(v) => "widen {value(v)}",
+        .AsTrait(v) => "{value(v)} as {p.show(ty)}",
+        .Explain(e, text) => "explain {value(e)} with {value(text)}",
     };
 }
 
-/// The name of a field of a struct, or its position in a tuple.
-fn field_name(p: Program, t: Id<Type>, position: Int) -> Str {
-    p.field(t, position).map(fn(f) => f.0) ?? "{position}"
-}
+/// The name of a variant, or of an error in a set.
+fn variant_name(p: Program, t: Id<Type>, n: Int) -> Str => match p.types[t] {
+    .Declared(d, _) if p.items[d] is .Enum(_, variants) => variants[n].name.text.copy(),
+    .Errors(members) => p.show(members[n]),
+    _ => "{n}",
+};
 
 /// A literal as it could stand in the source.
 fn show_literal(l: Literal) -> Str => match l {
@@ -141,6 +166,11 @@ fn show_literal(l: Literal) -> Str => match l {
 fn show_end(e: End) -> Str => match e {
     .Goto(b) => "goto block {b.index()}",
     .If(v, then, other) => "if {value(v)} block {then.index()} else block {other.index()}",
+    .Switch(v, cases, other) => {
+        mut ways = cases.map(fn((l, b)) => "{show_literal(l)}: block {b.index()}");
+        if other is some(b) { ways.push("else block {b.index()}"); }
+        "switch {value(v)} {ways.join(", ")}"
+    }
     .Return(v) => "return {value(v)}",
     .Nowhere => "nowhere",
     .Missing => "missing",

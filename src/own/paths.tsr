@@ -19,7 +19,9 @@ struct Path {
 /// ```
 ///
 /// A path and all paths inside it are a run of numbers. The number of a path with others in it
-/// stands for the rest of its value: for everything outside of these others.
+/// stands for the rest of its value: for everything outside of these others. The fields of a
+/// variant are a path, too, if one of them is moved. Then the number of the enum stands for its
+/// other variants.
 struct Paths { all: List<Path>, of_locals: Along<Local, Option<Int>> }
 
 /// Where a place is among the paths.
@@ -43,9 +45,12 @@ enum Fixed {
 
 /// Why a value can't be moved out of a place. `none` if it can.
 fn why_fixed(f: Function, place: Place) -> Option<Fixed> {
+    // The name can be lent although the value isn't (R0335).
     if f.locals[place.local].owner == .Caller { return some(.Borrowed); }
-    mut now = Place.whole(place.local);
-    for part in place.parts {
+    val whole = f.whole(place);
+    if f.locals[whole.local].owner == .Caller { return some(.Borrowed); }
+    mut now = Place.whole(whole.local);
+    for part in whole.parts {
         val ty = f.type_of(now);
         if part == .Inside { return some(.Wrapped(now, ty)); }
         if f.facts_of(ty).has_drop { return some(.Drops(ty)); }
@@ -61,12 +66,16 @@ impl Paths {
         mut moved: List<Place> = [];
         for b in f.blocks.ids() {
             for s in f.blocks[b].steps {
-                if s.kind is .Let(v, .Use(place))
-                    && f.kind_of(f.values[v].ty) == Kind.Moved
-                    && (!place.parts.is_empty() || f.locals[place.local].owner == .Returned)
+                val (v, named) = match s.kind {
+                    .Let(v, .Use(place)) => (v, place.copy()),
+                    _ => continue,
+                };
+                if f.kind_of(f.values[v].ty) != Kind.Moved { continue; }
+                val place = f.whole(named);
+                if (!place.parts.is_empty() || f.locals[place.local].owner == .Returned)
                     && !moved.contains(place)
-                    && why_fixed(f, place).is_none() {
-                    moved.push(place.copy());
+                    && why_fixed(f, named).is_none() {
+                    moved.push(place);
                 }
             }
         }
@@ -78,7 +87,7 @@ impl Paths {
                 .Returned => !parts.is_empty(),
                 .Caller => false,
             };
-            if !is_followed { return none; }
+            if !is_followed || l.stands_for.is_some() { return none; }
             some(add(
                 f,
                 &all,
@@ -93,7 +102,8 @@ impl Paths {
 
     /// The path that a place is, or that it is a part of. `none` if its variable isn't
     /// followed.
-    fn find(self, place: Place) -> Option<Found> {
+    fn find(self, f: Function, named: Place) -> Option<Found> {
+        val place = f.whole(named);
         mut path = try self.of_locals[place.local];
         for i, part in place.parts.enumerate() {
             match self.inside(path).find(fn(n) => self.all[n].place.parts[i] == part) {
@@ -119,8 +129,8 @@ impl Paths {
     fn run(self, path: Int) -> Run => Run { first: path, end: self.all[path].end };
 
     /// What a step that looks at a place needs: all of a path, or only the rest of one.
-    fn seen(self, place: Place) -> Option<Run> {
-        val found = try self.find(place);
+    fn seen(self, f: Function, place: Place) -> Option<Run> {
+        val found = try self.find(f, place);
         some(
             if found.is_exact {
                 self.run(found.path)
@@ -145,7 +155,14 @@ fn add(
     for first in ways.filter_map(fn(way) => way.first()).unique() {
         val deeper = ways.filter(fn(way) => way.first() == some(first));
         val rest = deeper.map(fn(way) => way.slice(1..way.len()));
-        _ = add(f, &all, place.part(first), f.type_of_part(ty, first), some(path), rest);
+        _ = add(
+            f,
+            &all,
+            place.part(first),
+            f.type_of_part(ty, place.variant(), first),
+            some(path),
+            rest,
+        );
     }
     all[path].end = all.len();
     path

@@ -1,7 +1,7 @@
-import ~/base.{Along, Id};
+import ~/base.{Along, Id, Run};
 import ~/check.{Body, LocalKind};
 import ~/sir.{Block, Function, Local, Place, Step, StepKind};
-import ~/types.{Program};
+import ~/types.{Program, Type};
 
 /// Checks that variables have a value where they are used, that a `val` gets one once, and
 /// that a `mut` parameter is given back with one.
@@ -22,10 +22,11 @@ fn check_filled(
         mut now = held[b].copy();
         mut next = 0;
         for i, s in f.blocks[b].steps.enumerate() {
+            val is_risky = !returned.is_empty() && can_panic(f, paths, now, s.kind);
             while next < effects[b].len() && effects[b][next].0 == i {
                 val e = effects[b][next].1;
                 match e {
-                    .Read(run) | .Take(run) => {
+                    .Read(run) | .Change(run) | .Take(run) => {
                         val place = paths.all[run.first].place.copy();
                         if f.locals[place.local].owner == .Function && now.content(run) != .Full {
                             report.not_filled(p, body, f, s, place);
@@ -37,12 +38,12 @@ fn check_filled(
                             report.filled_twice(p, body, f, s, place);
                         }
                     }
-                    .Clear(_) => {}
+                    .Clear(_) | .Without(_) => {}
                 }
                 now.step(e);
                 next += 1;
             }
-            if returned.is_empty() || !can_panic(f, paths, s.kind) { continue; }
+            if !is_risky { continue; }
             for l in returned { if !is_full(paths, now, l) { panics.push((l, (b, i))); } }
         }
         if !(f.blocks[b].end is .Return(_)) { continue; }
@@ -67,17 +68,50 @@ fn is_full(paths: Paths, now: Held, l: Id<Local>) -> Bool => match paths.of_loca
     none => true,
 };
 
-/// Whether a step can panic, once it is known what it destroys.
-fn can_panic(f: Function, paths: Paths, s: StepKind) -> Bool => match s {
+/// Whether a step can panic, with what the paths hold before it.
+fn can_panic(f: Function, paths: Paths, now: Held, s: StepKind) -> Bool => match s {
     .Let(_, op) => op.can_panic(),
-    .End(l) => !f.facts_of(f.locals[l].ty).drops_quietly,
-    .Store(place, _) => {
-        // Nothing is destroyed in a place that is known to be empty.
-        val is_followed = paths.find(place).map_or(false, fn(found) => found.is_exact);
-        !is_followed && !f.facts_of(f.type_of(place)).drops_quietly
+    .End(l) => paths.of_locals[l].map_or(false, fn(path) => !ends_quietly(f, paths, now, path)),
+    .Store(place, _) => match paths.find(f, place) {
+        some(path) if path.is_exact => !ends_quietly(f, paths, now, path.path),
+        _ => !f.facts_of(f.type_of(place)).drops_quietly,
     }
+    .Has(_, _) => false,
     .Drop(_, _) => true,
 };
+
+/// Whether nothing can panic when what a path still has is destroyed.
+fn ends_quietly(f: Function, paths: Paths, now: Held, path: Int) -> Bool {
+    val facts = f.facts_of(paths.all[path].ty);
+    if facts.drops_quietly { return true; }
+    match now.content(paths.run(path)) {
+        .Empty => return true,
+        .Full => return false,
+        .Mixed => {}
+    }
+    val inside = paths.inside(path);
+    if inside.any(fn(x) => !ends_quietly(f, paths, now, x)) { return false; }
+    // The rest: what isn't followed on its own.
+    if now.content(Run { first: path, end: path + 1 }) == .Empty { return true; }
+    val place = paths.all[path].place.copy();
+    if inside.is_empty() && place.variant().is_none() { return false; }
+    val parts = match place.variant() {
+        some(n) => fields_of(place, facts.variants[n]),
+        none if facts.variants.is_empty() => fields_of(place, facts.fields),
+        none => facts.variants.enumerate().flat_map(
+            fn((n, all)) => fields_of(place.part(.Variant(n)), all),
+        ),
+    };
+    parts.all(
+        fn((part, ty)) => f.facts_of(ty).drops_quietly
+            || inside.any(fn(x) => paths.all[x].place.contains(part)),
+    )
+}
+
+/// The places of the fields in a value, with their types.
+fn fields_of(place: Place, fields: List<Id<Type>>) -> List<(Place, Id<Type>)> {
+    fields.enumerate().map(fn((i, ty)) => (place.part(.Field(i)), ty))
+}
 
 /// Reports the first step that takes something out of a parameter which has no new value yet at
 /// the step `panics`, or where the function ends.

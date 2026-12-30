@@ -37,6 +37,16 @@ struct Builder {
     in_use: List<Id<Local>>,
     /// The local of each variable.
     variables: List<(Id<check.Local>, Id<Local>)>,
+    /// The names of patterns that have used this local.
+    named: Set<Id<check.Local>>,
+    /// The type that the function gives if it succeeds, what it can fail with, and both as one.
+    success: Id<Type>,
+    fails: Id<Type>,
+    result: Id<Type>,
+    /// Where errors go. The last one is the innermost.
+    handlers: List<Handler>,
+    /// What stands before each `?.` around this place, and where its value is.
+    held_in: List<(Id<Expr>, Place)>,
 }
 
 impl Builder {
@@ -53,6 +63,12 @@ impl Builder {
             block,
             in_use: [],
             variables: [],
+            named: Set.new(),
+            success: p.types.known.unit,
+            fails: p.types.known.never,
+            result: p.types.known.unit,
+            handlers: [],
+            held_in: [],
         }
     }
 
@@ -70,6 +86,7 @@ impl Builder {
         self.block = self.blocks.add(Block { steps: [], end: .Missing });
         self.locals = Table.new();
         self.variables.clear();
+        self.named = Set.new();
         for l in bodies.all[id].locals.ids() {
             val now = self.locals.add(Local {
                 name: bodies.all[id].locals[l].name.copy(),
@@ -77,23 +94,32 @@ impl Builder {
                 owner: owner_of(bodies.all[id].locals[l].kind),
                 variable: some(l),
                 starts_empty: false,
+                stands_for: none,
             });
             self.variables.push((l, now));
             self.learn(p, bodies.all[id].locals[l].ty);
         }
-        val params = self.variables.slice(0..count_params(p, bodies.all[id].of)).map(fn(v) => v.1);
+        val params = self.variables.slice(0..count_params(p, bodies.all[id])).map(fn(v) => v.1);
         self.in_use = params.filter(fn(l) => self.locals[l].owner == .Function);
         val of = bodies.all[id].value;
-        val declared = result_of(p, bodies.all[id]);
-        val result = self.learned.settled(p, declared);
+        self.success = self.learned.settled(p, result_of(p, bodies.all[id]));
+        val errors = match bodies.all[id].of {
+            .Function(f) => p.functions[f].errors,
+            // R2407
+            .Test(_) => self.any_error(p),
+            _ => p.types.known.never,
+        };
+        self.fails = self.learned.settled(p, errors);
+        self.result = self.with_errors(p, self.success, self.fails);
+        self.learn(p, self.result);
         if self.value(p, bodies.all[id], of) is some(v) {
-            self.leave(v, bodies.all[id].exprs[of].at, of);
+            self.leave(p, v, bodies.all[id].exprs[of].at, of, is_error: false);
         }
         Function {
             name: name_of(p, bodies.all[id].of),
             body: id,
             params,
-            result,
+            result: self.result,
             locals: self.locals.take(),
             values: self.values.take(),
             blocks: self.blocks.take(),
@@ -121,6 +147,7 @@ impl Builder {
         self.learn(p, t);
         val facts = self.learned.of(p, t);
         for inside in facts.fields { self.learn(p, inside); }
+        for fields in facts.variants { for inside in fields { self.learn(p, inside); } }
         if facts.inside is some(inside) { self.learn(p, inside); }
         place.part(part)
     }
@@ -170,16 +197,20 @@ impl Builder {
 
     /// A new local that is in use from now on. The caller fills it.
     fn temporary(mut self, ty: Id<Type>) -> Id<Local> {
-        val l = self.locals.add(Local {
-            name: "",
-            ty,
-            owner: .Function,
-            variable: none,
-            starts_empty: false,
-        });
+        val l = self.new_local(ty);
         self.in_use.push(l);
         l
     }
+
+    /// One that comes into use later.
+    fn new_local(mut self, ty: Id<Type>) -> Id<Local> => self.locals.add(Local {
+        name: "",
+        ty,
+        owner: .Function,
+        variable: none,
+        starts_empty: false,
+        stands_for: none,
+    });
 
     /// Ends the locals that came into use since there were `length` of them.
     fn end_since(mut self, length: Int, at: Span, of: Id<Expr>) -> () {
@@ -188,11 +219,21 @@ impl Builder {
         }
     }
 
-    /// Leaves the function with a value: ends every local, but keeps the list
-    /// for the other branches.
-    fn leave(mut self, v: Id<Value>, at: Span, of: Id<Expr>) -> () {
-        for l in self.in_use.reversed() { self.step(.End(l), at, of); }
-        self.finish(.Return(v));
+    // ---- Ways --------------------------------------------------------------------
+
+    /// Ends a way that leads to `join`, which the first of these ways makes.
+    fn go_to(mut self, mut join: Option<Id<Block>>) -> () {
+        val next = join ?? self.new_block();
+        join = some(next);
+        self.finish(.Goto(next));
+    }
+
+    /// The same for a way out of a part of the code: the locals that came into use since there
+    /// were `length` of them end. The list stays for the other ways.
+    fn go_out(mut self, mut to: Option<Id<Block>>, length: Int, at: Span, of: Id<Expr>) -> () {
+        val ended = self.in_use.slice(length..self.in_use.len());
+        for l in ended.reversed() { self.step(.End(l), at, of); }
+        self.go_to(&to);
     }
 }
 
@@ -204,10 +245,12 @@ fn owner_of(k: LocalKind) -> Owner => match k {
 };
 
 /// How many of the first variables of a body are parameters.
-fn count_params(p: Program, of: BodyOf) -> Int => match of {
+fn count_params(p: Program, body: Body) -> Int => match body.of {
     .Function(f) => {
         p.functions[f].params.len() + (if p.functions[f].receiver.is_some() { 1 } else { 0 })
     }
+    // Its variables are the fields of the error.
+    .Message(_, _) => body.locals.len(),
     _ => 0,
 };
 

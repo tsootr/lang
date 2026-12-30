@@ -1,0 +1,472 @@
+import ~/base.{Id, Span};
+import ~/check;
+import ~/check.{Body, CatchArm, ErrorHandler, Expr, variables_in, Way};
+import ~/names.{Known};
+import ~/sir.{Block, Local, Place, Value};
+import ~/types.{Part as TraitPart, Program, Type};
+
+/// Where the error of a failing call goes.
+@derive(Copy)
+enum Handler {
+    /// Out of the function: a `try`, with the text that it adds.
+    Leave(List<Way>, Option<Id<Expr>>),
+    /// To a `catch`.
+    Catch(Caught),
+}
+
+/// The errors that go to a `catch`.
+@derive(Copy)
+struct Caught {
+    /// Where the error is put. Its type has all errors that can come.
+    error: Id<Local>,
+    /// The block of the handler. The first error makes it.
+    block: Option<Id<Block>>,
+    /// How many locals are in use there.
+    length: Int,
+}
+
+/// The variants of the two enums that the language knows.
+val SOME: Int = 0;
+val NONE: Int = 1;
+val OK: Int = 0;
+val ERR: Int = 1;
+
+// What can fail, and what can be missing. A call that can fail gives a `Result`:
+//
+//     try load(path)
+//
+//         tmp = load(path)
+//         which tmp      → err: the error becomes one of this function, which returns it
+//                        → ok: the value goes on
+impl Builder {
+    /// A type of the library with these arguments.
+    fn known_with(mut self, p: Program, k: Known, own arguments: List<Id<Type>>) -> Id<Type> {
+        val d = p.names.known.get(k) ?? panic("the library has this type");
+        self.learned.solver.types.add(.Declared(d, arguments))
+    }
+
+    /// What a function gives that has this result and can fail with these errors.
+    fn with_errors(mut self, p: Program, ty: Id<Type>, errors: Id<Type>) -> Id<Type> {
+        if errors == p.types.known.never { ty } else { self.known_with(p, .Result, [ty, errors]) }
+    }
+
+    /// The type `Error`, which can hold every error (R0749).
+    fn any_error(mut self, p: Program) -> Id<Type> {
+        val d = p.names.known.get(.Error) ?? panic("the library has `Error`");
+        val trait_type = self.learned.solver.types.add(.Trait(d, []));
+        self.learned.solver.types.add(.Any([TraitPart { trait_type, given: [] }]))
+    }
+
+    /// The field of a variant that has only one.
+    fn in_variant(mut self, p: Program, place: Place, ty: Id<Type>, n: Int) -> Place {
+        val variant = self.part(p, place, ty, .Variant(n));
+        self.part(p, variant, ty, .Field(0))
+    }
+
+    // ---- Leaving the function --------------------------------------------------------
+
+    /// Leaves the function with a value, or with an error.
+    fn leave(mut self, p: Program, v: Id<Value>, at: Span, of: Id<Expr>, is_error: Bool) -> () {
+        mut out = v;
+        if self.fails != p.types.known.never {
+            out = self.make(.Variant(if is_error { ERR } else { OK }, [v]), self.result, at, of);
+        }
+        // The list stays for the other branches.
+        for l in self.in_use.reversed() { self.step(.End(l), at, of); }
+        self.finish(.Return(out));
+    }
+
+    /// Goes on with the value of a call that can fail. Its error goes to the innermost `try`
+    /// or `catch`. `none` if the call never succeeds.
+    fn succeeded(
+        mut self,
+        p: Program,
+        body: Body,
+        call: Id<Value>,
+        errors: Id<Type>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val both = self.values[call].ty;
+        val whole = Place.whole(self.put(call, both, at, e));
+        val length = self.in_use.len();
+        val (blocks, _) = self.apart(p, whole, both, [OK, ERR], body, e);
+        self.open(blocks[1], length);
+        val error = self.make(.Use(self.in_variant(p, whole, both, ERR)), errors, at, e);
+        self.handle(p, body, error, errors, e);
+        self.open(blocks[0], length);
+        if ty == p.types.known.never {
+            self.finish(.Nowhere);
+            return none;
+        }
+        some(self.make(.Use(self.in_variant(p, whole, both, OK)), ty, at, e))
+    }
+
+    /// Puts a value into a new local.
+    fn put(mut self, v: Id<Value>, ty: Id<Type>, at: Span, of: Id<Expr>) -> Id<Local> {
+        val l = self.temporary(ty);
+        self.step(.Store(Place.whole(l), v), at, of);
+        l
+    }
+
+    /// Sends an error to the innermost `try` or `catch`. Afterwards no block is open.
+    fn handle(mut self, p: Program, body: Body, v: Id<Value>, from: Id<Type>, e: Id<Expr>) -> () {
+        val at = body.exprs[e].at;
+        val handler = self.handlers.pop() ?? panic("a call that can fail has a mark (R0715)");
+        match handler.copy() {
+            .Leave(ways, context) => {
+                val error = self.as_error(p, body, v, from, self.fails, ways, e);
+                // The text isn't in the `try`: its own errors go to the handler around it.
+                match context {
+                    some(text) => {
+                        if self.explained(p, body, error, text, e) is some(new) {
+                            self.leave(p, new, at, e, is_error: true);
+                        }
+                    }
+                    none => self.leave(p, error, at, e, is_error: true),
+                }
+                self.handlers.push(handler);
+            }
+            .Catch(c) => {
+                val ty = self.locals[c.error].ty;
+                val error = if from == ty { v } else { self.make(.Widen(v), ty, at, e) };
+                self.step(.Store(Place.whole(c.error), error), at, e);
+                mut block = c.block;
+                self.go_out(&block, c.length, at, e);
+                self.handlers.push(.Catch(Caught { block, ..c }));
+            }
+        }
+    }
+
+    /// An error with the text after `context` (R0750).
+    fn explained(
+        mut self,
+        p: Program,
+        body: Body,
+        error: Id<Value>,
+        text: Id<Expr>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val at = body.exprs[e].at;
+        val ty = self.values[error].ty;
+        val whole = self.put(error, ty, at, e);
+        val waiting = try self.lent(p, body, text, .Borrow);
+        val now = self.make(.Use(Place.whole(whole)), ty, at, e);
+        val lent = self.now(p, body, text, waiting);
+        some(self.make(.Explain(now, lent), ty, at, e))
+    }
+
+    // ---- Changing errors -------------------------------------------------------------
+
+    /// An error, or one of an error set, as one of the type `want`. Each of the types goes its
+    /// own way.
+    fn as_error(
+        mut self,
+        p: Program,
+        body: Body,
+        v: Id<Value>,
+        from: Id<Type>,
+        want: Id<Type>,
+        ways: List<Way>,
+        e: Id<Expr>,
+    ) -> Id<Value> {
+        val at = body.exprs[e].at;
+        val members = self.learned.solver.types.members(from).copy();
+        val own_ways = members.map(
+            fn(t) => ways.find(fn(w) => w.from == t).map(fn(w) => w.copy())
+                ?? panic("`check` finds a way for each error"),
+        );
+        self.learn(p, want);
+        if own_ways.all(fn(w) => w.by is .Same) {
+            return if from == want { v } else { self.make(.Widen(v), want, at, e) };
+        }
+        if own_ways.len() == 1 { return self.one_error(p, v, own_ways[0], want, at, e); }
+        val whole = Place.whole(self.put(v, from, at, e));
+        val changed = self.temporary(want);
+        val length = self.in_use.len();
+        val all = (0..members.len()).to_list();
+        val (blocks, _) = self.apart(p, whole, from, all, body, e);
+        mut join: Option<Id<Block>> = none;
+        for i, way in own_ways.enumerate() {
+            self.open(blocks[i], length);
+            val one = self.make(.Use(self.in_variant(p, whole, from, i)), members[i], at, e);
+            val new = self.one_error(p, one, way, want, at, e);
+            self.step(.Store(Place.whole(changed), new), at, e);
+            self.go_to(&join);
+        }
+        self.open(join ?? panic("a set has errors"), length);
+        self.make(.Use(Place.whole(changed)), want, at, e)
+    }
+
+    /// An error of one type as one of the type `want`.
+    fn one_error(
+        mut self,
+        p: Program,
+        v: Id<Value>,
+        way: Way,
+        want: Id<Type>,
+        at: Span,
+        e: Id<Expr>,
+    ) -> Id<Value> {
+        self.learn(p, way.to);
+        val new = match way.by {
+            .Same => v,
+            .AsTrait => self.make(.AsTrait(v), way.to, at, e),
+            .From(f, types) => self.make(.Call(f, types, [v]), way.to, at, e),
+        };
+        if way.to == want { new } else { self.make(.Widen(new), want, at, e) }
+    }
+
+    // ---- `try` and `fail` ------------------------------------------------------------
+
+    /// `try value`: the errors of the calls in it leave the function.
+    fn passed_on(
+        mut self,
+        p: Program,
+        body: Body,
+        value: Id<Expr>,
+        ways: List<Way>,
+        context: Option<Id<Expr>>,
+    ) -> Option<Id<Value>> {
+        self.handlers.push(.Leave(ways.copy(), context));
+        val v = self.value(p, body, value);
+        _ = self.handlers.pop();
+        v
+    }
+
+    /// `fail error`. Afterwards no block is open.
+    fn failed(
+        mut self,
+        p: Program,
+        body: Body,
+        error: Id<Expr>,
+        ways: List<Way>,
+        e: Id<Expr>,
+    ) -> () {
+        val v = self.value(p, body, error) ?? return;
+        val new = self.as_error(p, body, v, body.exprs[error].ty, self.fails, ways, e);
+        self.leave(p, new, body.exprs[e].at, e, is_error: true);
+    }
+
+    // ---- `catch` ---------------------------------------------------------------------
+
+    /// `value catch …`
+    fn caught(
+        mut self,
+        p: Program,
+        body: Body,
+        value: Id<Expr>,
+        errors: Id<Type>,
+        handler: ErrorHandler,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        if errors == p.types.known.never { return self.value(p, body, value); }
+        val ty = body.exprs[e].ty;
+        val result = if ty == p.types.known.unit { none } else { some((self.temporary(ty), ty)) };
+        val length = self.in_use.len();
+        self.learn(p, errors);
+        val error = self.new_local(errors);
+        self.handlers.push(.Catch(Caught { error, block: none, length }));
+        mut join: Option<Id<Block>> = none;
+        if self.branch(p, body, some(value), result).is_some() { self.go_to(&join); }
+        val block = match self.handlers.pop() {
+            some(.Catch(c)) => c.block,
+            _ => panic("each form takes its own handler away"),
+        };
+        if block is some(b) {
+            self.open(b, length);
+            self.in_use.push(error);
+            if self.recovered(p, body, error, handler, result, length, e).is_some() {
+                self.end_since(length, body.exprs[e].at, e);
+                self.go_to(&join);
+            }
+        }
+        self.open(try join, length);
+        some(self.result_of_ways(p, body, result, e))
+    }
+
+    /// What runs after an error.
+    fn recovered(
+        mut self,
+        p: Program,
+        body: Body,
+        error: Id<Local>,
+        handler: ErrorHandler,
+        result: Option<(Id<Local>, Id<Type>)>,
+        length: Int,
+        e: Id<Expr>,
+    ) -> Option<()> {
+        val at = body.exprs[e].at;
+        val place = Place.whole(error);
+        match handler {
+            .Value(other) => {
+                // Nothing needs the error.
+                self.end_since(length, at, e);
+                self.branch(p, body, some(other), result)
+            }
+            .Named(l, block) => {
+                if self.locals[error].ty == body.locals[l].ty {
+                    _ = self.bind(p, body, l, place, e, none);
+                } else {
+                    _ = self.bind_error(p, body, l, place, e, none);
+                }
+                self.branch(p, body, some(block), result)
+            }
+            .Arms(arms) => {
+                if arms.is_empty() { return some(()); }
+                // Every arm ends the error itself.
+                val v = try self.first_error(p, body, place, arms, result, length, e);
+                if result is some((l, _)) { self.step(.Store(Place.whole(l), v), at, e); }
+                some(())
+            }
+        }
+    }
+
+    /// Runs the first arm of a `catch` that matches the error in a place. The errors of a set
+    /// are like the variants of an enum.
+    fn first_error(
+        mut self,
+        p: Program,
+        body: Body,
+        place: Place,
+        arms: List<CatchArm>,
+        result: Option<(Id<Local>, Id<Type>)>,
+        length: Int,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val set = self.learned.solver.types.members(self.locals[place.local].ty).copy();
+        mut rows: List<Row> = [];
+        mut cases: List<Case> = [];
+        for i, a in arms.enumerate() {
+            mut names: List<Id<check.Local>> = [];
+            mut whole: Option<(Id<check.Local>, Place)> = none;
+            for q in a.patterns {
+                val named = variables_in(body.patterns, q.pattern);
+                mut looks = [Look { place: place.copy(), pattern: q.pattern, member: none }];
+                if set.len() > 1 && q.is_rest {
+                    // The name gets every error that is left, as an `Error`.
+                    whole = named.first().map(fn(l) => (l, place.copy()));
+                    looks = [];
+                } else {
+                    names = named;
+                    if set.len() > 1 {
+                        val ty = body.patterns[q.pattern].ty;
+                        looks[0].member = set.position(fn(t) => t == ty);
+                    }
+                }
+                rows.push(Row { arm: i, looks, names: [] });
+            }
+            cases.push(Case { names, whole, condition: a.condition, body: some(a.body) });
+        }
+        self.first_match(p, body, rows, cases, length, result, e, e)
+    }
+
+    /// Gives a name an error of several types, as one `Error`.
+    fn bind_error(
+        mut self,
+        p: Program,
+        body: Body,
+        l: Id<check.Local>,
+        error: Place,
+        e: Id<Expr>,
+        known: Option<Id<Local>>,
+    ) -> Id<Local> {
+        val to = known ?? self.new_name(l);
+        val (at, from, want) = (body.locals[l].at, self.locals[error.local].ty, body.locals[l].ty);
+        val length = self.in_use.len();
+        val ways = self.learned.solver.types.members(from).map(
+            fn(t) => Way { from: t, to: want, by: if t == want { .Same } else { .AsTrait } },
+        );
+        val v = self.make(.Use(error.copy()), from, at, e);
+        val new = self.as_error(p, body, v, from, want, ways, e);
+        self.step(.Store(Place.whole(to), new), at, e);
+        self.end_since(length, at, e);
+        self.in_use.push(to);
+        self.variables[l.index()].1 = to;
+        to
+    }
+
+    // ---- `Option` --------------------------------------------------------------------
+
+    /// Two ways for an `Option` in a place: one block for a value, and one for `none`.
+    fn if_there(mut self, p: Program, body: Body, place: Place, ty: Id<Type>, e: Id<Expr>) -> (
+        Id<Block>,
+        Id<Block>,
+    ) {
+        val (blocks, _) = self.apart(p, place, ty, [SOME, NONE], body, e);
+        (blocks[0], blocks[1])
+    }
+
+    /// `try value` for an `Option` (R0706).
+    fn there(mut self, p: Program, body: Body, value: Id<Expr>, e: Id<Expr>) -> Option<Id<Value>> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[value].ty);
+        val whole = Place.whole(self.stored(try self.value(p, body, value), body, value));
+        val length = self.in_use.len();
+        val (yes, no) = self.if_there(p, body, whole, ty, e);
+        self.open(no, length);
+        self.learn(p, self.success);
+        val nothing = self.make(.Variant(NONE, []), self.success, at, e);
+        self.leave(p, nothing, at, e, is_error: false);
+        self.open(yes, length);
+        some(self.make(.Use(self.in_variant(p, whole, ty, SOME)), body.exprs[e].ty, at, e))
+    }
+
+    /// `left ?? right` (R0703)
+    fn or_else(
+        mut self,
+        p: Program,
+        body: Body,
+        left: Id<Expr>,
+        right: Id<Expr>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val result = self.temporary(ty);
+        val whole = Place.whole(self.stored(try self.value(p, body, left), body, left));
+        val length = self.in_use.len();
+        val (yes, no) = self.if_there(p, body, whole, body.exprs[left].ty, e);
+        mut join: Option<Id<Block>> = none;
+        self.open(yes, length);
+        val inside = self.in_variant(p, whole, body.exprs[left].ty, SOME);
+        val v = self.make(.Use(inside), ty, at, e);
+        self.step(.Store(Place.whole(result), v), at, e);
+        self.go_to(&join);
+        self.open(no, length);
+        if self.branch(p, body, some(right), some((result, ty))).is_some() { self.go_to(&join); }
+        self.open(try join, length);
+        some(self.make(.Use(Place.whole(result)), ty, at, e))
+    }
+
+    /// `of?.name` (R0704)
+    fn if_some(
+        mut self,
+        p: Program,
+        body: Body,
+        of: Id<Expr>,
+        value: Id<Expr>,
+        wraps: Bool,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        val result = Place.whole(self.temporary(ty));
+        val whole = try self.place(p, body, of);
+        val length = self.in_use.len();
+        val (yes, no) = self.if_there(p, body, whole, body.exprs[of].ty, of);
+        mut join: Option<Id<Block>> = none;
+        self.open(yes, length);
+        self.held_in.push((of, self.in_variant(p, whole, body.exprs[of].ty, SOME)));
+        val found = self.value(p, body, value);
+        _ = self.held_in.pop();
+        if found is some(v) {
+            val new = if wraps { self.make(.Variant(SOME, [v]), ty, at, e) } else { v };
+            self.step(.Store(result.copy(), new), at, e);
+            self.go_to(&join);
+        }
+        self.open(no, length);
+        val nothing = self.make(.Variant(NONE, []), ty, at, e);
+        self.step(.Store(result.copy(), nothing), at, e);
+        self.go_to(&join);
+        self.open(try join, length);
+        some(self.make(.Use(result), ty, at, e))
+    }
+}
