@@ -12,7 +12,7 @@ error[E0301]: `file` was moved on line 3
 
 Move the value at its last use, or let both uses borrow it. The other use can be in the same call.
 
-- Rules: R0323, R0324, R0325, R0330, R0333, R0379, R0942, R1725
+- Rules: R0278, R0323, R0324, R0325, R0330, R0333, R0379, R0942, R1725
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#moves-implicit-on-last-use)
 
 ### E0302
@@ -26,7 +26,7 @@ error[E0302]: `names` is used later (line 4)
 
 The other use can be in the same call. The message is then `` `names` is also lent to this call ``.
 
-- Rules: R0313, R0319, R0322, R0324, R0379, R0440, R0453, R0507, R0918, R2205
+- Rules: R0278, R0313, R0319, R0322, R0324, R0379, R0440, R0453, R0507, R0918, R2205
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#moves-implicit-on-last-use)
 
 ### E0303
@@ -38,7 +38,7 @@ error[E0303]: cannot move out of `user`: it is borrowed
   help: write `user.copy()`, or declare the parameter as `own user`
 ```
 
-- Rules: R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R0920, R1713, R1719, R1720, R1723, R2037, R2421
+- Rules: R0278, R0303, R0326, R0327, R0328, R0331, R0335, R0349, R0453, R0920, R1713, R1719, R1720, R1723, R2037, R2421
 - Example: [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md#only-an-owner-can-give-a-value-away)
 
 ### E0304

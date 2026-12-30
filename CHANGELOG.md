@@ -91,6 +91,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - When a task takes a variable, an error about it marks the use that takes it, and not an earlier one in the task that only reads. For a `timeout`, it marks the variable and not the time.
 - A chain of iterators in a `scope` with a task that can fail borrows its variables only until it is used up ([R0451](docs/rules/04-functions.md#r0451-the-borrows-last-until-the-chain-is-used-up)). They couldn't be changed after the scope before.
 - A `race` whose value nothing uses can have tasks of any type, as in `race { spawn { 1 }; };` ([R0954](docs/rules/09-tasks.md#r0954-race----gives-the-first-success)). They had to give `()` before.
+- A `for` takes a range of numbers that is stored in a variable, as it takes every other iterator ([R0278](docs/rules/02-expressions.md#r0278-for-x-in-it-takes-an-iterator)). To use the range again, write `for n in r.copy()`. It was only read before, although a range of characters was taken.
 - `spawn f(xs[0])` with an element that can't be moved is one error. A second one said that `xs` was moved.
 
 ## 0.0.1

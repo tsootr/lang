@@ -77,6 +77,7 @@ println(user.visits);
 | `for x in xs` | borrowed, to read | R0243 |
 | `for mut x in xs` | changed where it lies | R0244 |
 | `for x in own xs` | moved out of the collection | R0245 |
+| `for x in it`, with an iterator or a range | what the iterator gives next. The loop takes the iterator | R0278 |
 
 A loop over a map gives the key and the value (R0248). The value can change with `mut`, the key never (R0249).
 

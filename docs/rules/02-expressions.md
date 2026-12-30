@@ -269,6 +269,12 @@ It borrows a list, a map or an array to change it. Each `x` is an element where 
 
 Each element of a list or an array is moved out, and each entry of a map, with its key. The elements that the loop doesn't reach are destroyed when it ends.
 
+### R0278 `for x in it` takes an iterator
+
+An iterator is used up by the loop, so it is moved into it. A range such as `a..b` is an iterator too. `it.copy()` keeps it.
+
+- Error: E0301, E0302, E0303
+
 ### R0246 `for mut` over another value has a variable
 
 When the value after `in` isn't a collection of R0244, or stands after `own`, each `x` is a variable of the loop, and changing it changes nothing else.
