@@ -1,6 +1,6 @@
 import ~/base.{Along, Id, Run};
 import ~/check.{Body, LocalKind};
-import ~/sir.{Block, Function, Local, Place, Step, StepKind};
+import ~/sir.{Block, Function, Local, Place, Step};
 import ~/types.{Program, Type};
 
 /// Checks that variables have a value where they are used, that a `val` gets one once, and
@@ -22,8 +22,7 @@ fn check_filled(
         mut now = held[b].copy();
         mut next = 0;
         for i in 0..f.blocks[b].steps.len() {
-            val is_risky = !returned.is_empty()
-                && can_panic(f, paths, now, f.blocks[b].steps[i].kind);
+            val is_risky = !returned.is_empty() && can_panic(f, paths, now, f.blocks[b].steps[i]);
             while next < effects[b].len() && effects[b][next].0 == i {
                 val e = effects[b][next].1;
                 match e {
@@ -47,7 +46,7 @@ fn check_filled(
             if !is_risky { continue; }
             for l in returned { if !is_full(paths, now, l) { panics.push((l, (b, i))); } }
         }
-        if !(f.blocks[b].end is .Return(_)) { continue; }
+        if !(f.blocks[b].end is .Return(_, _)) { continue; }
         for l in returned {
             if !is_full(paths, now, l) {
                 not_returned(p, body, f, paths, effects, l, none, &report);
@@ -70,15 +69,18 @@ fn is_full(paths: Paths, now: Held, l: Id<Local>) -> Bool => match paths.of_loca
 };
 
 /// Whether a step can panic, with what the paths hold before it.
-fn can_panic(f: Function, paths: Paths, now: Held, s: StepKind) -> Bool => match s {
+fn can_panic(f: Function, paths: Paths, now: Held, s: Step) -> Bool => match s.kind {
     .Open(l, by) => by is .Index(_, _, _, _, _)
         || by is .Loop(_) && f.whole(Place.whole(l)).parts.any(fn(part) => part is .Element(_)),
+    .Close(l) if is_for_using(f, l) => true,
     // The rest of a `subscript` runs there.
     .Close(l) => f.locals[l].stands_for.copy().map_or(
         false,
         fn(place) => place.parts.last() is some(.Lent(_)),
     ),
     .Yield(_) => true,
+    // Only `lower` knows which variables a `using` provides.
+    .Let(_, .Use(_)) if s.after is .Undo(_) => true,
     .Let(_, op) => op.can_panic()
         || op.place().map_or(false, fn(place) => place.parts.any(fn(part) => part is .Element(_))),
     .End(l) => paths.of_locals[l].map_or(false, fn(path) => !ends_quietly(f, paths, now, path)),
@@ -87,12 +89,13 @@ fn can_panic(f: Function, paths: Paths, now: Held, s: StepKind) -> Bool => match
         _ => place.is_checked() || !f.facts_of(f.type_of(place)).drops_quietly,
     }
     .Has(_, _) => false,
-    .Drop(_, _) | .Check(_) => true,
+    .Drop(_, _) | .LetGo(_, _) | .Check(_) => true,
 };
 
 /// Whether nothing can panic when what a path still has is destroyed.
 fn ends_quietly(f: Function, paths: Paths, now: Held, path: Int) -> Bool {
     val facts = f.facts_of(paths.all[path].ty);
+    if facts.keeps && now.content(paths.run(path)) != .Empty { return false; }
     if facts.drops_quietly { return true; }
     match now.content(paths.run(path)) {
         .Empty => return true,
@@ -144,7 +147,7 @@ fn not_returned(
                 val next = all.position(fn(e) => e.0 > step) ?? all.len();
                 all.insert((step, .Read(run)), at: next);
             }
-            none if block.end is .Return(_) => all.push((block.steps.len(), .Read(run))),
+            none if block.end is .Return(_, _) => all.push((block.steps.len(), .Read(run))),
             _ => {}
         }
         all

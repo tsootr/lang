@@ -47,6 +47,8 @@ struct Translator {
     locals_end: Int,
     /// What can't become machine code yet, at most once for each function.
     later: List<Diagnostic>,
+    /// The functions that get the context.
+    with_context: Set<Id<Instance>>,
     now: Now,
 }
 
@@ -84,6 +86,19 @@ struct Now {
     asked: Map<Id<sir.Value>, Address>,
     /// The memory that a `subscript` keeps while the local borrows what it lends.
     lent: Map<Id<sir.Local>, Address>,
+    /// Where the address of the innermost link is, in a function that has one.
+    context: Option<Address>,
+    /// The variables that can become implementations.
+    movable: Map<Id<sir.Local>, Movable>,
+    /// The link of each `using` block, and who has its value.
+    links: Map<Id<sir.Local>, (Address, Provider)>,
+    /// Whether the next call of a method in a table passes the context.
+    passes_context: Bool,
+    /// What the function lets go of at its end, and the block that does it after a panic.
+    holds: List<Hold>,
+    last: Option<Id<Block>>,
+    /// For what copies a value of a type: where the implementations are that it keeps.
+    copied_from: Option<(Id<Type>, List<Address>)>,
 }
 
 impl Now {
@@ -110,6 +125,13 @@ impl Now {
             report: .Nowhere,
             asked: [:],
             lent: [:],
+            context: none,
+            movable: [:],
+            links: [:],
+            passes_context: false,
+            holds: [],
+            last: none,
+            copied_from: none,
         }
     }
 }
@@ -127,6 +149,7 @@ impl Translator {
         locals: [:],
         locals_end: FIRST_LOCALS,
         later: [],
+        with_context: all.with_context.copy(),
         now: Now.new(all.copies[all.instances.ids()[0]].function),
     };
 
@@ -144,6 +167,10 @@ impl Translator {
         _ = match of {
             .Captured(c) => self.end_of_captured(all, id, c, somewhere_in(all)),
             .EndAny(step) => self.end_of_any(all, step, somewhere_in(all)),
+            .EndProvided(end, step) => {
+                self.end_of_provided(all, id, end, step, somewhere_in(all))
+            }
+            .EndLinks(end) => self.end_of_links(all, id, end, somewhere_in(all)),
             .StepAny => self.step_of_any(all),
             .StepFunction => self.step_of_function(all),
             .StepOf(t) => self.step_of_parts(all, t, whole: true),
@@ -188,6 +215,8 @@ impl Translator {
             self.now.report = .At(self.new_memory(size: TEXT, align: 8));
         }
         try self.find_homes(all, code.function);
+        try self.open_context(all, code.function);
+        try self.open_self(all, id, code.function);
         val first = self.start_of(code.function.blocks.ids()[0]);
         self.finish(.Goto(first));
         // A block that destroys nothing in this instance isn't needed. So only those are translated
@@ -207,7 +236,8 @@ impl Translator {
             val end = try self.end(all, code, code.function.blocks[b].end);
             self.finish(end);
         }
-        self.panics_in_clauses(all, code)
+        try self.panics_in_clauses(all, code);
+        self.finish_last(all, code.function)
     }
 
     /// Notes that something can't become machine code yet.
@@ -246,7 +276,7 @@ impl Translator {
     fn site(mut self, at: Span) -> CallSite {
         mut after = match self.now.after {
             .Block(b) => some(self.start_of(b)),
-            .Nothing | .Undo(_) => none,
+            .Nothing | .Undo(_) => self.last_block(),
         };
         if self.now.clause is some(n) {
             val known = self.now.in_clauses.get((n, after));
@@ -264,6 +294,20 @@ impl Translator {
 
     /// Adds a step to the current block.
     fn push(mut self, own s: Step) -> () {
+        if s is .Call(to, callee, arguments, site) {
+            val gets_it = match callee {
+                .Instance(id) => self.with_context.contains(id),
+                _ => self.now.passes_context,
+            };
+            self.now.passes_context = false;
+            if gets_it {
+                mut given = [self.context()];
+                given.extend(arguments);
+                val whole: Step = .Call(to, callee, arguments: given, site: site.copy());
+                self.now.blocks[self.now.current].steps.push(whole);
+                return;
+            }
+        }
         self.now.blocks[self.now.current].steps.push(s);
     }
 
@@ -308,6 +352,13 @@ impl Translator {
         val of = all.instances[id].of;
         mut words: List<Id<Word>> = [];
         mut stores: List<(Address, Id<Word>, Width)> = [];
+        if all.with_context.contains(id) {
+            val at = self.new_memory(size: 8, align: 8);
+            val w = self.new_word(.Whole);
+            words.push(w);
+            stores.push((at, w, .Eight));
+            self.now.context = some(at);
+        }
         val result = self.layouts.of(all, f.result);
         if result.scalar.is_none() && result.size > 0 {
             val at = self.new_memory(size: 8, align: 8);
@@ -419,8 +470,12 @@ impl Translator {
             };
             some(.Switch(self.word(v), numbers, other: last))
         }
-        .Return(v) => some(.Return(self.give_back(all, code.function, v))),
+        .Return(v, at) => {
+            try self.end_holds(all, at);
+            some(.Return(self.give_back(all, code.function, v)))
+        }
         .Nowhere => some(.Nowhere),
+        .Panicking(_, _) if self.last_block() is some(b) => some(.Goto(b)),
         .Panicking(_, _) => {
             try self.run(all, .GoOn, [], none);
             some(.Nowhere)
@@ -473,18 +528,27 @@ impl Translator {
             .Open(l, .Index(_, _, _, values, changes)) => {
                 try self.open_lent(all, code, l, values, changes, s.at);
             }
-            .Open(_, _) => return self.refuse(s.at, "this borrow"),
+            .Open(l, .Using(d)) => {
+                val cap = all.provided.position(fn(x) => x == d) ?? panic("`collect` notes it");
+                try self.provide(all, code.function, l, cap, s.at);
+            }
             .Drop(place, conditions) => {
                 if all.destroyer(code.function.type_of(place)) is some(target) {
                     try self.destroy(all, code.function, target, place, conditions, s.at);
                 }
+            }
+            .LetGo(place, conditions) => {
+                try self.let_go_of(all, code.function, place, conditions, s.at);
             }
             .Check(place) => _ = try self.address(all, code.function, place, s.at),
             .Yield(place) => {
                 val there = try self.address(all, code.function, place, s.at);
                 self.lend(there);
             }
-            .Close(l) => self.close_lent(code, l, s.at),
+            .Close(l) => {
+                self.close_lent(code, l, s.at);
+                try self.end_using(all, l, s.at);
+            }
             // The memory of a local is there for the whole function.
             .End(_) | .Has(_, _) => {}
         }
@@ -503,9 +567,13 @@ impl Translator {
     ) -> Option<()> {
         val done = if conditions.is_empty() { none } else { some(self.new_block()) };
         if done is some(other) { for c in conditions { try self.only_if(all, f, c, other, at); } }
-        val from = try self.address(all, f, place, at);
-        val is_empty = self.layouts.of(all, f.type_of(place)).size == 0;
-        try self.end_value(all, target, from, is_empty, at);
+        if place.parts.is_empty() && self.now.movable.get(place.local) is some(m) {
+            try self.end_movable(all, target, m, at);
+        } else {
+            val from = try self.address(all, f, place, at);
+            val is_empty = self.layouts.of(all, f.type_of(place)).size == 0;
+            try self.end_value(all, target, from, is_empty, at);
+        }
         if done is some(next) {
             self.finish(.Goto(next));
             self.now.current = next;
@@ -568,7 +636,11 @@ impl Translator {
                 // The place can change before the copy is used.
                 some(.At(try self.copied(all, from, ty, at)))
             }
-            .Move(place) | .Borrow(place) => self.read(all, code.function, place, at),
+            .Move(place) => {
+                try self.before_move(all, place, at);
+                self.read(all, code.function, place, at)
+            }
+            .Borrow(place) => self.read(all, code.function, place, at),
             .Lend(place) => {
                 val to = try self.address(all, code.function, place, at);
                 if self.layouts.of(all, code.function.type_of(place)).size == 0 {
@@ -579,6 +651,7 @@ impl Translator {
             .Make(values) => {
                 val layout = self.layouts.of(all, ty);
                 val held = self.made(all, layout, layout.fields, all.facts_of(ty).fields, values);
+                try self.keep_current(all, ty, held, at);
                 if code.targets.get(v) is some(.Instance(id)) {
                     val arguments = match held {
                         .At(there) => [self.address_word(there)],
@@ -603,6 +676,7 @@ impl Translator {
                     val tag = self.number(n);
                     self.push(.Store(to, from: tag, width: layout.tag));
                 }
+                try self.keep_current(all, ty, held, at);
                 some(held)
             }
             .Which(place) => {
@@ -695,6 +769,9 @@ impl Translator {
                 if target is .Instance(id) && all.instances[id].of.writes_report() {
                     return some(self.check(all, code, id, op, values, v, at));
                 }
+                if target is .Current(cap, n, system) {
+                    return self.call_current(all, code, cap, n, system, values, ty, at);
+                }
                 self.call_target(all, code.function, target, values, ty, at)
             }
             // The `Option` is only lent too, so nothing in it has another owner.
@@ -732,6 +809,8 @@ impl Translator {
                 val target = code.targets.get(v) ?? panic("`collect` knows what adds a text");
                 self.call_target(all, code.function, target, [x, text], ty, at)
             }
+            // The implementation of the system has no bytes.
+            .Provided(_) => some(.Nothing),
             .AsTrait(x) => self.as_any(all, code.function.values[x].ty, self.held(x), at),
             .LentAsTrait(x) => self.lent_as_any(all, code.function.values[x].ty, self.held(x)),
             .Show(x, format) => {
@@ -751,7 +830,14 @@ impl Translator {
             }
             .Print(x) => {
                 val text = try self.shown(all, code, v, x, at);
-                try self.print(all, text, at);
+                if all.println is some(id) {
+                    val start = self.address_word(text);
+                    val site = self.site(at);
+                    self.push(.Call(to: none, callee: .Instance(id), arguments: [start], site));
+                    try self.run(all, .EndText, [start], some(at));
+                } else {
+                    try self.print(all, text, at);
+                }
                 some(.Nothing)
             }
             .CallValue(g, values) => {
@@ -825,7 +911,7 @@ impl Translator {
             self.builtin(all, f, Builtin { of: g, types: types.copy(), on }, values, ty, at)
         }
         .InTable(n, takes) => some(self.call_in_table(all, n, takes, values, ty, at)),
-        .OfValue => panic("a call has a function"),
+        .OfValue | .Current(_, _, _) => panic("a call has a function"),
         .Later(what) => self.refuse(at, what),
     };
 

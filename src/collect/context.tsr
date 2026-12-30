@@ -1,0 +1,319 @@
+import ~/base.{Along, Id, Span, Table};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, DeclaredFunction};
+import ~/sir.{Block, Function, Local, Value};
+import ~/types.{Parameter, Program, Type};
+
+// Capabilities. `using` puts an implementation into a chain of links, and each function that needs
+// one gets the address of the innermost link, or 0:
+//
+//     using Log = a {             link 2: Log, a      next: link 1
+//         using Fs = b { f(); }   link 3: Fs, b       next: link 2
+//     }
+//
+// A call through a capability runs the method of the first link with its number. Without such a
+// link, it runs the function of the implementation of the system. If the program has no `using`
+// for a capability, that function is called directly, and nobody looks for a link.
+//
+// A function value can be called after the block has ended. So it has links of its own, one for
+// each capability that its code requires, and they keep the implementations.
+
+/// A call through a capability.
+@derive(Copy)
+struct CallThrough {
+    /// The code with the call, and the value that it makes.
+    here: Id<Instance>,
+    v: Id<Value>,
+    of: Id<Declared>,
+    f: Id<DeclaredFunction>,
+    /// The type of what comes before the dot.
+    on: Id<Type>,
+    all: List<(Id<Parameter>, Id<Type>)>,
+}
+
+impl Collector {
+    /// What a call through a capability runs if nothing provides another implementation.
+    fn of_the_system(
+        mut self,
+        p: Program,
+        d: Id<Declared>,
+        f: Id<DeclaredFunction>,
+        i: Instance,
+    ) -> Target {
+        val name = p.names.declared[d].name.text;
+        val system = p.names.in_module(p.names.module_of(p.packages, d), "System{name}")
+            ?? return .Later("`{name}` without an implementation");
+        val on = self.learned.solver.types.add(.Declared(system, []));
+        val trait_type = self.learned.solver.types.add(.Trait(d, []));
+        self.learn(p, on);
+        self.method(p, f, on, trait_type, i.types)
+    }
+
+    /// The code of a method of a capability that is used as a value.
+    fn method_value_code(mut self, p: Program, g: Id<DeclaredFunction>, i: Instance) -> Code {
+        val d = capability_with(p, g);
+        val (on, _) = i.of_trait ?? panic("the method of a trait has a type");
+        val (writer, hows) = self.around(p, g, i, "value");
+        mut w = writer;
+        // The caller doesn't give the implementation.
+        w.f.params = w.f.params.slice(1..w.f.params.len());
+        val first = w.block(.Missing);
+        val this = w.make(first, .Provided(d), on, .Nothing);
+        mut given = [this];
+        given.extend(passed_on(&w, first, hows.slice(1..hows.len())));
+        val v = w.make(first, .Call(g, Table.new().next(), given), w.f.result, .Nothing);
+        w.targets[v] = self.of_the_system(p, d, g, i);
+        self.through.push(CallThrough {
+            here: self.numbers[i] ?? panic("the instance has a number"),
+            v,
+            of: d,
+            f: g,
+            on,
+            all: i.types.copy(),
+        });
+        w.f.blocks[first].end = .Return(v, w.at);
+        w.code()
+    }
+
+    /// The capability through which a method is called on this value. `none` for any other value.
+    fn capability_of(self, f: Function, v: Id<Value>) -> Option<Id<Declared>> {
+        if !(self.learned.solver.types[f.values[v].ty] is .Any(_)) { return none; }
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                if s.kind is .Let(x, .Provided(d)) && x == v { return some(d); }
+            }
+        }
+        none
+    }
+
+    /// Whether a value of a type can keep an implementation that something provides.
+    fn keeps(self, p: Program, t: Id<Type>) -> Bool => match self.learned.solver.types[t] {
+        .Declared(d, _) => (p.kept.get(d) ?? []).any(fn(c) => self.can_provide.contains(c)),
+        _ => false,
+    };
+
+    /// A value of the type `t` is provided for a capability.
+    fn provide(mut self, p: Program, d: Id<Declared>, t: Id<Type>, at: Span) -> () {
+        // Only code of the library does that. How values are destroyed is decided already.
+        if self.can_provide.insert(d) && p.kept.values().any(fn(all) => all.contains(d)) {
+            self.later.push(Diagnostic.not_yet(at, "`using` in the library for this capability"));
+        }
+        if !self.provided.contains(d) { self.provided.push(d); }
+        _ = self.destroyer(p, t);
+        self.add_table(p, t);
+        for h in PROVIDING { _ = self.help(p, h); }
+        val step = self.instance(Instance { of: .StepAny, types: [], of_trait: none });
+        val end = self.instance(Instance { of: .EndAny(step), types: [], of_trait: none });
+        val it = Instance { of: .EndProvided(end, step), types: [], of_trait: none };
+        self.end_provided = some(self.instance(it));
+    }
+
+    /// Finds the method for each call through a capability that is provided.
+    fn find_provided(mut self, p: Program, mut copies: Along<Instance, Code>) -> () {
+        val (now, later) = self.through.partition(fn(c) => self.provided.contains(c.of));
+        self.through = later;
+        for c in now {
+            val trait_type = self.learned.solver.types.add(.Trait(c.of, []));
+            val found = self.through_table(p, c.f, c.on, trait_type, c.all);
+            val system = copies[c.here].targets.get(c.v) ?? panic("the call has a target");
+            copies[c.here].targets[c.v] = match found {
+                some(.InTable(n, _)) => {
+                    val cap = self.provided.position(fn(d) => d == c.of) ?? 0;
+                    .Current(cap, n, Box.new(system.copy()))
+                }
+                _ => .Later("this method of a capability"),
+            };
+        }
+        // `println` writes with the `Stdio` that is provided.
+        if self.println.is_none()
+            && p.names.known.get(.Stdio) is some(d)
+            && self.provided.contains(d) {
+            val text = p.names.known.get(.Str) ?? panic("the library has `Str`");
+            val t = self.learned.solver.types.add(.Declared(text, []));
+            self.println = some(self.library_function(p, "prelude", "println", [t]));
+        }
+    }
+
+    /// Gives links to the function values whose code requires a capability that is provided.
+    fn find_links(mut self, p: Program, copies: Along<Instance, Code>) -> () {
+        if self.provided.is_empty() { return; }
+        for id in copies.ids() {
+            val all = match self.instances[id].of {
+                .Closure(_, _) => required(p, copies[id].function),
+                .Value(g) => p.functions[g].needs.copy(),
+                .Method(g) => [capability_with(p, g)],
+                .Making(_, _) => kept_by(p, copies[id].function.result),
+                _ => continue,
+            };
+            val links = all.filter_map(fn(d) => self.provided.position(fn(x) => x == d));
+            if links.is_empty() { continue; }
+            val known = self.captures.get(id).map(fn(c) => c.copy());
+            if known is some(c) && c.links == links { continue; }
+            for h in [Helper.KeepLink, .FreeLink, .Allocate, .Free, .DestroyFrom, .PushStep] {
+                _ = self.help(p, h);
+            }
+            val it = Instance { of: .Captured(id), types: [], of_trait: none };
+            val end = some(self.instance(it));
+            val owned = known.map_or([], fn(c) => c.owned.copy());
+            self.captures[id] = Captures { owned, end, links };
+            val provided = self.end_provided ?? panic("something is provided");
+            val of_links = Instance { of: .EndLinks(provided), types: [], of_trait: none };
+            self.end_links = some(self.instance(of_links));
+        }
+    }
+
+    /// Whether a function makes a value that keeps an implementation.
+    fn makes_keeper(self, p: Program, f: Function) -> Bool => f.blocks.ids().any(
+        fn(b) => f.blocks[b].steps.any(
+            fn(s) => match s.kind {
+                .Let(v, .Make(_)) | .Let(v, .Variant(_, _)) => self.keeps(p, f.values[v].ty),
+                _ => false,
+            },
+        ),
+    );
+
+    /// The functions that get the context, and the numbers of such methods in the tables: they
+    /// look for an implementation, or call or make a function that needs it.
+    fn with_context(self, p: Program, copies: Along<Instance, Code>) -> (
+        Set<Id<Instance>>,
+        Set<Int>,
+    ) {
+        mut (all, methods): (Set<Id<Instance>>, Set<Int>) = (Set.new(), Set.new());
+        if self.provided.is_empty() { return (all, methods); }
+        mut calls: Map<Id<Instance>, List<Id<Instance>>> = [:];
+        mut through: Map<Int, List<Id<Instance>>> = [:];
+        mut in_tables: Map<Id<Instance>, List<Int>> = [:];
+        for (_, table) in self.tables {
+            for n, m in table.methods.enumerate() { if m is some(id) { note(&in_tables, id, n); } }
+        }
+        mut (work, makers): (List<Id<Instance>>, List<Id<Instance>>) = ([], []);
+        for id in self.instances.ids() {
+            for (_, target) in copies[id].targets {
+                match target {
+                    .Instance(other) => note(&calls, other, id),
+                    .InTable(n, _) => note(&through, n, id),
+                    .Current(_, _, system) => {
+                        work.push(id);
+                        if system is .Instance(other) { note(&calls, other, id); }
+                    }
+                    _ => {}
+                }
+            }
+            for (_, (first, _)) in copies[id].lent { note(&calls, first, id); }
+            if self.println.is_some() && prints(copies[id].function) { work.push(id); }
+            // What the compiler writes copies those of another value.
+            if !(self.instances[id].of is .Derived(_))
+                && self.makes_keeper(p, copies[id].function) {
+                work.push(id);
+            }
+            // Who makes one looks for the implementations that it keeps.
+            if self.captures.get(id) is some(c) && !c.links.is_empty() { makers.push(id); }
+        }
+        for id in makers { work.extend(calls.get(id) ?? []); }
+        while work.pop() is some(id) {
+            // Nobody has a context for these: a value brings what its `drop` needs.
+            if !self.instances[id].of.can_have_context() || !all.insert(id) { continue; }
+            work.extend(calls.get(id) ?? []);
+            for n in in_tables.get(id) ?? [] {
+                if !methods.insert(n) { continue; }
+                work.extend(through.get(n) ?? []);
+                // All functions with this number are called in the same way.
+                for (_, table) in self.tables { if table.methods[n] is some(m) { work.push(m); } }
+            }
+        }
+        (all, methods)
+    }
+}
+
+/// The capabilities that the code of a function value needs from where it is made, in the order of
+/// the code, without those that it provides itself.
+fn required(p: Program, f: Function) -> List<Id<Declared>> {
+    mut out: List<Id<Declared>> = [];
+    val first = f.blocks.ids()[0];
+    mut seen: Set<Id<Block>> = Set.new();
+    _ = seen.insert(first);
+    mut work: List<(Id<Block>, List<(Id<Local>, Id<Declared>)>)> = [(first, [])];
+    while work.pop() is some((b, start)) {
+        mut open = start.copy();
+        for s in f.blocks[b].steps {
+            val needs = match s.kind {
+                .Let(_, .Call(g, _, _)) | .Let(_, .Function(.Declared(g, _))) => {
+                    p.functions[g].needs.copy()
+                }
+                .Let(_, .Provided(d)) => [d],
+                .Let(_, .Function(.Provided(g, _))) => [capability_with(p, g)],
+                .Let(_, .Print(_)) => p.names.known.get(.Stdio).map_or([], fn(d) => [d]),
+                .Let(v, .Make(_)) | .Let(v, .Variant(_, _)) => kept_by(p, f.values[v].ty),
+                .Let(_, .Closure(n, _)) => required(p, f.closures[n]),
+                _ => [],
+            };
+            for d in needs { if !out.contains(d) && !open.any(fn(x) => x.1 == d) { out.push(d); } }
+            match s.kind {
+                .Open(l, .Using(d)) => open.push((l, d)),
+                .Close(l) => open.retain(fn(x) => x.0 != l),
+                _ => {}
+            }
+            if s.after is .Block(c) && seen.insert(c) { work.push((c, open.copy())); }
+        }
+        for next in f.blocks[b].end.next() {
+            if seen.insert(next) { work.push((next, open.copy())); }
+        }
+    }
+    out
+}
+
+/// The capability that declares a method.
+fn capability_with(p: Program, g: Id<DeclaredFunction>) -> Id<Declared> => match (
+    p.names.functions[g].owner
+) {
+    .Trait(d) => d,
+    _ => panic("only a capability is provided"),
+};
+
+/// The capabilities whose implementations a value of a type keeps from where it is made.
+pub fn kept_by(p: Program, t: Id<Type>) -> List<Id<Declared>> => match p.types[t] {
+    .Declared(d, _) => p.kept.get(d) ?? [],
+    _ => [],
+};
+
+/// The capabilities that some code of the program provides.
+fn provided_in(bodies: Bodies) -> Set<Id<Declared>> {
+    mut out: Set<Id<Declared>> = Set.new();
+    for b in bodies.all.ids() {
+        for e in bodies.all[b].exprs.ids() {
+            if bodies.all[b].exprs[e].kind is .Using(all, _) {
+                for (d, _) in all { _ = out.insert(d); }
+            }
+        }
+    }
+    out
+}
+
+/// The functions of the runtime for `using`.
+val PROVIDING: List<Helper> = [
+    .FindProvided,
+    .NewProvided,
+    .LetGo,
+    .FreeProvided,
+    .LeaveProvided,
+    .CheckMoved,
+    .EndBorrowed,
+    .KeepProvided,
+    .DestroyFrom,
+    .PushStep,
+    .Allocate,
+    .Free,
+];
+
+/// Adds one more to those of a key.
+fn note<K: Eq + Hash + Copy, V>(mut all: Map<K, List<V>>, key: K, own one: V) -> () {
+    mut those = all.remove(key) ?? [];
+    those.push(one);
+    all[key.copy()] = those;
+}
+
+/// Whether a function has a `println`.
+fn prints(f: Function) -> Bool => f.blocks.ids().any(
+    fn(b) => f.blocks[b].steps.any(fn(s) => s.kind is .Let(_, .Print(_))),
+);

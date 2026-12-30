@@ -62,6 +62,17 @@ pub struct Collected {
     parts_of_deep: Map<Id<Type>, DeepParts>,
     /// What destroys the values of each type in a `drop`, if something has to be done.
     destroyers: Map<Id<Type>, Option<Target>>,
+    /// The capabilities that `using` provides. The number of each is its position.
+    pub provided: List<Id<Declared>>,
+    /// What counts one keeper of an implementation less.
+    pub end_provided: Option<Id<Instance>>,
+    /// What ends the links of a function value.
+    pub end_links: Option<Id<Instance>>,
+    /// The `println` that writes with the `Stdio` that is provided, if something provides it.
+    pub println: Option<Id<Instance>>,
+    /// The functions that get the context, and the numbers of such methods in the tables.
+    pub with_context: Set<Id<Instance>>,
+    pub methods_with_context: Set<Int>,
     /// What is known about the types, and about all types that lie in their values.
     pub facts: Map<Id<Type>, Arc<Facts>>,
 }
@@ -151,11 +162,18 @@ impl Collected {
             }
             match self.copies[id].function.blocks[b].end {
                 .Goto(next) => waiting.push((next, 0)),
-                .Return(_) | .Nowhere => {}
+                .Return(_, _) | .Nowhere => {}
                 _ => return true,
             }
         }
         false
+    }
+
+    /// The numbers of the capabilities whose implementations a value of a type keeps, of those that
+    /// the program provides.
+    pub fn kept_in(self, t: Id<Type>) -> List<Int> {
+        if self.provided.is_empty() { return []; }
+        kept_by(self.program, t).filter_map(fn(d) => self.provided.position(fn(x) => x == d))
     }
 
     /// Whether it stands in the source.
@@ -210,6 +228,8 @@ pub enum Origin {
     Rest(Id<Instance>),
     /// It calls the function.
     Value(Id<DeclaredFunction>),
+    /// It calls this method of the implementation that is provided where the value was made.
+    Method(Id<DeclaredFunction>),
     /// It makes a tuple struct, or the variant with this number. The type is that of the function.
     Making(Id<Type>, Option<Int>),
     /// It is `from_int` or `to_int` of an enum with `@repr(Int)`. The type is that of the function.
@@ -225,6 +245,12 @@ pub enum Origin {
     OnAny(Id<DeclaredFunction>, Option<Id<Type>>),
     /// It destroys a value of any trait type. The other one adds the steps for that.
     EndAny(Id<Instance>),
+    /// It counts one keeper less for an implementation that `using` provides, and destroys it with
+    /// the first function after the last one. With a list, it adds steps with the second one.
+    EndProvided(Id<Instance>, Id<Instance>),
+    /// It ends the links of a function value, and lets go of the implementations with the other
+    /// function.
+    EndLinks(Id<Instance>),
     // Those that add steps for a deep value to a list.
     StepAny,
     StepFunction,
@@ -262,8 +288,30 @@ impl Origin {
 
     /// Whether it is the code of a function value, which gets the address of what it captured.
     pub fn is_value(self) -> Bool => match self {
-        .Closure(_, _) | .Value(_) | .Making(_, _) | .Numbering(_, _) | .Fitting(_, _, _) => true,
+        .Closure(_, _)
+            | .Value(_)
+            | .Method(_)
+            | .Making(_, _)
+            | .Numbering(_, _)
+            | .Fitting(_, _, _) => true,
         _ => false,
+    };
+
+    /// Whether it can get the context of capabilities. What destroys a value has none.
+    fn can_have_context(self) -> Bool => match self {
+        .Destroy(_)
+            | .Captured(_)
+            | .EndAny(_)
+            | .EndProvided(_, _)
+            | .EndLinks(_)
+            | .StepAny
+            | .StepFunction
+            | .StepOf(_)
+            | .StepParts(_)
+            | .Either(_)
+            | .Entry(_)
+            | .Rest(_) => false,
+        _ => !self.is_value(),
     };
 
     /// Whether it consists of clauses of a function or a type. A stack trace leaves these out.
@@ -296,6 +344,9 @@ pub enum Target {
     OfValue,
     /// The function with this number in the table of the first argument, which it can take.
     InTable(Int, takes: Bool),
+    /// The method with the second number of the implementation that is provided for the capability
+    /// with the first one. Without one, it is the target after them.
+    Current(Int, Int, Box<Target>),
     /// Something that can't become machine code yet, and what it is.
     Later(Str),
 }
@@ -367,6 +418,17 @@ pub enum Helper {
     /// Memory for a value that can leave the function that made it.
     Allocate,
     Free,
+    // Those for `using`.
+    FindProvided,
+    NewProvided,
+    LetGo,
+    FreeProvided,
+    LeaveProvided,
+    CheckMoved,
+    EndBorrowed,
+    KeepProvided,
+    KeepLink,
+    FreeLink,
 }
 
 /// Those that every program needs.
@@ -425,6 +487,16 @@ impl Helper {
         .ScaleWide => "scale_wide",
         .Allocate => "allocate",
         .Free => "free",
+        .FindProvided => "find_provided",
+        .NewProvided => "new_provided",
+        .LetGo => "let_go",
+        .FreeProvided => "free_provided",
+        .LeaveProvided => "leave_provided",
+        .CheckMoved => "check_moved",
+        .EndBorrowed => "end_borrowed",
+        .KeepProvided => "keep_provided",
+        .KeepLink => "keep_link",
+        .FreeLink => "free_link",
     };
 }
 
@@ -444,6 +516,14 @@ struct Collector {
     /// The functions of library types that were looked up by their names.
     own_methods: Map<(Id<Declared>, Str), (Id<BlockOfItems>, Id<DeclaredFunction>)>,
     destroyers: Map<Id<Type>, Option<Target>>,
+    provided: List<Id<Declared>>,
+    /// All that can still be provided.
+    can_provide: Set<Id<Declared>>,
+    end_provided: Option<Id<Instance>>,
+    end_links: Option<Id<Instance>>,
+    println: Option<Id<Instance>>,
+    /// The calls through capabilities that nothing provides so far.
+    through: List<CallThrough>,
     learned: Learned,
     /// The types of which everything is found that a program needs for them.
     known: Set<Id<Type>>,
@@ -477,6 +557,12 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         methods: [],
         own_methods: [:],
         destroyers: [:],
+        provided: [],
+        can_provide: provided_in(bodies),
+        end_provided: none,
+        end_links: none,
+        println: none,
+        through: [],
         learned: Learned.new(p, bodies.implementations),
         known: Set.new(),
         later: [],
@@ -491,7 +577,14 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
         [],
     );
-    while copies.len() < c.instances.len() {
+    loop {
+        if copies.len() == c.instances.len() {
+            // Now it is known what `using` provides, which can need more code.
+            c.find_provided(p, &copies);
+            p.types = c.learned.solver.types.copy();
+            c.find_links(p, copies);
+            if copies.len() == c.instances.len() { break; }
+        }
         val id = c.instances.id(copies.len());
         val i = c.instances[id].copy();
         val written = match i.of {
@@ -501,6 +594,7 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             .Keeps(f) => some(c.keeping_code(p, f, i)),
             .Invariant(t, owns) => some(c.invariant_code(p, t, owns)),
             .Value(g) => some(c.value_code(p, g, i)),
+            .Method(g) => some(c.method_value_code(p, g, i)),
             .Making(t, n) => some(c.making_code(p, t, n)),
             .Numbering(t, f) => some(c.numbering_code(p, t, f)),
             .Fitting(from, to, _) => some(c.fitting_code(p, from, to)),
@@ -508,7 +602,7 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             .StepAny | .StepFunction | .StepOf(_) | .StepParts(_) | .Either(_) => some(c.no_code(
                 p,
             )),
-            .Captured(_) | .EndAny(_) => some(c.no_code(p)),
+            .Captured(_) | .EndAny(_) | .EndProvided(_, _) | .EndLinks(_) => some(c.no_code(p)),
             .Rest(first) => {
                 mut code = c.no_code(p);
                 code.function.name = "{functions[c.instances[first].of.body() ?? continue].name}";
@@ -548,7 +642,12 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         if !functions.has(of) || !problems.is_empty() { break; }
         copies.push(c.copy_of(p, functions[of], bodies, i));
     }
-    problems.extend(c.later);
+    problems.extend(c.later.copy());
+    val (with_context, methods_with_context) = if problems.is_empty() {
+        c.with_context(p, copies)
+    } else {
+        (Set.new(), Set.new())
+    };
     val Collector {
         instances,
         constants,
@@ -558,6 +657,10 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         steps,
         parts_of_deep,
         destroyers,
+        provided,
+        end_provided,
+        end_links,
+        println,
         learned,
         ..,
     } = c;
@@ -577,6 +680,12 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             steps,
             parts_of_deep,
             destroyers,
+            provided,
+            end_provided,
+            end_links,
+            println,
+            with_context,
+            methods_with_context,
             facts: learned.everywhere(),
         },
         problems,

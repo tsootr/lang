@@ -183,6 +183,8 @@ pub struct Facts {
     pub has_invariant: Bool,
     /// Whether nothing of the program runs when a value is destroyed, so that it can't panic.
     pub drops_quietly: Bool,
+    /// Whether a value keeps implementations of capabilities (R1022).
+    pub keeps: Bool,
     /// The types of the fields of a struct or a tuple.
     pub fields: List<Id<Type>>,
     /// Those of each variant of an enum. For an error set, each error is one.
@@ -319,6 +321,9 @@ pub enum StepKind {
     Has(Place, List<Int>),
     /// Destroys what is in the place, if all these conditions hold. Only `own` makes it.
     Drop(Place, List<Condition>),
+    /// Lets go of the implementations that the value in the place keeps, under these conditions. Some
+    /// of its fields were moved out, and the others are destroyed. Only `own` makes it.
+    LetGo(Place, List<Condition>),
     /// Panics if an element that the place names isn't there. Only `own` makes it: before a store,
     /// whose drop must find the element.
     Check(Place),
@@ -592,7 +597,8 @@ pub enum End {
     /// It goes on at the block of the literal that equals the value. Without `other`, one of them
     /// always does.
     Switch(Id<Value>, List<(Literal, Id<Block>)>, other: Option<Id<Block>>),
-    Return(Id<Value>),
+    /// Gives this value back. The place is where a trace shows what ends with the function.
+    Return(Id<Value>, Span),
     /// The last step of the block can panic. After it, the program goes on at `next`, or at
     /// `panic`, where a deferred action runs. Only `lower` makes it.
     OrPanic(next: Id<Block>, panic: Id<Block>),
@@ -937,7 +943,7 @@ impl StepKind {
         .Store(_, v) => [v],
         .Open(_, .Index(_, _, _, arguments, _)) => arguments.copy(),
         .Open(_, _) | .Close(_) | .Yield(_) => [],
-        .End(_) | .Has(_, _) | .Drop(_, _) | .Check(_) => [],
+        .End(_) | .Has(_, _) | .Drop(_, _) | .LetGo(_, _) | .Check(_) => [],
     };
 
     /// Whether it changes the place that it names, or lends it to something that can.
@@ -950,9 +956,12 @@ impl StepKind {
     /// The place that it names.
     pub fn place(self) -> Option<Place> => match self {
         .Let(_, op) => op.place(),
-        .Store(place, _) | .Yield(place) | .Has(place, _) | .Drop(place, _) | .Check(place) => {
-            some(place.copy())
-        }
+        .Store(place, _)
+            | .Yield(place)
+            | .Has(place, _)
+            | .Drop(place, _)
+            | .LetGo(place, _)
+            | .Check(place) => { some(place.copy()) }
         .Open(l, _) | .Close(l) | .End(l) => some(Place.whole(l)),
     };
 }
@@ -960,7 +969,7 @@ impl StepKind {
 impl End {
     /// The values that it needs.
     pub fn uses(self) -> List<Id<Value>> => match self {
-        .If(v, _, _) | .Return(v) | .Switch(v, _, _) => [v],
+        .If(v, _, _) | .Return(v, _) | .Switch(v, _, _) => [v],
         .Goto(_) | .OrPanic(_, _) | .OrStopped(_, _) => [],
         .Panicking(_, _) | .Broken(_) | .Nowhere | .Missing => [],
     };
@@ -976,7 +985,7 @@ impl End {
         }
         .OrPanic(next, other) | .OrStopped(next, other) => [next, other],
         .Panicking(_, some(next)) => [next],
-        .Return(_) | .Panicking(_, none) | .Broken(_) | .Nowhere | .Missing => [],
+        .Return(_, _) | .Panicking(_, none) | .Broken(_) | .Nowhere | .Missing => [],
     };
 
     /// The block that goes on with the steps of this one, if it ends only because its last step
@@ -998,6 +1007,6 @@ impl End {
         .OrPanic(next, panic) => .OrPanic(next: new(next), panic: new(panic)),
         .OrStopped(next, stopped) => .OrStopped(next: new(next), stopped: new(stopped)),
         .Panicking(rest, next) => .Panicking(rest, next: next.map(fn(b) => new(b))),
-        .Return(_) | .Broken(_) | .Nowhere | .Missing => self.copy(),
+        .Return(_, _) | .Broken(_) | .Nowhere | .Missing => self.copy(),
     };
 }

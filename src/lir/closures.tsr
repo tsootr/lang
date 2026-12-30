@@ -35,7 +35,8 @@ impl Translator {
     /// The memory for what some code has captured.
     fn captured(mut self, all: Collected, id: Id<Instance>, c: Captures) -> InMemory {
         val (params, locals) = params_of(all, id);
-        mut m = InMemory { size: 8, align: 8, parts: [] };
+        val start = if c.links.is_empty() { 8 } else { 16 };
+        mut m = InMemory { size: start, align: 8, parts: [] };
         for i, owned in c.owned.enumerate() {
             val ty = locals[params[i]].ty;
             val layout = self.layouts.of(all, ty);
@@ -91,6 +92,10 @@ impl Translator {
                 none => self.number(0),
             };
             self.push(.Store(there, from: end, width: .Eight));
+            if !c.links.is_empty() {
+                val first = try self.own_links(all, c.links, at);
+                self.push(.Store(to: there.plus(8), from: first, width: .Eight));
+            }
             for i, part in m.parts.enumerate() {
                 if part.is_empty { continue; }
                 val held = self.held(values[i]);
@@ -112,6 +117,13 @@ impl Translator {
         val c = all.captures.get(id) ?? return;
         val params = params_of(all, id).0;
         val m = self.captured(all, id, c);
+        if !c.links.is_empty() {
+            val at = self.new_memory(size: 8, align: 8);
+            val from = Address { base: .Word(start), offset: 8 };
+            val first = self.load(from, .Eight, signed: false, kind: .Whole);
+            self.push(.Store(to: at, from: first, width: .Eight));
+            self.now.context = some(at);
+        }
         for i, part in m.parts.enumerate() {
             val l = params[i];
             if part.is_empty {
@@ -150,6 +162,15 @@ impl Translator {
             val (frees, size) = (self.number(FREES), self.number(m.size));
             try self.push_step(all, list, frees, start, size, count: 1);
         }
+        if !c.links.is_empty() {
+            val first = self.load(
+                Address { base: .Word(start), offset: 8 },
+                .Eight,
+                signed: false,
+                kind: .Whole,
+            );
+            try self.push_links(all, list, first);
+        }
         for part in m.parts.reversed() {
             if part.owned {
                 val there = Address { base: .Word(start), offset: part.at };
@@ -168,15 +189,25 @@ impl Translator {
             self.now.after_now = some(rest[i]);
             try self.end_part(all, home, part, at);
         }
+        val last = if c.links.is_empty() { none } else { some(self.new_block()) };
+        self.now.after_now = last;
+        try self.end_own_links(all, c, home, at);
         self.now.after_now = none;
         try self.free_captured(all, c, home, m.size);
         self.finish(.Return(none));
+        if last is some(b) {
+            self.now.current = b;
+            try self.free_captured(all, c, home, m.size);
+            try self.run(all, .GoOn, [], none);
+            self.finish(.Nowhere);
+        }
         for i in 0..parts.len() {
             self.now.current = rest[i];
             if i + 1 < parts.len() {
                 try self.end_part(all, home, parts[i + 1], at);
                 self.finish(.Goto(rest[i + 1]));
             } else {
+                try self.end_own_links(all, c, home, at);
                 try self.free_captured(all, c, home, m.size);
                 try self.run(all, .GoOn, [], none);
                 self.finish(.Nowhere);
@@ -228,7 +259,9 @@ impl Translator {
                 some(())
             }
             .Later(what) => self.refuse(at, what),
-            .Builtin(_, _, _) | .InTable(_, _) => panic("`collect` writes what destroys a value"),
+            .Builtin(_, _, _) | .InTable(_, _) | .Current(_, _, _) => panic(
+                "`collect` writes what destroys a value",
+            ),
         }
     }
 

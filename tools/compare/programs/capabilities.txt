@@ -1,0 +1,443 @@
+== blocks
+-- src/main.tsr
+capability trait Greeter { fn greet(self, name: Str) -> Str; }
+struct Plain { word: Str }
+impl Greeter for Plain { fn greet(self, name: Str) -> Str => "{self.word} {name}"; }
+impl Drop for Plain with Stdio { fn drop(mut self) -> () { println("drop {self.word}"); } }
+fn hello(n: Str) -> () with Greeter, Stdio { println(Greeter.greet(n)); }
+fn main() -> () with Stdio {
+    using Greeter = Plain { word: "hi" } {
+        hello("a");
+        using Greeter = Plain { word: "hey" } { hello("b"); }
+        hello("c");
+    }
+    println("end");
+}
+== kept-by-values
+-- src/main.tsr
+capability trait Counter { fn next(self) -> Int; }
+struct From { n: Int }
+impl Counter for From { fn next(self) -> Int => self.n; }
+struct Keeper { x: Int }
+trait Sum { fn sum(self) -> Int; }
+impl Sum for Keeper with Counter { fn sum(self) -> Int => self.x + Counter.next(); }
+fn made() -> Keeper { using Counter = From { n: 5 } { Keeper { x: 1 } } }
+fn closure() -> fn() -> Int { using Counter = From { n: 7 } { fn() => Counter.next() } }
+fn main() -> () with Stdio {
+    val k = made();
+    println(k.sum());
+    val f = closure();
+    println(f() + f());
+}
+== kept-by-closures
+-- src/main.tsr
+capability trait Names { fn name(self) -> Str; }
+struct Slow(Str);
+impl Drop for Slow with Stdio { fn drop(mut self) -> () { println("drop {self.0}"); } }
+impl Names for Slow { fn name(self) -> Str => self.0.copy(); }
+fn ask() -> Str with Names => Names.name();
+fn idle() -> Int with Names => 7;
+struct Num(fn() -> Int);
+struct Text(fn() -> Str);
+struct Deep(fn() -> Text);
+fn nothing() -> Num with Stdio { using Names = Slow("nothing") { Num(fn() => 3) } }
+fn direct() -> Text with Stdio { using Names = Slow("direct") { Text(fn() => Names.name()) } }
+fn as_value() -> Text with Stdio { using Names = Slow("as value") { Text(ask) } }
+fn unused() -> Num with Stdio { using Names = Slow("unused") { Num(fn() => idle()) } }
+fn inner() -> Deep with Stdio { using Names = Slow("inner") { Deep(fn() => Text(fn() => ask())) } }
+fn both() -> Text with Stdio {
+    using Names = Slow("around") {
+        Text(fn() { val a = using Names = Slow("own") { ask() }; "{a} {ask()}" })
+    }
+}
+fn borrowed_and_kept(s: Slow) -> Text with Stdio { using Names = s { Text(fn() => ask()) } }
+fn main() -> () {
+    { val f = nothing(); println("nothing {(f.0)()}"); }
+    { val f = direct(); println("direct {(f.0)()}"); }
+    { val f = as_value(); println("as_value {(f.0)()}"); }
+    { val f = unused(); println("unused {(f.0)()}"); }
+    { val f = inner(); val g = (f.0)(); println("inner {(g.0)()}"); }
+    { val f = both(); println("both {(f.0)()}"); }
+    using Names = Slow("lent") { println([1, 2].map(fn(n) => "{n} {ask()}")); }
+    println(isolate(fn() { _ = borrowed_and_kept(Slow("kept")); }).is_err());
+}
+== moved-and-kept
+-- src/main.tsr
+capability trait Note { fn put(self) -> (); }
+struct Loud { name: Str }
+impl Note for Loud with Stdio { fn put(self) -> () { println(self.name); } }
+impl Drop for Loud with Stdio { fn drop(mut self) -> () { println("drop {self.name}"); } }
+struct Keeper { n: Int, items: List<Int> }
+trait Job { fn run(self) -> (); }
+impl Job for Keeper with Note { fn run(self) -> () { Note.put(); } }
+fn eat(own l: Loud) -> () with Stdio { println("eat {l.name}"); }
+fn main() -> () {
+    val r = isolate(fn() {
+        val e = Loud { name: "e" };
+        val _keeps = using Note = e { Keeper { n: 5, items: [] } };
+        eat(e);
+    });
+    println(r.is_err());
+}
+== ends-and-panics
+-- src/main.tsr
+capability trait Note { fn put(self, s: Str) -> (); fn twice(self, s: Str) -> () { self.put(s); self.put(s); } }
+struct Loud { name: Str }
+impl Note for Loud with Stdio { fn put(self, s: Str) -> () { println("{self.name}: {s}"); } }
+impl Drop for Loud with Stdio { fn drop(mut self) -> () { println("drop {self.name}"); if self.name == "bad" { panic("bad drop"); } } }
+struct Plain { n: Int }
+impl Note for Plain with Stdio { fn put(self, s: Str) -> () { println("{self.n}: {s}"); } }
+trait Job { fn run(self) -> (); fn end(own self) -> (); fn change(mut self, own o: Self) -> (); }
+@derive(Copy)
+struct Keeper { n: Int, items: List<Int> }
+impl Job for Keeper with Note {
+    fn run(self) -> () { Note.twice("run {self.n}"); }
+    fn end(own self) -> () { discard(self); Note.put("end"); }
+    fn change(mut self, own o: Self) -> () { self = o; Note.put("changed"); }
+}
+struct Chain { n: Int, next: Option<Box<Chain>> }
+impl Drop for Chain with Note { fn drop(mut self) -> () { if self.n % 1000 == 0 { Note.put("chain {self.n}"); } } }
+fn borrowed(l: Loud) -> Keeper with Stdio { using Note = l { Note.put("lent"); Keeper { n: 1, items: [] } } }
+fn early(n: Int) -> Int with Stdio {
+    using Note = Loud { name: "early" } { if n > 1 { return n; } Note.put("late"); }
+    for i in 0..3 { using Note = Loud { name: "loop {i}" } { if i == 1 { break; } Note.put("in"); } }
+    0
+}
+fn main() -> () {
+    println(isolate(fn() { _ = borrowed(Loud { name: "l" }); }).is_err());
+    println(early(2) + early(1));
+    println(isolate(fn() { using Note = Loud { name: "bad" } { Note.put("x"); } }).is_err());
+    println(isolate(fn() { using Note = Loud { name: "good" } { Note.put("x"); panic("p"); } }).is_err());
+    mut a = using Note = Plain { n: 7 } { Keeper { n: 1, items: [1] } };
+    val b = using Note = Loud { name: "b" } { Keeper { n: 2, items: [2] } };
+    val c = b.copy();
+    a.run();
+    a.change(b);
+    a.run();
+    a.end();
+    c.run();
+    val jobs: List<Job> = using Note = Loud { name: "jobs" } { [Keeper { n: 5, items: [] }, Keeper { n: 6, items: [] }] };
+    for j in jobs { j.run(); }
+    mut top: Option<Box<Chain>> = none;
+    using Note = Loud { name: "deep" } { for i in 1..20001 { top = some(Box.new(Chain { n: i, next: top })); } }
+    println("built");
+    top = none;
+    println("end");
+}
+== standard-output
+-- src/main.tsr
+import std/io.{IoError};
+import std/sync.{Atomic};
+struct Tee { count: Atomic<Int> }
+impl Stdio for Tee {
+    fn read(self, max: Int) -> Bytes fails IoError => b"";
+    fn write(self, data: Bytes) -> () fails IoError { self.count.store(self.count.load() + data.len()); }
+    fn write_err(self, data: Bytes) -> () fails IoError { fail .BrokenPipe; }
+}
+fn noisy() -> () with Stdio { println("quiet {1 + 1}"); eprintln("lost"); print("x"); }
+capability trait Math { fn add(self, a: Int, b: Int) -> Int; fn name(self) -> Str; }
+struct Plus { n: Int }
+impl Math for Plus { fn add(self, a: Int, b: Int) -> Int => a + b + self.n; fn name(self) -> Str => "plus {self.n}"; }
+fn run(f: fn(Int, Int) -> Int) -> Int => f(1, 2);
+fn kept() -> fn() -> Str { using Math = Plus { n: 3 } { Math.name } }
+fn main() -> () {
+    val t = Tee { count: Atomic.new(0) };
+    using Stdio = t { noisy(); Stdio.write(b"abc") catch {}; }
+    println(t.count.load());
+    using Math = Plus { n: 10 } { println(run(Math.add)); println([1, 2].map(fn(x) => Math.add(x, x))); }
+    println(kept()());
+    val w = Stdio.write;
+    w(b"by a value\n") catch {};
+}
+== variables-and-parts
+-- src/main.tsr
+//! A variable that was an implementation of a capability can be moved when
+//! nothing keeps it, and a value that keeps one can be taken apart.
+
+capability trait Note {
+    fn put(self, s: Str) -> ();
+}
+struct Loud { name: Str, xs: List<Int> }
+impl Note for Loud with Stdio {
+    fn put(self, s: Str) -> () {
+        println("{self.name}: {s}");
+    }
+}
+impl Drop for Loud with Stdio {
+    fn drop(mut self) -> () {
+        println("drop {self.name}");
+    }
+}
+
+trait Job {
+    fn run(self) -> ();
+}
+struct Counted { n: Int, items: List<Int> }
+impl Job for Counted with Note {
+    fn run(self) -> () {
+        Note.put("job {self.n}");
+    }
+}
+
+fn eat(own l: Loud) -> () with Stdio {
+    println("eat {l.name} {l.xs}");
+}
+
+/// The fields move out one by one, and the implementation ends with `job`.
+fn parts() -> List<Int> with Stdio {
+    val job = using Note = Loud { name: "f", xs: [] } { Counted { n: 6, items: [7] } };
+    val Counted { n, items } = job;
+    println("parts {n}");
+    items
+}
+
+enum Either { One(List<Int>, List<Int>), Other }
+impl Job for Either with Note {
+    fn run(self) -> () {
+        Note.put("either");
+    }
+}
+
+fn first(own e: Either, take: Bool) -> List<Int> with Stdio {
+    if !take { return []; }
+    match e {
+        One(a, _) => a,
+        Other => [],
+    }
+}
+
+struct Bad { xs: List<Int> }
+impl Note for Bad {
+    fn put(self, s: Str) -> () {}
+}
+impl Drop for Bad with Stdio {
+    fn drop(mut self) -> () {
+        println("bad");
+        panic("in bad");
+    }
+}
+
+fn main() -> () {
+    println(parts());
+    for take in [true, false] {
+        val e = using Note = Loud { name: "g", xs: [] } { Either.One([1], [2]) };
+        println(first(e, take));
+    }
+    match isolate(fn() {
+        val _h = Loud { name: "h", xs: [] };
+        val job = using Note = Bad { xs: [] } { Counted { n: 8, items: [9] } };
+        val Counted { n: _, items } = job;
+        val _items = items;
+        println("taken apart");
+    }) {
+        ok(_) => println("no panic"),
+        err(p) => println(p.message),
+    }
+
+    val a = Loud { name: "a", xs: [1] };
+    using Note = a {
+        val j: Job = Counted { n: 1, items: [] };
+        j.run();
+    }
+    eat(a);
+
+    val b = Loud { name: "b", xs: [2] };
+    using Note = b { Note.put("first"); }
+    using Note = b { Note.put("again"); }
+    val moved = b;
+    println("moved {moved.name}");
+
+    val job = using Note = Loud { name: "c", xs: [] } { Counted { n: 3, items: [4] } };
+    job.run();
+    val Counted { n, items } = job;
+    println("{n} {items}");
+
+    val d = Loud { name: "d", xs: [] };
+    match isolate(fn() {
+        val e = Loud { name: "e", xs: [] };
+        val _keeps = using Note = e { Counted { n: 5, items: [] } };
+        eat(e);
+    }) {
+        ok(_) => println("no panic"),
+        err(p) => println(p.message),
+    }
+    println("end {d.name}");
+}
+== chosen
+-- src/main.tsr
+// The implementation is chosen when the program runs.
+capability trait Log {
+    fn log(self, s: Str) -> () with Stdio;
+    fn name(self) -> Str => "none";
+}
+struct Lines { name: Str }
+impl Log for Lines {
+    fn log(self, s: Str) -> () with Stdio {
+        println("{self.name}: {s}");
+    }
+    fn name(self) -> Str => self.name;
+}
+struct Quiet;
+impl Log for Quiet {
+    fn log(self, s: Str) -> () with Stdio {
+        print(".");
+    }
+}
+impl Drop for Lines {
+    fn drop(mut self) -> () {}
+}
+fn say(s: Str) -> () with Log, Stdio {
+    Log.log("{Log.name()} {s}");
+}
+fn pick(loud: Bool) -> Log => if loud { Lines { name: "L" } } else { Quiet {} };
+fn lent(l: Log) -> () with Stdio {
+    using Log = l { say("lent"); }
+}
+fn main() -> () {
+    val a = pick(true);
+    using Log = a {
+        say("one");
+        say("two");
+    }
+    a.log("after");
+    lent(a);
+    lent(pick(false));
+    lent(Quiet {});
+    using Log = pick(false) {
+        say("x");
+        using Log = pick(true) { say("in"); }
+        say("y");
+    }
+    println("");
+}
+== system-files
+-- src/main.tsr
+import std/fs;
+import std/fs.{File, Path};
+import std/io.{Read, Write};
+fn size(p: Path) -> Int with Fs => (fs.read(p) catch { _ => return -1 }).len();
+fn work(dir: Path) -> () fails Error with Fs, Stdio {
+    val a = dir / "a.txt";
+    try fs.write_str(a, "one\ntwo\n");
+    try fs.append(a, b"three");
+    println(try fs.read_to_str(a));
+    println("{size(a)} {size(dir / "none")} {fs.exists(a)}");
+    mut f = try File.open(a);
+    println("{try f.read_line():?} {(try f.read_all()).len()}");
+    try fs.create_dir_all(dir / "x/y");
+    println((try fs.walk(dir)).len());
+    try fs.remove_all(dir);
+    println(fs.exists(dir));
+    try fs.remove(a);
+}
+fn main() -> () {
+    println(Rand.bytes(5).len());
+    println(Env.var("HOME").is_some());
+    val dir = Path.new("scratch-of-s2");
+    fs.create_dir_all(dir) catch { e => println("{e}") };
+    work(dir) catch { e => println("{e}") };
+    Process.exit(3);
+}
+== named-by-the-method
+-- src/main.tsr
+capability trait A { fn a(self) -> Int; }
+struct N { n: Int }
+impl A for N { fn a(self) -> Int => self.n; }
+trait Get { fn get(self) -> Int with A; fn kept(self) -> Int; }
+struct P {}
+impl Get for P with A { fn get(self) -> Int with A => A.a(); fn kept(self) -> Int => A.a(); }
+fn main() -> () { val p = using A = N { n: 1 } { P {} };
+using A = N { n: 2 } { println("{p.get()} {p.kept()}"); } }
+== trace
+-- src/main.tsr
+capability trait Note { fn put(self, s: Str) -> (); }
+struct L { n: Int }
+impl Note for L with Stdio { fn put(self, s: Str) -> () { println(s); if self.n == 4 { panic("put"); } } }
+fn say(s: Str) -> () with Note { Note.put(s); }
+fn main() -> () { using Note = L { n: 4 } { { val _b = Bye { n: 1 }; say("b"); } } }
+struct Bye { n: Int }
+impl Drop for Bye with Note { fn drop(mut self) -> () { Note.put("bye {self.n}"); } }
+== end-of-a-method
+-- src/main.tsr
+capability trait N { fn p(self) -> Int; }
+struct L { n: Int }
+impl Drop for L { fn drop(mut self) -> () { if self.n == 2 { panic("dropped"); } } }
+impl N for L { fn p(self) -> Int => self.n; }
+struct K { n: Int }
+trait T { fn change(mut self, own k: K) -> (); }
+impl T for K with N { fn change(mut self, own k: K) -> () { self = k; discard(N.p()); } }
+fn made(n: Int) -> K { using N = L { n } { K { n } } }
+fn main() -> () {
+    using N = L { n: 3 } { discard(N.p()); }
+    mut k = made(2);
+    k.change(made(4));
+}
+== two-kept-and-a-panic
+-- src/main.tsr
+capability trait N { fn p(self) -> Int; }
+capability trait M { fn q(self) -> Int; }
+struct L { n: Int }
+impl Drop for L with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); if self.n == 2 { panic("d"); } } }
+impl N for L { fn p(self) -> Int => self.n; }
+impl M for L { fn q(self) -> Int => self.n; }
+struct K { n: Int }
+trait T { fn end(own self) -> (); fn change(mut self, own k: K) -> (); fn plain(own self) -> (); }
+impl T for K with N, M {
+    fn end(own self) -> () { discard(N.p() + M.q()); }
+    fn change(mut self, own k: K) -> () { self = k; discard(N.p() + M.q()); }
+    fn plain(own self) -> () { discard(self); discard(N.p() + M.q()); }
+}
+fn made(a: Int, b: Int) -> K with Stdio { using N = L { n: a }, M = L { n: b } { K { n: 1 } } }
+fn main() -> () {
+    println(isolate(fn() { made(1, 2).end(); }).is_err());
+    println(isolate(fn() { made(2, 1).end(); }).is_err());
+    println(isolate(fn() { made(1, 2).plain(); }).is_err());
+    println(isolate(fn() { mut k = made(1, 2); k.change(made(3, 4)); }).is_err());
+    println(isolate(fn() { discard(made(1, 2)); }).is_err());
+    println(isolate(fn() { val _k = made(1, 2); }).is_err());
+}
+== trait-typed
+-- src/main.tsr
+capability trait Store { fn put(self, n: Int) -> Int; fn name(self) -> Str; }
+struct Mem { tag: Str }
+impl Store for Mem { fn put(self, n: Int) -> Int => n + self.tag.len(); fn name(self) -> Str => self.tag; }
+struct Loud { n: Int }
+impl Store for Loud with Stdio {
+    fn put(self, n: Int) -> Int { println("put {n}"); if n == 7 { panic("seven"); } n * self.n }
+    fn name(self) -> Str => "loud {self.n}";
+}
+impl Drop for Loud with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+struct Keeper { n: Int }
+trait Go { fn go(self) -> (); }
+impl Go for Keeper with Store, Stdio { fn go(self) -> () { println("{Store.name()} {Store.put(self.n)}"); } }
+fn choose(n: Int) -> Store with Stdio => if n % 2 == 0 { Mem { tag: "m{n}" } } else { Loud { n } };
+fn show() -> () with Store, Stdio { println("{Store.name()} {Store.put(3)}"); }
+fn borrowed(s: Store) -> () with Stdio { using Store = s { show(); } }
+fn kept(s: Store) -> Keeper with Stdio { using Store = s { Keeper { n: 5 } } }
+fn main() -> () {
+    for n in 0..4 {
+        val s = choose(n);
+        using Store = s {
+            show();
+            using Store = choose(n + 1) { show(); }
+            show();
+        }
+        borrowed(s);
+        println(s.name());
+        using Store = s { show(); }
+    }
+    val all = [choose(5), choose(6)];
+    for s in all { borrowed(s); }
+    using Store = choose(7) {
+        println(isolate(fn() => Store.put(7)).is_err());
+        val f = fn() => Store.name().len();
+        println(f());
+    }
+    val late = choose(9);
+    val k = using Store = late { Keeper { n: 2 } };
+    k.go();
+    println(late.name());
+    val made = using Store = choose(11) { fn() { show(); } };
+    made();
+    println(isolate(fn() { using Store = choose(13) { discard(Store.put(7)); } }).is_err());
+}

@@ -1,0 +1,577 @@
+import ~/base.{Id, Span};
+import ~/collect.{Captures, Code, Collected, Instance, Target};
+import ~/sir;
+import ~/sir.{Condition, Place};
+import ~/types.{Type};
+
+// The links of `using`. A link has the number of a capability, the address of the implementation,
+// and the address of the next link. An implementation lies on the heap: the address of the value,
+// that of its table, and how many keep it. `std/runtime/context.tsr` has the functions for both.
+//
+// A variable that a `using` block names moves to the heap when the block starts, because something
+// can keep the implementation for longer than the function runs. Three words say where it is.
+
+/// The parts of a link, and its size.
+val LINK_BY: Int = 8;
+val LINK_NEXT: Int = 16;
+val LINK: Int = 24;
+
+/// Where a variable is that can become an implementation: the address of the implementation or 0,
+/// that of the value, and that of the memory which the function has for it.
+@derive(Plain)
+struct Movable { state: Address, size: Int }
+
+/// An implementation that a function lets go of at its end.
+@derive(Plain)
+struct Hold {
+    /// Where its address is. With `behind`, there is the address of a value, which has it so far
+    /// from its start.
+    at: Address,
+    behind: Option<Int>,
+}
+
+/// Who has the value of a `using` block.
+@derive(Plain, Eq)
+enum Provider {
+    /// A variable of the function, which ends after the block.
+    Variable,
+    /// Something that the function borrows.
+    Borrowed,
+    /// The implementation is a copy for the block.
+    Copy,
+}
+
+impl Translator {
+    /// The address of the innermost link, or 0.
+    fn context(mut self) -> Id<Word> => match self.now.context {
+        some(at) => self.load(at, .Eight, signed: false, kind: .Whole),
+        none => self.number(0),
+    };
+
+    /// Prepares what the `using` blocks of a function need. Its parameters have their places.
+    fn open_context(mut self, all: Collected, f: sir.Function) -> Option<()> {
+        mut places: List<Place> = [];
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                if s.kind is .Open(l, .Using(_)) {
+                    places.push(f.locals[l].stands_for.copy() ?? panic("a borrow has a place"));
+                }
+            }
+        }
+        if places.is_empty() { return some(()); }
+        self.need_context();
+        for place in places {
+            val l = place.local;
+            if !is_own_variable(all, f, place) || self.now.movable.contains_key(l) { continue; }
+            val state = self.new_memory(size: 24, align: 8);
+            val home = self.address_word(try self.address(all, f, place, somewhere(f)));
+            val nothing = self.number(0);
+            self.push(.Store(to: state, from: nothing, width: .Eight));
+            self.push(.Store(to: state.plus(8), from: home, width: .Eight));
+            self.push(.Store(to: state.plus(16), from: home, width: .Eight));
+            self.now.movable[l] = Movable {
+                state,
+                size: self.layouts.of(all, f.locals[l].ty).size,
+            };
+        }
+        some(())
+    }
+
+    /// Starts a `using` block for the capability with this number.
+    fn provide(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        l: Id<sir.Local>,
+        cap: Int,
+        at: Span,
+    ) -> Option<()> {
+        val place = f.locals[l].stands_for.copy() ?? panic("a borrow has a place");
+        val ty = f.type_of(place);
+        val table = self.address_word(Address { base: .Data(self.table(all, ty)), offset: 0 });
+        val link = self.new_memory(size: LINK, align: 8);
+        val provider = if self.now.movable.get(place.local) is some(m) && place.parts.is_empty() {
+            // It can be an implementation already.
+            val (new, done) = (self.new_block(), self.new_block());
+            val known = self.load(m.state, .Eight, signed: false, kind: .Whole);
+            self.finish(.If(known, then: done, other: new));
+            self.now.current = new;
+            val home = self.load(m.state.plus(16), .Eight, signed: false, kind: .Whole);
+            val from = Address { base: .Word(home), offset: 0 };
+            val value = try self.on_heap(all, from, m.size, at);
+            val made = try self.help(all, .NewProvided, [value, table], .Whole, at);
+            self.push(.Store(to: m.state, from: made, width: .Eight));
+            self.push(.Store(to: m.state.plus(8), from: value, width: .Eight));
+            self.finish(.Goto(done));
+            self.now.current = done;
+            val by = self.load(m.state, .Eight, signed: false, kind: .Whole);
+            self.push(.Store(to: link.plus(LINK_BY), from: by, width: .Eight));
+            Provider.Variable
+        } else {
+            val from = try self.address(all, f, place, at);
+            val is_borrowed = all.destroyer(ty).is_some();
+            val value = if is_borrowed {
+                self.address_word(from)
+            } else {
+                try self.on_heap(all, from, self.layouts.of(all, ty).size, at)
+            };
+            val made = try self.help(all, .NewProvided, [value, table], .Whole, at);
+            self.push(.Store(to: link.plus(LINK_BY), from: made, width: .Eight));
+            if is_borrowed { .Borrowed } else { .Copy }
+        };
+        self.put_link(link, cap);
+        self.now.links[l] = (link, provider);
+        some(())
+    }
+
+    /// Makes room for the address of the innermost link, in a function that got none.
+    fn need_context(mut self) -> () {
+        if self.now.context.is_some() { return; }
+        val at = self.new_memory(size: 8, align: 8);
+        val nothing = self.number(0);
+        self.push(.Store(to: at, from: nothing, width: .Eight));
+        self.now.context = some(at);
+    }
+
+    /// Makes a link the innermost one. It has the address of its implementation already.
+    fn put_link(mut self, link: Address, cap: Int) -> () {
+        val (number, next) = (self.number(cap), self.context());
+        self.push(.Store(to: link, from: number, width: .Eight));
+        self.push(.Store(to: link.plus(LINK_NEXT), from: next, width: .Eight));
+        val start = self.address_word(link);
+        val now = self.now.context ?? panic("the function has a place for it");
+        self.push(.Store(to: now, from: start, width: .Eight));
+    }
+
+    /// Where the addresses of the implementations are that a value at an address keeps.
+    fn kept_at(mut self, all: Collected, t: Id<Type>, at: Address) -> List<Address> {
+        val count = all.kept_in(t).len();
+        if count == 0 { return []; }
+        val start = self.layouts.of(all, t).kept;
+        List.from_fn(count, fn(n) => at.plus(start + 8 * n))
+    }
+
+    /// Prepares what a function does with the implementations that its `self` keeps. A method uses
+    /// them (R1021), and has them until it ends (R1024). What destroys a value lets go of them.
+    fn open_self(mut self, all: Collected, id: Id<Instance>, f: sir.Function) -> Option<()> {
+        val of = all.instances[id].of;
+        val this = f.params.first() ?? return some(());
+        val ty = f.locals[this].ty;
+        val kept = all.kept_in(ty);
+        if kept.is_empty() { return some(()); }
+        val start = try self.address(all, f, Place.whole(this), somewhere_in(all));
+        val from = self.kept_at(all, ty, start);
+        if of is .Derived(g) && all.program.functions[g].name.text == "copy" {
+            self.now.copied_from = some((ty, from.copy()));
+        }
+        if of is .Destroy(_) {
+            val home = self.new_memory(size: 8, align: 8);
+            val w = self.address_word(start);
+            self.push(.Store(to: home, from: w, width: .Eight));
+            val first = self.layouts.of(all, ty).kept;
+            self.now.holds = List.from_fn(
+                kept.len(),
+                fn(n) => Hold { at: home, behind: some(first + 8 * n) },
+            );
+            return some(());
+        }
+        val g = match of {
+            .Body(.Function(g)) => g,
+            _ => return some(()),
+        };
+        val receiver = all.program.functions[g].receiver ?? return some(());
+        val needs = match all.program.names.functions[g].owner {
+            .Block(b) => all.program.blocks[b].needs.copy(),
+            _ => return some(()),
+        };
+        for n, cap in kept.enumerate() {
+            if !needs.contains(all.provided[cap]) { continue; }
+            // It names the capability itself, so it has that of its caller (R1028).
+            if all.program.functions[g].needs.contains(all.provided[cap]) { continue; }
+            self.need_context();
+            val link = self.new_memory(size: LINK, align: 8);
+            val by = self.load(from[n], .Eight, signed: false, kind: .Whole);
+            self.push(.Store(to: link.plus(LINK_BY), from: by, width: .Eight));
+            self.put_link(link, cap);
+            // Nobody can change what is only read.
+            if receiver != .Own && receiver != .Change { continue; }
+            try self.run(all, .KeepProvided, [by], none);
+            self.now.holds.push(Hold { at: link.plus(LINK_BY), behind: none });
+        }
+        // The one that was taken last ends first.
+        self.now.holds = self.now.holds.reversed();
+        some(())
+    }
+
+    /// Lets go of the implementation of a hold.
+    fn end_hold(mut self, all: Collected, h: Hold, at: Span) -> () {
+        val first = self.load(h.at, .Eight, signed: false, kind: .Whole);
+        val by = match h.behind {
+            some(n) => {
+                val from = Address { base: .Word(first), offset: n };
+                self.load(from, .Eight, signed: false, kind: .Whole)
+            }
+            none => first,
+        };
+        self.let_go(all, by, at);
+    }
+
+    /// Lets go of all that the function holds, at its end. If one panics, the others follow.
+    fn end_holds(mut self, all: Collected, at: Span) -> Option<()> {
+        val holds = self.now.holds.copy();
+        if holds.is_empty() { return some(()); }
+        self.now.holds = [];
+        val after = self.now.after.copy();
+        self.now.after = .Nothing;
+        val rest = holds.map(fn(_) => self.new_block());
+        for i, h in holds.enumerate() {
+            self.now.after_now = some(rest[i]);
+            self.end_hold(all, h, at);
+        }
+        self.now.after_now = none;
+        val back = self.now.current;
+        for i, b in rest.enumerate() {
+            self.now.current = b;
+            if i + 1 < holds.len() {
+                self.end_hold(all, holds[i + 1], at);
+                self.finish(.Goto(rest[i + 1]));
+            } else {
+                try self.run(all, .GoOn, [], none);
+                self.finish(.Nowhere);
+            }
+        }
+        self.now.current = back;
+        self.now.holds = holds;
+        self.now.after = after;
+        some(())
+    }
+
+    /// The block where a panic leaves a function that holds something.
+    fn last_block(mut self) -> Option<Id<Block>> {
+        if self.now.holds.is_empty() { return none; }
+        if self.now.last.is_none() { self.now.last = some(self.new_block()); }
+        self.now.last
+    }
+
+    /// The steps of that block.
+    fn finish_last(mut self, all: Collected, f: sir.Function) -> Option<()> {
+        val start = self.now.last ?? return some(());
+        val ends = f.blocks.ids().filter_map(
+            fn(b) => match f.blocks[b].end {
+                .Return(_, at) => some(at),
+                _ => none,
+            },
+        );
+        val at = ends.first() ?? somewhere(f);
+        self.now.current = start;
+        val holds = self.now.holds.copy();
+        self.now.holds = [];
+        for h in holds { self.end_hold(all, h, at); }
+        try self.run(all, .GoOn, [], none);
+        self.finish(.Nowhere);
+        some(())
+    }
+
+    /// Stores the implementations that a new value keeps (R1023).
+    fn keep_current(mut self, all: Collected, ty: Id<Type>, held: Held, at: Span) -> Option<()> {
+        val to = match held {
+            .At(a) => a,
+            _ => return some(()),
+        };
+        val places = self.kept_at(all, ty, to);
+        for n, cap in all.kept_in(ty).enumerate() {
+            val by = match self.now.copied_from.copy() {
+                some((t, from)) if t == ty => {
+                    self.load(from[n], .Eight, signed: false, kind: .Whole)
+                }
+                _ => {
+                    val given = [self.context(), self.number(cap)];
+                    try self.help(all, .FindProvided, given, .Whole, at)
+                }
+            };
+            try self.run(all, .KeepProvided, [by], none);
+            self.push(.Store(to: places[n], from: by, width: .Eight));
+        }
+        some(())
+    }
+
+    /// Lets go of what the value in a place keeps, whose fields are gone.
+    fn let_go_of(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        place: Place,
+        conditions: List<Condition>,
+        at: Span,
+    ) -> Option<()> {
+        val ty = f.type_of(place);
+        if all.kept_in(ty).is_empty() { return some(()); }
+        val done = self.new_block();
+        for c in conditions { try self.only_if(all, f, c, done, at); }
+        val from = try self.address(all, f, place, at);
+        for x in self.kept_at(all, ty, from) {
+            val by = self.load(x, .Eight, signed: false, kind: .Whole);
+            self.let_go(all, by, at);
+        }
+        self.finish(.Goto(done));
+        self.now.current = done;
+        some(())
+    }
+
+    /// New memory with a copy of a value.
+    fn on_heap(mut self, all: Collected, from: Address, size: Int, at: Span) -> Option<Id<Word>> {
+        val bytes = self.number(size);
+        val to = try self.help(all, .Allocate, [bytes], .Whole, at);
+        if size > 0 { self.push(.Copy(to: Address { base: .Word(to), offset: 0 }, from, size)); }
+        some(to)
+    }
+
+    /// Ends the `using` block that the local has opened.
+    fn end_using(mut self, all: Collected, l: Id<sir.Local>, at: Span) -> Option<()> {
+        val (link, provider) = self.now.links.get(l) ?? return some(());
+        val next = self.load(link.plus(LINK_NEXT), .Eight, signed: false, kind: .Whole);
+        val now = self.now.context ?? panic("a function with `using` has a place for it");
+        self.push(.Store(to: now, from: next, width: .Eight));
+        if provider == .Variable { return some(()); }
+        val by = self.load(link.plus(LINK_BY), .Eight, signed: false, kind: .Whole);
+        if provider == .Borrowed { return self.run(all, .EndBorrowed, [by], some(at)); }
+        self.let_go(all, by, at);
+        some(())
+    }
+
+    /// Counts one keeper less for an implementation, and destroys it after the last one.
+    fn let_go(mut self, all: Collected, by: Id<Word>, at: Span) -> () {
+        val end = all.end_provided ?? panic("`collect` makes it for each `using`");
+        val nothing = self.number(0);
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(end), arguments: [by, nothing], site));
+    }
+
+    /// Adds the step to a list that does the same.
+    fn push_provided(mut self, all: Collected, list: Id<Word>, by: Id<Word>) -> Option<()> {
+        val does = self.code_word(all.end_provided ?? panic("`collect` makes it for each `using`"));
+        val nothing = self.number(0);
+        self.push_step(all, list, does, by, nothing, count: 1)
+    }
+
+    /// The function that does it. `end` destroys a value of any trait type. If the function gets a
+    /// list, `step` adds what is left to do. The implementation of the system is 0.
+    fn end_of_provided(
+        mut self,
+        all: Collected,
+        id: Id<Instance>,
+        end: Id<Instance>,
+        step: Id<Instance>,
+        at: Span,
+    ) -> Option<()> {
+        val (by, list) = self.take_step();
+        val (last, done) = (self.new_block(), self.new_block());
+        val (direct, start) = (self.new_block(), self.new_block());
+        self.unless_zero(by, done);
+        self.finish(.If(list, then: start, other: direct));
+        self.now.current = direct;
+        try self.when_low(all, id, by);
+        self.finish(.Goto(start));
+        self.now.current = start;
+        val is_last = try self.help(all, .LetGo, [by], .Whole, at);
+        self.finish(.If(is_last, then: last, other: done));
+        self.now.current = last;
+        val (listed, alone) = (self.new_block(), self.new_block());
+        self.finish(.If(list, then: listed, other: alone));
+        self.now.current = listed;
+        val plain = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(step), arguments: [by, list], site: plain));
+        try self.run(all, .FreeProvided, [by], some(at));
+        self.finish(.Goto(done));
+        self.now.current = alone;
+        val value = self.new_memory(size: ANY, align: 8);
+        self.push(.Copy(to: value, from: Address { base: .Word(by), offset: 0 }, size: ANY));
+        try self.run(all, .FreeProvided, [by], some(at));
+        val (whole, nothing) = (self.address_word(value), self.number(0));
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(end), arguments: [whole, nothing], site));
+        self.finish(.Goto(done));
+        self.now.current = done;
+        self.finish(.Return(none));
+        some(())
+    }
+
+    /// New links for a function value with these capabilities, which keep their implementations.
+    fn own_links(mut self, all: Collected, caps: List<Int>, at: Span) -> Option<Id<Word>> {
+        mut first = self.number(0);
+        for cap in caps.reversed() {
+            val given = [self.context(), self.number(cap), first];
+            first = try self.help(all, .KeepLink, given, .Whole, at);
+        }
+        some(first)
+    }
+
+    /// Ends the links in the memory of a function value.
+    fn end_own_links(mut self, all: Collected, c: Captures, home: Address, at: Span) -> Option<()> {
+        if c.links.is_empty() { return some(()); }
+        val start = self.load(home, .Eight, signed: false, kind: .Whole);
+        val from = Address { base: .Word(start), offset: 8 };
+        val first = self.load(from, .Eight, signed: false, kind: .Whole);
+        val (end, nothing) = (all.end_links ?? panic("`collect` makes it"), self.number(0));
+        val site = self.site(at);
+        self.push(.Call(to: none, callee: .Instance(end), arguments: [first, nothing], site));
+        some(())
+    }
+
+    /// Adds the step that ends these links to a list.
+    fn push_links(mut self, all: Collected, list: Id<Word>, first: Id<Word>) -> Option<()> {
+        val does = self.code_word(all.end_links ?? panic("`collect` makes it"));
+        val nothing = self.number(0);
+        self.push_step(all, list, does, first, nothing, count: 1)
+    }
+
+    /// The function that ends links, one after the other. If an implementation panics at its end,
+    /// the links behind it still end.
+    fn end_of_links(
+        mut self,
+        all: Collected,
+        id: Id<Instance>,
+        end: Id<Instance>,
+        at: Span,
+    ) -> Option<()> {
+        val (link, list) = self.take_step();
+        val home = self.new_memory(size: 8, align: 8);
+        self.push(.Store(to: home, from: link, width: .Eight));
+        val (nothing, direct) = (self.new_block(), self.new_block());
+        self.unless_zero(link, nothing);
+        self.unless_zero(list, direct);
+        // The last step is done first.
+        val first = try self.next_link(all, home, at);
+        val others = self.load(home, .Eight, signed: false, kind: .Whole);
+        try self.push_links(all, list, others);
+        try self.push_provided(all, list, first);
+        self.finish(.Goto(nothing));
+        self.now.current = nothing;
+        self.finish(.Return(none));
+        self.now.current = direct;
+        try self.when_low(all, id, link);
+        val (head, body, done) = (self.new_block(), self.new_block(), self.new_block());
+        val (again, last) = (self.new_block(), self.new_block());
+        self.finish(.Goto(head));
+        self.now.current = head;
+        val now = self.load(home, .Eight, signed: false, kind: .Whole);
+        self.finish(.If(now, then: body, other: done));
+        self.now.current = body;
+        val by = try self.next_link(all, home, at);
+        self.now.after_now = some(again);
+        val site = self.site(at);
+        self.now.after_now = none;
+        val zero = self.number(0);
+        self.push(.Call(to: none, callee: .Instance(end), arguments: [by, zero], site));
+        self.finish(.Goto(head));
+        // After a panic, nothing follows another one.
+        self.now.current = again;
+        val rest = self.load(home, .Eight, signed: false, kind: .Whole);
+        val more = self.new_block();
+        self.finish(.If(rest, then: more, other: last));
+        self.now.current = more;
+        val left = try self.next_link(all, home, at);
+        val quiet = CallSite { at: none, after: none, catches: false };
+        val none_left = self.number(0);
+        self.push(
+            .Call(to: none, callee: .Instance(end), arguments: [left, none_left], site: quiet),
+        );
+        self.finish(.Goto(again));
+        self.now.current = last;
+        try self.run(all, .GoOn, [], none);
+        self.finish(.Nowhere);
+        self.now.current = done;
+        self.finish(.Return(none));
+        some(())
+    }
+
+    /// Frees the link whose address is at `home`, and goes to the next one. It gives the
+    /// implementation of the link.
+    fn next_link(mut self, all: Collected, home: Address, at: Span) -> Option<Id<Word>> {
+        val link = self.load(home, .Eight, signed: false, kind: .Whole);
+        val from = Address { base: .Word(link), offset: 0 };
+        val by = self.load(from.plus(LINK_BY), .Eight, signed: false, kind: .Whole);
+        val next = self.load(from.plus(LINK_NEXT), .Eight, signed: false, kind: .Whole);
+        self.push(.Store(to: home, from: next, width: .Eight));
+        try self.run(all, .FreeLink, [link], some(at));
+        some(by)
+    }
+
+    /// What the runtime needs to end the implementation that a variable has become.
+    fn state_of(mut self, m: Movable) -> List<Id<Word>> {
+        val state = self.address_word(m.state);
+        val home = self.load(m.state.plus(16), .Eight, signed: false, kind: .Whole);
+        [state, home, self.number(m.size)]
+    }
+
+    /// Before the value in a place, or a part of it, is moved.
+    fn before_move(mut self, all: Collected, place: Place, at: Span) -> Option<()> {
+        val m = self.now.movable.get(place.local) ?? return some(());
+        val given = self.state_of(m);
+        self.run(all, .CheckMoved, given, some(at))
+    }
+
+    /// Destroys the value of such a variable, unless something keeps it as an implementation.
+    fn end_movable(mut self, all: Collected, target: Target, m: Movable, at: Span) -> Option<()> {
+        val given = self.state_of(m);
+        val is_there = try self.help(all, .LeaveProvided, given, .Whole, at);
+        val done = self.new_block();
+        self.unless_zero(is_there, done);
+        val home = self.load(m.state.plus(16), .Eight, signed: false, kind: .Whole);
+        val from = Address { base: .Word(home), offset: 0 };
+        try self.end_value(all, target, from, m.size == 0, at);
+        self.finish(.Goto(done));
+        self.now.current = done;
+        some(())
+    }
+
+    /// Calls the method `n` of the implementation that is provided, or the function of the system.
+    fn call_current(
+        mut self,
+        all: Collected,
+        code: Code,
+        cap: Int,
+        n: Int,
+        system: Target,
+        values: List<Id<sir.Value>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        val result = self.new_slot(self.layouts.of(all, ty));
+        val (link, number) = (self.context(), self.number(cap));
+        val by = try self.help(all, .FindProvided, [link, number], .Whole, at);
+        val (provided, other, done) = (self.new_block(), self.new_block(), self.new_block());
+        self.finish(.If(by, then: provided, other));
+        self.now.current = provided;
+        val (value, method) = self.method_at(
+            all,
+            Address { base: .Word(by), offset: 0 },
+            n,
+            takes: false,
+        );
+        mut given = [value];
+        given.extend(values[1..].filter_map(fn(v) => self.argument(v)));
+        val held = self.call(all, .At(method), given, ty, at);
+        self.write(all, result, held, ty);
+        self.finish(.Goto(done));
+        self.now.current = other;
+        if system is .Later(_) {
+            // `rules` finds a call that nothing provides: only `main` gets one from the system.
+            self.finish(.Nowhere);
+        } else {
+            val direct = try self.call_target(all, code.function, system, values, ty, at);
+            self.write(all, result, direct, ty);
+            self.finish(.Goto(done));
+        }
+        self.now.current = done;
+        some(self.read_at(all, result, ty))
+    }
+}
+
+/// Whether a place is a whole variable of the function that has something to destroy.
+fn is_own_variable(all: Collected, f: sir.Function, place: Place) -> Bool {
+    place.parts.is_empty()
+        && f.locals[place.local].owner == .Function
+        && f.locals[place.local].stands_for.is_none()
+        && all.destroyer(f.locals[place.local].ty).is_some()
+}
