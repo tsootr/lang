@@ -21,6 +21,7 @@
 //! | `own` | SIR that destroys values | uses after a move |
 //! | `collect` | the list of the functions that run | nothing |
 //! | `lir` | steps for words and memory, LIR | nothing |
+//! | `opt` | the same LIR, only faster, for a release build | nothing |
 //! | `x64` | machine code | nothing |
 //! | `link` | the executable | nothing |
 //!
@@ -143,9 +144,11 @@ import ~/lir.{
     Lowered,
     refused_starts,
     translate,
+    unfinished,
 };
 import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names, DeclaredFunction, Names};
+import ~/opt.{optimised};
 import ~/own.{check_ownership};
 import ~/package.{LibraryUse, load, Packages};
 import ~/rules.{check_lints, check_rules, imports_without_use};
@@ -168,7 +171,7 @@ val USAGE: Str = """
 
     commands:
       check       report the errors of a program
-      build       write its executables to target/debug
+      build       write its executables to target/debug, or target/release with --release
       run         build one of them and start it (R2923)
       test        run the tests of a package, or those with `filter` in their name (R2446)
       expand      print the code that the derives of a file give (R1334)
@@ -184,6 +187,7 @@ val USAGE: Str = """
       --bin <name>    build only this program (R2907)
       --contracts=<mode>
                       which contracts are checked: all, pub or none (R1737)
+      --release       `build`, `dump lir`: a faster program that checks no contract (R2912)
       --docs          `test`: run the examples of the documentation instead (R2926)
       --json          `test`: write the report as JSON, a line for each test
       --integration   `test`: also run the tests with `@integration`
@@ -207,6 +211,8 @@ struct Request {
     /// Whether the errors of the standard library count.
     with_library: Bool,
     contracts: Contracts,
+    /// Whether the optimiser runs.
+    is_release: Bool,
     /// What stands after `--`, for the program that `run` starts.
     given: List<Str>,
 }
@@ -283,7 +289,8 @@ fn main(args: List<Str>) -> () fails Error {
             } else {
                 program.packages.packages[first].directory.copy()
             };
-            val folder = root / "target/debug";
+            val folder = root
+                / (if request.is_release { "target/release" } else { "target/debug" });
             try fs.create_dir_all(folder);
             val mains = programs(program, request.program);
             if request.command == "run" && mains.len() > 1 {
@@ -331,8 +338,10 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
         program: none,
         with_library: false,
         contracts: .All,
+        is_release: false,
         given: [],
     };
+    mut has_mode = false;
     mut next = 0;
     while next < args.len() {
         match args[next] {
@@ -345,7 +354,9 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
                 next += 1;
             }
             "--std" => request.with_library = true,
+            "--release" => request.is_release = true,
             "--contracts" => {
+                has_mode = true;
                 request.contracts = match try args.get(next + 1) {
                     "all" => .All,
                     "pub" => .Public,
@@ -368,6 +379,15 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
     val count = if words.first() == some("dump") { 2 } else { 1 };
     if words.len() < count || words.len() > count + 1 { return none; }
     request.command = words.slice(0..count).join(" ");
+    if request.is_release {
+        if !["build", "dump lir"].contains(request.command) { return none; }
+        if has_mode {
+            stop(
+                "error: `--release` can't be used with `--contracts`: a release build checks no contract",
+            );
+        }
+        request.contracts = .Nothing;
+    }
     if end < written.len() {
         if request.command != "run" { return none; }
         request.given = written.slice(end + 1..written.len());
@@ -740,7 +760,11 @@ fn lowered(own checked: Checked, main: Id<DeclaredFunction>, request: Request) -
         report(whole.program.packages.sources, asking, request.as_json);
         os.exit(1);
     }
-    (whole, lir)
+    if !request.is_release { return (whole, lir); }
+    if request.command == "build" {
+        report(whole.program.packages.sources, unfinished(whole, lir), request.as_json);
+    }
+    (whole, optimised(lir))
 }
 
 /// The LIR of what `collect` found, where `missing` is what it can't do yet.

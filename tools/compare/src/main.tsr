@@ -80,6 +80,9 @@ pub struct Args {
     /// A folder where both compilers write what they build. It isn't part of a
     /// package, because a compiler refuses a single file there.
     @cli(positional) work: Path,
+    /// Build the programs with `--release`. Tests and pages don't run then, because they have no
+    /// such build.
+    release: Bool = false,
 }
 
 /// What a compiler makes of a program.
@@ -261,8 +264,8 @@ fn compare(args: Args, seal: UInt, name: Str, case: Case) -> Verdict
 {
     val folder = name.replace(" ", "-").replace(":", "");
     val (old, new) = scope {
-        val a = spawn { try outcome(args.old, some(seal), case, args.work / "old/{folder}") };
-        val b = spawn { try outcome(args.new, none, case, args.work / "new/{folder}") };
+        val a = spawn { try outcome(args, args.old, some(seal), case, args.work / "old/{folder}") };
+        val b = spawn { try outcome(args, args.new, none, case, args.work / "new/{folder}") };
         (try a.join(), try b.join())
     };
     val (fits, verdict): (Bool, Verdict) = match new.checked {
@@ -309,7 +312,7 @@ fn seal_with(seal: UInt, text: Str) -> UInt {
 }
 
 /// Checks a program and runs it, in a folder of its own.
-fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcome
+fn outcome(args: Args, compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcome
     fails Error
     with  Env, Fs, Programs
 {
@@ -363,6 +366,7 @@ fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcom
     if case is .Files(files) && files.any(fn(f) => has_tests(f.1) || f.0.starts_with("docs/")) {
         val has_pages = files.any(fn(f) => f.0.starts_with("docs/"));
         val which = if has_pages { "--docs" } else { "--integration" };
+        if args.release { return Outcome { errors, warnings, checked: .All, run: none }; }
         val o = try run(compiler, ["test", "--json", which], folder);
         if fs.exists(folder / "target") { try fs.remove_all(folder / "target"); }
         val stored = try snapshots(folder);
@@ -374,7 +378,7 @@ fn outcome(compiler: Path, seal: Option<UInt>, case: Case, work: Path) -> Outcom
         sealed,
         work,
         "ran",
-        fn() => try build_and_run(compiler, target, folder),
+        fn() => try build_and_run(compiler, target, folder, args.release),
     );
     // What the program does can't be compared if there is no machine code for it yet.
     if ran.stderr_str().contains("[not-yet]") {
@@ -421,22 +425,43 @@ fn snapshots(folder: Path) -> Str fails Error with Fs {
 
 /// Builds a program and runs it. If it can't be built, only what this says and the exit
 /// code are there.
-fn build_and_run(compiler: Path, target: Str, folder: Path) -> Output
+fn build_and_run(compiler: Path, target: Str, folder: Path, release: Bool) -> Output
     fails Error
     with  Env, Fs, Programs
 {
-    val built = try run(compiler, ["build", target], folder);
+    val (options, made) = if release {
+        (["build", "--release", target], "target/release")
+    } else {
+        (["build", target], "target/debug")
+    };
+    val built = try run(compiler, options, folder);
     if "{built.stdout_str()}{built.stderr_str()}".contains("[not-yet]") {
         return Output { status: built.status, stdout: b"", stderr: b"[not-yet]" };
     }
     if built.status != 0 { return only_code(built); }
-    val programs = (try fs.read_dir(folder / "target/debug")).filter(
+    val programs = (try fs.read_dir(folder / made)).filter(
         fn(e) => e.path.extension().is_none() && e.kind == .File,
     );
     val first = programs.map(fn(e) => e.path.copy()).sorted().first() ?? panic("nothing was built");
     val o = try run(first, [], folder);
     try fs.remove_all(folder / "target");
-    o
+    if !release { return o; }
+    // A release build warns, and a check doesn't (R2915).
+    val said = built.stderr_str().split("can reach this unfinished code\n");
+    val places = said.slice(1..said.len()).map(fn(rest) => rest.lines().first() ?? "").join("\n");
+    Output {
+        status: o.status,
+        stdout: "{places}{o.stdout_str()}".to_bytes(),
+        stderr: without_count(o.stderr_str()).to_bytes(),
+    }
+}
+
+/// The same report without how many calls it leaves out. After a stack overflow, this depends on
+/// how much memory each call needs, which may differ (R2914).
+fn without_count(report: Str) -> Str {
+    val (before, rest) = report.split_once("\n  … and ") ?? return report.copy();
+    val (_, after) = rest.split_once(" more") ?? return report.copy();
+    "{before}\n  … and more{after}"
 }
 
 /// The words of a compiler may differ, its exit code may not.
