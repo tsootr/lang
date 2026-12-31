@@ -1,0 +1,91 @@
+import ~/base.{Id, Table};
+import ~/check.{Bodies};
+import ~/sir;
+import ~/sir.{Block, Step};
+import ~/types.{Program, Type};
+
+// `tsootr check` computes all values that a program has without its running (R1309), and doesn't
+// need the code around them. In
+//
+//     fn load() -> Str { val text = comptime embed("a.txt"); parse(text) }
+//
+// `embed` is needed with everything that it calls, but `parse` isn't. So of `load`, only the
+// `comptime` expression is taken. Calls are followed when a copy of the function can have values of
+// its own, such as `room<3>()`.
+
+impl Collector {
+    /// What the code of an instance needs during compilation. The copy has nothing but its
+    /// `comptime` expressions.
+    fn looked_through(mut self, p: Program, f: sir.Function, bodies: Bodies, i: Instance) -> Code {
+        val here = self.numbers[i] ?? panic("the instance has a number");
+        mut types: Map<Id<Type>, Id<Type>> = [:];
+        for t in f.facts.keys() { types[t] = self.concrete(p, t, i); }
+        types[f.result] = self.concrete(p, f.result, i);
+        mut waits = types.values().any(fn(t) => self.learned.solver.types.contents(t).computed);
+        self.refuse_negative(p, f, bodies.all[f.body], i, types);
+        val reached = reached_with(f, self.chosen(p, f, bodies.all[f.body], i, &waits));
+        mut code = self.no_code(p);
+        mut blocks: Table<Block> = Table.new();
+        for b in f.blocks.ids() {
+            mut steps: List<Step> = [];
+            if reached.contains(b) {
+                for s in f.blocks[b].steps {
+                    val (v, op) = match s.kind {
+                        .Let(v, op) => (v, op.copy()),
+                        _ => continue,
+                    };
+                    val first = self.instances.len();
+                    match op {
+                        .Compiled(n) => {
+                            val it = Instance { of: .Compiled(here, n), ..i.copy() };
+                            code.targets[v] = .Instance(self.computed(self.instance(it)));
+                            steps.push(s.copy());
+                        }
+                        .Constant(_) => {
+                            if self.target(p, f, bodies.all[f.body], v, op, i) is some(
+                                .Instance(id),
+                            ) {
+                                _ = self.computed(id);
+                            }
+                        }
+                        .Closure(n, _) | .Tasks(.Start(n, _), _) => {
+                            _ = self.instance(Instance { of: .Closure(here, n), ..i.copy() });
+                        }
+                        .Call(g, given, _)
+                            | .Function(.Declared(g, given)) if self.followed.contains(
+                            .Function(g),
+                        ) => {
+                            val those = bodies.all[f.body].arguments[given].copy();
+                            val it = self.with_types(p, .Within(.Function(g)), those, i);
+                            if it.of_trait.is_none() {
+                                _ = self.instance(it);
+                            } else {
+                                // The type decides which function it is.
+                                _ = self.target(p, f, bodies.all[f.body], v, op, i);
+                            }
+                        }
+                        _ => {}
+                    }
+                    for id in self.instances.ids_after(first) { self.asked_by[id] = (here, s.at); }
+                }
+            }
+            _ = blocks.add(Block { steps, end: .Nowhere });
+        }
+        code.function = sir.Function {
+            name: f.name.copy(),
+            body: f.body,
+            blocks,
+            closures: f.closures.copy(),
+            ..code.function,
+        };
+        code.waits = waits;
+        code
+    }
+
+    /// Whether only the values of an instance are needed.
+    fn is_looked_through(self, id: Id<Instance>) -> Bool => match self.instances[id].of {
+        .Within(_) => true,
+        .Closure(around, _) => self.is_looked_through(around),
+        _ => false,
+    };
+}

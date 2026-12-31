@@ -1,9 +1,18 @@
 import ~/base.{Id};
-import ~/check.{Bodies, BodyOf};
-import ~/collect.{Checked, collect, collect_all, collect_tests, Collected, Contracts, Started};
+import ~/check.{Bodies, Body, BodyOf};
+import ~/collect.{
+    Checked,
+    collect,
+    collect_all,
+    collect_tests,
+    collect_values,
+    Collected,
+    Contracts,
+    Started,
+};
 import ~/diag.{Diagnostic};
 import ~/names.{DeclaredFunction};
-import ~/types.{Program, Type, Value};
+import ~/types.{Generics, Program, Type, Value};
 
 // Values that decide what the program is: a computed length is a part of a type, an argument of a
 // `comptime` parameter chooses a copy of a function, and `if comptime` chooses a branch. So they are
@@ -30,9 +39,9 @@ pub fn collect_tests_of(own checked: Checked, tests: List<Started>, contracts: C
 /// `comptime` expressions that no parameter changes, and of the copies of functions that they
 /// belong to (R1309).
 pub fn compute_all(own checked: Checked) -> (Checked, List<Diagnostic>) {
-    val those = with_values(checked.program, checked.bodies);
+    val (those, followed) = with_values(checked.program, checked.bodies);
     if those.is_empty() { return (checked, []); }
-    val (all, missing) = in_rounds(checked, fn(own now) => collect_all(now, those));
+    val (all, missing) = in_rounds(checked, fn(own now) => collect_values(now, those, followed));
     if !missing.is_empty() { return (all.checked(), missing); }
     mut t = Translator.new(all);
     for id in all.instances.ids() {
@@ -40,7 +49,10 @@ pub fn compute_all(own checked: Checked) -> (Checked, List<Diagnostic>) {
     }
     mut problems = t.wrong;
     problems.extend(t.later);
-    (all.checked(), problems)
+    // A function can be there twice: with its code, and for its values only.
+    mut different: List<Diagnostic> = [];
+    for d in own problems { if !different.contains(d) { different.push(d); } }
+    (all.checked(), different)
 }
 
 /// Computes the lengths that decide whether the types of a program are right.
@@ -99,28 +111,21 @@ fn in_rounds(own checked: Checked, collect: fn(own Checked) -> (Collected, List<
 }
 
 /// The code of the program's packages in which something is computed during compilation, and which
-/// no parameter changes.
-fn with_values(p: Program, bodies: Bodies) -> List<BodyOf> {
+/// no parameter changes. The second result has the functions that such code has to follow: a copy
+/// of them can have such values, or a length that is wrong.
+fn with_values(p: Program, bodies: Bodies) -> (List<BodyOf>, Set<BodyOf>) {
     // A function without parameters of types can call one with them, whose copy has such code.
-    mut has: Set<BodyOf> = Set.new();
-    loop {
-        val before = has.len();
-        for b in bodies.all.ids() {
-            if has.contains(bodies.all[b].of) { continue; }
-            val found = bodies.all[b].is_computed_value(p)
-                || bodies.all[b].exprs.ids().any(
-                    fn(e) => match bodies.all[b].exprs[e].kind {
-                        .Compiled(_) => true,
-                        .Call(f, _, _, _, _) | .Function(f, _) => {
-                            p.depends_on_types(.Function(f)) && has.contains(.Function(f))
-                        }
-                        _ => false,
-                    },
-                );
-            if found { _ = has.insert(bodies.all[b].of); }
-        }
-        if has.len() == before { break; }
-    }
+    val has = with_calls(
+        bodies,
+        fn(b) => bodies.all[b].is_computed_value(p)
+            || bodies.all[b].exprs.ids().any(fn(e) => bodies.all[b].exprs[e].kind is .Compiled(_)),
+        fn(f) => p.depends_on_types(.Function(f)),
+    );
+    val followed = with_calls(
+        bodies,
+        fn(b) => has.contains(bodies.all[b].of) || has_length(p, bodies.all[b].of),
+        fn(_) => true,
+    );
     mut roots = bodies.all.ids().filter(fn(b) {
         val at = bodies.all[b].exprs[bodies.all[b].value].at;
         has.contains(bodies.all[b].of)
@@ -132,5 +137,53 @@ fn with_values(p: Program, bodies: Bodies) -> List<BodyOf> {
         val at = bodies.all[b].exprs[bodies.all[b].value].at;
         (at.file.index(), at.start)
     });
-    roots.map(fn(b) => bodies.all[b].of)
+    (roots.map(fn(b) => bodies.all[b].of), followed)
 }
+
+/// The code for which `holds` is true, and the code that uses such a function, if `counts` is true
+/// for that.
+fn with_calls(
+    bodies: Bodies,
+    holds: fn(Id<Body>) -> Bool,
+    counts: fn(Id<DeclaredFunction>) -> Bool,
+) -> Set<BodyOf> {
+    mut users: Map<BodyOf, List<BodyOf>> = [:];
+    mut found: Set<BodyOf> = Set.new();
+    mut open: List<BodyOf> = [];
+    for b in bodies.all.ids() {
+        val here = bodies.all[b].of;
+        if holds(b) && found.insert(here) { open.push(here); }
+        for e in bodies.all[b].exprs.ids() {
+            match bodies.all[b].exprs[e].kind {
+                .Call(f, _, _, _, _) | .Function(f, _) if counts(f) => {
+                    mut all = users.remove(.Function(f)) ?? [];
+                    all.push(here);
+                    users[.Function(f)] = all;
+                }
+                _ => {}
+            }
+        }
+    }
+    while open.pop() is some(of) {
+        for user in users.get(of) ?? continue { if found.insert(user) { open.push(user); } }
+    }
+    found
+}
+
+/// Whether a function has a length as a parameter.
+fn has_length(p: Program, of: BodyOf) -> Bool {
+    val f = match of {
+        .Function(f) => f,
+        _ => return false,
+    };
+    p.functions[f].params.any(fn(q) => q.length.is_some())
+        || has_length_among(p, p.functions[f].generics)
+        || match p.names.functions[f].owner {
+            .Block(b) => has_length_among(p, p.blocks[b].generics),
+            _ => false,
+        }
+}
+
+fn has_length_among(p: Program, g: Generics) -> Bool => g.params.any(
+    fn(q) => p.types.parameters[q.0].is_length,
+);

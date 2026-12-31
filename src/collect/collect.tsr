@@ -207,7 +207,7 @@ impl Collected {
         some(
             (
                 at,
-                "`{self.name(inside)}` with {shown(self.program.types, self.program.names, self.instances[inside].types)}",
+                "`{self.name(inside)}` with {shown(self.program.types, self.program.names, self.instances[inside])}",
             ),
         )
     }
@@ -299,6 +299,8 @@ pub enum Origin {
     /// The body of a contract, which also writes what a report says about the clause that doesn't
     /// hold.
     Reporting(Id<DeclaredFunction>),
+    /// The same source, of which only the values are needed that are computed during compilation.
+    Within(BodyOf),
     // The compiler writes the others.
     /// It destroys a value of this type.
     Destroy(Id<Type>),
@@ -360,7 +362,7 @@ pub enum Origin {
 impl Origin {
     /// The code in the source. `none` if the compiler writes it.
     pub fn body(self) -> Option<BodyOf> => match self {
-        .Body(of) => some(of),
+        .Body(of) | .Within(of) => some(of),
         .Reporting(f) => some(.Function(f)),
         _ => none,
     };
@@ -368,6 +370,7 @@ impl Origin {
     /// The function that it is for.
     pub fn function(self) -> Option<Id<DeclaredFunction>> => match self {
         .Body(.Function(f)) | .Body(.Before(f)) | .Body(.After(f)) => some(f),
+        .Within(.Function(f)) => some(f),
         .Reporting(f) | .Requires(f) | .Keeps(f) | .Derived(f) | .OnAny(f, _) => some(f),
         _ => none,
     };
@@ -409,6 +412,7 @@ impl Origin {
             | .Tests
             | .Compiled(_, _)
             | .Computed(_)
+            | .Within(_)
             | .Rest(_) => false,
         _ => !self.is_value(),
     };
@@ -665,6 +669,8 @@ struct Collector {
     asked_by: Map<Id<Instance>, (Id<Instance>, Span)>,
     /// What can't be done yet.
     later: List<Diagnostic>,
+    /// The functions that `.Within` follows.
+    followed: Set<BodyOf>,
 }
 
 /// Everything that `main` can reach. If a function of the library can't go through all stages
@@ -690,6 +696,15 @@ pub fn collect_all(own checked: Checked, those: List<BodyOf>) -> (Collected, Lis
     collect_with(checked, .All(those.copy()), ALWAYS, .All)
 }
 
+/// The values that these declarations have without the program running. `followed` are the
+/// functions whose copies can have such values, too.
+pub fn collect_values(own checked: Checked, those: List<BodyOf>, followed: Set<BodyOf>) -> (
+    Collected,
+    List<Diagnostic>,
+) {
+    collect_with(checked, .Values(those.copy(), followed.copy()), ALWAYS, .All)
+}
+
 /// The message for code with a mistake that belongs to another place, such as an import. It is never
 /// shown.
 pub val REPORTED_ELSEWHERE: Str = "a mistake that is reported elsewhere";
@@ -713,7 +728,19 @@ impl Contracts {
 }
 
 /// Where the code begins that is collected.
-enum Roots { Main(Id<DeclaredFunction>), All(List<BodyOf>), Tests(List<Started>) }
+enum Roots {
+    Main(Id<DeclaredFunction>),
+    All(List<BodyOf>),
+    Values(List<BodyOf>, Set<BodyOf>),
+    Tests(List<Started>),
+}
+
+/// Whether this code gives a value during compilation.
+fn is_value(of: BodyOf) -> Bool => match of {
+    .Constant(_) | .BlockConstant(_, _) | .Computed(_, _) => true,
+    .Attribute(_, _, _, _) | .AttributeDefault(_, _) => true,
+    _ => false,
+};
 
 /// The same with these functions of the runtime, for tests that don't need them.
 fn collect_with(
@@ -753,6 +780,7 @@ fn collect_with(
         lengths: [],
         asked_by: [:],
         later: [],
+        followed: Set.new(),
     };
     val entry = match roots {
         .Main(main) => {
@@ -771,13 +799,17 @@ fn collect_with(
             val first = c.help(p, .StartProgram);
             for of in those {
                 val id = c.instance(Instance { of: .Body(of), types: [], of_trait: none });
-                if of is .Constant(_)
-                    | .BlockConstant(_, _)
-                    | .Computed(_, _)
-                    | .Attribute(_, _, _, _)
-                    | .AttributeDefault(_, _) {
-                    _ = c.computed(id);
-                }
+                if is_value(of) { _ = c.computed(id); }
+            }
+            first
+        }
+        .Values(those, followed) => {
+            c.followed = followed;
+            val first = c.help(p, .StartProgram);
+            for of in those {
+                val origin: Origin = if is_value(of) { .Body(of) } else { .Within(of) };
+                val id = c.instance(Instance { of: origin, types: [], of_trait: none });
+                if is_value(of) { _ = c.computed(id); }
             }
             first
         }
@@ -841,12 +873,16 @@ fn collect_with(
             .OnAny(f, gives) => some(c.on_any_code(p, f, gives, i)),
             .Closure(around, n) => {
                 val f = copies[around].function.closures[n].copy();
-                mut code = c.copy_of(p, f, bodies, i);
+                mut code = if c.is_looked_through(around) {
+                    c.looked_through(p, f, bodies, i)
+                } else {
+                    c.copy_of(p, f, bodies, i)
+                };
                 code.function.name = "{copies[around].function.name}.\{closure {n}\}";
                 some(code)
             }
             .Body(.Function(f)) if function_of_c(p, f).is_some() => some(c.code_for_c(p, f, i)),
-            .Body(_) | .Reporting(_) => none,
+            .Body(_) | .Reporting(_) | .Within(_) => none,
         };
         if written is some(code) {
             copies.push(code);
@@ -879,7 +915,13 @@ fn collect_with(
         }
         // The checks say what they can't do yet.
         if !functions.has(of) || !problems.is_empty() { break; }
-        copies.push(c.copy_of(p, functions[of], bodies, i));
+        copies.push(
+            if i.of is .Within(_) {
+                c.looked_through(p, functions[of], bodies, i)
+            } else {
+                c.copy_of(p, functions[of], bodies, i)
+            },
+        );
     }
     problems.extend(c.later.copy());
     val (with_context, methods_with_context) = if problems.is_empty() {
@@ -992,27 +1034,34 @@ impl Collector {
     }
 }
 
+impl Instance {
+    /// Whether its source has no other copy. A method that a trait writes is there for each type.
+    fn is_written_once(self) -> Bool => self.types.is_empty() && self.of_trait.is_none();
+}
+
 /// The place in the program that needs a copy of some code. `none` if no parameter changes the code.
 fn place_of_need(
     instances: Table<Instance>,
     asked_by: Map<Id<Instance>, (Id<Instance>, Span)>,
     copy: Id<Instance>,
 ) -> Option<Span> {
-    if instances[copy].types.is_empty() { return none; }
+    if instances[copy].is_written_once() { return none; }
     mut now = copy;
     mut seen = Set.of([now]);
     loop {
         val (by, at) = try asked_by.get(now);
-        if instances[by].types.is_empty() { return some(at); }
+        if instances[by].is_written_once() { return some(at); }
         if !seen.insert(by) { return none; }
         now = by;
     }
 }
 
 /// The parameters of a copy with what they are.
-fn shown(types: Types, names: Names, all: List<(Id<Parameter>, Id<Type>)>) -> Str => all.map(
-    fn((q, t)) => "{types.parameter(q).text} = {types.show(names, t)}",
-).join(", ");
+fn shown(types: Types, names: Names, i: Instance) -> Str {
+    mut all = i.types.map(fn((q, t)) => "{types.parameter(q).text} = {types.show(names, t)}");
+    if i.of_trait is some((of, _)) { all.insert("Self = {types.show(names, of)}", 0); }
+    all.join(", ")
+}
 
 /// The declaration that has some code in it.
 fn place_of(of: BodyOf) -> Place => match of {
