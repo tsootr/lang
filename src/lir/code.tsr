@@ -1,0 +1,361 @@
+import ~/base.{Id, Span};
+import ~/collect.{Collected};
+import ~/names.{Declared};
+import ~/sir;
+import ~/syntax.{is_name, Visibility};
+import ~/types.{Program, Simple, Type};
+
+// Code as a value (R1335 to R1340). Such a value is the number of a list of pieces, which the
+// translator keeps. Like a `Type`, it exists only during compilation.
+
+/// A part of some code.
+@derive(Copy)
+struct Piece {
+    text: Str,
+    /// Where it is written, or the value that it stands for. `none` for a name that is only made:
+    /// it gets the place where it is inserted.
+    from: Option<Span>,
+    /// The type that it is, whatever its text means where it is inserted (R1338).
+    ty: Option<Id<Type>>,
+}
+
+/// A `quote`: the texts between the values, and for each value its type and where it stands.
+struct Quoted { texts: List<Span>, values: List<(Id<Type>, Span)> }
+
+/// Writes a value as code.
+struct Put { from: Option<Span>, out: List<Piece> }
+
+impl Translator {
+    /// `quote { … }`. The machine gets the address of each value.
+    fn quote(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        texts: List<Span>,
+        places: List<Span>,
+        values: List<Id<sir.Value>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Held {
+        mut arguments: List<Id<Word>> = [];
+        for v in values {
+            val t = f.values[v].ty;
+            val from = match self.held(v) {
+                .At(a) => a,
+                .Nothing => {
+                    arguments.push(self.number(0));
+                    continue;
+                }
+                held => {
+                    val to = self.new_slot(self.layouts.of(all, t));
+                    self.write(all, to, held, t);
+                    to
+                }
+            };
+            arguments.push(self.address_word(from));
+        }
+        val types = values.map(fn(v) => f.values[v].ty);
+        self.quotes.push(Quoted { texts: texts.copy(), values: types.zip(places) });
+        self.ask(all, .Quote(self.quotes.len() - 1), ty, arguments, ty, at)
+    }
+
+    /// Keeps some code, and gives its number.
+    fn keep_code(mut self, own pieces: List<Piece>) -> Int {
+        self.codes.push(pieces);
+        self.codes.len() - 1
+    }
+
+    /// The code of a `quote`, whose values lie at these addresses.
+    fn quoted(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        number: Int,
+        arguments: List<Int>,
+    ) -> Result<List<Piece>, Str> {
+        val texts = self.quotes[number].texts.copy();
+        val values = self.quotes[number].values.copy();
+        mut put = Put { from: none, out: [] };
+        for i, text in texts.enumerate() {
+            val written = all.program.text(text);
+            if !written.is_empty() {
+                put.out.push(Piece { text: written, from: some(text), ty: none });
+            }
+            val (t, place) = values.get(i) ?? continue;
+            put.from = some(place);
+            self.inserted = some(Span { start: place.start + 1, end: place.end - 1, ..place });
+            if self.put(all, memory, &put, t, arguments[i]) is err(why) { return err(why); }
+        }
+        ok(put.out)
+    }
+
+    /// Writes the value of this type at an address as code (R1338).
+    fn put(mut self, all: Collected, memory: Memory, mut put: Put, t: Id<Type>, at: Int) -> Result<
+        (),
+        Str,
+    > {
+        val layout = self.layouts.of(all, t);
+        val (d, known) = match all.program.types[t] {
+            .Simple(s) => {
+                put.text(simple_text(memory, s, at) ?? return self.no_code(all, t));
+                return ok(());
+            }
+            .Tuple(parts) => {
+                val places = layout.fields.map(fn(x) => at + x);
+                return self.put_all(all, memory, &put, parts, places, []);
+            }
+            .Array(item, n) => {
+                val size = self.layouts.of(all, item).size;
+                val places = List.from_fn(length_of(all, n), fn(i) => at + i * size);
+                return self.put_list(all, memory, &put, item, places, ", ");
+            }
+            .Declared(d, _) => (d, all.program.names.known_as(d)),
+            _ => return self.no_code(all, t),
+        };
+        match known {
+            some(.Type) => {
+                val here = self.type_at(all, memory.word(at));
+                put.of_type(here, self.type_text(all, here));
+                return ok(());
+            }
+            some(.Code) => {
+                for p in self.codes[memory.word(at)] {
+                    put.out.push(Piece { from: p.from.or(put.from), ..p.copy() });
+                }
+                return ok(());
+            }
+            some(.Str) => {
+                val text = text_at(memory, at);
+                put.text("\"{text.chars().map(fn(c) => escaped(c)).join("")}\"");
+                return ok(());
+            }
+            some(.List) => {
+                val item = all.facts_of(t).inside ?? panic("a list has items");
+                val size = self.layouts.of(all, item).size;
+                val first = memory.word(at);
+                val places = List.from_fn(memory.word(at + 8), fn(i) => first + i * size);
+                val is_code = match all.program.types[item] {
+                    .Declared(one, _) => all.program.names.known_as(one) == some(.Code),
+                    _ => false,
+                };
+                if !is_code { return self.put_list(all, memory, &put, item, places, ", "); }
+                for i, x in places.enumerate() {
+                    if i > 0 { put.text("\n"); }
+                    if self.put(all, memory, &put, item, x) is err(why) { return err(why); }
+                }
+                return ok(());
+            }
+            _ => {}
+        }
+        val facts = all.facts_of(t);
+        val names = names_of(all.program, d);
+        if layout.same_as is some(inside) {
+            put.text("ok");
+            return self.put_all(all, memory, &put, [inside], [at], []);
+        }
+        if !facts.variants.is_empty() {
+            val n = memory.get(at, layout.tag.size());
+            if known == some(.Option) || known == some(.Result) {
+                put.text(names[n].0.to_lower());
+            } else {
+                put.of_type(t, self.type_text(all, t));
+                put.text(".{names[n].0}");
+            }
+            if facts.variants[n].is_empty() { return ok(()); }
+            val places = layout.variants[n].map(fn(x) => at + x);
+            return self.put_all(all, memory, &put, facts.variants[n], places, names[n].1);
+        }
+        if !can_be_made(all.program, d) { return self.no_code(all, t); }
+        put.of_type(t, self.type_text(all, t));
+        val places = layout.fields.map(fn(x) => at + x);
+        val fields = names[0].1.copy();
+        if fields.first() == some(some("0")) {
+            return self.put_all(all, memory, &put, facts.fields, places, []);
+        }
+        put.text(" \{ ");
+        for i, x in places.enumerate() {
+            put.text("{fields[i] ?? ""}: ");
+            if self.put(all, memory, &put, facts.fields[i], x) is err(why) { return err(why); }
+            put.text(", ");
+        }
+        put.text("\}");
+        ok(())
+    }
+
+    /// `(a, b)` or `(name: a, name: b)`.
+    fn put_all(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        mut put: Put,
+        types: List<Id<Type>>,
+        places: List<Int>,
+        names: List<Option<Str>>,
+    ) -> Result<(), Str> {
+        // The type `()`, and not a list of nothing.
+        put.text("(");
+        for i, t in types.enumerate() {
+            if i > 0 { put.text(", "); }
+            if names.get(i) is some(some(name)) { put.text("{name}: "); }
+            if self.put(all, memory, &put, t, places[i]) is err(why) { return err(why); }
+        }
+        put.text(")");
+        ok(())
+    }
+
+    /// `[a, b]`
+    fn put_list(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        mut put: Put,
+        item: Id<Type>,
+        places: List<Int>,
+        between: Str,
+    ) -> Result<(), Str> {
+        put.text("[");
+        for i, x in places.enumerate() {
+            if i > 0 { put.text(between); }
+            if self.put(all, memory, &put, item, x) is err(why) { return err(why); }
+        }
+        put.text("]");
+        ok(())
+    }
+
+    /// Why a value can't become code.
+    fn no_code(mut self, all: Collected, t: Id<Type>) -> Result<(), Str> {
+        err("a value of type `{self.type_text(all, t)}` can't be put into code")
+    }
+
+    /// The code that only the compiler can make: a name, a pattern, or a default value.
+    fn made_code(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        q: Question,
+        on: Id<Type>,
+        at: Int,
+    ) -> Result<List<Piece>, Str> {
+        if q == .Ident {
+            val text = text_at(memory, at);
+            if !is_name(text) { return err("`{text}` isn't an identifier"); }
+            return ok([Piece { text, from: none, ty: none }]);
+        }
+        val layout = self.layouts.of(all, on);
+        val name = text_at(memory, at + layout.fields[0]);
+        if q == .Pattern {
+            val list = at + layout.fields[1];
+            val field = all.facts_of(all.facts_of(on).fields[1]).inside
+                ?? panic("a list has items");
+            val one = self.layouts.of(all, field);
+            val names = List.from_fn(memory.word(list + 8), fn(i) {
+                val its_name = text_at(memory, memory.word(list) + i * one.size + one.fields[0]);
+                if its_name.take(1) in "0123456789" { "_{its_name}" } else { its_name }
+            });
+            val fields = if names.is_empty() { "" } else { "({names.join(", ")})" };
+            return ok([Piece { text: ".{name}{fields}", from: none, ty: none }]);
+        }
+        if memory.get(at + layout.fields[3], size: 1) == 0 {
+            return err("the field `{name}` has no default value");
+        }
+        val owner = self.type_at(all, memory.word(at + layout.fields[4]));
+        val ty = self.type_at(all, memory.word(at + layout.fields[1]));
+        mut put = Put { from: none, out: [] };
+        put.text("__field_default<");
+        put.of_type(owner, self.type_text(all, owner));
+        put.text(", ");
+        put.of_type(ty, self.type_text(all, ty));
+        put.text(">({memory.word(at + layout.fields[6])})");
+        ok(put.out)
+    }
+
+    /// The text of some code.
+    fn code_text(self, number: Int) -> Str => self.codes[number].map(fn(p) => p.text).join("");
+}
+
+/// The text at an address.
+fn text_at(memory: Memory, at: Int) -> Str {
+    Str.from_utf8_lossy(memory.bytes(memory.word(at), memory.word(at + 8)))
+}
+
+impl Put {
+    /// Adds a text.
+    fn text(mut self, text: Str) -> () {
+        self.out.push(Piece { text: text.copy(), from: self.from, ty: none });
+    }
+
+    /// Adds a type.
+    fn of_type(mut self, t: Id<Type>, text: Str) -> () {
+        self.out.push(Piece { text: text.copy(), from: self.from, ty: some(t) });
+    }
+}
+
+/// The literal of a simple value at an address. `none` if there is none.
+fn simple_text(memory: Memory, s: Simple, at: Int) -> Option<Str> {
+    val word = memory.get(at, s.size().min(8));
+    val number = match s {
+        .Bool => return some(if word != 0 { "true" } else { "false" }),
+        .Char => {
+            val c = Char.from_int(word) ?? '\0';
+            val inside = match c {
+                '\'' => "\\'",
+                '"' | '\{' | '\}' => c.to_str(),
+                _ => escaped(c),
+            };
+            return some("'{inside}'");
+        }
+        .Duration => "{word}ns",
+        .Float => decimal("{float_of(word)}"),
+        .Float32 => decimal("{small_float(word)}"),
+        .Int128 | .UInt128 => {
+            val low = UInt128(UInt(word.truncate<UInt>()));
+            val bits = low | UInt128(memory.word(at + 8).truncate<UInt>()) << 64;
+            if s == .Int128 { "{bits.truncate<Int128>()}" } else { "{bits}" }
+        }
+        .Float16 | .BFloat16 | .F8E4M3 | .F8E5M2 => return none,
+        .UInt => "{word.truncate<UInt>()}",
+        _ if s.is_signed() => {
+            val up = 64 - s.size() * 8;
+            "{word << up >> up}"
+        }
+        _ => "{word}",
+    };
+    if number.contains("inf") || number.contains("NaN") { return none; }
+    // A method can be called on it.
+    some(if number.starts_with("-") { "({number})" } else { number })
+}
+
+/// A number that is one with a fraction in the source, too.
+fn decimal(text: Str) -> Str {
+    if text.contains(".") || text.contains("e") { text.copy() } else { "{text}.0" }
+}
+
+/// A character as it is written in a text.
+fn escaped(c: Char) -> Str => match c {
+    '\n' => "\\n",
+    '\t' => "\\t",
+    '\r' => "\\r",
+    '\\' | '"' | '\{' | '\}' => "\\{c}",
+    _ => {
+        val n = c.to_int();
+        if n < 32 || n >= 127 && n < 160 { "\\u\{{n:x}\}" } else { c.to_str() }
+    }
+};
+
+/// The names of the fields of a struct, or of each variant with its fields. A struct is one
+/// variant.
+fn names_of(p: Program, d: Id<Declared>) -> List<(Str, List<Option<Str>>)> => match p.items[d] {
+    .Struct(_, fields) => [("", fields.map(fn(f) => some(f.name.text.copy())))],
+    .Enum(_, variants) => variants.map(
+        fn(v) => (v.name.text.copy(), v.fields.map(fn(f) => f.0.copy().map(fn(n) => n.text))),
+    ),
+    _ => [("", [])],
+};
+
+/// Whether an expression with the names of the fields makes a struct. Code outside the library
+/// can't name private fields of the library.
+fn can_be_made(p: Program, d: Id<Declared>) -> Bool => match p.items[d] {
+    .Struct(_, fields) => !p.names.is_library(p.packages, d)
+        || !fields.is_empty() && fields.all(fn(f) => f.visibility == Visibility.Everyone),
+    _ => false,
+};
