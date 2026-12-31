@@ -112,11 +112,11 @@
 import std/fs;
 import std/fs.{Fs, Path};
 import std/os;
-import std/os.{Env, Process};
+import std/os.{Command, Env, Process};
 
 import ~/base.{Id, Source, Sources};
 import ~/check.{Bodies, check_bodies};
-import ~/collect.{Checked, Collected};
+import ~/collect.{Checked, Collected, Contracts};
 import ~/diag.{all_placed, Diagnostic, has_errors};
 import ~/expand.{expand, Expanded, shown};
 import ~/fmt.{format_files};
@@ -135,6 +135,7 @@ import ~/x64.{compile, fixed, limit, Piece, start_of, Symbol};
 /// What the compiler writes for a command that it doesn't know.
 val USAGE: Str = """
     usage: tsootr <command> [path]
+           tsootr run [path] [-- arguments]
            tsootr fmt [--check] [paths]
 
     The path is a package, a workspace, or a file outside of packages. Without one, it
@@ -143,6 +144,7 @@ val USAGE: Str = """
     commands:
       check       report the errors of a program
       build       write its executables to target/debug
+      run         build one of them and start it (R2923)
       expand      print the code that the derives of a file give (R1334)
       dump sir    print the steps of its functions
       dump lir    print them as words and memory
@@ -154,6 +156,8 @@ val USAGE: Str = """
     options:
       --format json   write the errors as JSON (R2921)
       --bin <name>    build only this program (R2907)
+      --contracts=<mode>
+                      which contracts are checked: all, pub or none (R1737)
       --std           check the standard library as well, for working on it
 
     TSOOTR_STD is the directory with the sources of the standard library (R2929).
@@ -169,6 +173,9 @@ struct Request {
     program: Option<Str>,
     /// Whether the errors of the standard library count.
     with_library: Bool,
+    contracts: Contracts,
+    /// What stands after `--`, for the program that `run` starts.
+    given: List<Str>,
 }
 
 impl Request {
@@ -228,7 +235,7 @@ fn main(args: List<Str>) -> () fails Error {
             val mains = programs(program, request.program);
             mut known = Checked { program, bodies, functions };
             for (_, main) in mains {
-                val (all, lir) = lowered(known, main, request.as_json);
+                val (all, lir) = lowered(known, main, request);
                 for (_, f) in lir.functions { println(f.show(all)); }
                 known = all.checked();
             }
@@ -245,12 +252,21 @@ fn main(args: List<Str>) -> () fails Error {
             val folder = root / "target/debug";
             try fs.create_dir_all(folder);
             val mains = programs(program, request.program);
+            if request.command == "run" && mains.len() > 1 {
+                stop("error: the package has several binaries\n  help: choose one with `--bin`");
+            }
             mut known = Checked { program, bodies, functions };
             for (name, main) in mains {
-                val (all, lir) = lowered(known, main, request.as_json);
+                val (all, lir) = lowered(known, main, request);
+                // The old one may be running, and then it can't be written.
+                if fs.exists(folder / name) { try fs.remove(folder / name); }
                 try fs.write(folder / name, build(all, lir));
                 known = all.checked();
                 try fs.set_executable(folder / name, true);
+                if request.command == "run" {
+                    val started = Command.new((folder / name).to_str()).args(request.given);
+                    os.exit(started.status() catch e { stop("error: cannot run `{name}`: {e}") });
+                }
                 println("built {folder / name}");
             }
         }
@@ -264,9 +280,10 @@ fn stop(message: Str) -> Never with Process, Stdio {
 }
 
 /// Reads the command line. `none` if it isn't one that the compiler knows.
-fn read_request(written: List<Str>) -> Option<Request> {
+fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
+    val end = written.position(fn(a) => a == "--") ?? written.len();
     // `--bin=name` is the same as `--bin name`.
-    val args = written.flat_map(
+    val args = written.slice(0..end).flat_map(
         fn(a) => match a.split_once("=") {
             some((flag, value)) if flag.starts_with("--") => [flag, value],
             _ => [a.copy()],
@@ -279,6 +296,8 @@ fn read_request(written: List<Str>) -> Option<Request> {
         as_json: false,
         program: none,
         with_library: false,
+        contracts: .All,
+        given: [],
     };
     mut next = 0;
     while next < args.len() {
@@ -292,6 +311,17 @@ fn read_request(written: List<Str>) -> Option<Request> {
                 next += 1;
             }
             "--std" => request.with_library = true,
+            "--contracts" => {
+                request.contracts = match try args.get(next + 1) {
+                    "all" => .All,
+                    "pub" => .Public,
+                    "none" => .Nothing,
+                    other => stop(
+                        "error: unknown mode `{other}` for `--contracts`\n  help: the modes are `all`, `pub` and `none`",
+                    ),
+                };
+                next += 1;
+            }
             "--bin" => {
                 request.program = some(try args.get(next + 1));
                 next += 1;
@@ -304,10 +334,15 @@ fn read_request(written: List<Str>) -> Option<Request> {
     val count = if words.first() == some("dump") { 2 } else { 1 };
     if words.len() < count || words.len() > count + 1 { return none; }
     request.command = words.slice(0..count).join(" ");
+    if end < written.len() {
+        if request.command != "run" { return none; }
+        request.given = written.slice(end + 1..written.len());
+    }
     if words.get(count) is some(path) { request.path = path; }
     val known = [
         "check",
         "build",
+        "run",
         "expand",
         "dump sir",
         "dump lir",
@@ -491,17 +526,20 @@ fn check_code(
 
 /// Everything that a program uses, as LIR. If something of it can't become machine code yet, the
 /// compiler says so and ends.
-fn lowered(own checked: Checked, main: Id<DeclaredFunction>, as_json: Bool) -> (Collected, Lowered)
+fn lowered(own checked: Checked, main: Id<DeclaredFunction>, request: Request) -> (
+    Collected,
+    Lowered,
+)
     with Process, Stdio
 {
-    val (all, missing) = collect_program(checked, main);
+    val (all, missing) = collect_program(checked, main, request.contracts);
     if !missing.is_empty() {
-        report(all.program.packages.sources, missing, as_json);
+        report(all.program.packages.sources, missing, request.as_json);
         os.exit(1);
     }
     val (lir, waiting) = translate(all);
     if !waiting.is_empty() {
-        report(all.program.packages.sources, waiting, as_json);
+        report(all.program.packages.sources, waiting, request.as_json);
         os.exit(1);
     }
     (all, lir)
