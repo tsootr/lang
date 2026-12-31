@@ -20,7 +20,7 @@ It is written in TOML.
 | `[build]` | `targets` | names of targets |
 | | `std_features` | optional parts of the standard library |
 | | `release.lto` | `true` or `false` |
-| | `comptime_steps` | R1305; 10000000 without it |
+| | `comptime_steps` | R1305; without it 100000000 in `lang`, whose steps are smaller, and 10000000 in `bootstrap` |
 | `[image]` | `address`, `load_address`, `stack` | R2603 |
 | `[gpu]` | `targets` | the code for GPUs |
 | `[system]` | `code`, `allow` | R1901, R1902 |
