@@ -10,7 +10,8 @@ val EXIT: Int = 231;
 
 /// The first code that runs. `start` is `start_program` of the runtime, which gets the address of
 /// this frame. It finds the arguments of the program behind it.
-pub fn start_of(main: Id<Instance>, start: Id<Instance>) -> Piece {
+/// `end` is what ends a program that calls C, where the C library has something to do then.
+pub fn start_of(main: Id<Instance>, start: Id<Instance>, end: Option<Id<Instance>>) -> Piece {
     mut a = Assembler.new();
     // What a library wants to be called at the end.
     a.move(to: .Rsi, from: .Rdx);
@@ -22,6 +23,7 @@ pub fn start_of(main: Id<Instance>, start: Id<Instance>) -> Piece {
     a.call(.Instance(start));
     a.call(.Instance(main));
     a.number(.Rdi, 0);
+    if end is some(f) { a.call(.Instance(f)); }
     a.number(.Rax, EXIT);
     a.system_call();
     a.finish()
@@ -77,17 +79,59 @@ fn on_signal(mut a: Assembler) -> () {
     a.system_call();
 }
 
+/// Calls a function of C. It gets the block with the arguments (`lir/foreign.tsr`), the function,
+/// the size of what goes on the stack, and the end of the stack to use.
+fn call_c(mut a: Assembler) -> () {
+    // C keeps this register, and `rbp`.
+    a.move(to: .Rbx, from: .Rdi);
+    a.move(to: .R10, from: .Rsi);
+    a.move(to: .Rsp, from: .Rcx);
+    a.subtract(.Rsp, .Rdx);
+    a.move(to: .Rcx, from: .Rdx);
+    a.address(to: .Rsi, base: .Rbx, offset: 8 * (ARGUMENTS.len() + FLOAT_ARGUMENTS));
+    a.move(to: .Rdi, from: .Rsp);
+    a.copy_bytes();
+    for i, r in ARGUMENTS.enumerate() { a.load(r, base: .Rbx, offset: 8 * i); }
+    val floats = 8 * ARGUMENTS.len();
+    for i in 0..FLOAT_ARGUMENTS {
+        a.load_float(FloatRegister(i), base: .Rbx, offset: floats + 8 * i, wide: true);
+    }
+    a.call_at(.R10, quiet_site(), none);
+    a.store(base: .Rbx, offset: 0, from: .Rax);
+    a.store_float(base: .Rbx, offset: floats, from: FloatRegister(0), wide: true);
+}
+
+/// Where a thread begins that the C library starts. It goes on in the frame at its argument, behind
+/// which is the address of the memory of the thread.
+fn begin_c_thread(mut a: Assembler) -> () {
+    a.push(.Rbp);
+    a.move(to: .Rbp, from: .Rdi);
+    a.load(.Rsi, base: .Rdi, offset: 16);
+    a.number(.Rdi, SET_GS);
+    a.number(.Rax, SET_ADDRESS);
+    a.system_call();
+    a.leave();
+}
+
 /// Code that changes the stack it runs on. A frame that waits is known by its address: there lie
 /// the frame around it and where it goes on.
 pub fn fixed(which: Fixed) -> Piece {
     mut a = Assembler.new();
-    if which == .Signal {
-        on_signal(&a);
-        return a.finish();
+    match which {
+        .Signal => {
+            on_signal(&a);
+            return a.finish();
+        }
+        .CThread => {
+            begin_c_thread(&a);
+            return a.finish();
+        }
+        _ => {}
     }
     a.enter(size: 0);
     match which {
-        .Signal => panic("it has no frame"),
+        .Signal | .CThread => panic("it has no frame"),
+        .CallC => call_c(&a),
         .SwitchStack => {
             a.store(base: .Rdi, offset: 0, from: .Rbp);
             a.move(to: .Rbp, from: .Rsi);

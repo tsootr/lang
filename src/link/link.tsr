@@ -19,6 +19,9 @@
 //!
 //! No other program takes part: there is no linker, and no library.
 //!
+//! Only a program that calls C needs the loader of the system and libraries. What the loader reads
+//! is in pages of its own behind the table of sites (`loaded.tsr`), with three entries more.
+//!
 //! # The table of sites
 //!
 //! A panic knows only addresses, and has to show places in the source. So the
@@ -44,14 +47,17 @@ val ENTRY: Int = 56;
 val PAGE: Int = 0x1000;
 
 /// Links a program. The first piece is where it starts. `name_of` gives the name
-/// that a panic shows for a piece.
+/// that a panic shows for a piece. `c` has the functions of C that it calls, and their libraries.
 pub fn link(
     pieces: List<(Symbol, Piece)>,
     data: Table<Data>,
+    c: (List<Str>, List<Str>),
     sources: Sources,
     name_of: fn(Symbol) -> Str,
 ) -> Bytes {
-    val first = HEADER + 3 * ENTRY;
+    val (functions, libraries) = c;
+    val with_c = !functions.is_empty();
+    val first = HEADER + (if with_c { 6 } else { 3 }) * ENTRY;
     mut starts: Map<Symbol, Int> = [:];
     mut end = first;
     for (symbol, piece) in pieces {
@@ -75,8 +81,18 @@ pub fn link(
 
     mut out = BytesBuilder.new();
     val size = end + table.len();
+    val loaded_at = round_up(size, PAGE);
+    val loaded = if with_c {
+        some(Loaded.new(functions, libraries, BASE + loaded_at))
+    } else {
+        none
+    };
+    if loaded is some(l) {
+        for n in 0..functions.len() { starts[.Import(n)] = loaded_at + l.table + 8 * n; }
+    }
     // The file has none of these bytes, so their addresses are behind its last page.
-    val changing = round_up(size, PAGE);
+    val more = if loaded is some(l) { l.bytes.len() } else { 0 };
+    val changing = loaded_at + more;
     mut last = changing;
     for d in data.ids() {
         if data[d].content is .Zeros(count) {
@@ -85,7 +101,7 @@ pub fn link(
             last += count;
         }
     }
-    out.write(headers(size, start: first, changing, zeros: last - changing));
+    out.write(headers(size, start: first, changing, zeros: last - changing, loaded));
     for (symbol, piece) in pieces {
         val here = start_of(starts, symbol);
         out.write(with_distances(
@@ -111,6 +127,10 @@ pub fn link(
     }
     for _ in 0..before_table { out.write_byte(0); }
     out.write(table);
+    if loaded is some(l) {
+        for _ in size..loaded_at { out.write_byte(0); }
+        out.write(l.bytes);
+    }
     out.finish()
 }
 
@@ -174,8 +194,47 @@ fn sites(
 }
 
 /// What the system reads before it starts the program: the header of an ELF
-/// file, and three entries that say how to load it.
-fn headers(size: Int, start: Int, changing: Int, zeros: Int) -> Bytes {
+/// file, and the entries that say how to load it.
+fn headers(size: Int, start: Int, changing: Int, zeros: Int, loaded: Option<Loaded>) -> Bytes {
+    mut entries: List<Entry> = [];
+    val loaded_at = round_up(size, PAGE);
+    if loaded is some(_) {
+        // The path of the loader. It has to be the first entry.
+        entries.push(Entry {
+            kind: 3,
+            flags: READ,
+            at: loaded_at,
+            size: LOADER.len(),
+            zeros: 0,
+            align: 1,
+        });
+    }
+    // The whole file, which can be read and executed.
+    entries.push(Entry { kind: 1, flags: READ | EXECUTE, at: 0, size, zeros: 0, align: PAGE });
+    if loaded is some(l) {
+        val flags = READ | WRITE;
+        entries.push(Entry {
+            kind: 1,
+            flags,
+            at: loaded_at,
+            size: l.bytes.len(),
+            zeros: 0,
+            align: PAGE,
+        });
+        entries.push(Entry {
+            kind: 2,
+            flags,
+            at: loaded_at + l.dynamic,
+            size: l.dynamic_size,
+            zeros: 0,
+            align: 8,
+        });
+    }
+    // What the program can change: no bytes of the file, and so many zeros. Without any, the
+    // entry says nothing.
+    val kind: UInt32 = if zeros > 0 { 1 } else { 0 };
+    entries.push(Entry { kind, flags: READ | WRITE, at: changing, size: 0, zeros, align: PAGE });
+
     mut h = BytesBuilder.new();
     // An ELF file for 64 bits, little endian, version 1.
     h.write(b"\x7FELF\x02\x01\x01");
@@ -189,31 +248,21 @@ fn headers(size: Int, start: Int, changing: Int, zeros: Int) -> Bytes {
     h.put_u32_le(0);             // flags
     h.put_i16_le(Int16(HEADER));
     h.put_i16_le(Int16(ENTRY));
-    h.put_u16_le(3);  // the number of entries
+    h.put_i16_le(Int16(entries.len() + 1));
     h.put_u16_le(0);  // the size, number and names of sections
     h.put_u16_le(0);
     h.put_u16_le(0);
 
-    // The whole file, which can be read and executed.
-    h.put_u32_le(1);  // something to load
-    h.put_u32_le(READ | EXECUTE);
-    h.put_i64_le(0);     // from the start of the file
-    h.put_i64_le(BASE);  // to this address
-    h.put_i64_le(BASE);
-    h.put_i64_le(size);  // as many bytes of the file
-    h.put_i64_le(size);  // as in memory
-    h.put_i64_le(PAGE);
-
-    // What the program can change: no bytes of the file, and so many zeros. Without any, the
-    // entry says nothing.
-    h.put_u32_le(if zeros > 0 { 1 } else { 0 });
-    h.put_u32_le(READ | WRITE);
-    h.put_i64_le(0);
-    h.put_i64_le(BASE + changing);
-    h.put_i64_le(BASE + changing);
-    h.put_i64_le(0);
-    h.put_i64_le(zeros);
-    h.put_i64_le(PAGE);
+    for e in entries {
+        h.put_u32_le(e.kind);
+        h.put_u32_le(e.flags);
+        h.put_i64_le(if e.size == 0 { 0 } else { e.at });
+        h.put_i64_le(BASE + e.at);
+        h.put_i64_le(BASE + e.at);
+        h.put_i64_le(e.size);
+        h.put_i64_le(e.size + e.zeros);
+        h.put_i64_le(e.align);
+    }
 
     // Why: without this entry, the system would allow a program to execute
     // what is on its stack.
@@ -224,8 +273,22 @@ fn headers(size: Int, start: Int, changing: Int, zeros: Int) -> Bytes {
     h.finish()
 }
 
-/// What a program may do with a part of its memory.
-val EXECUTE: UInt32 = 1;
+/// Says what to load.
+struct Entry {
+    /// 1 is a part of the memory, 2 is `dynamic`, and 3 the path of the loader.
+    kind: UInt32,
+    flags: UInt32,
+    /// Where the bytes are in the file, and in memory behind `BASE`.
+    at: Int,
+    size: Int,
+    /// How many zeros follow them, which the file doesn't have.
+    zeros: Int,
+    align: Int,
+}
+
 /// The flags of an entry: what the program can do with the memory.
+val EXECUTE: UInt32 = 1;
+/// The same for a part that it can change.
 val WRITE: UInt32 = 2;
+/// The same for a part that it can read.
 val READ: UInt32 = 4;

@@ -1,0 +1,255 @@
+import ~/base.{Id, round_up, Span};
+import ~/collect.{Code, Collected, FunctionOfC, Instance};
+import ~/names.{Known};
+import ~/sir.{Place};
+import ~/syntax.{Convention};
+import ~/types.{Type};
+
+// Calls of C functions. What a call needs is in one block of memory: the whole numbers for its
+// registers, the floats, and then what goes on the stack. The results take the places of the first
+// number and the first float.
+//
+//     block + 0      6 whole numbers
+//     block + 48     8 floats
+//     block + 112    the rest
+//
+// The code that `x64` has for it calls the function with this block, on a stack for C.
+
+/// How many whole numbers and floats go into registers.
+val NUMBERS: Int = 6;
+val FLOATS: Int = 8;
+
+/// Where the floats begin in the block, and what goes on the stack.
+val FIRST_FLOAT: Int = 48;
+val FIRST_ON_STACK: Int = 112;
+
+/// The functions of the C library that the runtime calls, by the numbers that `call_c` of `std/sys`
+/// gets.
+val OF_RUNTIME: [Str; 4] = ["exit", "__cxa_atexit", "dlsym", "pthread_create"];
+
+/// Where the length of a text is in it.
+val LENGTH: Int = 8;
+
+/// A handle that C can change: where C finds it, the `Option` that gets it, and its type.
+struct Changed { slot: Address, to: Address, ty: Id<Type> }
+
+impl Translator {
+    /// The steps of the function around one of C. It has the parameters of the declaration.
+    fn around_c(
+        mut self,
+        all: Collected,
+        id: Id<Instance>,
+        code: Code,
+        c: FunctionOfC,
+        at: Span,
+    ) -> Option<()> {
+        self.take_arguments(all, id, code.function, writes_report: false);
+        val f = all.instances[id].of.function() ?? panic("the source declares it");
+        mut given: List<Id<Word>> = [];
+        mut changed: List<Changed> = [];
+        for n, l in code.function.params.enumerate() {
+            val t = code.function.locals[l].ty;
+            val from = try self.address(all, code.function, Place.whole(l), at);
+            val is_changed = all.program.functions[f].params[n].convention == Convention.Change;
+            if self.layouts.of(all, t).scalar.is_some() {
+                given.push(
+                    match self.read_at(all, from, t) {
+                        .Word(w) if !is_changed => w,
+                        _ => self.address_word(from),
+                    },
+                );
+                continue;
+            }
+            if inside_option(all, t) is some(inside) {
+                val v = self.inside_or_null(all, t, from);
+                if is_changed {
+                    assert(is_known(all, inside, .Handle), "C changes only handles");
+                    val slot = self.new_memory(size: 8, align: 8);
+                    self.push(.Store(slot, from: v, width: .Eight));
+                    given.push(self.address_word(slot));
+                    changed.push(Changed { slot, to: from, ty: t });
+                } else {
+                    given.push(v);
+                }
+                continue;
+            }
+            if is_changed { try self.run(all, .OwnBytes, [self.address_word(from)], none); }
+            val data = self.word_at(from);
+            if is_known(all, t, .CStr) || is_known(all, t, .Handle) {
+                given.push(data);
+                continue;
+            }
+            // The address of no bytes isn't null either.
+            val no_bytes = self.is_null(data);
+            given.push(self.compute(data, .Or, no_bytes));
+            given.push(self.word_at(from.plus(LENGTH)));
+        }
+        val block = try self.call_c(all, c.symbol, given, c.blocks);
+        for x in changed {
+            val v = self.word_at(x.slot);
+            self.set_option(all, x.ty, x.to, v);
+        }
+        val result = code.function.result;
+        val layout = self.layouts.of(all, result);
+        if layout.scalar is some(s) {
+            val from = if s.is_fraction() { block.plus(FIRST_FLOAT) } else { block };
+            val v = match self.read_at(all, from, result) {
+                .Word(w) => some(w),
+                _ => none,
+            };
+            self.finish(.Return(v));
+            return some(());
+        }
+        if self.now.result is some(slot) {
+            val to = Address { base: .Word(self.load_address(slot)), offset: 0 };
+            val v = self.word_at(block);
+            val inside = inside_option(all, result) ?? panic("C gives numbers and addresses");
+            if is_known(all, inside, .CStr) {
+                // A copy of the text, or an empty one that nothing looks at.
+                val text = self.address_word(to.plus(layout.variants[0][0]));
+                try self.run(all, .CText, [text, v], none);
+                val tag = self.is_null(v);
+                self.push(.Store(to, from: tag, width: layout.tag));
+            } else {
+                self.set_option(all, result, to, v);
+            }
+        }
+        self.finish(.Return(none));
+        some(())
+    }
+
+    /// Calls the function with this name in C, and gives the block with its results.
+    fn call_c(mut self, all: Collected, name: Str, given: List<Id<Word>>, blocks: Bool) -> Option<
+        Address,
+    > {
+        mut (numbers, floats, more) = (0, 0, 0);
+        mut places: List<Int> = [];
+        for w in given {
+            val is_float = self.now.words[w].kind != .Whole;
+            if is_float && floats < FLOATS {
+                places.push(FIRST_FLOAT + 8 * floats);
+                floats += 1;
+            } else if !is_float && numbers < NUMBERS {
+                places.push(8 * numbers);
+                numbers += 1;
+            } else {
+                places.push(FIRST_ON_STACK + 8 * more);
+                more += 1;
+            }
+        }
+        // The stack of a call is a multiple of 16.
+        val size = round_up(more * 8, 16);
+        val block = self.new_memory(FIRST_ON_STACK + size, align: 8);
+        for i, w in given.enumerate() {
+            val width: Width = if self.now.words[w].kind == .Float32 { .Four } else { .Eight };
+            self.push(.Store(block.plus(places[i]), from: w, width));
+        }
+        val to = self.word_at(Address { base: .Import(self.import(name)), offset: 0 });
+        val (start, count) = (self.address_word(block), self.number(size));
+        if blocks {
+            try self.run(all, .WaitForC, [start, to, count], none);
+        } else {
+            try self.run_c(all, start, to, count);
+        }
+        some(block)
+    }
+
+    /// Calls the function at `to` with a block, on the stack for C of this thread.
+    fn run_c(mut self, all: Collected, block: Id<Word>, to: Id<Word>, size: Id<Word>) -> Option<
+        (),
+    > {
+        val stack = self.new_word(.Whole);
+        val f = all.helpers.get(.CStack) ?? panic("a program with C has it");
+        self.push(.Call(to: some(stack), callee: .Instance(f), arguments: [], site: quiet_site()));
+        self.push(
+            .Call(
+                to: none,
+                callee: .Fixed(.CallC),
+                arguments: [block, to, size, stack],
+                site: quiet_site(),
+            ),
+        );
+        some(())
+    }
+
+    /// The number of a function of C in the table of their addresses.
+    fn import(mut self, name: Str) -> Int {
+        if self.imports.position(fn(x) => x == name) is some(n) { return n; }
+        self.imports.push(name.copy());
+        self.imports.len() - 1
+    }
+
+    /// The memory with the names of these functions. They are written when all are known.
+    fn names_for_c(mut self) -> Id<Data> {
+        if self.names is some(d) { return d; }
+        val d = self.data.add(Data { align: 8, content: .Zeros(8) });
+        self.names = some(d);
+        d
+    }
+
+    /// Writes the names: how many there are, and the address of each. A 0 follows each name.
+    fn write_names(mut self) -> () {
+        val d = self.names ?? return;
+        mut b = BytesBuilder.new();
+        b.put_i64_le(self.imports.len());
+        mut links: List<(Int, Linked)> = [];
+        for n, name in self.imports.enumerate() {
+            links.push(
+                (
+                    8 + 8 * n,
+                    .Data(self.data.add(Data {
+                        align: 1,
+                        content: .Bytes("{name}\0".to_bytes(), []),
+                    })),
+                ),
+            );
+            b.put_i64_le(0);
+        }
+        self.data[d].content = .Bytes(b.finish(), links);
+    }
+
+    /// 64 bits of memory.
+    fn word_at(mut self, from: Address) -> Id<Word> {
+        self.load(from, .Eight, signed: false, kind: .Whole)
+    }
+
+    /// 1 for the null address, and 0 for any other. This is also the number of the variant of an
+    /// `Option`, because `none` is the second one.
+    fn is_null(mut self, v: Id<Word>) -> Id<Word> {
+        val zero = self.number(0);
+        val to = self.new_word(.Whole);
+        self.push(.Compare(to, left: v, comparison: .Equal, right: zero, signed: false));
+        to
+    }
+
+    /// The first 64 bits of what is in an `Option`, or 0.
+    fn inside_or_null(mut self, all: Collected, t: Id<Type>, from: Address) -> Id<Word> {
+        val layout = self.layouts.of(all, t);
+        val tag = self.load(from, layout.tag, signed: false, kind: .Whole);
+        val v = self.word_at(from.plus(layout.variants[0][0]));
+        // All bits are set for `some`, which is variant 0.
+        val one = self.number(1);
+        val mask = self.compute(tag, .Subtract, one);
+        self.compute(v, .And, mask)
+    }
+
+    /// Writes an address as an `Option`: null is `none`.
+    fn set_option(mut self, all: Collected, t: Id<Type>, to: Address, v: Id<Word>) -> () {
+        val layout = self.layouts.of(all, t);
+        val tag = self.is_null(v);
+        self.push(.Store(to, from: tag, width: layout.tag));
+        self.push(.Store(to.plus(layout.variants[0][0]), from: v, width: .Eight));
+    }
+}
+
+/// Whether it is this type of the library.
+fn is_known(all: Collected, t: Id<Type>, k: Known) -> Bool => match all.program.types[t] {
+    .Declared(d, _) => all.program.names.known_as(d) == some(k),
+    _ => false,
+};
+
+/// The type in an `Option`.
+fn inside_option(all: Collected, t: Id<Type>) -> Option<Id<Type>> => match all.program.types[t] {
+    .Declared(_, arguments) if is_known(all, t, .Option) => arguments.first(),
+    _ => none,
+};

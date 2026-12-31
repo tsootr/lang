@@ -1,0 +1,116 @@
+import ~/base.{round_up};
+
+// What the loader of the system reads in a program that calls C. It brings the libraries, and
+// writes the address of each function into a table before the program starts.
+//
+//     the path of the loader
+//     symbols       the functions that the program needs, 24 bytes each after an empty one
+//     names         of these functions and of the libraries, each with a 0 at its end
+//     hash          how to find a function of the program itself, which has none
+//     uses          for each function, where its address belongs, 24 bytes each
+//     dynamic       where all this is, as pairs of numbers
+//     table         the addresses
+
+/// The loader of the system.
+val LOADER: Bytes = b"/lib64/ld-linux-x86-64.so.2\0";
+
+/// The C library of the system.
+val C_LIBRARY: Str = "libc.so.6";
+
+/// The size of a symbol, and of an entry that says where an address belongs.
+val SYMBOL: Int = 24;
+
+/// The bytes for the loader. They begin with a page of memory, and fill whole pages.
+struct Loaded {
+    bytes: Bytes,
+    /// Where `dynamic` begins in them, and its size.
+    dynamic: Int,
+    dynamic_size: Int,
+    /// Where the table begins.
+    table: Int,
+}
+
+impl Loaded {
+    /// The bytes for these functions, which are in one of the libraries. `at` is where they are in
+    /// memory.
+    fn new(functions: List<Str>, libraries: List<Str>, at: Int) -> Loaded {
+        mut needed = libraries.copy();
+        // It is the last one, so that a library can have its own version of a function.
+        if !needed.contains(C_LIBRARY) { needed.push(C_LIBRARY); }
+        mut names = BytesBuilder.new();
+        names.write_byte(0);
+        mut out = BytesBuilder.new();
+        out.write(LOADER);
+        fill(&out, 8);
+
+        val symbols = out.len();
+        for _ in 0..SYMBOL / 8 { out.put_i64_le(0); }
+        for f in functions {
+            out.put_u32_le(UInt32(name_in(&names, f)));
+            // A function that all files see, and that this one doesn't have.
+            out.put_u32_le(0x12);
+            out.put_i64_le(0);
+            out.put_i64_le(0);
+        }
+        val places = needed.map(fn(l) => name_in(&names, l));
+        val texts = out.len();
+        val size_of_names = names.len();
+        out.write(names.finish());
+        fill(&out, 8);
+
+        val hash = out.len();
+        val count = UInt32(functions.len() + 1);
+        // One list, which is empty.
+        for n in [UInt32(1), count, 0] { out.put_u32_le(n); }
+        for _ in 0..count { out.put_u32_le(0); }
+        fill(&out, 8);
+
+        val uses = out.len();
+        val dynamic = uses + functions.len() * SYMBOL;
+        val dynamic_size = (needed.len() + 11) * 16;
+        val table = dynamic + dynamic_size;
+        for n in 0..functions.len() {
+            out.put_i64_le(at + table + 8 * n);
+            // The address of the symbol with this number.
+            out.put_i64_le((n + 1) << 32 | 6);
+            out.put_i64_le(0);
+        }
+        mut entries = places.map(fn(n) => (1, n));
+        entries.extend([
+            (4, at + hash),
+            (5, at + texts),
+            (6, at + symbols),
+            (10, size_of_names),
+            (11, SYMBOL),
+            (7, at + uses),
+            (8, functions.len() * SYMBOL),
+            (9, SYMBOL),
+            // The loader finds every function before the program starts.
+            (30, 8),
+            // For a debugger.
+            (21, 0),
+            (0, 0),
+        ]);
+        for (tag, value) in entries {
+            out.put_i64_le(tag);
+            out.put_i64_le(value);
+        }
+        assert(out.len() == table, "the table follows");
+        for _ in functions { out.put_i64_le(0); }
+        fill(&out, PAGE);
+        Loaded { bytes: out.finish(), dynamic, dynamic_size, table }
+    }
+}
+
+/// Adds zeros until the size is a multiple of this.
+fn fill(mut out: BytesBuilder, multiple: Int) -> () {
+    for _ in out.len()..round_up(out.len(), multiple) { out.write_byte(0); }
+}
+
+/// Adds a name, and gives its place.
+fn name_in(mut names: BytesBuilder, name: Str) -> Int {
+    val at = names.len();
+    names.write(name.to_bytes());
+    names.write_byte(0);
+    at
+}
