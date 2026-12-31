@@ -1,0 +1,97 @@
+import ~/base.{Along, Id};
+import ~/lir.{Address, Block, Function, Slot, Step, Word};
+
+/// Puts a block at the end of the only one that leads to it.
+///
+/// Applies to a block that one `Goto` leads to, and nothing else. Its parameters become the words
+/// that they are given.
+///
+/// Not to a block where a panic arrives: that way isn't at the end of a block.
+///
+/// No program notices it: the same steps run in the same order, without the jump.
+pub fn join_blocks(mut f: Function) -> Bool {
+    mut ways: Along<Block, Int> = Along.new(f.blocks, fn(_, _) => 0);
+    ways[f.blocks.ids()[0]] = 1;
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps { if s.after() is some(to) { ways[to] += 2; } }
+        for to in f.blocks[b].end.next() { ways[to] += 1; }
+    }
+    mut is_now: Map<Id<Word>, Id<Word>> = [:];
+    mut has_changed = false;
+    for b in f.blocks.ids() {
+        while f.blocks[b].end.copy() is .Goto(to, given) {
+            if to == b || ways[to] != 1 { break; }
+            for (param, w) in f.blocks[to].params.zip(given) { is_now[param] = w; }
+            mut steps = f.blocks[b].steps.copy();
+            steps.extend(f.blocks[to].steps.copy());
+            val (params, end) = (f.blocks[b].params.copy(), f.blocks[to].end.copy());
+            f.blocks[b] = Block { params, steps, end };
+            f.blocks[to] = Block { params: [], steps: [], end: .Nowhere };
+            has_changed = true;
+        }
+    }
+    if !has_changed { return false; }
+    if !is_now.is_empty() {
+        for b in f.blocks.ids() {
+            val steps = f.blocks[b].steps.map(fn(s) => s.with_words(fn(w) => last(is_now, w)));
+            val end = f.blocks[b].end.with_words(fn(w) => last(is_now, w));
+            f.blocks[b].steps = steps;
+            f.blocks[b].end = end;
+        }
+    }
+    f.leave_out_unreached();
+    true
+}
+
+/// What stands for a word in the end.
+fn last(is_now: Map<Id<Word>, Id<Word>>, w: Id<Word>) -> Id<Word> {
+    mut now = w;
+    while is_now.get(now) is some(next) { now = next; }
+    now
+}
+
+/// Names the slot in each step that reaches it through its address.
+///
+/// Applies to a word that is the address of a place in a slot. It comes from a function that got the
+/// address and is a part of its caller now.
+///
+/// No program notices it: both are the same memory. If nothing else needs the address afterwards,
+/// other passes can keep the slot in words.
+pub fn known_addresses(mut f: Function) -> Bool {
+    mut known: Map<Id<Word>, (Id<Slot>, Int)> = [:];
+    mut has_changed = false;
+    mut goes_on = true;
+    while goes_on {
+        goes_on = false;
+        for b in f.blocks.ids() {
+            mut steps: List<Step> = [];
+            for s in f.blocks[b].steps {
+                val new = if s.addresses().any(
+                    fn(a) => a.base is .Word(w) && known.contains_key(w),
+                ) {
+                    has_changed = true;
+                    s.with_addresses(fn(a) => named(known, a))
+                } else {
+                    s.copy()
+                };
+                if new is .AddressOf(w, Address { base: .Slot(slot), offset }) {
+                    if !known.contains_key(w) {
+                        known[w] = (slot, offset);
+                        goes_on = true;
+                    }
+                }
+                steps.push(new);
+            }
+            f.blocks[b].steps = steps;
+        }
+    }
+    has_changed
+}
+
+/// The same address, with the slot if it is known.
+fn named(known: Map<Id<Word>, (Id<Slot>, Int)>, a: Address) -> Address {
+    if a.base is .Word(w) && known.get(w) is some((slot, offset)) {
+        return Address { base: .Slot(slot), offset: offset + a.offset };
+    }
+    a.copy()
+}

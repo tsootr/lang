@@ -1,0 +1,113 @@
+Small functions become part of their callers: stack traces, destructors and results stay the same.
+
+== traces-through-copies
+-- src/main.tsr
+struct Note { n: Int }
+impl Drop for Note with Stdio { fn drop(mut self) -> () { println("end {self.n}"); } }
+fn inner(n: Int) -> Int => 10 / n;
+fn middle(n: Int) -> Int with Stdio { val a = Note { n }; inner(n) + a.n }
+fn outer(n: Int) -> Int with Stdio { val b = Note { n: n + 100 }; middle(n) + middle(n + 1) + b.n }
+fn main() -> () with Stdio {
+    println(outer(5));
+    println(isolate(fn() => outer(0)).is_ok());
+    println(isolate(fn() => outer(-1)).is_ok());
+    println(outer(-1));
+}
+
+== copies-in-loops
+-- src/main.tsr
+struct P { x: Int, y: Int }
+impl P {
+    fn sum(self) -> Int => self.x + self.y;
+    fn turn(mut self) -> () { val x = self.x; self.x = -self.y; self.y = x; }
+    fn with_x(self, x: Int) -> P => P { x, ..self };
+}
+fn sign(n: Int) -> Int { if n < 0 { return -1; } if n == 0 { return 0; } 1 }
+fn first(xs: List<Int>) -> Option<Int> => xs.get(0);
+fn or_zero(o: Option<Int>) -> Int => match o { some(n) => n, none => 0 };
+fn count(n: Int) -> Int { mut k = 0; mut left = n; while left > 0 { left = left / 2; k += 1; } k }
+fn fact(n: Int) -> Int => if n <= 1 { 1 } else { n * fact(n - 1) };
+fn is_even(n: Int) -> Bool => n == 0 || is_odd(n - 1);
+fn is_odd(n: Int) -> Bool => n != 0 && is_even(n - 1);
+fn main() -> () with Stdio {
+    mut p = P { x: 1, y: 2 };
+    mut all = 0;
+    for i in -3..6 {
+        p.turn();
+        p = p.with_x(p.sum() + i);
+        all += sign(i) * p.sum() + or_zero(first([i, 2])) + or_zero(first([])) + count(i);
+    }
+    println("{p.x} {p.y} {all} {fact(10)} {is_even(10)} {is_odd(10)}");
+}
+
+== failures-through-copies
+-- src/main.tsr
+@derive(Error, Debug)
+enum Bad { @{ msg: "too low: {n}" } Low(n: Int), @{ msg: "odd" } Odd }
+fn check(n: Int) -> Int fails Bad { if n < 0 { fail .Low(n); } if n % 2 == 1 { fail .Odd; } n / 2 }
+fn twice(n: Int) -> Int fails Bad => try check(try check(n));
+fn shown(n: Int) -> Str { val v = twice(n) catch e { return "{e}"; }; "{v}" }
+fn at(xs: List<Int>, i: Int) -> Int => xs[i];
+fn deep(xs: List<Int>, i: Int) -> Int => at(xs, i) + 1;
+fn main() -> () with Stdio {
+    for n in [-1, 0, 1, 2, 4, 8, 12] { println(shown(n)); }
+    val xs = [1, 2, 3];
+    println(deep(xs, 2));
+    println(isolate(fn() => deep([1], 7)).is_ok());
+    println(deep(xs, 3));
+}
+
+== destructors-in-copies
+-- src/main.tsr
+fn said(what: Str, n: Int) -> () with Stdio {
+    for i in 0..n % 3 { println("{what} {i} of {n}"); }
+    println("{what} {n} {n * 2}");
+    if n > 1000 { said(what, n - 1); }
+}
+struct Note { n: Int }
+impl Drop for Note with Stdio { fn drop(mut self) -> () { said("end", self.n); } }
+fn risky(n: Int) -> Int => 10 / n;
+fn small(n: Int) -> Int with Stdio { val _a = Note { n }; risky(n) }
+fn around(n: Int) -> Int with Stdio { val _b = Note { n: n + 100 }; small(n) + 1 }
+fn most(n: Int) -> Int with Stdio { val _c = Note { n: n + 200 }; around(n) + around(n + 1) }
+fn main() -> () with Stdio {
+    println(most(3));
+    println(isolate(fn() => most(0)).is_ok());
+    println(isolate(fn() => most(-1)).is_ok());
+    println(small(0));
+}
+
+== registers-while-giving-way
+-- src/main.tsr
+import std/sync.{Atomic};
+
+fn mixed(a: Int, b: Int) -> Int => (a * 31 + b) % 1000003;
+fn turned(x: Float, y: Float) -> Float => x * 0.5 + y;
+
+// Without a call in the loop, all of these are only in registers when the task gives way.
+fn work(start: Int, flag: Atomic<Bool>) -> Str {
+    mut (a, b, c, x, y) = (start, start + 1, start + 2, 1.5, 0.25);
+    mut left = 20000000;
+    while left > 0 {
+        a = mixed(a, b);
+        b = mixed(b, c);
+        c = mixed(c, left);
+        x = turned(x, y);
+        y = turned(y, 1.0);
+        left -= 1;
+    }
+    while !flag.load() {}
+    "{start}: {a} {b} {c} {x} {y}"
+}
+
+fn main() -> () with Stdio {
+    val flag = Atomic.new(false);
+    scope {
+        val one = spawn { work(1, flag) };
+        val two = spawn { work(1000, flag) };
+        spawn { flag.store(true); };
+        println(one.join());
+        println(two.join());
+    }
+    println("end");
+}

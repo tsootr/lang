@@ -29,10 +29,11 @@
 //! number of entries, in eight bytes. Each entry has three numbers of four bytes: the address
 //! where the call returns, the one where the function cleans up after a panic, and that of its
 //! line of text. The highest bit of the last number marks a call that stops the panic. Without a place to clean up, or without a line, the number is 0. The entries are
-//! sorted, so that one is found quickly. A line begins with its length, in eight bytes.
+//! sorted, so that one is found quickly. A line begins with its length, in eight bytes. For a call
+//! in the copy of a function, the line of the call that was replaced follows.
 
 import ~/base.{Id, round_up, Sources, Table};
-import ~/lir.{Data};
+import ~/lir.{Data, Inlined};
 import ~/x64.{Piece, Symbol, with_distances};
 
 /// Where the program is loaded. This is the usual address on x86-64.
@@ -53,6 +54,7 @@ pub fn link(
     data: Table<Data>,
     c: (List<Str>, List<Str>),
     sources: Sources,
+    inlined: List<Inlined>,
     name_of: fn(Symbol) -> Str,
 ) -> Bytes {
     val (functions, libraries) = c;
@@ -77,7 +79,7 @@ pub fn link(
     val before_table = round_up(end, 8) - end;
     end += before_table;
     starts[.Sites] = end;
-    val table = sites(pieces, starts, end, sources, name_of);
+    val table = sites(pieces, starts, end, sources, inlined, name_of);
 
     mut out = BytesBuilder.new();
     val size = end + table.len();
@@ -142,6 +144,9 @@ fn start_of(starts: Map<Symbol, Int>, symbol: Symbol) -> Int {
 /// Is added to the length of a line that only the reports of contracts show: the highest bit.
 val HIDDEN: Int = Int.MIN;
 
+/// Is added to the length of a line that another one follows, as `std/runtime` expects it.
+val MORE: Int = 4611686018427387904;
+
 /// The highest bit of four bytes. It is added to the address of the line of a call that stops a
 /// panic, and to the address where a function cleans up if a failed task can cut off the call.
 val MARK: Int = -2147483648;
@@ -152,39 +157,66 @@ fn sites(
     starts: Map<Symbol, Int>,
     start: Int,
     sources: Sources,
+    inlined: List<Inlined>,
     name_of: fn(Symbol) -> Str,
 ) -> Bytes {
-    mut entries: List<(Int, Int, Option<(Str, Bool)>, Bool)> = [];
+    // The lines of a call, and whether only the reports of contracts show it.
+    mut entries: List<(Int, Int, List<Str>, Bool, Bool)> = [];
     for (symbol, piece) in pieces {
         val here = BASE + start_of(starts, symbol);
         for s in piece.sites {
-            val line = s.source.map(fn(source) {
-                val written = sources.origin(source);
-                val at = sources.start(written);
-                val place = "{sources[written.file].name}:{at.line}:{at.column}";
-                ("at {place} in `{name_of(symbol)}`", piece.is_hidden)
-            });
+            // A call in the copy of a function stands for more than one.
+            mut lines: List<Str> = [];
+            mut (source, inside) = (s.source, s.inside);
+            loop {
+                val function = if inside == 0 {
+                    symbol
+                } else {
+                    Symbol.Instance(inlined[inside - 1].function)
+                };
+                if source is some(there) {
+                    val written = sources.origin(there);
+                    val at = sources.start(written);
+                    val place = "{sources[written.file].name}:{at.line}:{at.column}";
+                    lines.push("at {place} in `{name_of(function)}`");
+                }
+                if inside == 0 { break; }
+                source = inlined[inside - 1].at;
+                inside = inlined[inside - 1].outer;
+            }
             val cleanup = s.cleanup.map_or(0, fn(n) => here + n);
             val marked = if s.guarded { cleanup + MARK } else { cleanup };
-            entries.push((here + s.after, marked, line, s.catches));
+            entries.push((here + s.after, marked, lines, piece.is_hidden, s.catches));
         }
     }
     mut (table, texts) = (BytesBuilder.new(), BytesBuilder.new());
     table.put_i64_le(entries.len());
     val first_text = BASE + start + 8 + 12 * entries.len();
     // Calls at the same place share their line.
-    mut known: Map<(Str, Bool), Int> = [:];
-    for (after, cleanup, line, catches) in entries.sorted_by_key(fn(e) => e.0) {
-        val text = match line {
-            some((s, is_hidden)) => known.get((s, is_hidden))
+    mut known: Map<(List<Str>, Bool), Int> = [:];
+    for (after, cleanup, lines, is_hidden, catches) in entries.sorted_by_key(fn(e) => e.0) {
+        val text = if lines.is_empty() {
+            0
+        } else {
+            known.get((lines.copy(), is_hidden))
                 ?? {
                     val at = first_text + texts.len();
-                    texts.put_i64_le(s.len() + (if is_hidden { HIDDEN } else { 0 }));
-                    texts.write(s.to_bytes());
-                    known[(s.copy(), is_hidden)] = at;
+                    for n, s in lines.enumerate() {
+                        val goes_on = n + 1 < lines.len();
+                        texts.put_i64_le(
+                            s.len()
+                                + (if is_hidden { HIDDEN } else { 0 })
+                                + (if goes_on { MORE } else { 0 }),
+                        );
+                        texts.write(s.to_bytes());
+                        // The next line is found at a multiple of 8 bytes from here.
+                        if goes_on {
+                            for _ in s.len()..round_up(s.len(), 8) { texts.write_byte(0); }
+                        }
+                    }
+                    known[(lines.copy(), is_hidden)] = at;
                     at
-                },
-            none => 0,
+                }
         };
         table.put_i32_le(Int32(after));
         table.put_i32_le(Int32(cleanup));

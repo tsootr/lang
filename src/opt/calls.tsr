@@ -1,0 +1,416 @@
+import ~/base.{Along, Id, Span, Table};
+import ~/collect.{Collected, Helper, Instance};
+import ~/lir.{
+    Address,
+    Block,
+    CallSite,
+    End,
+    Function,
+    Inlined,
+    Kind,
+    Lowered,
+    rare_blocks,
+    Slot,
+    Step,
+    Word,
+};
+
+/// The most steps and blocks of a function that is copied, and the most bytes of its slots.
+val MOST_STEPS: Int = 40;
+val MOST_BLOCKS: Int = 24;
+val MOST_MEMORY: Int = 256;
+/// The most steps that only a panic reaches.
+val MOST_RARE: Int = 80;
+/// The same for a function that only one call leads to. Its own code isn't needed afterwards.
+val MOST_STEPS_ONCE: Int = 100;
+val MOST_BLOCKS_ONCE: Int = 60;
+/// A function with more steps than this gets no more copies.
+val LARGE: Int = 5000;
+
+/// A function that can be copied.
+@derive(Copy)
+struct Small {
+    params: List<Id<Word>>,
+    slots: List<(Int, Int)>,
+    kinds: List<Kind>,
+    blocks: Table<Block>,
+    steps: Int,
+    has_loop: Bool,
+    /// Whether it destroys something after a panic.
+    cleans: Bool,
+    is_checked: Bool,
+}
+
+/// Puts small functions into their callers.
+///
+/// Applies to a call of a function that is known and small. The functions are changed from the
+/// innermost ones outwards, so a small function already has the code of those that it calls. The
+/// call becomes a copy of the blocks, with words and slots of their own. A parameter is the
+/// argument, and `return` goes to the rest of the block.
+///
+/// Not to a function that asks for its own frame or calls the system, nor to a call that stops a
+/// panic or can be cut off, because the runtime looks for these frames. Nor to a function whose
+/// calls only the reports of contracts show: they count the frames. A function of the runtime, which
+/// doesn't look at the limit of the stack, gets no code of one that does.
+///
+/// No program notices it. After a panic, a call in the copy goes to the block where the caller cleans
+/// up, or first to that of the copy, which then goes on there. In a stack trace, a call in the
+/// copy stands for both calls: `Inlined` knows them.
+struct Copying {
+    small: Map<Id<Instance>, Small>,
+    go_on: Option<Id<Instance>>,
+    /// The functions that count the frames around them.
+    counting: List<Id<Instance>>,
+    inlined: List<Inlined>,
+    /// The entry for one of a copied function, by its number and that of the call.
+    known: Map<(Id<Instance>, Int, Option<Span>, Int), Int>,
+}
+
+impl Copying {
+    /// Before the first function.
+    fn new(all: Collected) -> Copying => Copying {
+        small: [:],
+        go_on: all.helpers.get(.GoOn),
+        counting: [all.helpers.get(.BrokenContract), all.helpers.get(.ClausePanicked)].filter_map(
+            fn(h) => h,
+        ),
+        inlined: [],
+        known: [:],
+    };
+
+    /// Notes a function that was changed, if it can be copied. `is_once` says that only one call
+    /// leads to it.
+    fn note(mut self, id: Id<Instance>, f: Function, is_once: Bool) -> () {
+        val rare = rare_blocks(f);
+        mut (steps, rare_steps, blocks, cleans) = (0, 0, 0, false);
+        for b in f.blocks.ids() {
+            val count = f.blocks[b].steps.len();
+            if rare[b] { rare_steps += count; } else { steps += count; }
+            if !rare[b] && !(f.blocks[b].end is .Nowhere) { blocks += 1; }
+            for s in f.blocks[b].steps {
+                if self.stays(s) { return; }
+                if s.after().is_some() { cleans = true; }
+            }
+        }
+        val memory = f.slots.ids().map(fn(s) => f.slots[s].size).sum();
+        val (most_steps, most_blocks) = if is_once {
+            (MOST_STEPS_ONCE, MOST_BLOCKS_ONCE)
+        } else {
+            (MOST_STEPS, MOST_BLOCKS)
+        };
+        if f.is_hidden || memory > MOST_MEMORY || rare_steps > MOST_RARE { return; }
+        if steps > most_steps || blocks > most_blocks { return; }
+        mut params: List<Id<Word>> = [];
+        for s in f.blocks[f.blocks.ids()[0]].steps {
+            if s is .Arguments(those) { params = those.copy(); }
+        }
+        self.small[id] = Small {
+            params,
+            slots: f.slots.ids().map(fn(s) => (f.slots[s].size, f.slots[s].align)),
+            kinds: f.words.ids().map(fn(w) => f.words[w].kind),
+            blocks: f.blocks.copy(),
+            steps: steps + rare_steps,
+            has_loop: has_loop(f),
+            cleans,
+            is_checked: f.is_checked,
+        };
+    }
+
+    /// Whether a function with this step isn't copied.
+    fn stays(self, s: Step) -> Bool => match s {
+        .Frame(_) | .System(_, _) | .Local(_, _) | .Land(_, _) => true,
+        .Call(_, callee, _, site) => {
+            val counts = match callee {
+                .Instance(id) => self.counting.contains(id),
+                .At(_) | .Fixed(_) => false,
+            };
+            counts || site.catches || site.guarded
+        }
+        _ => false,
+    };
+
+    /// Replaces the calls in a function that can be.
+    fn change(mut self, mut f: Function) -> Bool {
+        val asks_frame = f.blocks.ids().any(
+            fn(b) => f.blocks[b].steps.any(fn(s) => s is .Frame(_)),
+        );
+        val rare = rare_blocks(f);
+        mut size = f.blocks.ids().map(fn(b) => f.blocks[b].steps.len()).sum();
+        mut has_changed = false;
+        for b in f.blocks.ids() {
+            // A call for a panic runs at most once.
+            if rare[b] { continue; }
+            // From the last one on, because the steps after a call go to another block.
+            for n in (0..f.blocks[b].steps.len()).to_list().reversed() {
+                val id = match f.blocks[b].steps[n] {
+                    .Call(_, .Instance(id), _, site) if !site.catches && !site.guarded => id,
+                    _ => continue,
+                };
+                if self.small.get(id) is some(from) {
+                    if !fits(f.is_checked, asks_frame, from) || size > LARGE { continue; }
+                    size += from.steps;
+                } else {
+                    continue;
+                }
+                self.put(&f, b, n, id);
+                has_changed = true;
+            }
+        }
+        if has_changed { f.leave_out_unreached(); }
+        has_changed
+    }
+
+    /// Puts a copy of a function in the place of the step `n`, which calls it.
+    fn put(mut self, mut f: Function, b: Id<Block>, n: Int, id: Id<Instance>) -> () {
+        val old = f.blocks[b].copy();
+        val (result, given, call) = match old.steps[n] {
+            .Call(w, _, those, site) => (w, those.copy(), site),
+            _ => panic("only calls are replaced"),
+        };
+        val rest = f.blocks.add(Block {
+            params: result.map_or([], fn(w) => [w]),
+            steps: old.steps.slice(n + 1..old.steps.len()),
+            end: old.end.copy(),
+        });
+        val from = self.small.get(id).map(fn(s) => s.copy()) ?? panic("the function was noted");
+        val count = from.blocks.len();
+        val new_blocks = (0..count).to_list().map(fn(i) => f.blocks.next_after(i));
+        mut words: List<Id<Word>> = [];
+        for kind in from.kinds { words.push(f.words.add(Word { kind })); }
+        for (param, w) in from.params.zip(given) { words[param.index()] = w; }
+        mut slots: List<Id<Slot>> = [];
+        for (size, align) in from.slots { slots.push(f.slots.add(Slot { size, align })); }
+        val go_on = self.go_on;
+        mut copies: List<Block> = [];
+        for x in from.blocks.ids() {
+            mut steps: List<Step> = [];
+            // An arm of a `match` that never runs can return nothing where the caller wants a word.
+            mut missing: Option<Id<Word>> = none;
+            mut end = match from.blocks[x].end {
+                .Return(w) => {
+                    val value = match (result, w) {
+                        (none, _) => none,
+                        (some(_), some(one)) => some(words[one.index()]),
+                        (some(wanted), none) => {
+                            missing = some(f.words.add(Word { kind: f.words[wanted].kind }));
+                            missing
+                        }
+                    };
+                    End.Goto(rest, value.map_or([], fn(one) => [one]))
+                }
+                _ => from.blocks[x].end.with_words(fn(w) => words[w.index()]).with_blocks(
+                    fn(to) => new_blocks[to.index()],
+                ),
+            };
+            for s in from.blocks[x].steps {
+                if s is .Arguments(_) { continue; }
+                // The runtime would only come back to the block of the caller, in the same frame.
+                if s is .Call(_, .Instance(callee), _, _) && some(callee) == go_on {
+                    if call.after is some(after) {
+                        end = .Goto(after, []);
+                        break;
+                    }
+                }
+                steps.push(s.with_words(fn(w) => words[w.index()]).with_addresses(
+                    fn(a) => match a.base {
+                        .Slot(slot) => Address {
+                            base: .Slot(slots[slot.index()]),
+                            offset: a.offset,
+                        },
+                        _ => a.copy(),
+                    },
+                ));
+            }
+            if missing is some(w) { steps.push(.Number(to: w, value: 0)); }
+            copies.push(Block {
+                params: from.blocks[x].params.map(fn(w) => words[w.index()]),
+                steps,
+                end,
+            });
+        }
+        for c in copies {
+            mut steps: List<Step> = [];
+            for s in c.steps {
+                match s {
+                    .Call(to, callee, arguments, site) => {
+                        val after = match site.after {
+                            some(own_one) => some(new_blocks[own_one.index()]),
+                            none => call.after,
+                        };
+                        val inside = self.inside(id, site.inside, call);
+                        steps.push(
+                            .Call(
+                                to,
+                                callee,
+                                arguments: arguments.copy(),
+                                site: CallSite { after, inside, ..site },
+                            ),
+                        );
+                    }
+                    _ => steps.push(s.copy()),
+                }
+            }
+            _ = f.blocks.add(Block { params: c.params.copy(), steps, end: c.end.copy() });
+        }
+        f.blocks[b] = Block {
+            params: old.params.copy(),
+            steps: old.steps.slice(0..n),
+            end: .Goto(new_blocks[0], []),
+        };
+    }
+
+    /// The number for a call in a copy of `function`. There, it had the number `old`.
+    fn inside(mut self, function: Id<Instance>, old: Int, call: CallSite) -> Int {
+        val key = (function, old, call.at, call.inside);
+        if self.known.get(key) is some(n) { return n; }
+        val new = if old == 0 {
+            Inlined { function, at: call.at, outer: call.inside }
+        } else {
+            val before = self.inlined[old - 1];
+            Inlined { outer: self.inside(function, before.outer, call), ..before }
+        };
+        self.inlined.push(new);
+        val n = self.inlined.len();
+        self.known[key] = n;
+        n
+    }
+}
+
+/// Whether a copy does the same in a caller. `asks_frame` says that the caller asks for its own
+/// frame, as one with a scope does.
+fn fits(is_checked: Bool, asks_frame: Bool, small: Small) -> Bool {
+    // When a scope is stopped, the runtime looks for its frame before it runs a block there. That
+    // of the function comes before the scope.
+    if asks_frame && small.cleans { return false; }
+    // One that doesn't look at the limit has only the room below it.
+    if !is_checked { return !small.is_checked; }
+    // A loop of the runtime never gives way to another task, because it can have the lock. In the
+    // caller it would.
+    small.is_checked || !small.has_loop
+}
+
+/// Whether a block can come again.
+fn has_loop(f: Function) -> Bool {
+    // 1 on the way to a block, and 2 when all after it was seen.
+    mut state: Along<Block, Int> = Along.new(f.blocks, fn(_, _) => 0);
+    val first = f.blocks.ids()[0];
+    mut open = [(first, f.blocks[first].leads_to())];
+    state[first] = 1;
+    while open.pop() is some((b, mut left)) {
+        match left.pop() {
+            some(to) => {
+                open.push((b, left));
+                if state[to] == 1 { return true; }
+                if state[to] == 0 {
+                    state[to] = 1;
+                    open.push((to, f.blocks[to].leads_to()));
+                }
+            }
+            none => state[b] = 2,
+        }
+    }
+    false
+}
+
+/// The positions of the functions, each after those that it calls. Of functions that call each
+/// other, one comes first.
+pub fn innermost_first(p: Lowered) -> List<Int> {
+    val at = positions(p);
+    mut seen = List.filled(false, p.functions.len());
+    mut order: List<Int> = [];
+    for start in 0..p.functions.len() {
+        mut open = [(start, false)];
+        while open.pop() is some((n, is_done)) {
+            if is_done {
+                order.push(n);
+                continue;
+            }
+            if seen[n] { continue; }
+            seen[n] = true;
+            open.push((n, true));
+            for id in calls_of(p.functions[n].1) {
+                if at.get(id) is some(to) && !seen[to] { open.push((to, false)); }
+            }
+        }
+    }
+    order
+}
+
+/// Where each function is.
+fn positions(p: Lowered) -> Map<Id<Instance>, Int> {
+    mut at: Map<Id<Instance>, Int> = [:];
+    for n in 0..p.functions.len() { at[p.functions[n].0] = n; }
+    at
+}
+
+/// The functions that a function calls directly.
+fn calls_of(f: Function) -> List<Id<Instance>> => f.blocks.ids().flat_map(
+    fn(b) => f.blocks[b].steps.filter_map(
+        fn(s) => match s {
+            .Call(_, .Instance(id), _, _) => some(id),
+            _ => none,
+        },
+    ),
+);
+
+/// The functions whose address a function needs.
+fn addresses_of(f: Function) -> List<Id<Instance>> => f.blocks.ids().flat_map(
+    fn(b) => f.blocks[b].steps.flat_map(
+        fn(s) => s.addresses().filter_map(
+            fn(a) => match a.base {
+                .Code(id) => some(id),
+                _ => none,
+            },
+        ),
+    ),
+);
+
+/// The functions whose address is in the memory of the program.
+fn in_data(p: Lowered) -> List<Id<Instance>> => p.data.ids().flat_map(
+    fn(d) => match p.data[d].content {
+        .Bytes(_, links) => links.filter_map(
+            fn((_, to)) => match to {
+                .Code(id) => some(id),
+                .Data(_) => none,
+            },
+        ),
+        .Zeros(_) => [],
+    },
+);
+
+/// The functions that the program needs, whatever calls them.
+fn roots(all: Collected, p: Lowered) -> List<Id<Instance>> {
+    mut those = in_data(p);
+    those.push(all.entry);
+    for h in [Helper.StartProgram, .AtLimit, .EndProcess] {
+        if all.helpers.get(h) is some(id) { those.push(id); }
+    }
+    those
+}
+
+/// The functions that only one call leads to, and nothing else.
+pub fn called_once(all: Collected, p: Lowered) -> Set<Id<Instance>> {
+    mut counts: Map<Id<Instance>, Int> = [:];
+    for id in roots(all, p) { counts[id] = 2; }
+    for (_, f) in p.functions {
+        for id in calls_of(f) { counts[id] = (counts.get(id) ?? 0) + 1; }
+        for id in addresses_of(f) { counts[id] = 2; }
+    }
+    mut once: Set<Id<Instance>> = Set.new();
+    for (id, n) in counts { if n == 1 { _ = once.insert(id); } }
+    once
+}
+
+/// Leaves out the functions that nothing leads to any more.
+pub fn leave_out_uncalled(all: Collected, mut p: Lowered) -> () {
+    val at = positions(p);
+    mut needed: Set<Id<Instance>> = Set.new();
+    mut waiting = roots(all, p);
+    while waiting.pop() is some(id) {
+        if !needed.insert(id) { continue; }
+        val n = at.get(id) ?? continue;
+        waiting.extend(calls_of(p.functions[n].1));
+        waiting.extend(addresses_of(p.functions[n].1));
+    }
+    p.functions.retain(fn(f) => needed.contains(f.0));
+}

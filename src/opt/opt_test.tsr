@@ -54,7 +54,8 @@ impl Written {
     fn after(mut self, pass: Pass) -> Str {
         val all = collected_of("fn main() -> () \{ \}");
         check(all, self.f);
-        _ = pass.change(&self.f);
+        mut calls = Copying.new(all);
+        _ = pass.change(&self.f, &calls);
         check(all, self.f);
         val lines = self.f.show(all).lines().filter(fn(l) => !l.starts_with("    slot"));
         lines.slice(1..lines.len()).map(fn(l) => l.trim()).join("\n")
@@ -324,4 +325,141 @@ test "only steps without an effect go away" {
 test "each pass is known by its name" {
     for p in PASSES { expect(Pass.named(p.name()) == some(p)); }
     expect(Pass.named("nothing") == none);
+}
+
+test "a block that only one jump leads to is put at its end" {
+    mut t = Written.new();
+    val (w, b) = (t.words(4), t.blocks(4));
+    t.write(b[0], [.Arguments([w[0]])], .Goto(b[1], [w[0]]));
+    t.f.blocks[b[1]] = Block {
+        params: [w[1]],
+        steps: [.Compute(w[2], w[1], .Add, w[1])],
+        end: .If(w[2], then: b[2], other: b[3]),
+    };
+    // Two ways lead to the last one.
+    t.write(b[2], [], .Goto(b[3], []));
+    t.write(b[3], [], .Return(some(w[2])));
+    expect(t.after(.Blocks) == """
+        block 0:
+        w0 = the arguments
+        w2 = w0 + w0
+        if w2 block 1 else block 2
+        block 1:
+        goto block 2
+        block 2:
+        return w2""");
+}
+
+test "a step names the slot whose address it has" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(4), t.slot(24), t.blocks(1));
+    val there = Address { base: .Word(w[1]), offset: 8 };
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0]]),
+            .AddressOf(w[1], s.plus(8)),
+            .AddressOf(w[2], there),
+            .Store(Address { base: .Word(w[2]), offset: 0 }, w[0], .Eight),
+            .Load(w[3], there, .Eight, signed: false),
+        ],
+        .Return(some(w[3])),
+    );
+    expect(t.after(.Addresses) == """
+        block 0:
+        w0 = the arguments
+        w1 = address [slot 0 + 8]
+        w2 = address [slot 0 + 16]
+        64 bits [slot 0 + 16] = w0
+        w3 = 64 bits [slot 0 + 16]
+        return w3""");
+}
+
+/// Whether a function with these steps is copied, if `is_once` says that only one call leads to it.
+fn is_copied(steps: List<Step>, is_once: Bool) -> Bool {
+    val all = collected_of("fn main() -> () \{ \}");
+    mut t = Written.new();
+    _ = t.words(200);
+    val b = t.blocks(1);
+    t.write(b[0], steps.copy(), .Return(none));
+    mut calls = Copying.new(all);
+    calls.note(all.entry, t.f, is_once);
+    calls.small.contains_key(all.entry)
+}
+
+test "a function that needs its own frame isn't copied" {
+    mut t = Written.new();
+    val w = t.words(200);
+    expect(is_copied([.Number(w[0], 1)], is_once: false));
+    expect(!is_copied([.Frame(w[0])], is_once: false));
+    expect(!is_copied([.Number(w[0], 1), .System(w[1], [w[0]])], is_once: false));
+    expect(!is_copied([.Local(w[0], 0)], is_once: true));
+    val catches = CallSite { catches: true, ..quiet_site() };
+    val guarded = CallSite { guarded: true, ..quiet_site() };
+    for site in [catches, guarded] {
+        val steps: List<Step> = [
+            .Number(w[0], 1),
+            .Call(to: none, callee: .At(w[0]), arguments: [], site),
+        ];
+        expect(!is_copied(steps, is_once: false));
+    }
+}
+
+test "a large function is copied only if nothing else calls it" {
+    mut t = Written.new();
+    val w = t.words(200);
+    val steps = fn(count: Int) => (0..count).to_list().map(fn(n) => Step.Number(w[n], n));
+    expect(is_copied(steps(40), is_once: false));
+    expect(!is_copied(steps(41), is_once: false));
+    expect(is_copied(steps(100), is_once: true));
+    expect(!is_copied(steps(101), is_once: true));
+}
+
+/// A small function that does nothing.
+fn small(has_loop: Bool, cleans: Bool, is_checked: Bool) -> Small => Small {
+    params: [],
+    slots: [],
+    kinds: [],
+    blocks: Table.new(),
+    steps: 0,
+    has_loop,
+    cleans,
+    is_checked,
+};
+
+test "a caller gets only copies that do the same there" {
+    // One of the runtime has only the room below the limit.
+    expect(
+        !fits(
+            is_checked: false,
+            asks_frame: false,
+            small: small(has_loop: false, cleans: false, is_checked: true),
+        ),
+    );
+    expect(fits(
+        is_checked: false,
+        asks_frame: false,
+        small: small(has_loop: true, cleans: true, is_checked: false),
+    ));
+    // A loop of the runtime doesn't give way.
+    expect(
+        !fits(
+            is_checked: true,
+            asks_frame: false,
+            small: small(has_loop: true, cleans: false, is_checked: false),
+        ),
+    );
+    expect(fits(
+        is_checked: true,
+        asks_frame: false,
+        small: small(has_loop: true, cleans: true, is_checked: true),
+    ));
+    // The runtime looks for the frame of a scope.
+    expect(
+        !fits(
+            is_checked: true,
+            asks_frame: true,
+            small: small(has_loop: false, cleans: true, is_checked: true),
+        ),
+    );
 }
