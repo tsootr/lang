@@ -42,76 +42,6 @@ impl Builder {
         if self.asserted(p, body, e) is some(done) { return done; }
         val outside = self.now.in_use.len();
         val v = match body.exprs[e].kind {
-            .Closure(c) => try self.closure(p, body, c, e),
-            .Function(f, types) => self.make(.Function(.Declared(f, types)), ty, at, e),
-            .Maker(variant) => self.make(.Function(.Maker(variant)), ty, at, e),
-            .Numbered(f) => self.make(.Function(.Numbered(f)), ty, at, e),
-            .AsFunction(of) => {
-                val v = try self.value(p, body, of);
-                self.make(.AsFunction(v), ty, at, e)
-            }
-            .CallValue(f, arguments) => try self.call_value(p, body, f, arguments, e),
-            .Unit => self.unit(p, at, e),
-            .Number(n) => self.make(.Literal(.Number(n)), ty, at, e),
-            .Fraction(x) => self.make(.Literal(.Fraction(x)), ty, at, e),
-            .Bool(b) => self.make(.Literal(.Bool(b)), ty, at, e),
-            .Char(c) => self.make(.Literal(.Char(c)), ty, at, e),
-            .Duration(n) => self.make(.Literal(.Duration(n)), ty, at, e),
-            .Bytes(b) => self.make(.Literal(.Bytes(b)), ty, at, e),
-            .Text(parts, values) => try self.text(p, body, parts, values, e),
-            .Local(_)
-                | .Constant(_)
-                | .Old(_)
-                | .Field(_, _)
-                | .Inside(_)
-                | .Held(_)
-                | .Element(_, _)
-                | .Subscript(_, _, _, _, _) => {
-                val place = try self.place(p, body, e);
-                self.make(.Use(place), ty, at, e)
-            }
-            .BlockConstant(b, i, types) => {
-                self.make(.Constant(.OfBlock(b, i, types)), ty, at, e)
-            }
-            .TraitConstant(d, i, types) => {
-                self.make(.Constant(.OfTrait(d, i, types)), ty, at, e)
-            }
-            .Length(q) => self.make(.Constant(.Length(q)), ty, at, e),
-            .Tuple(parts) => {
-                val values = try self.taken(p, body, parts.enumerate());
-                self.make(.Make(values), ty, at, e)
-            }
-            .List(items) => {
-                val values = try self.taken(p, body, items.enumerate());
-                self.on_collection(.List, values, ty, at, e)
-            }
-            .Repeated(of) => try self.repeated_value(p, body, of, e),
-            .Map(entries) => try self.map(p, body, entries, e),
-            .Range(from, to, closed) => try self.range(p, body, from, to, closed, e),
-            .Slice(of, from, to, closed) => try self.slice(p, body, of, from, to, closed, e),
-            .Entry(map, key) => try self.entry_copy(p, body, map, key, e),
-            .Indexed(of, f, types, key) => {
-                val all: List<Operand> = [(0, of, .Borrow), (1, key, .Borrow)];
-                val waiting = try self.waiting(p, body, all);
-                self.make(.Call(f, types, self.all_now(p, body, waiting)), ty, at, e)
-            }
-            .In(value, of, f, types) => {
-                val all: List<Operand> = [(1, value, .Borrow), (0, of, .Borrow)];
-                val waiting = try self.waiting(p, body, all);
-                self.make(.Call(f, types, self.all_now(p, body, waiting)), ty, at, e)
-            }
-            .Struct(values, rest) => try self.struct_value(p, body, values, rest, e),
-            .Variant(n, values) => {
-                val fields = try self.taken(p, body, values);
-                self.make(.Variant(n, fields), ty, at, e)
-            }
-            .Negate(of, sign) => {
-                val v = try self.value(p, body, of);
-                self.make(.Single(.Negate, v), ty, sign, e)
-            }
-            .Not(of) => try self.single(p, body, .Not, of, e),
-            .Invert(of) => try self.single(p, body, .Invert, of, e),
-            .Convert(of) => try self.single(p, body, .Convert, of, e),
             .Arithmetic(left, operator, right) => {
                 val (l, r) = try self.sides(p, body, left, right);
                 self.make(.Arithmetic(l, operator, r), ty, body.exprs[right].at, e)
@@ -120,146 +50,33 @@ impl Builder {
                 val (l, r) = try self.sides(p, body, left, right);
                 self.make(.Compare(l, comparison, r), ty, at, e)
             }
-            .Order(of, comparison) => {
-                val v = try self.value(p, body, of);
-                self.make(.Order(v, comparison), ty, at, e)
-            }
             .Both(left, right) => try self.shortened(p, body, left, right, goes_on: true, e),
             .Either(left, right) => try self.shortened(p, body, left, right, goes_on: false, e),
+            .If(condition, then, other) => {
+                try self.condition(p, body, condition, then, other, into: some(ty), e)
+            }
             .Call(f, types, _, none, arguments) if is_field_default(p, f) => {
                 val (of, n) = field_of_default(body, types, arguments);
                 self.make(.LeftOut(.Field(of, n)), ty, at, e)
             }
             .Call(f, types, name, receiver, arguments) => {
-                if self.now.again is some(to) && to.function == f {
-                    try self.jump_back(p, body, to, types, receiver, arguments, e);
-                    return none;
-                }
-                val v = try self.arguments(p, body, f, types, receiver, arguments, e);
-                val errors = self.instance(p, p.functions[f].errors, body.arguments[types]);
-                // A trace names a call through a capability like any other: from its start.
-                val place = match receiver {
-                    some(r) if body.exprs[r].kind is .Implementation(_) => body.exprs[r].at,
-                    _ => name,
-                };
-                try self.called(p, body, .Call(f, types, v), errors, place, e)
+                try self.call(p, body, f, types, name, receiver, arguments, e)
             }
-            .CallKnown(_, name, argument) => {
-                val v = try self.lent(p, body, argument, .Borrow);
-                val read = self.now(p, body, argument, v);
-                self.make(.Print(read), ty, name, e)
-            }
-            .If(condition, then, other) => {
-                try self.condition(p, body, condition, then, other, into: some(ty), e)
-            }
-            .While(id, condition, block) => {
-                try self.repeated(p, body, id, condition, block);
-                self.unit(p, at, e)
-            }
-            .Loop(id, block) => try self.endless(p, body, id, block, e),
-            .For(form) => {
-                try self.each(p, body, form, e);
-                self.unit(p, at, e)
-            }
-            .Break(id, given) => {
-                self.break_out(p, body, id, given, e);
-                return none;
-            }
-            .Continue(id) => {
-                self.next_pass(p, body, id, e);
-                return none;
-            }
-            .Yield(of) => {
-                val place = try self.place(p, body, of);
-                self.step(.Yield(place), at, of);
-                self.unit(p, at, e)
-            }
-            .Block(statements, value) => {
-                try self.statements(p, body, statements, e);
-                match value {
-                    some(v) if ty != p.types.known.unit => try self.value(p, body, v),
-                    some(v) => {
-                        try self.effect(p, body, v);
-                        self.unit(p, at, e)
-                    }
-                    none => self.unit(p, at, e),
-                }
-            }
-            .Return(value) => {
-                val v = match value {
-                    some(v) => try self.value(p, body, v),
-                    none => self.unit(p, at, e),
-                };
-                // A stack trace shows the value where the variables end.
-                val end = value.map_or(at, fn(x) => body.exprs[x].at);
-                self.leave(p, body, v, end, e, .Normal);
-                return none;
-            }
-            .Match(value, arms, changes) => {
-                val into = if ty == p.types.known.unit { none } else { some(ty) };
-                try self.matched(p, body, value, arms, changes, into, e)
-            }
-            .Is(_, _, _) => try self.truth(p, body, e),
-            .Try(value, ways, context) => try self.passed_on(p, body, value, ways, context),
-            .Fail(error, ways) => {
-                self.failed(p, body, error, ways, e);
-                return none;
-            }
-            .Catch(value, errors, handler) => {
-                try self.caught(p, body, value, errors, handler, e)
-            }
-            .AsErrors(of) => {
-                val v = try self.value(p, body, of);
-                self.make(.Widen(v), ty, at, e)
-            }
-            .TryOption(of) => try self.there(p, body, of, e),
-            .OrElse(left, right) => try self.or_else(p, body, left, right, e),
-            .IfSome(of, value, wraps) => try self.if_some(p, body, of, value, wraps, e),
-            .Compiled(value) => self.compiled(p, body, value, e),
-            .Embedded(path, as_text) => {
-                val content = p.packages.content_embedded(p.packages.file_at(at), path);
-                val content_as: Literal = if as_text {
-                    .Text(Str.from_utf8(content) catch { _ => panic("`check` has looked at it") })
-                } else {
-                    .Bytes(content)
-                };
-                self.make(.Literal(content_as), ty, at, e)
-            }
-            .Type(t) => self.make(.Constant(.Type(t)), ty, at, e),
-            .Quote(texts, places, values) => {
-                val v = try self.all_lent(p, body, values);
-                self.make(.Quote(texts.copy(), places.copy(), v), ty, at, e)
-            }
-            .Template(_, _, _) => panic("`check` has put calls there"),
-            .Implementation(d) => self.make(.Provided(d), ty, at, e),
-            .Provided(f, types) => self.make(.Function(.Provided(f, types)), ty, at, e),
-            .Using(all, block) => try self.using(p, body, all, block),
-            .AsTrait(of) => {
-                val v = try self.value(p, body, of);
-                self.make(.AsTrait(v), ty, at, e)
-            }
-            .AsOption(of) => {
-                val v = try self.value(p, body, of);
-                self.make(.Variant(SOME, [v]), ty, at, e)
-            }
-            .Rows(r) => {
-                try self.rows(p, body, r, e);
-                self.unit(p, at, e)
-            }
-            .Captured(call) => try self.captured(p, body, call, e),
-            .ExpectMatch(value, q) => try self.expected(p, body, value, .Match(q), e),
-            .ExpectError(value, errors) => {
-                try self.expected(p, body, value, .Error(errors.copy()), e)
-            }
-            .AllHold(all) => try self.all_hold(p, body, all, e),
-            .Scope(name, value, errors) => try self.scope_of_tasks(p, body, name, value, errors, e),
-            .Spawn(s) => try self.spawned(p, body, s, e),
-            .Race(tasks) => try self.race(p, body, tasks, e),
-            .Timeout(time, value, errors) => try self.timed(p, body, time, value, errors, e),
-            .Select(arms) => try self.selected(p, body, arms, e),
-            .AsList(_) => panic("an array is only lent as a list (R0630)"),
-            .Wrong(_) => panic("a program with errors isn't lowered"),
+            _ => try self.by_form(p, body, e),
         };
+        some(self.without_temporaries(p, body, v, outside, e))
+    }
+
+    /// Ends the temporary locals that came into use since there were `outside`, and gives the value
+    /// of the expression.
+    fn without_temporaries(
+        mut self,
+        p: Program,
+        body: Body,
+        v: Id<Value>,
+        outside: Int,
+        e: Id<Expr>,
+    ) -> Id<Value> {
         // R0451: what the closures of a chain borrow is borrowed until it is used up.
         val kept = if keeps_closures(p, body, e) {
             self.locals_since(outside).filter(fn(l) => self.now.borrowed.contains(l))
@@ -269,7 +86,245 @@ impl Builder {
         self.now.in_use.retain(fn(x) => x.local().map_or(true, fn(l) => !kept.contains(l)));
         val result = self.undo_behind(p, body, v, outside, end_of(body, e), e, .Normal);
         for l in kept { self.now.in_use.push(.Local(l)); }
-        some(result)
+        result
+    }
+
+    /// The value of an expression that isn't part of a chain. It needs a lot of stack, which the
+    /// many parts of a chain don't have.
+    fn by_form(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Id<Value>> {
+        val at = body.exprs[e].at;
+        val ty = body.exprs[e].ty;
+        some(
+            match body.exprs[e].kind {
+                .Closure(c) => try self.closure(p, body, c, e),
+                .Function(f, types) => self.make(.Function(.Declared(f, types)), ty, at, e),
+                .Maker(variant) => self.make(.Function(.Maker(variant)), ty, at, e),
+                .Numbered(f) => self.make(.Function(.Numbered(f)), ty, at, e),
+                .AsFunction(of) => {
+                    val v = try self.value(p, body, of);
+                    self.make(.AsFunction(v), ty, at, e)
+                }
+                .CallValue(f, arguments) => try self.call_value(p, body, f, arguments, e),
+                .Unit => self.unit(p, at, e),
+                .Number(n) => self.make(.Literal(.Number(n)), ty, at, e),
+                .Fraction(x) => self.make(.Literal(.Fraction(x)), ty, at, e),
+                .Bool(b) => self.make(.Literal(.Bool(b)), ty, at, e),
+                .Char(c) => self.make(.Literal(.Char(c)), ty, at, e),
+                .Duration(n) => self.make(.Literal(.Duration(n)), ty, at, e),
+                .Bytes(b) => self.make(.Literal(.Bytes(b)), ty, at, e),
+                .Text(parts, values) => try self.text(p, body, parts, values, e),
+                .Local(_)
+                    | .Constant(_)
+                    | .Old(_)
+                    | .Field(_, _)
+                    | .Inside(_)
+                    | .Held(_)
+                    | .Element(_, _)
+                    | .Subscript(_, _, _, _, _) => {
+                    val place = try self.place(p, body, e);
+                    self.make(.Use(place), ty, at, e)
+                }
+                .BlockConstant(b, i, types) => {
+                    self.make(.Constant(.OfBlock(b, i, types)), ty, at, e)
+                }
+                .TraitConstant(d, i, types) => {
+                    self.make(.Constant(.OfTrait(d, i, types)), ty, at, e)
+                }
+                .Length(q) => self.make(.Constant(.Length(q)), ty, at, e),
+                .Tuple(parts) => {
+                    val values = try self.taken(p, body, parts.enumerate());
+                    self.make(.Make(values), ty, at, e)
+                }
+                .List(items) => {
+                    val values = try self.taken(p, body, items.enumerate());
+                    self.on_collection(.List, values, ty, at, e)
+                }
+                .Repeated(of) => try self.repeated_value(p, body, of, e),
+                .Map(entries) => try self.map(p, body, entries, e),
+                .Range(from, to, closed) => try self.range(p, body, from, to, closed, e),
+                .Slice(of, from, to, closed) => try self.slice(p, body, of, from, to, closed, e),
+                .Entry(map, key) => try self.entry_copy(p, body, map, key, e),
+                .Indexed(of, f, types, key) => {
+                    val all: List<Operand> = [(0, of, .Borrow), (1, key, .Borrow)];
+                    val waiting = try self.waiting(p, body, all);
+                    self.make(.Call(f, types, self.all_now(p, body, waiting)), ty, at, e)
+                }
+                .In(value, of, f, types) => {
+                    val all: List<Operand> = [(1, value, .Borrow), (0, of, .Borrow)];
+                    val waiting = try self.waiting(p, body, all);
+                    self.make(.Call(f, types, self.all_now(p, body, waiting)), ty, at, e)
+                }
+                .Struct(values, rest) => try self.struct_value(p, body, values, rest, e),
+                .Variant(n, values) => {
+                    val fields = try self.taken(p, body, values);
+                    self.make(.Variant(n, fields), ty, at, e)
+                }
+                .Negate(of, sign) => {
+                    val v = try self.value(p, body, of);
+                    self.make(.Single(.Negate, v), ty, sign, e)
+                }
+                .Not(of) => try self.single(p, body, .Not, of, e),
+                .Invert(of) => try self.single(p, body, .Invert, of, e),
+                .Convert(of) => try self.single(p, body, .Convert, of, e),
+                .Order(of, comparison) => {
+                    val v = try self.value(p, body, of);
+                    self.make(.Order(v, comparison), ty, at, e)
+                }
+                .CallKnown(_, name, argument) => {
+                    val v = try self.lent(p, body, argument, .Borrow);
+                    val read = self.now(p, body, argument, v);
+                    self.make(.Print(read), ty, name, e)
+                }
+                .While(id, condition, block) => {
+                    try self.repeated(p, body, id, condition, block);
+                    self.unit(p, at, e)
+                }
+                .Loop(id, block) => try self.endless(p, body, id, block, e),
+                .For(form) => {
+                    try self.each(p, body, form, e);
+                    self.unit(p, at, e)
+                }
+                .Break(id, given) => {
+                    self.break_out(p, body, id, given, e);
+                    return none;
+                }
+                .Continue(id) => {
+                    self.next_pass(p, body, id, e);
+                    return none;
+                }
+                .Yield(of) => {
+                    val place = try self.place(p, body, of);
+                    self.step(.Yield(place), at, of);
+                    self.unit(p, at, e)
+                }
+                .Block(statements, value) => {
+                    try self.statements(p, body, statements, e);
+                    match value {
+                        some(v) if ty != p.types.known.unit => try self.value(p, body, v),
+                        some(v) => {
+                            try self.effect(p, body, v);
+                            self.unit(p, at, e)
+                        }
+                        none => self.unit(p, at, e),
+                    }
+                }
+                .Return(value) => {
+                    val v = match value {
+                        some(v) => try self.value(p, body, v),
+                        none => self.unit(p, at, e),
+                    };
+                    // A stack trace shows the value where the variables end.
+                    val end = value.map_or(at, fn(x) => body.exprs[x].at);
+                    self.leave(p, body, v, end, e, .Normal);
+                    return none;
+                }
+                .Match(value, arms, changes) => {
+                    val into = if ty == p.types.known.unit { none } else { some(ty) };
+                    try self.matched(p, body, value, arms, changes, into, e)
+                }
+                .Is(_, _, _) => try self.truth(p, body, e),
+                .Try(value, ways, context) => try self.passed_on(p, body, value, ways, context),
+                .Fail(error, ways) => {
+                    self.failed(p, body, error, ways, e);
+                    return none;
+                }
+                .Catch(value, errors, handler) => {
+                    try self.caught(p, body, value, errors, handler, e)
+                }
+                .AsErrors(of) => {
+                    val v = try self.value(p, body, of);
+                    self.make(.Widen(v), ty, at, e)
+                }
+                .TryOption(of) => try self.there(p, body, of, e),
+                .OrElse(left, right) => try self.or_else(p, body, left, right, e),
+                .IfSome(of, value, wraps) => try self.if_some(p, body, of, value, wraps, e),
+                .Compiled(value) => self.compiled(p, body, value, e),
+                .Embedded(path, as_text) => {
+                    val content = p.packages.content_embedded(p.packages.file_at(at), path);
+                    val content_as: Literal = if as_text {
+                        .Text(
+                            Str.from_utf8(content) catch { _ => panic("`check` has looked at it") },
+                        )
+                    } else {
+                        .Bytes(content)
+                    };
+                    self.make(.Literal(content_as), ty, at, e)
+                }
+                .Type(t) => self.make(.Constant(.Type(t)), ty, at, e),
+                .Quote(texts, places, values) => {
+                    val v = try self.all_lent(p, body, values);
+                    self.make(.Quote(texts.copy(), places.copy(), v), ty, at, e)
+                }
+                .Template(_, _, _) => panic("`check` has put calls there"),
+                .Implementation(d) => self.make(.Provided(d), ty, at, e),
+                .Provided(f, types) => self.make(.Function(.Provided(f, types)), ty, at, e),
+                .Using(all, block) => try self.using(p, body, all, block),
+                .AsTrait(of) => {
+                    val v = try self.value(p, body, of);
+                    self.make(.AsTrait(v), ty, at, e)
+                }
+                .AsOption(of) => {
+                    val v = try self.value(p, body, of);
+                    self.make(.Variant(SOME, [v]), ty, at, e)
+                }
+                .Rows(r) => {
+                    try self.rows(p, body, r, e);
+                    self.unit(p, at, e)
+                }
+                .Captured(call) => try self.captured(p, body, call, e),
+                .ExpectMatch(value, q) => try self.expected(p, body, value, .Match(q), e),
+                .ExpectError(value, errors) => {
+                    try self.expected(p, body, value, .Error(errors.copy()), e)
+                }
+                .AllHold(all) => try self.all_hold(p, body, all, e),
+                .Scope(name, value, errors) => try self.scope_of_tasks(
+                    p,
+                    body,
+                    name,
+                    value,
+                    errors,
+                    e,
+                ),
+                .Spawn(s) => try self.spawned(p, body, s, e),
+                .Race(tasks) => try self.race(p, body, tasks, e),
+                .Timeout(time, value, errors) => try self.timed(p, body, time, value, errors, e),
+                .Select(arms) => try self.selected(p, body, arms, e),
+                .AsList(_) => panic("an array is only lent as a list (R0630)"),
+                .Arithmetic(_, _, _)
+                    | .Compare(_, _, _)
+                    | .Both(_, _)
+                    | .Either(_, _)
+                    | .If(_, _, _)
+                    | .Call(_, _, _, _, _) => panic("`value` has done it"),
+                .Wrong(_) => panic("a program with errors isn't lowered"),
+            },
+        )
+    }
+
+    /// Calls a function by its name.
+    fn call(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
+        name: Span,
+        receiver: Option<Id<Expr>>,
+        arguments: List<(Int, Id<Expr>)>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        if self.now.again is some(to) && to.function == f {
+            try self.jump_back(p, body, to, types, receiver, arguments, e);
+            return none;
+        }
+        val v = try self.arguments(p, body, f, types, receiver, arguments, e);
+        val errors = self.instance(p, p.functions[f].errors, body.arguments[types]);
+        // A trace names a call through a capability like any other: from its start.
+        val place = match receiver {
+            some(r) if body.exprs[r].kind is .Implementation(_) => body.exprs[r].at,
+            _ => name,
+        };
+        self.called(p, body, .Call(f, types, v), errors, place, e)
     }
 
     /// Calls something that can fail with these errors, which go to the innermost handler. `none`
@@ -459,6 +514,14 @@ impl Builder {
     /// The same for something that can also change the place.
     fn place_for(mut self, p: Program, body: Body, e: Id<Expr>, changes: Bool) -> Option<Place> {
         if self.given_for(e) is some(place) { return some(place); }
+        if is_place(body.exprs[e].kind) { return self.place_by_form(p, body, e, changes); }
+        some(Place.whole(self.stored(try self.value(p, body, e), body, e)))
+    }
+
+    /// The place of an expression that is one.
+    fn place_by_form(mut self, p: Program, body: Body, e: Id<Expr>, changes: Bool) -> Option<
+        Place,
+    > {
         match body.exprs[e].kind {
             .Local(l) => some(Place.whole(self.local_of(l))),
             .Constant(d) => some(Place.whole(self.constant(p, d, body.exprs[e].ty))),
@@ -481,7 +544,7 @@ impl Builder {
                 self.lent_by_index(p, body, b, i, types, whole, of, arguments, changes, e)
             }
             .Held(of) => self.now.held_in.find(fn(h) => h.0 == of).map(fn(h) => h.1.copy()),
-            _ => some(Place.whole(self.stored(try self.value(p, body, e), body, e))),
+            _ => panic("`is_place` has the same kinds"),
         }
     }
 
@@ -503,28 +566,37 @@ impl Builder {
     /// the call.
     fn lent(mut self, p: Program, body: Body, e: Id<Expr>, how: Convention) -> Option<Waiting> {
         if self.given_for(e) is some(place) { return some(.Read(place)); }
-        val has_place = match body.exprs[e].kind {
-            kind if is_place(kind) => true,
-            .AsFunction(of) if how == .Borrow && is_place(body.exprs[of].kind) => {
-                return some(.Read(try self.lent_function(p, body, of, e)));
-            }
-            .AsTrait(_) | .AsOption(_) if how == .Borrow && lent_part(body, e) is some(of) => {
-                val place = match body.exprs[of].kind {
-                    .AsFunction(f) => try self.lent_function(p, body, f, of),
-                    _ => try self.place(p, body, of),
-                };
-                return some(.Converted(place, body.exprs[of].ty));
-            }
-            .Implementation(_) => false,
-            .AsList(of) => {
-                val place = try self.place(p, body, of);
-                return some(.Converted(place, body.exprs[of].ty));
-            }
-            _ => how == .Change || !self.is_plain(p, body.exprs[e].ty),
-        };
+        if self.lent_as_other(p, body, e, how) is some(done) { return done; }
+        val has_place = is_place(body.exprs[e].kind)
+            || !(body.exprs[e].kind is .Implementation(_))
+                && (how == .Change || !self.is_plain(p, body.exprs[e].ty));
         if !has_place { return some(.Value(try self.value(p, body, e))); }
         val place = try self.place_for(p, body, e, changes: how == .Change);
         some(if how == .Change { .Changed(place) } else { .Read(place) })
+    }
+
+    /// The same for what a call reads as a value of another type. `none` if it is nothing of the
+    /// kind, and `some(none)` if computing it doesn't come to an end.
+    fn lent_as_other(mut self, p: Program, body: Body, e: Id<Expr>, how: Convention) -> Option<
+        Option<Waiting>,
+    > {
+        match body.exprs[e].kind {
+            .AsFunction(of) if how == .Borrow && is_place(body.exprs[of].kind) => {
+                some(self.lent_function(p, body, of, e).map(fn(place) => Waiting.Read(place)))
+            }
+            .AsTrait(_) | .AsOption(_) if how == .Borrow && lent_part(body, e) is some(of) => {
+                val place = match body.exprs[of].kind {
+                    .AsFunction(f) => self.lent_function(p, body, f, of),
+                    _ => self.place(p, body, of),
+                };
+                some(place.map(fn(x) => Waiting.Converted(x, body.exprs[of].ty)))
+            }
+            .AsList(of) => {
+                val place = self.place(p, body, of);
+                some(place.map(fn(x) => Waiting.Converted(x, body.exprs[of].ty)))
+            }
+            _ => none,
+        }
     }
 
     /// The value of an operand that has waited.
