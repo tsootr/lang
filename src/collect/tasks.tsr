@@ -1,0 +1,92 @@
+import ~/base.{Id};
+import ~/sir.{Function, OnTasks, Value};
+import ~/types.{Program, Type};
+
+// What the steps for tasks run. A scope and a task are the numbers that `std/runtime` gives them.
+//
+//     .Start      start_task(…, body, run_task<T, E>, …)
+//     .Wait       end_scope(…)
+//     .Join       Task<T, E>.join(task)
+//     .Select     select_wait([rx.arm(), …], times, …)
+
+impl Collector {
+    /// What an operation on tasks calls. `none` if only functions of the runtime do it.
+    fn on_tasks(
+        mut self,
+        p: Program,
+        f: Function,
+        here: Id<Instance>,
+        v: Id<Value>,
+        what: OnTasks,
+        values: List<Id<Value>>,
+    ) -> Option<Target> {
+        val i = self.instances[here].copy();
+        match what {
+            .Open(_, _) => {
+                _ = self.help(p, .OpenScope);
+                // A task that fails cuts off what the block of the scope does.
+                _ = self.help(p, .StoppedHere);
+                // Nothing cuts off a `drop` or the action of a `defer` (R0945).
+                for h in [Helper.BeginCleanup, .EndCleanup] { _ = self.help(p, h); }
+                none
+            }
+            .Wait | .Cancel => {
+                _ = self.help(p, .EndScope);
+                // The error of a task lies in memory of its own.
+                _ = self.help(p, .Free);
+                none
+            }
+            .Start(n, _) => {
+                _ = self.help(p, .StartTask);
+                val t = self.concrete(p, f.values[v].ty, i);
+                val parts = self.parts_of(t);
+                self.for_tasks[t] = self.library_function(p, "runtime", "run_task", parts);
+                val body = self.closure(p, f, here, n, values[1..], is_task: true);
+                if body is .Instance(id) { _ = self.tasks.insert(id); }
+                some(body)
+            }
+            // Only a program with a scope needs them.
+            .Cleaning(_) => none,
+            .First => {
+                some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "first"))
+            }
+            .Join => some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "join")),
+            .Within => {
+                some(self.own_method(p, self.concrete(p, f.values[values[0]].ty, i), "within"))
+            }
+            .Select(_) => {
+                for x in values {
+                    if is_time(p, f, x) {
+                        val line = self.library_function(p, "prelude", "clock_line", []);
+                        self.clock_line = some(line);
+                        continue;
+                    }
+                    val t = self.concrete(p, f.values[x].ty, i);
+                    if self.own_method(p, t, "arm") is .Instance(id) { self.for_tasks[t] = id; }
+                }
+                some(.Instance(self.library_function(p, "prelude", "select_wait", [])))
+            }
+        }
+    }
+
+    /// The types in the arguments of a type of the library.
+    fn parts_of(self, t: Id<Type>) -> List<Id<Type>> => match self.learned.solver.types[t] {
+        .Declared(_, parts) => parts.copy(),
+        _ => panic("the library declares the type"),
+    };
+}
+
+/// Whether a value for a `select` is a time, and not a channel.
+fn is_time(p: Program, f: Function, v: Id<Value>) -> Bool => p.types[f.values[v].ty] is .Simple(
+    .Duration,
+);
+
+/// Whether a function has a `select` with times.
+fn has_times(p: Program, f: Function) -> Bool => f.blocks.ids().any(
+    fn(b) => f.blocks[b].steps.any(
+        fn(s) => match s.kind {
+            .Let(_, .Tasks(.Select(_), values)) => values.any(fn(v) => is_time(p, f, v)),
+            _ => false,
+        },
+    ),
+);

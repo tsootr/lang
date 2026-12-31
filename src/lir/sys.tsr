@@ -332,6 +332,26 @@ impl Translator {
                 some(.Nothing)
             }
             ("catching", [.At(f)]) => some(self.catching(all, f, ty, at)),
+            ("switch_stack", [.Word(from), .Word(to)]) => {
+                self.push(
+                    .Call(
+                        to: none,
+                        callee: .Fixed(.SwitchStack),
+                        arguments: [from, to],
+                        site: quiet_site(),
+                    ),
+                );
+                some(.Nothing)
+            }
+            ("start_thread", [.Word(flags), .Word(stack), .Word(own_memory)]) => {
+                some(.Word(self.fixed_call(.StartThread, [flags, stack, own_memory])))
+            }
+            ("call_here", [.Word(f), .Word(a), .Word(b)]) => {
+                some(.Word(self.fixed_call(.CallHere, [f, a, b])))
+            }
+            // Without a C library, nothing gets here.
+            ("run_c", _) => some(.Nothing),
+            ("c_thread", _) => some(.Word(self.number(0))),
             ("has_c", _) => some(.Word(self.number(0))),
             // Without a C library, nothing gets here.
             ("call_c", _) | ("c_names", _) | ("c_table", _) => some(.Word(self.number(0))),
@@ -351,6 +371,20 @@ impl Translator {
             ("compiler_fence", _) => some(.Nothing),
             _ => self.refuse(at, missing),
         }
+    }
+
+    /// Runs code that changes the stack, and gives its result.
+    fn fixed_call(mut self, which: Fixed, arguments: List<Id<Word>>) -> Id<Word> {
+        val to = self.new_word(.Whole);
+        self.push(
+            .Call(
+                to: some(to),
+                callee: .Fixed(which),
+                arguments: arguments.copy(),
+                site: quiet_site(),
+            ),
+        );
+        to
     }
 
     /// Calls the function value at `f`. If it panics, the result, whose type is `ty`, is `none`.
@@ -434,7 +468,7 @@ impl Translator {
 
     /// An operation on memory that several threads can use.
     fn atomic(mut self, name: Str, layout: Layout, held: List<Held>, at: Span) -> Option<Held> {
-        val s = layout.scalar ?? return self.refuse(at, "atomic operations on 16 bytes");
+        val s = layout.scalar ?? return self.atomic_wide(name, held, at);
         val width = Width.of(s.size());
         val words = held.filter_map(
             fn(h) => match h {
@@ -457,6 +491,28 @@ impl Translator {
         self.push(.Shared(to: before, at: words[0], how, width));
         if name == "atomic_store" { return some(.Nothing); }
         some(.Word(self.extend(before, s)))
+    }
+
+    /// The same for a number of 16 bytes, which can only be compared and swapped.
+    fn atomic_wide(mut self, name: Str, held: List<Held>, at: Span) -> Option<Held> {
+        val found = self.new_memory(size: 16, align: 16);
+        match (name, held.copy()) {
+            // Puts 0 in memory if 0 is there.
+            ("atomic_load", [.Word(from), ..]) => {
+                val zero = self.number(0);
+                self.push(.Store(to: found, from: zero, width: .Eight));
+                self.push(.Store(to: found.plus(8), from: zero, width: .Eight));
+                val there = Address { base: .Word(from), offset: 0 };
+                self.push(.CompareWide(at: there, found, new: found));
+            }
+            ("atomic_compare_swap", [.Word(to), .At(expected), .At(new), ..]) => {
+                self.push(.Copy(to: found, from: expected, size: 16));
+                val there = Address { base: .Word(to), offset: 0 };
+                self.push(.CompareWide(at: there, found, new));
+            }
+            _ => return self.refuse(at, "the built-in function `{name}`"),
+        }
+        some(.At(found))
     }
 
     /// `syscall`: the number of the call and how many arguments it has are `lengths`, and the

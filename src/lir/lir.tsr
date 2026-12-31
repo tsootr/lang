@@ -71,6 +71,25 @@ pub struct Lowered {
     /// Those that can run, `main` first. The code of a constant isn't one of them.
     pub functions: List<(Id<Instance>, Function)>,
     pub data: Table<Data>,
+    /// Whether it has tasks: loops look whether they have to give way.
+    pub has_tasks: Bool,
+}
+
+impl Lowered {
+    /// The code that isn't a function in Tsootr, as far as the program uses it.
+    pub fn fixed(self) -> List<Fixed> {
+        mut found: List<Fixed> = [];
+        for (_, f) in self.functions {
+            for b in f.blocks.ids() {
+                for s in f.blocks[b].steps {
+                    if s is .Call(_, .Fixed(which), _, _) && !found.contains(which) {
+                        found.push(which);
+                    }
+                }
+            }
+        }
+        found
+    }
 }
 
 /// A function. Its words and slots are its own.
@@ -83,6 +102,9 @@ pub struct Function {
     /// Whether it asks at its start if there is room on the stack. The runtime needs the room that
     /// is left then, so its functions don't ask.
     pub is_checked: Bool,
+    /// Whether it fits with all that it calls into the room below the limit that a function uses
+    /// unasked. So it needs no check at its start.
+    pub is_small: Bool,
     /// Whether its lines are only for the reports of contracts, and not for stack traces.
     pub is_hidden: Bool,
 }
@@ -153,6 +175,8 @@ pub enum Step {
     Call(to: Option<Id<Word>>, callee: Callee, arguments: List<Id<Word>>, site: CallSite),
     /// A step for several threads. No other one can come between its parts.
     Shared(to: Id<Word>, at: Id<Word>, how: Shared, width: Width),
+    /// Such a step for 16 bytes: writes `new` if `found` is there. Then `found` is what was there.
+    CompareWide(at: Address, found: Address, new: Address),
     /// What was written before is seen by all threads before what is read after.
     Fence,
     /// The address of the frame of the function.
@@ -175,7 +199,18 @@ pub struct CallSite {
     pub after: Option<Id<Block>>,
     /// Whether the panic ends there, and the function goes on in that block.
     pub catches: Bool,
+    /// Whether a failed task can cut off the call (R0943). The block after it then finds out what
+    /// has happened.
+    pub guarded: Bool,
 }
+
+/// No panic goes through this call.
+pub fn quiet_site() -> CallSite => CallSite {
+    at: none,
+    after: none,
+    catches: false,
+    guarded: false,
+};
 
 /// What two words can become.
 @derive(Plain, Eq, Debug)
@@ -226,6 +261,19 @@ pub enum Callee {
     /// The code at this address, of a function that is a value. Before its arguments, it gets the
     /// address of what it captured, or 0.
     At(Id<Word>),
+    /// One of the pieces that can't be a function in Tsootr.
+    Fixed(Fixed),
+}
+
+/// Code that changes the stack it runs on. `x64` has the instructions.
+@derive(Plain, Eq, Hash, Debug)
+pub enum Fixed {
+    /// Keeps the frame at an address, and goes on in another frame.
+    SwitchStack,
+    /// Starts a thread that goes on in the frame at the end of a new stack.
+    StartThread,
+    /// Calls a function that needs a stack whose end is a multiple of 16.
+    CallHere,
 }
 
 /// Where a block leads.
@@ -354,7 +402,12 @@ impl Step {
             | .Local(to, _)
             | .System(to, _) => [to],
         .Call(to, _, _, _) => to.map_or([], fn(w) => [w]),
-        .Store(_, _, _) | .Copy(_, _, _) | .Move(_, _, _) | .Fence | .Land(_, _) => [],
+        .Store(_, _, _)
+            | .Copy(_, _, _)
+            | .CompareWide(_, _, _)
+            | .Move(_, _, _)
+            | .Fence
+            | .Land(_, _) => [],
     };
 
     /// The words that it needs.
@@ -367,6 +420,7 @@ impl Step {
             all.push(from);
             all
         }
+        .CompareWide(at, found, new) => [at, found, new].flat_map(fn(x) => x.uses()),
         .Copy(to, from, _) => {
             mut all = to.uses();
             all.extend(from.uses());
@@ -430,5 +484,71 @@ pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
         t.in_tables = [];
         functions.push((id, f));
     }
-    (Lowered { functions, data: t.data }, t.later)
+    find_small(&functions);
+    val has_tasks = all.helpers.get(.StartTask).map_or(false, fn(id) => seen.contains(id));
+    (Lowered { functions, data: t.data, has_tasks }, t.later)
+}
+
+/// The room below the limit that a function uses unasked.
+pub val UNASKED: Int = 4096;
+
+/// Finds the functions that are small with all that they call. Those of the runtime don't count:
+/// they have their own room.
+fn find_small(mut functions: List<(Id<Instance>, Function)>) -> () {
+    mut rooms: Map<Id<Instance>, Int> = [:];
+    for (id, f) in functions { if !f.is_checked { rooms[id] = 0; } }
+    mut waiting = (0..functions.len())
+        .to_list()
+        .filter(fn(n) => functions[n].1.is_checked && functions[n].1.room() <= UNASKED)
+        .reversed();
+    // Each pass finds those whose calls are known, which mostly come later in the list.
+    loop {
+        mut left: List<Int> = [];
+        for n in waiting {
+            match functions[n].1.room_with_calls(rooms) {
+                some(room) if room <= UNASKED => {
+                    rooms[functions[n].0] = room;
+                    functions[n].1.is_small = true;
+                }
+                _ => left.push(n),
+            }
+        }
+        if left.len() == waiting.len() { return; }
+        waiting = left;
+    }
+}
+
+impl Function {
+    /// At least as many bytes as its frame can have.
+    fn room(self) -> Int {
+        val slots = self.slots.ids().map(fn(s) => self.slots[s].size + self.slots[s].align);
+        // Two words are the address to return to and the frame around it.
+        val most = self.blocks.ids().flat_map(
+            fn(b) => self.blocks[b].steps.map(
+                fn(s) => match s {
+                    .Call(_, _, arguments, _) => arguments.len(),
+                    _ => 0,
+                },
+            ),
+        );
+        slots.sum() + 8 * (self.words.len() + (most.max() ?? 0) + 4)
+    }
+
+    /// The same with the largest function that it calls, if that is known of all.
+    fn room_with_calls(self, rooms: Map<Id<Instance>, Int>) -> Option<Int> {
+        mut most = 0;
+        for b in self.blocks.ids() {
+            for s in self.blocks[b].steps {
+                if s is .Call(_, callee, _, _) {
+                    val room = match callee {
+                        .Instance(id) => try rooms.get(id),
+                        .At(_) => return none,
+                        .Fixed(_) => 0,
+                    };
+                    most = most.max(room);
+                }
+            }
+        }
+        some(self.room() + most)
+    }
 }

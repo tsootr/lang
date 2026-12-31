@@ -1,0 +1,310 @@
+import ~/base.{Id, Span};
+import ~/collect.{Code, Collected, Instance};
+import ~/sir;
+import ~/sir.{OnTasks, TaskKind};
+import ~/types.{Type};
+
+// Scopes and tasks are numbers that `std/runtime` gives. A failed task cuts off what the block of
+// its scope waits for: a panic without a report ends that call, and lands where the function cleans
+// up after a panic. There it asks whether it was only cut off:
+//
+//     v1 = f()        or block 2 after a panic
+//     block 2:        if stopped_here(frame) goto stopped, else clean up
+
+/// What `end_scope` gives if a scope around it was cut off. 0 is a scope without an error.
+val GOES_ON: Int = 1;
+
+/// The number of the first type of errors.
+val FIRST_ERROR: Int = 2;
+
+impl Translator {
+    /// An operation on tasks.
+    fn on_tasks(
+        mut self,
+        all: Collected,
+        code: Code,
+        what: OnTasks,
+        values: List<Id<sir.Value>>,
+        v: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Held> {
+        val ty = code.function.values[v].ty;
+        match what {
+            .Open(_, _) => {
+                val frame = self.frame();
+                some(.Word(try self.help(all, .OpenScope, [frame], .Whole, at)))
+            }
+            .Start(_, kind) => self.start_task(all, code, kind, values, v, at),
+            .Wait => self.end_scope(all, code, values[0], ty, cancels: false, at),
+            .Cancel => self.end_scope(all, code, values[0], ty, cancels: true, at),
+            .First | .Join | .Within => {
+                val target = code.targets.get(v) ?? panic("`collect` knows the function");
+                self.call_target(all, code.function, target, values, ty, at)
+            }
+            .Cleaning(begins) => {
+                try self.cleaning(all, begins);
+                some(.Nothing)
+            }
+            .Select(can_wait) => self.selected(all, code, can_wait, values, v, at),
+        }
+    }
+
+    /// A `drop` or the action of a `defer` begins or ends. Without tasks, nothing can stop it.
+    fn cleaning(mut self, all: Collected, begins: Bool) -> Option<()> {
+        if all.helpers.get(.OpenScope).is_none() { return some(()); }
+        self.run(all, if begins { .BeginCleanup } else { .EndCleanup }, [], none)
+    }
+
+    /// The address of the frame of the function.
+    fn frame(mut self) -> Id<Word> {
+        val to = self.new_word(.Whole);
+        self.push(.Frame(to));
+        to
+    }
+
+    /// Starts a task. What it uses goes with it in a function value.
+    fn start_task(
+        mut self,
+        all: Collected,
+        code: Code,
+        kind: TaskKind,
+        values: List<Id<sir.Value>>,
+        v: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Held> {
+        val ty = code.function.values[v].ty;
+        val target = code.targets.get(v) ?? panic("`collect` knows the code of a task");
+        val body = match try self.function_value(all, target, values[1..], at) {
+            .At(a) => self.address_word(a),
+            _ => panic("a function value lies in memory"),
+        };
+        val is_joined = kind == .Spawned(is_joined: true) || kind == .Limited;
+        val joined = self.number(if is_joined { 1 } else { 0 });
+        val runner = all.for_tasks.get(ty) ?? panic("`collect` knows what runs a task");
+        val run = self.address_word(Address { base: .Code(runner), offset: 0 });
+        val error = error_of(all, ty);
+        val n = self.number(errors_of_tasks(all, code.function).position(fn(t) => t == error) ?? 0);
+        val s = self.word(values[0]);
+        some(.Word(try self.help(all, .StartTask, [s, joined, body, run, n], .Whole, at)))
+    }
+
+    /// Waits for the tasks of a scope. The result has the type `ty`: `()`, or a `Result` with the
+    /// errors of the tasks.
+    fn end_scope(
+        mut self,
+        all: Collected,
+        code: Code,
+        of: Id<sir.Value>,
+        ty: Id<Type>,
+        cancels: Bool,
+        at: Span,
+    ) -> Option<Held> {
+        val (s, yes) = (self.word(of), self.number(if cancels { 1 } else { 0 }));
+        val out = self.new_memory(size: 8, align: 8);
+        val start = self.address_word(out);
+        val how = try self.help(all, .EndScope, [s, yes, start], .Whole, at);
+        if self.now.stopped is some(b) {
+            val next = self.new_block();
+            self.finish(.Switch(how, [(GOES_ON, b)], other: next));
+            self.now.current = next;
+        }
+        if ty == all.program.types.known.unit { return some(.Nothing); }
+        val layout = self.layouts.of(all, ty);
+        val to = self.new_slot(layout);
+        val want = all.facts_of(ty).variants[1][0];
+        val (fine, done) = (self.new_block(), self.new_block());
+        mut cases: List<(Int, Id<Block>)> = [];
+        val end = self.now.current;
+        for n, from in errors_of_tasks(all, code.function).enumerate() {
+            if !fits(all, from, want) { continue; }
+            val b = self.new_block();
+            cases.push((FIRST_ERROR + n, b));
+            self.now.current = b;
+            val tag = self.number(1);
+            self.push(.Store(to, from: tag, width: layout.tag));
+            val boxed = self.load(out, .Eight, signed: false, kind: .Whole);
+            val size = self.layouts.of(all, from).size;
+            val held = if size == 0 {
+                Held.Nothing
+            } else {
+                self.read_at(all, Address { base: .Word(boxed), offset: 0 }, from)
+            };
+            val error = try self.widened(all, from, want, held, at);
+            self.write(all, to.plus(layout.variants[1][0]), error, want);
+            val bytes = self.number(size);
+            try self.run(all, .Free, [boxed, bytes], none);
+            self.finish(.Goto(done));
+        }
+        self.now.current = end;
+        self.finish(.Switch(how, cases, other: fine));
+        self.now.current = fine;
+        val tag = self.number(0);
+        self.push(.Store(to, from: tag, width: layout.tag));
+        self.finish(.Goto(done));
+        self.now.current = done;
+        some(.At(to))
+    }
+
+    /// Waits until a channel or a time is ready, and gives the number of its value. The runtime
+    /// counts the channels first, and then the times. Its -1 says that none is ready.
+    fn selected(
+        mut self,
+        all: Collected,
+        code: Code,
+        can_wait: Bool,
+        values: List<Id<sir.Value>>,
+        v: Id<sir.Value>,
+        at: Span,
+    ) -> Option<Held> {
+        val int = all.program.types.known.int;
+        mut (arms, times): (List<Id<Word>>, List<Id<Word>>) = ([], []);
+        mut (of_arms, of_times): (List<Int>, List<Int>) = ([], []);
+        for i, x in values.enumerate() {
+            match all.for_tasks.get(code.function.values[x].ty) {
+                some(arm) => {
+                    val given = self.argument(x) ?? panic("a channel has bytes");
+                    arms.push(self.word_of(self.call(all, .Instance(arm), [given], int, at)));
+                    of_arms.push(i);
+                }
+                none => {
+                    times.push(self.word(x));
+                    of_times.push(i);
+                }
+            }
+        }
+        val line = if times.is_empty() {
+            self.number(0)
+        } else {
+            val id = all.clock_line ?? panic("`collect` finds the clock");
+            self.word_of(self.call(all, .Instance(id), [], int, at))
+        };
+        val (first, second) = (self.words_as_list(arms), self.words_as_list(times));
+        val polls = self.number(if can_wait { 0 } else { 1 });
+        val target = code.targets.get(v) ?? panic("`collect` knows what waits");
+        val ready = match target {
+            .Instance(id) => {
+                val given = [first, second, polls, line];
+                self.word_of(self.call(all, .Instance(id), given, int, at))
+            }
+            _ => panic("the library has the code that waits"),
+        };
+        of_arms.extend(of_times);
+        mut out = ready;
+        for i, n in of_arms.enumerate() { out = self.instead(out, ready, i, n); }
+        if !can_wait { out = self.instead(out, ready, old: -1, new: values.len()); }
+        some(.Word(out))
+    }
+
+    /// `out`, but `new` if `now` is the number `old`, for which `out` is still `old`.
+    fn instead(mut self, out: Id<Word>, now: Id<Word>, old: Int, new: Int) -> Id<Word> {
+        if old == new { return out; }
+        val it = self.number(old);
+        val is_it = self.compare(now, .Equal, it, signed: true);
+        val distance = self.number(new - old);
+        val more = self.compute(is_it, .Multiply, distance);
+        self.compute(out, .Add, more)
+    }
+
+    fn word_of(self, held: Held) -> Id<Word> => match held {
+        .Word(w) => w,
+        _ => panic("the function gives a number"),
+    };
+
+    /// The address of a list with these elements, which lie in the frame.
+    fn words_as_list(mut self, all: List<Id<Word>>) -> Id<Word> {
+        val items = self.new_memory(size: 8 * all.len(), align: 8);
+        for i, w in all.enumerate() {
+            self.push(.Store(to: items.plus(8 * i), from: w, width: .Eight));
+        }
+        val to = self.new_memory(size: 24, align: 8);
+        val (start, count, room) = (
+            self.address_word(items),
+            self.number(all.len()),
+            self.number(0),
+        );
+        self.push(.Store(to, from: start, width: .Eight));
+        self.push(.Store(to: to.plus(8), from: count, width: .Eight));
+        self.push(.Store(to: to.plus(16), from: room, width: .Eight));
+        self.address_word(to)
+    }
+
+    /// Fills the blocks where a step goes that was cut off, or in which something panicked.
+    fn stops(mut self, all: Collected) -> Option<()> {
+        val guards = self.now.guards.copy();
+        for ((stopped, after), b) in guards {
+            self.now.current = b;
+            val frame = self.frame();
+            val id = all.helpers.get(.StoppedHere) ?? panic("a function with a scope has it");
+            val yes = self.new_word(.Whole);
+            self.push(
+                .Call(to: some(yes), callee: .Instance(id), arguments: [frame], site: quiet_site()),
+            );
+            val other = after ?? self.new_block();
+            self.finish(.If(yes, then: stopped, other));
+            if after.is_none() {
+                self.now.current = other;
+                try self.run(all, .GoOn, [], none);
+                self.finish(.Nowhere);
+            }
+        }
+        some(())
+    }
+}
+
+/// Whether some code is the `drop` of a type.
+fn is_drop(all: Collected, id: Id<Instance>) -> Bool {
+    val f = match all.instances[id].of {
+        .Body(.Function(f)) => f,
+        _ => return false,
+    };
+    val b = match all.program.names.functions[f].owner {
+        .Block(b) => b,
+        _ => return false,
+    };
+    all.program.blocks[b].of.map_or(
+        false,
+        fn(t) => match all.program.types[t] {
+            .Trait(d, _) => all.program.names.known_as(d) == some(.Drop),
+            _ => false,
+        },
+    )
+}
+
+/// The error of a task with this type.
+fn error_of(all: Collected, task: Id<Type>) -> Id<Type> => match all.program.types[task] {
+    .Declared(_, parts) => parts[1],
+    _ => panic("a task has the type `Task`"),
+};
+
+/// The types of errors that the tasks of a function have. The runtime knows them by their
+/// positions.
+fn errors_of_tasks(all: Collected, f: sir.Function) -> List<Id<Type>> {
+    mut found: List<Id<Type>> = [];
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            if s.kind is .Let(v, .Tasks(.Start(_, _), _)) {
+                val e = error_of(all, f.values[v].ty);
+                if e != all.program.types.known.never && !found.contains(e) { found.push(e); }
+            }
+        }
+    }
+    found
+}
+
+/// Whether an error of one type can be one of the other type.
+fn fits(all: Collected, from: Id<Type>, want: Id<Type>) -> Bool => from == want
+    || match (all.program.types[from].copy(), all.program.types[want].copy()) {
+        (_, .Any(_)) => true,
+        (.Errors(some), .Errors(those)) => some.all(fn(t) => fits(all, t, want)),
+        (_, .Errors(those)) => those.contains(from)
+            || those.any(fn(t) => all.program.types[t] is .Any(_)),
+        _ => false,
+    };
+
+/// The number of the step in a block that a failed task can cut off.
+fn last_that_waits(f: sir.Function, b: Id<sir.Block>) -> Int {
+    val found = f.blocks[b].steps.enumerate().filter_map(
+        fn((i, s)) => if s.kind.can_be_stopped() { some(i) } else { none },
+    );
+    found.last() ?? panic("a step of the block waits")
+}

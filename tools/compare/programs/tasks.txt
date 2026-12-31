@@ -1,0 +1,1064 @@
+== results
+-- src/main.tsr
+fn work(n: Int) -> Int {
+    mut sum = 0;
+    for i in 0..n { sum += i; }
+    sum
+}
+fn main() -> () {
+    val (a, b) = scope {
+        val x = spawn work(10);
+        val y = spawn work(100);
+        (x.join(), y.join())
+    };
+    println("{a} {b}");
+    val names = ["x", "yy"];
+    scope {
+        spawn println("one {names[0]}");
+        spawn println("two {names[1]}");
+    }
+    println("end");
+}
+
+== errors
+-- src/main.tsr
+@derive(Debug)
+struct Bad { n: Int }
+impl Show for Bad { fn show(self) -> Str => "bad {self.n}"; }
+impl Error for Bad {}
+struct D { n: Int }
+impl Drop for D with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+fn may(n: Int) -> Int fails Bad { if n > 2 { fail Bad { n } } n * 2 }
+fn both(n: Int) -> Int fails Bad with Stdio {
+    val d = D { n };
+    val r = try scope {
+        val x = spawn may(n);
+        val y = spawn may(n + 1);
+        (try x.join()) + (try y.join())
+    };
+    println("got {r} {d.n}");
+    r
+}
+fn main() -> () fails Error {
+    for n in 0..4 {
+        println("{both(n) catch { e => { println("err {e}"); -1 } }}");
+    }
+}
+
+== select
+-- src/main.tsr
+fn main() -> () {
+    val (tx, rx) = channel<Int>(2);
+    scope {
+        spawn {
+            for i in 0..5 { tx.send(i) catch { _ => break }; }
+            tx.close();
+        }
+        for x in rx { println("got {x}"); }
+    }
+    val (t2, r2) = channel<Str>(1);
+    t2.send("hi") catch { _ => return };
+    select {
+        after(1ms) => println("late"),
+        x = r2.recv() => println("x {x:?}"),
+    }
+    select {
+        after(1ms) => println("late"),
+        x = r2.recv() => println("x {x:?}"),
+    }
+    select {
+        x = r2.recv() => println("x {x:?}"),
+        default => println("nothing"),
+    }
+}
+
+== panic-in-a-task
+-- src/main.tsr
+fn main() -> () {
+    val r = scope {
+        val t = spawn { val xs = [1, 2]; xs[5] };
+        t.join()
+    };
+    println("{r}");
+}
+
+== cut-off
+-- src/main.tsr
+@derive(Debug)
+struct Bad { n: Int }
+impl Show for Bad { fn show(self) -> Str => "bad {self.n}"; }
+impl Error for Bad {}
+@derive(Debug)
+struct Low { s: Str }
+impl Show for Low { fn show(self) -> Str => "low {self.s}"; }
+impl Error for Low {}
+struct D { n: Int }
+impl Drop for D with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+fn d(n: Int) -> D with Stdio => D { n };
+fn may(n: Int) -> Int fails Bad { if n > 2 { fail Bad { n } } n * 2 }
+fn low(n: Int) -> Str fails Low { if n > 1 { fail Low { s: "l{n}" } } "s{n}" }
+
+fn waits(rx: Receiver<Int>) -> Int with Stdio {
+    val a = d(100);
+    defer println("defer in waits");
+    val x = rx.recv();
+    println("never {x:?} {a.n}");
+    1
+}
+fn cut(n: Int) -> Int fails Bad, Low with Stdio {
+    val (tx, rx) = channel<Int>(0);
+    val outer = d(1);
+    try scope {
+        val inner = d(2);
+        defer println("defer in scope");
+        spawn { val q = d(3); _ = try may(n); println("task {q.n}"); };
+        spawn { _ = try low(n - 3); };
+        if n > 2 { val z = d(4); _ = waits(rx); println("not here {z.n}"); }
+        println("behind {inner.n}");
+    };
+    tx.close();
+    println("after {outer.n}");
+    n
+}
+fn main() -> () {
+    for n in 1..6 { println("{cut(n) catch { e => { println("caught {e}"); -1 } }}"); }
+}
+
+== timeout-and-race
+-- src/main.tsr
+@derive(Debug)
+struct Bad { n: Int }
+impl Show for Bad { fn show(self) -> Str => "bad {self.n}"; }
+impl Error for Bad {}
+@derive(Debug)
+struct Low { s: Str }
+impl Show for Low { fn show(self) -> Str => "low {self.s}"; }
+impl Error for Low {}
+struct D { n: Int }
+impl Drop for D with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+fn d(n: Int) -> D with Stdio => D { n };
+fn may(n: Int) -> Int fails Bad { if n > 2 { fail Bad { n } } n * 2 }
+fn low(n: Int) -> Str fails Low { if n > 1 { fail Low { s: "l{n}" } } "s{n}" }
+
+fn slow(n: Int, t: Duration) -> Int with Clock, Stdio { val x = d(n); sleep(t); println("slept {n}"); x.n }
+fn main() -> () {
+    val r = timeout(5ms) { slow(1, 1ms) } catch { e => { println("late {e}"); -1 } };
+    println("{r}");
+    val q = timeout(2ms) { slow(2, 500ms) } catch { e => { println("late {e}"); -1 } };
+    println("{q}");
+    val w = race { spawn slow(3, 300ms); spawn slow(4, 2ms); spawn slow(5, 200ms); };
+    println("won {w}");
+    val s = timeout(50ms) { try may(7) } catch { e => { println("err {e}"); -1 } };
+    println("{s}");
+}
+
+== parallel-loops
+-- src/main.tsr
+import std/sync.{Mutex};
+@derive(Debug)
+struct Bad { n: Int }
+impl Show for Bad { fn show(self) -> Str => "bad {self.n}"; }
+impl Error for Bad {}
+@derive(Debug)
+struct Low { s: Str }
+impl Show for Low { fn show(self) -> Str => "low {self.s}"; }
+impl Error for Low {}
+struct D { n: Int }
+impl Drop for D with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+fn d(n: Int) -> D with Stdio => D { n };
+fn may(n: Int) -> Int fails Bad { if n > 2 { fail Bad { n } } n * 2 }
+fn low(n: Int) -> Str fails Low { if n > 1 { fail Low { s: "l{n}" } } "s{n}" }
+
+fn fill(n: Int) -> Int fails Bad {
+    val sum = Mutex.new(0);
+    try parallel for i in 0..n {
+        if i == 40 { fail Bad { n: i } }
+        sum.lock(fn(mut s) => { s += i; });
+    };
+    sum.lock(fn(mut s) => s)
+}
+fn main() -> () {
+    println("{fill(10) catch { e => { println("{e}"); -1 } }}");
+    println("{fill(50) catch { e => { println("{e}"); -1 } }}");
+    val names = ["a", "bb", "ccc"];
+    val none_yet: List<Int> = [];
+    val out = Mutex.new(none_yet);
+    parallel for (i, s) in names.enumerate() { out.lock(fn(mut o) => o.push(i * 10 + s.len())); }
+    println("{out.lock(fn(mut o) => o.sorted()):?}");
+}
+
+== isolate-with-tasks
+-- src/main.tsr
+@derive(Debug)
+struct Bad { n: Int }
+impl Show for Bad { fn show(self) -> Str => "bad {self.n}"; }
+impl Error for Bad {}
+@derive(Debug)
+struct Low { s: Str }
+impl Show for Low { fn show(self) -> Str => "low {self.s}"; }
+impl Error for Low {}
+struct D { n: Int }
+impl Drop for D with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+fn d(n: Int) -> D with Stdio => D { n };
+fn may(n: Int) -> Int fails Bad { if n > 2 { fail Bad { n } } n * 2 }
+fn low(n: Int) -> Str fails Low { if n > 1 { fail Low { s: "l{n}" } } "s{n}" }
+
+fn deep(n: Int) -> Int with Stdio { val x = d(n); if n == 0 { val e: List<Int> = []; return e[n]; } deep(n - 1) + x.n }
+fn main() -> () {
+    val a = d(50);
+    val r = isolate(fn() => scope {
+        val t = spawn deep(2);
+        val b = d(60);
+        val u = spawn { val c = d(70); c.n };
+        println("{t.join()} {b.n} {u.join()}");
+    });
+    println("{r is err(_)} {a.n}");
+    scope { spawn deep(1); }
+}
+
+== closed-early
+-- src/main.tsr
+@derive(Debug)
+struct Bad { n: Int }
+impl Show for Bad { fn show(self) -> Str => "bad {self.n}"; }
+impl Error for Bad {}
+@derive(Debug)
+struct Low { s: Str }
+impl Show for Low { fn show(self) -> Str => "low {self.s}"; }
+impl Error for Low {}
+struct D { n: Int }
+impl Drop for D with Stdio { fn drop(mut self) -> () { println("drop {self.n}"); } }
+fn d(n: Int) -> D with Stdio => D { n };
+fn may(n: Int) -> Int fails Bad { if n > 2 { fail Bad { n } } n * 2 }
+fn low(n: Int) -> Str fails Low { if n > 1 { fail Low { s: "l{n}" } } "s{n}" }
+
+fn spin(n: Int) -> Int { mut x = 1; for i in 0..n { x = (x * 31 + i) % 1000003; } x }
+fn main() -> () {
+    val (tx, rx) = channel<Str>(3);
+    scope as s {
+        for i in 0..4 { val t = tx.copy(); s.spawn { for j in 0..3 { t.send("{i}{j} {spin(20000)}") catch { _ => break }; } }; }
+        tx.close();
+        mut all: List<Str> = [];
+        for x in rx { all.push(x); }
+        all.sort();
+        println("{all.join(",")}");
+    }
+    val fs: List<fn() -> Int> = [fn() => spin(5), fn() => 7];
+    val r = scope { val ts = fs.map(fn(f) => f()); val t = spawn { ts.len() }; t.join() };
+    println("{r}");
+}
+
+== gives-way
+-- src/main.tsr
+import std/sync.{Atomic};
+
+fn main() -> () {
+    // With one worker, the loop only ends if it lets the other task run.
+    val flag = Atomic.new(false);
+    scope {
+        spawn {
+            while !flag.load() {}
+            println("seen");
+        };
+        spawn { flag.store(true); };
+    }
+    println("end");
+}
+== own-variables
+-- src/main.tsr
+fn main() -> () {
+    val fs: List<fn() -> Int> = [fn() => 5, fn() => 7];
+    val r = scope { val ts = fs.map(fn(f) => f()); val t = spawn { ts.len() }; t.join() };
+    println("{r}");
+}
+
+== mutex-in-a-value
+-- src/main.tsr
+//! `using`: other implementations of capabilities, also in closures and in
+//! values that keep them.
+
+import std/sync.{Atomic, Mutex};
+
+capability trait Voice {
+    fn say(self, s: Str) -> ();
+    fn count(self) -> Int;
+    fn name(self) -> Str;
+}
+
+struct Loud { name: Str, said: Atomic<Int> }
+
+fn loud(name: Str) -> Loud with Stdio => Loud { name: name.copy(), said: Atomic.new(0) };
+
+impl Voice for Loud with Stdio {
+    fn say(self, s: Str) -> () {
+        self.said.store(self.said.load() + 1);
+        println("{self.name}: {s}");
+    }
+    fn count(self) -> Int => self.said.load();
+    fn name(self) -> Str => self.name.copy();
+}
+
+impl Drop for Loud with Stdio {
+    fn drop(mut self) -> () {
+        println("end of {self.name}");
+    }
+}
+
+/// Nothing to destroy, and no bytes.
+struct Quiet {}
+
+impl Voice for Quiet {
+    fn say(self, s: Str) -> () => ();
+    fn count(self) -> Int => -1;
+    fn name(self) -> Str => "quiet";
+}
+
+/// Only what it keeps has to be destroyed.
+struct Fixed { n: Int }
+
+impl Voice for Fixed with Stdio2 {
+    fn say(self, s: Str) -> () {
+        Stdio2.line("{self.n} {s}");
+    }
+    fn count(self) -> Int => self.n;
+    fn name(self) -> Str => "fixed";
+}
+
+capability trait Stdio2 {
+    fn line(self, s: Str) -> ();
+}
+
+struct Lines { all: Mutex<List<Str>> }
+
+impl Stdio2 for Lines {
+    fn line(self, s: Str) -> () {
+        self.all.lock(fn(mut xs) => xs.push(s.copy()));
+    }
+}
+
+/// Calls the implementation that was current before.
+struct Twice { inner: fn(Str) -> () }
+
+impl Voice for Twice {
+    fn say(self, s: Str) -> () {
+        (self.inner)(s);
+        (self.inner)("{s} again");
+    }
+    fn count(self) -> Int => 0;
+    fn name(self) -> Str => "twice";
+}
+
+fn talk(s: Str) -> () with Voice {
+    Voice.say(s);
+}
+
+fn deep(n: Int) -> Int with Voice {
+    if n == 0 { return Voice.count(); }
+    deep(n - 1) + 1
+}
+
+trait Job {
+    fn go(self) -> ();
+    fn finish(own self) -> ();
+    fn swap(mut self, own o: Self) -> ();
+}
+
+@derive(Copy)
+struct Work { n: Int, s: Str }
+
+impl Job for Work with Voice {
+    fn go(self) -> () {
+        Voice.say("work {self.n} {self.s}");
+    }
+    fn finish(own self) -> () {
+        discard(self);
+        Voice.say("finished");
+        if Voice.count() > 3 { panic("too much"); }
+    }
+    fn swap(mut self, own o: Self) -> () {
+        self = o;
+        Voice.say("swapped");
+    }
+}
+
+enum Way { Plain(Str), Pair(Int, Str), Empty }
+
+impl Drop for Way with Voice {
+    fn drop(mut self) -> () {
+        Voice.say("drop a way");
+    }
+}
+
+enum Step { One(Str), Two }
+
+impl Show for Step with Voice {
+    fn show(self) -> Str {
+        match self {
+            .One(s) => "one {s} by {Voice.name()}",
+            .Two => "two by {Voice.name()}",
+        }
+    }
+}
+
+fn text(own x: Step) -> Str {
+    match x {
+        .One(s) => s,
+        .Two => "none",
+    }
+}
+
+fn work(n: Int) -> Work with Voice => Work { n, s: "s{n}" };
+
+fn borrowed(v: Loud) -> () with Stdio {
+    using Voice = v { talk("borrowed"); }
+}
+
+fn inside(x: (Int, Loud)) -> () with Stdio {
+    using Voice = x.1 { talk("a field"); }
+}
+
+fn moving() -> () with Stdio {
+    val v = loud("moved");
+    using Voice = v { talk("before the move"); }
+    val w = v;
+    println("fine: {w.name}");
+    val f = using Voice = w { fn() => Voice.say("never") };
+    val gone = w;
+    f();
+}
+
+fn main() -> () {
+    println("== blocks");
+    using Voice = loud("a") {
+        talk("x");
+        using Voice = loud("b") { talk("y"); }
+        talk("z");
+        println("{deep(10)}");
+    }
+    val c = loud("c");
+    for i in 0..3 { using Voice = c { talk("{i}"); } }
+    using Voice = c { using Voice = c { talk("twice"); } }
+    println("{c.said.load()}");
+    borrowed(c);
+    inside((1, loud("in a tuple")));
+    using Voice = Quiet {} {
+        talk("silent");
+        println("{deep(3)} {Voice.name()}");
+    }
+
+    println("== more than one");
+    val lines = Lines { all: Mutex.new([]) };
+    using Stdio2 = lines {
+        using Voice = Fixed { n: 7 } {
+            talk("seven");
+            println("{Voice.count()}");
+        }
+        using Voice = (Fixed { n: 8 }), Stdio2 = lines { talk("eight"); }
+    }
+    println("{lines.all.lock(fn(mut xs) => xs.copy())}");
+
+    println("== closures");
+    val later = using Voice = loud("d") { fn(s: Str) => Voice.say(s) };
+    later("kept");
+    val many = using Voice = loud("e") {
+        [1, 2, 3].map(fn(n) => { fn() => Voice.say("number {n}") })
+    };
+    for f in many { f(); }
+    using Voice = loud("f") {
+        val say = fn(s: Str) => Voice.say(s);
+        using Voice = Twice { inner: say } { talk("wrapped"); }
+    }
+    println("{using Voice = loud("g") { [3, 4].map(fn(n) => n + Voice.count()) }}");
+
+    println("== values");
+    val w = using Voice = loud("h") { work(1) };
+    w.go();
+    val copy = w.copy();
+    using Voice = loud("i") { copy.go(); }
+    w.finish();
+    copy.go();
+    mut m = using Voice = loud("j") { work(2) };
+    m.swap(using Voice = loud("k") { work(3) });
+    m.go();
+    val job: Box<Job> = Box.new(using Voice = loud("l") { work(4) });
+    job.go();
+    using Voice = loud("m") {
+        for x in [Way.Plain("p"), Way.Pair(1, "q"), Way.Empty] { talk("a way"); }
+    }
+    val steps = using Voice = loud("n") { [Step.One("1"), Step.Two] };
+    println("{steps[0]} {steps[1]}");
+    for s in own steps { println(text(s)); }
+
+    println("== panics");
+    val r = isolate(
+        fn() => using Voice = loud("o") {
+            talk("before");
+            if Voice.count() > 0 { panic("inside"); }
+        },
+    );
+    println("{r.is_err()}");
+    val tired = using Voice = loud("p") { work(5) };
+    for i in 0..3 { tired.go(); }
+    println("{isolate(fn() => tired.copy().finish()).is_err()}");
+    match isolate(moving) {
+        ok(_) => println("moved"),
+        err(e) => println(e.message),
+    }
+    println("== end");
+}
+
+== chosen-implementations
+-- src/main.tsr
+// `using` with values of a trait type: whoever owns them, also with tasks.
+import std/sync.{Mutex};
+
+capability trait Store {
+    fn put(self, k: Str, n: Int128) -> Int128;
+    fn all(self) -> List<Str>;
+    fn last(self) -> Float32;
+}
+struct Kept { items: List<Str>, sum: Int128 }
+struct Mem { kept: Mutex<Kept>, tag: Str }
+impl Store for Mem {
+    fn put(self, k: Str, n: Int128) -> Int128 => self.kept.lock(fn(mut kept) => {
+        kept.items.push(k.copy());
+        kept.sum += n;
+        kept.sum
+    });
+    fn all(self) -> List<Str> => self.kept.lock(fn(mut kept) => kept.items.copy());
+    fn last(self) -> Float32 {
+        val sum = self.kept.lock(fn(mut kept) => kept.sum);
+        if sum > 100 { panic("too much in {self.tag}"); }
+        Float32(sum) / 4.0
+    }
+}
+struct Loud { inner: Mutex<Str> }
+impl Drop for Loud {
+    fn drop(mut self) -> () {
+        discard(self.inner.lock(fn(mut s) => s.len()));
+    }
+}
+impl Store for Loud {
+    fn put(self, k: Str, n: Int128) -> Int128 {
+        self.inner.lock(fn(mut s) => { s = "{s}{k}"; });
+        n
+    }
+    fn all(self) -> List<Str> => [self.inner.lock(fn(mut s) => s.copy())];
+    fn last(self) -> Float32 => 0.5;
+}
+fn fill(n: Int) -> () with Store {
+    for i in 0..n { discard(Store.put("k{i}", Int128(i) * 10)); }
+}
+fn show() -> () with Store, Stdio {
+    println("{Store.all():?} {Store.last()}");
+}
+struct Keeper { name: Str }
+impl Keeper {
+    fn go(self) -> () with Stdio, Store {
+        fill(1);
+        show();
+    }
+    fn new(name: Str) -> Keeper => Keeper { name };
+}
+fn choose(n: Int) -> Store => if n % 2 == 0 {
+    Mem { kept: Mutex.new(Kept { items: [], sum: 0 }), tag: "m{n}" }
+} else {
+    Loud { inner: Mutex.new("<") }
+};
+fn borrowed(s: Store) -> () with Stdio {
+    using Store = s { show(); }
+}
+fn main() -> () {
+    for n in 0..4 {
+        val s = choose(n);
+        using Store = s {
+            fill(3);
+            show();
+            using Store = choose(n + 1) {
+                fill(2);
+                show();
+            }
+            show();
+        }
+        borrowed(s);
+        println(s.all().len());
+        discard(s.put("x", 1));
+        using Store = s {
+            fill(1);
+            show();
+        }
+    }
+    using Store = choose(2) {
+        scope { for i in 0..4 { spawn { fill(1); }; } }
+        show();
+        fill(9);
+        println(isolate(fn() => show()) is err(_));
+        val f = fn() => Store.all().len();
+        println(f());
+    }
+    val late = choose(1);
+    using Store = late {
+        val k = Keeper.new("k");
+        k.go();
+    }
+    println(late.all());
+}
+
+== other-programs
+-- src/main.tsr
+import std/os.{Command, Programs};
+fn show(own c: Command) -> () with Programs, Stdio {
+    println("{(c.status() catch { e => { println("failed: {e} {e:?}"); return; } })}");
+}
+fn main() -> () {
+    show(Command.new("true"));
+    show(Command.new("no-such-program-here"));
+    show(Command.new("sh").args(["-c", "echo $X; exit 3"]).env("X", "why"));
+    mut c = Command.new("sh").args(["-c", "sleep 5"]).spawn() catch { e => { println("{e}"); return; } };
+    c.kill();
+    println(c.wait());
+}
+
+== streams-of-programs
+-- src/main.tsr
+import std/os.{Child, Command, ProcessError, Programs, Streams};
+struct Fake { n: Int }
+impl Programs for Fake { fn start(self, c: Command, streams: Streams) -> Child fails ProcessError { fail .NotFound("fake {self.n}"); } }
+fn main() -> () {
+    using Programs = Fake { n: 4 } { println("{isolate(fn() => Command.new("x").status() catch { e => { println("{e}"); -1 } }):?}"); }
+}
+
+== atomics
+-- src/main.tsr
+//! `Atomic` with every kind of number, and overflow.
+
+import std/sync.{Atomic, AtomicValue};
+
+fn all<T: AtomicValue + Add + Sub + Debug>(a: T, b: T) -> () with Stdio {
+    val x = Atomic<T>.new(a);
+    print("{x.add(b):?} {x.load():?} {x.sub(b):?} {x.swap(b):?} ");
+    print("{x.compare_swap(a, a):?} {x.compare_swap(b, a):?} ");
+    x.store(b);
+    println("{x.load():?}");
+}
+
+fn main() -> () {
+    all<Int>(5, 7);
+    all<Int8>(-100, 7);
+    all<Int16>(-30000, 7);
+    all<Int32>(2000000000, 7);
+    all<Int128>(170141183460469231731687303715884105000, 7);
+    all<UInt>(18446744073709551000, 7);
+    all<Byte>(240, 7);
+    all<UInt16>(65000, 7);
+    all<UInt32>(4294967000, 7);
+    all<UInt128>(340282366920938463463374607431768211000, 7);
+    val flag = Arc.new(Atomic.new(false));
+    val count = Arc.new(Atomic<UInt128>.new(0));
+    scope {
+        for i in 0..20 { spawn { count.add(1); if i == 13 { flag.store(true); } }; }
+    }
+    println("{flag.load()} {count.load()}");
+    match isolate(fn() => all<Byte>(250, 7)) { ok(_) => {}, err(e) => println(e) }
+    match isolate(fn() => Atomic<UInt128>.new(3).sub(4)) { ok(x) => println(x), err(e) => println(e) }
+}
+
+== channels
+-- src/main.tsr
+//! Channels: values that own memory, buffers that fill and empty, ends that
+//! are gone early, and iterators that outlive them.
+
+import std/sync.{Mutex};
+
+struct Loud { name: Str }
+
+impl Drop for Loud with Stdio {
+    fn drop(mut self) -> () { println("end of {self.name}"); }
+}
+
+fn loud(name: Str) -> Loud with Stdio => Loud { name: name.copy() };
+
+/// The sum of what comes out, with a buffer of this size.
+fn total(capacity: Int, count: Int) -> Int {
+    val (tx, rx) = channel<Str>(capacity);
+    scope {
+        spawn { for i in 0..count { tx.send("{i}") catch { _ => break }; } tx.close(); };
+        mut sum = 0;
+        for s in rx { sum += Int.parse(s) catch { _ => 0 }; }
+        sum
+    }
+}
+
+/// Every value moves the rest by one place, unless the list is a ring.
+fn steady(len: Int, turns: Int) -> Int {
+    val (tx, rx) = channel<Int>(capacity: len);
+    for i in 0..len { tx.send(i) catch {}; }
+    mut sum = 0;
+    for i in 0..turns {
+        sum += rx.recv() ?? 0;
+        tx.send(i) catch {};
+    }
+    sum + rx.len()
+}
+
+fn left_over() -> () with Stdio {
+    val (tx, rx) = channel<Loud>(capacity: 4);
+    for name in ["a", "b", "c"] { tx.send(loud(name)) catch {}; }
+    val first = rx.recv();
+    println("got {first.is_some()}, {rx.len()} left");
+}
+
+fn closed() -> () with Stdio {
+    val (tx, rx) = channel<Loud>(capacity: 2);
+    val more = tx.copy();
+    tx.close();
+    more.send(loud("refused")) catch { e => println(e) };
+    println(rx.recv().is_none());
+    val (t2, r2) = channel<Loud>(capacity: 2);
+    { val gone = r2; println(gone.len()); }
+    t2.try_send(loud("nobody")) catch { e => println(e) };
+}
+
+/// Several tasks take from one channel, with a lock around the sum.
+fn shared(tasks: Int) -> Int {
+    val (tx, rx) = channel<Int>(capacity: 3);
+    val sum = Mutex.new(0);
+    scope {
+        for _ in 0..tasks { spawn { for n in rx { sum.lock(fn(mut s) => { s += n; }); } }; }
+        for i in 0..200 { tx.send(i) catch {}; }
+        tx.close();
+    }
+    sum.into_inner()
+}
+
+fn chosen() -> Str {
+    val (a, from_a) = channel<Int>(capacity: 0);
+    val (b, from_b) = channel<Int>(capacity: 5);
+    // Apart, because on a busy computer either task can be the first.
+    mut of_a = "";
+    mut of_b = "";
+    scope {
+        spawn { for i in 0..5 { a.send(i) catch {}; } a.close(); };
+        spawn { for i in 0..5 { b.send(10 * i) catch {}; check_cancel(); } b.close(); };
+        mut open = 1;
+        while open > 0 {
+            select {
+                x = from_a.recv() => match x { some(n) => { of_a += "a{n} "; }, none => { open = 0; of_a += "- "; } },
+                x = from_b.recv() => if x is some(m) { of_b += "b{m} "; } else { scope { spawn {} } },
+            }
+        }
+        for rest in from_b { of_b += "b{rest} "; }
+    }
+    of_a + of_b
+}
+
+fn main() -> () {
+    for capacity in [0, 1, 7, 1000] { println("{capacity}: {total(capacity, 300)}"); }
+    println(steady(60, 3000));
+    left_over();
+    closed();
+    println(shared(4));
+    println(chosen());
+}
+
+== clocks
+-- src/main.tsr
+//! The clocks of the system.
+
+fn main() -> () {
+    val (start, now) = (Instant.now(), Time.now());
+    println("{now > Time.from_unix(1_700_000_000)} {now < Time.from_unix(9_000_000_000)}");
+    println("{Time.now() >= now} {Time.now() - now < 1h}");
+    // The clock goes on while the program works.
+    while start.elapsed() < 2ms {}
+    val next = Instant.now();
+    println("{next - start >= 2ms} {next - start < 1h} {next.elapsed() >= 0s}");
+}
+
+== errors-of-tasks
+-- src/main.tsr
+//! Tasks of one scope that fail with different errors, as one `Error`.
+
+@derive(Error, Debug)
+@{ msg: "small {n}" }
+struct Small { n: Int }
+
+@derive(Error, Debug)
+@{ msg: "large {name}" }
+struct Large { name: Str }
+
+fn any(n: Int) -> Int fails Error {
+    if n > 5 { fail Large { name: "{n}" }; }
+    n
+}
+
+fn small(n: Int) -> Int fails Small {
+    if n > 2 { fail Small { n }; }
+    n
+}
+
+/// The errors of both tasks become an `Error`.
+fn both(a: Int, b: Int) -> Int fails Error {
+    scope {
+        val x = spawn { try any(a) };
+        val y = spawn { try small(b) };
+        (try x.join()) + (try y.join())
+    }
+}
+
+fn told(a: Int, b: Int) -> Str {
+    val n = both(a, b) catch { e => return "{e}" };
+    "{n}"
+}
+
+fn main() -> () {
+    println(told(1, 2));
+    println(told(9, 2));
+    println(told(1, 3));
+}
+
+== using-tasks
+-- src/main.tsr
+//! Tasks keep the implementations that `using` provided where they started.
+
+capability trait Voice {
+    fn say(self, s: Str) -> ();
+}
+
+struct Loud { name: Str }
+
+impl Voice for Loud with Stdio {
+    fn say(self, s: Str) -> () { println("{self.name}: {s}"); }
+}
+
+impl Drop for Loud with Stdio {
+    fn drop(mut self) -> () { println("end of {self.name}"); }
+}
+
+fn twice(s: Str) -> () with Voice {
+    Voice.say(s);
+    check_cancel();
+    Voice.say("{s} again");
+}
+
+fn nested() -> Int with Voice, Stdio {
+    using Voice = Loud { name: "inner" } {
+        scope {
+            spawn twice("a");
+            val t = spawn { using Voice = Loud { name: "own" } { twice("b"); }; Voice.say("c"); 4 };
+            twice("block");
+            t.join()
+        }
+    }
+}
+
+fn stopped() -> () with Voice, Stdio {
+    using Voice = Loud { name: "stopped" } {
+        scope {
+            spawn { defer Voice.say("cleans up"); check_cancel(); scope { spawn { check_cancel(); } } panic("fails"); };
+            spawn { defer Voice.say("cancelled"); loop { scope { spawn {} } } };
+        }
+    };
+}
+
+fn main() -> () {
+    using Voice = Loud { name: "outer" } {
+        scope {
+            spawn { println(nested()); };
+            spawn twice("d");
+        }
+        match isolate(stopped) { ok(_) => {}, err(e) => println(e) }
+    }
+}
+
+== projections-and-tasks
+-- src/main.tsr
+// Projections inside `using` blocks, and with tasks that run during the access.
+import std/sync.{Atomic};
+
+capability trait Log {
+    fn log(self, s: Str) -> ();
+}
+struct Lines { name: Str }
+impl Log for Lines {
+    fn log(self, s: Str) -> () {
+        discard("{self.name}{s}");
+    }
+}
+struct Noisy { s: Str }
+impl Drop for Noisy with Log {
+    fn drop(mut self) -> () {
+        Log.log("end {self.s}");
+    }
+}
+struct Box2 { all: List<Noisy>, n: List<Int> }
+impl Box2 {
+    subscript (self, i: Int) -> Int {
+        val t = "t{i}";
+        yield self.n[i];
+        if t == "t2" { panic("two"); }
+    }
+}
+fn main() -> () {
+    tasks();
+    implementations();
+}
+fn implementations() -> () with Std {
+    using Log = Lines { name: "x" } {
+        mut b = Box2 { all: [Noisy { s: "a" }], n: [1, 2, 3] };
+        b[1] += 5;
+        println(b.n);
+        println(isolate(fn() => b[2] + 1) is err(_));
+    }
+    println("end");
+}
+struct Timed { d: Int, t: Arc<Atomic<Int>> }
+impl Timed {
+    subscript (self, i: Int) -> Int {
+        val t = self.t;
+        scope {
+            spawn {
+                for n in 0..3 {
+                    t.add(1);
+                    check_cancel();
+                }
+            };
+            yield self.d;
+            self.t.add(100);
+        }
+        self.t.add(1000);
+    }
+}
+fn tasks() -> () with Std {
+    mut m = Timed { d: 1, t: Arc.new(Atomic<Int>.new(0)) };
+    println(m[0]);
+    println(m.t.load());
+    m[1] += 4;
+    println(m.t.load());
+    scope {
+        spawn { println(m[2] + m[3]); };
+        spawn { println(m[2] + m[3]); };
+    }
+    println(m.t.load());
+    println(isolate(fn() => m[2] / 0).is_ok());
+    println(m.t.load());
+}
+
+== chains
+-- src/main.tsr
+// Chains of iterators whose closures borrow: early exits, panics, tasks.
+struct D { name: Str }
+impl Drop for D with Stdio {
+    fn drop(mut self) -> () {
+        println("drop {self.name}");
+    }
+}
+struct Cnt { d: List<D>, n: Int }
+impl Iterator for Cnt {
+    type Item = Int;
+    fn next(mut self) -> Option<Int> {
+        if self.n == 0 {
+            none
+        } else {
+            self.n -= 1;
+            some(self.n)
+        }
+    }
+}
+fn cnt(name: Str, n: Int) -> Cnt with Stdio => Cnt { d: [D { name: name.copy() }], n: n };
+fn go(own ds: List<D>, at: Int) -> Int with Stdio {
+    for i in cnt("it", 3).filter(fn(i) => ds[i].name != "b").map(fn(i) => ds[i].name.len()) {
+        if at == 0 {
+            println("leave");
+            return i;
+        }
+    }
+    println("end");
+    cnt("two", 3).filter(fn(i) => ds[i + at].name != "b").count()
+}
+fn three() -> List<D> with Stdio => ["a", "b", "c"].map(fn(n) => D { name: n.copy() });
+fn main() -> () with Stdio {
+    println(go(three(), 0));
+    println("--");
+    println(
+        match isolate(fn() => go(three(), 1)) {
+            ok(n) => "{n}",
+            err(_) => "panic",
+        },
+    );
+    println("--");
+    val xs = ["p", "q", "r"];
+    val sums = scope {
+        val a = spawn { (0..3).filter(fn(i) => xs[i] != "p").count() };
+        val b = spawn { (0..3).map(fn(i) => xs[i].copy()).join("+") };
+        "{a.join()} {b.join()}"
+    };
+    println(sums);
+    mut out: List<Int> = [];
+    parallel for i in (0..6).filter(fn(i) => xs[i % 3] != "q") { _ = xs[i % 3].len(); }
+    match some(xs.copy()) {
+        some(ys) => { for i in (0..3).filter(fn(i) => ys[i] > "p") { out.push(i); } }
+        none => {}
+    }
+    println(out);
+    mut total = 0;
+    for r in 0..3 {
+        val ys = [r, r + 1];
+        total += (0..2).map(fn(i) => ys[i] * xs[i].len()).sum();
+    }
+    println(total);
+    one_q(xs);
+}
+fn one_q(xs: List<Str>) -> () {
+    assert((0..3).filter(fn(i) => xs[i] == "q").count() == 1, "one q");
+}
+== stops-at-println
+-- src/main.tsr
+@derive(Error, Debug) @{ msg: "a" } struct Broken {}
+fn broken() -> () fails Broken { fail Broken {}; }
+struct Slow(Str);
+impl Drop for Slow with Stdio, Clock { fn drop(mut self) -> () { println("drop {self.0}"); sleep(1ms); println("dropped {self.0}"); } }
+fn pure(n: Int) -> Int { n + 1 }
+fn say() -> () with Stdio { println("said"); }
+fn block() -> () fails Broken with Stdio, Clock {
+    scope {
+        spawn { sleep(5ms); try broken(); };
+        { defer { sleep(20ms); println("deferred"); } } println("never");
+    }
+}
+fn main() -> () { block() catch { _ => println("failed") }; }
+== stops-at-println-in-a-loop
+-- src/main.tsr
+@derive(Error, Debug) @{ msg: "a" } struct Broken {}
+fn broken() -> () fails Broken { fail Broken {}; }
+struct Slow(Str);
+impl Drop for Slow with Stdio, Clock { fn drop(mut self) -> () { println("drop {self.0}"); sleep(1ms); println("dropped {self.0}"); } }
+fn pure(n: Int) -> Int { n + 1 }
+fn say() -> () with Stdio { println("said"); }
+fn block() -> () fails Broken with Stdio, Clock {
+    scope {
+        spawn { sleep(5ms); try broken(); };
+        { defer { sleep(20ms); println("deferred"); } } for i in 0..3 { println("n{i}"); }
+    }
+}
+fn main() -> () { block() catch { _ => println("failed") }; }
+== stops-in-show
+-- src/main.tsr
+import std/sync.{Mutex};
+@derive(Error, Debug) @{ msg: "a" } struct Broken {}
+fn broken() -> () fails Broken { fail Broken {}; }
+struct Slow(Str);
+impl Drop for Slow with Stdio, Clock { fn drop(mut self) -> () { println("drop {self.0}"); sleep(1ms); println("dropped {self.0}"); } }
+struct L { m: Mutex<Int> }
+impl Show for L { fn show(self) -> Str { self.m.lock(fn(x) => "L{x}") } }
+struct Quiet { n: Int }
+impl Drop for Quiet with Stdio { fn drop(mut self) -> () { println("drop quiet"); } }
+fn pure(n: Int) -> Int { n + 1 }
+fn say() -> () with Stdio { println("said"); }
+fn block() -> () fails Broken with Stdio, Clock {
+    scope {
+        spawn { sleep(5ms); try broken(); };
+        val l = L { m: Mutex.new(1) }; { defer { sleep(20ms); println("deferred"); } } val s = "{l}"; val q = Quiet { n: 1 }; println(s);
+    }
+}
+fn main() -> () { block() catch { _ => println("failed") }; }

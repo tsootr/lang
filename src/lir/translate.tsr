@@ -76,6 +76,12 @@ struct Now {
     clause: Option<Int>,
     /// Where a panic in a clause goes first, by its number and by what follows.
     in_clauses: Map<(Int, Option<Id<Block>>), Id<Block>>,
+    /// Where the function goes on if a failed task cuts off the step.
+    stopped: Option<Id<Block>>,
+    /// Whether it is the `drop` of a type, which nothing stops.
+    is_drop: Bool,
+    /// Where a panic in such a step goes first, by that block and by what follows a panic.
+    guards: Map<(Id<Block>, Option<Id<Block>>), Id<Block>>,
     /// Whether a stack trace shows the function.
     is_shown: Bool,
     /// Where the address for the result is, if the function writes it into memory.
@@ -120,6 +126,9 @@ impl Now {
             catches: false,
             clause: none,
             in_clauses: [:],
+            stopped: none,
+            is_drop: false,
+            guards: [:],
             is_shown: true,
             result: none,
             report: .Nowhere,
@@ -184,7 +193,8 @@ impl Translator {
             slots: self.now.slots.take(),
             words: self.now.words.take(),
             blocks: self.now.blocks.take(),
-            is_checked: module != some("runtime"),
+            is_checked: !is_of_runtime(all, id),
+            is_small: false,
             is_hidden,
         };
         if !self.later.is_empty() { return made; }
@@ -217,6 +227,10 @@ impl Translator {
         try self.find_homes(all, code.function);
         try self.open_context(all, code.function);
         try self.open_self(all, id, code.function);
+        if is_drop(all, id) {
+            self.now.is_drop = true;
+            try self.cleaning(all, begins: true);
+        }
         val first = self.start_of(code.function.blocks.ids()[0]);
         self.finish(.Goto(first));
         // A block that destroys nothing in this instance isn't needed. So only those are translated
@@ -226,17 +240,27 @@ impl Translator {
             val b = self.now.waiting[next];
             next += 1;
             self.now.current = self.start_of(b);
-            for s in code.function.blocks[b].steps {
+            val cut = match code.function.blocks[b].end {
+                .OrStopped(_, stopped) => some((last_that_waits(code.function, b), stopped)),
+                _ => none,
+            };
+            for i, s in code.function.blocks[b].steps.enumerate() {
                 self.now.after = s.after;
+                self.now.stopped = match cut {
+                    some((n, stopped)) if n == i => some(self.start_of(stopped)),
+                    _ => none,
+                };
                 if code.report is some(r) { self.now.clause = r.clause_of(s); }
                 try self.step(all, code, s);
             }
             self.now.after = .Nothing;
+            self.now.stopped = none;
             self.now.clause = none;
             val end = try self.end(all, code, code.function.blocks[b].end);
             self.finish(end);
         }
         try self.panics_in_clauses(all, code);
+        try self.stops(all);
         self.finish_last(all, code.function)
     }
 
@@ -274,22 +298,35 @@ impl Translator {
 
     /// What a panic has to know about a call at this place.
     fn site(mut self, at: Span) -> CallSite {
-        mut after = match self.now.after {
-            .Block(b) => some(self.start_of(b)),
-            .Nothing | .Undo(_) => self.last_block(),
+        mut after = match self.now.after_now {
+            some(b) => some(b),
+            none => self.after_the_step(),
         };
-        if self.now.clause is some(n) {
-            val known = self.now.in_clauses.get((n, after));
+        if self.now.stopped is some(stopped) {
+            val known = self.now.guards.get((stopped, after));
             val b = known ?? self.new_block();
-            self.now.in_clauses[(n, after)] = b;
+            self.now.guards[(stopped, after)] = b;
             after = some(b);
         }
-        if self.now.after_now is some(b) { after = some(b); }
         CallSite {
             at: if self.now.is_shown { some(at) } else { none },
             after,
             catches: self.now.catches,
+            guarded: self.now.stopped.is_some(),
         }
+    }
+
+    /// Where a panic in the step goes.
+    fn after_the_step(mut self) -> Option<Id<Block>> {
+        val after = match self.now.after {
+            .Block(b) => some(self.start_of(b)),
+            .Nothing | .Undo(_) => self.last_block(),
+        };
+        val n = self.now.clause ?? return after;
+        val known = self.now.in_clauses.get((n, after));
+        val b = known ?? self.new_block();
+        self.now.in_clauses[(n, after)] = b;
+        some(b)
     }
 
     /// Adds a step to the current block.
@@ -380,8 +417,10 @@ impl Translator {
             none
         };
         if captured is some(w) { words.push(w); }
+        // All that a task uses was captured.
+        val is_task = all.captures.get(id).map_or(false, fn(c) => c.is_task);
         for l in f.params {
-            if f.locals[l].owner is .Captured(_) { continue; }
+            if f.locals[l].owner is .Captured(_) || is_task { continue; }
             val layout = self.layouts.of(all, f.locals[l].ty);
             // Nothing is passed for a value without bytes.
             if layout.size == 0 {
@@ -471,6 +510,7 @@ impl Translator {
             some(.Switch(self.word(v), numbers, other: last))
         }
         .Return(v, at) => {
+            if self.now.is_drop { try self.cleaning(all, begins: false); }
             try self.end_holds(all, at);
             some(.Return(self.give_back(all, code.function, v)))
         }
@@ -481,7 +521,7 @@ impl Translator {
             some(.Nowhere)
         }
         .OrPanic(_, _) => panic("`own` puts these blocks together"),
-        .OrStopped(_, _) => self.refuse(somewhere(code.function), "tasks"),
+        .OrStopped(next, _) => some(.Goto(self.start_of(next))),
         .Broken(after) => {
             self.now.after = after;
             self.broken(all, code);
@@ -840,6 +880,7 @@ impl Translator {
                 }
                 some(.Nothing)
             }
+            .Tasks(what, values) => self.on_tasks(all, code, what, values, v, at),
             .CallValue(g, values) => {
                 val from = match self.held(g) {
                     .At(a) => a,
@@ -853,14 +894,14 @@ impl Translator {
             }
             .Closure(_, values) => {
                 val target = code.targets.get(v) ?? panic("`collect` knows the code");
-                self.function_value(all, target, values, ty, at)
+                self.function_value(all, target, values, at)
             }
             .Function(_) => {
                 val target = code.targets.get(v) ?? panic("`collect` knows the code");
-                self.function_value(all, target, [], ty, at)
+                self.function_value(all, target, [], at)
             }
             .AsFunction(x) => match code.targets.get(v) {
-                some(target) => self.function_value(all, target, [x], ty, at),
+                some(target) => self.function_value(all, target, [x], at),
                 none => some(self.held(x)),
             }
             .Collection(.List, values) if all.program.types[ty] is .Array(item, _) => {
@@ -983,6 +1024,19 @@ impl Translator {
         self.push(.Call(to: some(to), callee: .Instance(id), arguments: arguments.copy(), site));
         some(to)
     }
+}
+
+/// Whether some code belongs to the runtime. That never looks at the limit of the stack: it also
+/// runs where another task must not run, and on stacks without a limit.
+fn is_of_runtime(all: Collected, id: Id<Instance>) -> Bool {
+    val f = match all.instances[id].of {
+        .Value(f) => f,
+        _ => return ["runtime", "sys"].any(fn(m) => all.library_module(id) == some(m)),
+    };
+    val file = all.program.names.functions[f].file;
+    val m = all.program.packages.files[file].module;
+    all.program.packages.modules[m].package == all.program.packages.library
+        && ["runtime", "sys"].contains(all.program.packages.modules[m].path)
 }
 
 /// A place in the source of a function, for what no step says.

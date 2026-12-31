@@ -11,6 +11,7 @@ import ~/lir.{
     Shared,
     Slot,
     Step,
+    UNASKED,
     Width,
     Word,
 };
@@ -21,9 +22,6 @@ val ARGUMENTS: List<Register> = [.Rdi, .Rsi, .Rdx, .Rcx, .R8, .R9];
 val FLOAT_ARGUMENTS: Int = 8;
 /// Those for a system call, with its number.
 val SYSTEM: List<Register> = [.Rax, .Rdi, .Rsi, .Rdx, .R10, .R8, .R9];
-
-/// The largest frame of a function that needs no stack check if it calls nothing.
-val SMALL: Int = 4096;
 
 /// The registers in which a step computes floats.
 val X0 = FloatRegister(0);
@@ -57,8 +55,9 @@ fn passed(kinds: List<Kind>) -> (List<Passed>, Int) {
     (all, stack)
 }
 
-/// The machine code of one function.
-pub fn compile(f: Function) -> Piece {
+/// The machine code of one function. In a program with tasks, its loops look at the limit too: a
+/// task that has to give way finds one that no stack reaches.
+pub fn compile(f: Function, has_tasks: Bool) -> Piece {
     mut below = f.words.len() * 8;
     val slots = Along.new(f.slots, fn(_, s) {
         below = round_up(below + s.size, s.align);
@@ -72,26 +71,44 @@ pub fn compile(f: Function) -> Piece {
     mut c = Compiler { a, slots, blocks, kinds };
     c.a.push(.Rbp);
     c.a.move(to: .Rbp, from: .Rsp);
-    val rare = if f.is_checked && (size > SMALL || calls(f)) { some(c.check(size)) } else { none };
+    val asks = f.is_checked && !f.is_small && (size > UNASKED || calls(f));
+    val rare = if asks { some(c.check(size)) } else { none };
     c.a.address(to: .Rsp, base: .Rsp, offset: -size);
     val cleaning = f.blocks
         .ids()
         .flat_map(fn(b) => f.blocks[b].steps.filter_map(fn(s) => s.after()))
         .to_set();
+    val loops = if has_tasks && f.is_checked { loops_of(f) } else { Set.new() };
+    // For each loop, where it calls the limit, and where it goes on.
+    mut ways: List<(Id<Label>, Id<Label>)> = [];
     for b in f.blocks.ids() {
         c.a.place(c.blocks[b]);
         // The runtime comes here with the right `rbp` only.
         if cleaning.contains(b) { c.a.address(to: .Rsp, base: .Rbp, offset: -size); }
+        if loops.contains(b) {
+            val (full, again) = (c.a.label(), c.a.label());
+            c.a.place(again);
+            c.a.compare_local(.Rsp, offset: 0);
+            c.a.jump_if(.Below, full);
+            ways.push((full, again));
+        }
         for s in f.blocks[b].steps { c.step(s); }
         c.end(f.blocks[b].end);
     }
-    if rare is some((full, again)) {
+    if rare is some(way) { ways.push(way); }
+    for (full, again) in ways {
         c.a.place(full);
         c.a.call(.Limit);
         c.a.jump(again);
     }
     Piece { is_hidden: f.is_hidden, ..c.a.finish() }
 }
+
+/// The blocks that a later one or the block itself goes back to.
+fn loops_of(f: Function) -> Set<Id<Block>> => f.blocks
+    .ids()
+    .flat_map(fn(b) => f.blocks[b].end.next().filter(fn(to) => to.index() <= b.index()))
+    .to_set();
 
 /// Whether the function calls another one.
 fn calls(f: Function) -> Bool {
@@ -131,8 +148,8 @@ impl Compiler {
         val (full, again) = (self.a.label(), self.a.label());
         self.a.place(again);
         // Below the limit is room for a small frame.
-        val end: Register = if size > SMALL { .Rax } else { .Rsp };
-        if size > SMALL { self.a.address(to: .Rax, base: .Rsp, offset: -size); }
+        val end: Register = if size > UNASKED { .Rax } else { .Rsp };
+        if size > UNASKED { self.a.address(to: .Rax, base: .Rsp, offset: -size); }
         self.a.compare_local(end, offset: 0);
         self.a.jump_if(.Below, full);
         (full, again)
@@ -253,6 +270,7 @@ impl Compiler {
                 val cleanup = site.after.map(fn(b) => self.blocks[b]);
                 match callee {
                     .Instance(id) => self.a.call_from(.Instance(id), site, cleanup),
+                    .Fixed(which) => self.a.call_from(.Fixed(which), site, cleanup),
                     .At(w) => {
                         self.get(.Rax, w);
                         self.a.call_at(.Rax, site, cleanup);
@@ -269,6 +287,18 @@ impl Compiler {
             .Shared(to, at, how, width) => {
                 self.shared(at, how, width);
                 self.set(to, .Rax);
+            }
+            .CompareWide(at, found, new) => {
+                val (new_base, new_offset) = self.reach(new, .Rcx);
+                self.a.load(.Rbx, new_base, new_offset);
+                self.a.load(.Rcx, new_base, new_offset + 8);
+                val (found_base, found_offset) = self.reach(found, .R8);
+                self.a.load(.Rax, found_base, found_offset);
+                self.a.load(.Rdx, found_base, found_offset + 8);
+                val (base, offset) = self.reach(at, .R9);
+                self.a.compare_swap_wide(base, offset);
+                self.a.store(found_base, found_offset, .Rax);
+                self.a.store(found_base, found_offset + 8, .Rdx);
             }
             .Fence => self.a.fence(),
             .Frame(to) => self.set(to, .Rbp),
