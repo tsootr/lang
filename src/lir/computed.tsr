@@ -1,0 +1,356 @@
+import ~/base.{Id, Span};
+import ~/collect.{Collected, Instance};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/types.{Type, Value};
+
+// The values that are known before the program runs: those of constants, and of `comptime`
+// expressions. The machine runs their code, and what is in its memory then becomes data of the
+// program. Such data has no owner, because it is never destroyed: a list or a text in it has no
+// room, which is what the runtime looks at.
+
+/// How many steps a value may take, unless `tsootr.toml` says something else (R1305).
+val MOST_STEPS: Int = 100_000_000;
+
+/// How many values can be inside each other in a constant (R1312).
+val MOST_LEVELS: Int = 1000;
+
+/// How many values can wait for each other (R1315).
+val MOST_WAITING: Int = 100;
+
+/// Data that is read from the memory of a run.
+struct Taken { bytes: List<Byte>, links: List<(Int, Linked)> }
+
+impl Translator {
+    /// The memory with the value of a constant of a module.
+    fn constant(mut self, all: Collected, d: Id<Declared>) -> Id<Data> {
+        val id = all.constants.get(d) ?? panic("`collect` finds every constant");
+        self.value_of(all, id)
+    }
+
+    /// The memory with the value that this code gives. If there is none, the error is noted, and the
+    /// memory has only zeros.
+    fn value_of(mut self, all: Collected, id: Id<Instance>) -> Id<Data> {
+        if self.values.get(id) is some(known) { return known; }
+        val what = all.what_is_computed(id);
+        val at = all.place_of_value(id);
+        val t = all.copies[id].function.result;
+        val layout = self.layouts.of(all, t);
+        if self.computing.contains(id) {
+            val message = "{what} depends on itself";
+            val problem = Diagnostic.error("E1305", "R1314", at, message);
+            self.wrong_value(id, at_the_call(all, id, problem));
+        } else if self.computing.len() >= MOST_WAITING {
+            val message = "more than {MOST_WAITING} values wait for each other";
+            self.wrong_value(id, Diagnostic.error("E1305", "R1315", at, message));
+        } else {
+            self.computing.push(id);
+            val found = self.compute_value(all, id, what, at);
+            _ = self.computing.pop();
+            match found {
+                ok(taken) => {
+                    // It can be known already that this value needs itself.
+                    if !self.failed.contains(id) {
+                        val data = self.data_of(taken, layout.align);
+                        self.values[id] = data;
+                        return data;
+                    }
+                }
+                err(some(problem)) => self.wrong_value(id, at_the_call(all, id, problem)),
+                err(none) if self.waits => self.waits = true,
+                // Another value says why.
+                err(none) => _ = self.failed.insert(id),
+            }
+        }
+        // Whoever needs it isn't told again.
+        self.data.add(Data { align: layout.align, content: .Zeros(layout.size) })
+    }
+
+    /// The value that this code gives, for a type that has it in it. `none` if there is none.
+    fn known_value(mut self, all: Collected, id: Id<Instance>) -> Option<Value> {
+        val data = self.value_of(all, id);
+        if self.waits || self.failed.contains(id) { return none; }
+        val bytes = match self.data[data].content {
+            .Bytes(bytes, _) => bytes.copy(),
+            _ => return none,
+        };
+        some(self.value_in(all, bytes, all.copies[id].function.result, at: 0))
+    }
+
+    /// The value of a type that a `comptime` parameter can have (R0423), at a place in some bytes.
+    fn value_in(mut self, all: Collected, bytes: Bytes, t: Id<Type>, at: Int) -> Value {
+        val layout = self.layouts.of(all, t);
+        if all.program.types[t] is .Array(item, n) {
+            val size = self.layouts.of(all, item).size;
+            mut parts: List<Value> = [];
+            for i in 0..length_of(all, n) {
+                parts.push(self.value_in(all, bytes, item, at + i * size));
+            }
+            return .Several(parts);
+        }
+        val is_enum = layout.scalar.is_none();
+        val size = if is_enum { layout.tag.size() } else { layout.size };
+        mut n: UInt = 0;
+        for i in 0..size { n = n | UInt(bytes[at + i]) << i * 8; }
+        .Number(n.truncate())
+    }
+
+    /// Notes why there is no value.
+    fn wrong_value(mut self, id: Id<Instance>, own problem: Diagnostic) -> () {
+        if self.failed.insert(id) { self.wrong.push(problem); }
+    }
+
+    /// Runs the code. Without a value, it gives the error, or `none` if that is noted already.
+    fn compute_value(mut self, all: Collected, id: Id<Instance>, what: Str, at: Span) -> Result<
+        Taken,
+        Option<Diagnostic>,
+    > {
+        val t = all.copies[id].function.result;
+        val layout = self.layouts.of(all, t);
+        val steps = all.program.packages.steps_at(at) ?? MOST_STEPS;
+        mut m = Machine.new(steps);
+        // A value that is no word is written to an address.
+        val is_word = layout.scalar.is_some();
+        val arguments: List<Int> = if is_word || layout.size == 0 { [] } else { [RESULT] };
+        val with_runtime = match all.instances[id].of {
+            .Computed(inside) => !is_of_runtime(all, inside),
+            _ => true,
+        };
+        val before = self.failed.len();
+        val found = match m.run(&self, all, id, arguments, with_runtime) {
+            ok(value) => value,
+            err(why) => {
+                if why is .NotYet { self.waits = true; }
+                if why is .Reported | .NotYet || self.failed.len() > before { return err(none); }
+                val place = if why is .Failed(_) { all.place_of_failure(id) } else { at };
+                return err(some(why_not(why, what, place, steps)));
+            }
+        };
+        if self.failed.len() > before { return err(none); }
+        if is_word { m.memory.set_word(RESULT, found); }
+        mut taken = Taken { bytes: List.filled(0, layout.size), links: [] };
+        if !self.take(all, m.memory, &taken, t, from: RESULT, to: 0, levels: 0) {
+            val message = "{what} has more than {MOST_LEVELS} values inside each other";
+            val problem = Diagnostic.error("E1304", "R1312", at, message);
+            return err(some(problem.with_help("create it while the program runs")));
+        }
+        ok(taken)
+    }
+
+    /// Reads a value of this type from the memory of a run. It gives `false` if the value is too
+    /// deep.
+    fn take(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        mut taken: Taken,
+        t: Id<Type>,
+        from: Int,
+        to: Int,
+        levels: Int,
+    ) -> Bool {
+        if levels > MOST_LEVELS { return false; }
+        val layout = self.layouts.of(all, t);
+        if layout.size == 0 { return true; }
+        if layout.same_as is some(inside) {
+            return self.take(all, memory, &taken, inside, from, to, levels);
+        }
+        val facts = all.facts_of(t);
+        match all.program.types[t] {
+            .Simple(_) => {
+                taken.put(to, memory, from, layout.size);
+                return true;
+            }
+            .Array(item, n) => {
+                val size = self.layouts.of(all, item).size;
+                for i in 0..length_of(all, n) {
+                    val (x, y) = (from + i * size, to + i * size);
+                    if !self.take(all, memory, &taken, item, x, y, levels + 1) { return false; }
+                }
+                return true;
+            }
+            .Declared(d, arguments) => match all.program.names.known_as(d) {
+                some(.Str) | some(.Bytes) => {
+                    val count = memory.word(from + 8);
+                    if count > 0 {
+                        val text = memory.bytes(memory.word(from), count);
+                        taken.links.push((to, .Data(self.text(text))));
+                    }
+                    taken.put(to + 8, memory, from + 8, size: 8);
+                    return true;
+                }
+                some(.List) => {
+                    val (first, count) = (memory.word(from), memory.word(from + 8));
+                    taken.put(to + 8, memory, from + 8, size: 8);
+                    if count == 0 { return true; }
+                    val item = arguments[0];
+                    val one = self.layouts.of(all, item);
+                    val size = count * one.size;
+                    mut items = Taken { bytes: List.filled(0, size), links: [] };
+                    for i in 0..count {
+                        val (x, y) = (first + i * one.size, i * one.size);
+                        if !self.take(all, memory, &items, item, x, y, levels + 1) { return false; }
+                    }
+                    taken.links.push((to, .Data(self.data_of(items, one.align))));
+                    return true;
+                }
+                some(.Box) => {
+                    val item = arguments[0];
+                    val one = self.layouts.of(all, item);
+                    mut inside = Taken { bytes: List.filled(0, one.size), links: [] };
+                    val x = memory.word(from);
+                    if !self.take(all, memory, &inside, item, x, to: 0, levels: levels + 1) {
+                        return false;
+                    }
+                    taken.links.push((to, .Data(self.data_of(inside, one.align))));
+                    return true;
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+        if facts.variants.is_empty() {
+            for i, part in facts.fields.enumerate() {
+                val (x, y) = (from + layout.fields[i], to + layout.fields[i]);
+                if !self.take(all, memory, &taken, part, x, y, levels + 1) { return false; }
+            }
+            return true;
+        }
+        val n = memory.get(from, layout.tag.size());
+        taken.put(to, memory, from, layout.tag.size());
+        for i, part in facts.variants[n].enumerate() {
+            val (x, y) = (from + layout.variants[n][i], to + layout.variants[n][i]);
+            if !self.take(all, memory, &taken, part, x, y, levels + 1) { return false; }
+        }
+        true
+    }
+
+    /// Memory that begins with these bytes.
+    fn data_of(mut self, own taken: Taken, align: Int) -> Id<Data> {
+        mut links = taken.links;
+        // The fields of a type can be in another order in memory.
+        links.sort_by_key(fn(l) => l.0);
+        self.data.add(Data { align, content: .Bytes(Bytes.from(taken.bytes), links) })
+    }
+
+    /// Empties the data that no function of the program needs: only code that ran here has used it.
+    fn drop_unused(mut self, functions: List<(Id<Instance>, Function)>) -> () {
+        mut used: Set<Id<Data>> = Set.new();
+        mut waiting: List<Id<Data>> = [];
+        for (_, f) in functions {
+            for b in f.blocks.ids() {
+                for s in f.blocks[b].steps {
+                    for a in s.addresses() { if a.base is .Data(d) { waiting.push(d); } }
+                }
+            }
+        }
+        while waiting.pop() is some(d) {
+            if !used.insert(d) { continue; }
+            if self.data[d].content is .Bytes(_, links) {
+                for (_, to) in links { if to is .Data(other) { waiting.push(other); } }
+            }
+        }
+        for d in self.data.ids() {
+            if !used.contains(d) { self.data[d] = Data { align: 1, content: .Zeros(0) }; }
+        }
+    }
+
+    /// Translates a function while another one is in work.
+    fn inside(mut self, all: Collected, id: Id<Instance>) -> Function {
+        val new = Now.new(all.copies[id].function);
+        val around = self.now;
+        self.now = new;
+        val f = self.function(all, id);
+        self.now = around;
+        f
+    }
+}
+
+/// Where a run writes the value: the end of its stack, which it doesn't use.
+val RESULT: Int = STACK_END;
+
+impl Taken {
+    /// Copies bytes from the memory.
+    fn put(mut self, to: Int, memory: Memory, from: Int, size: Int) -> () {
+        for i in 0..size { self.bytes[to + i] = Byte(memory.get(from + i, 1)); }
+    }
+}
+
+/// The error in the code of a copy, at the call that needs the copy (R0427).
+fn at_the_call(all: Collected, id: Id<Instance>, own problem: Diagnostic) -> Diagnostic {
+    val (call, of) = all.copied_for(id) ?? return problem;
+    val place = problem.at;
+    val moved = Diagnostic { at: call, notes: [], ..problem };
+    moved.note(place, "checked here, in {of}")
+}
+
+/// The error for a value that there isn't. The place where it went wrong comes first, and then the
+/// way there.
+fn why_not(why: Broken, what: Str, at: Span, steps: Int) -> Diagnostic {
+    val (message, lines): (Str, List<Line>) = match why {
+        // The message of `comptime assert` says enough.
+        .Panic(m, lines, twice: false) if m.starts_with("assertion failed: ") => {
+            (m.slice("assertion failed: ".len()..m.len()), lines.copy())
+        }
+        .Panic(m, lines, twice) => {
+            (
+                "{what} panicked{if twice { " twice" } else { "" }}: {without_places(m)}",
+                lines.copy(),
+            )
+        }
+        .Failed(m) => ("{what} failed: {m}", []),
+        .TooDeep(lines) => {
+            val first = lines.first().map_or([], fn(l) => [l.copy()]);
+            ("{what} calls functions too deeply: stack overflow", first)
+        }
+        .Waiting(lines) => ("{what} can't end: every task waits for another one", lines.copy()),
+        .TooLarge => {
+            val problem = Diagnostic.error("E1303", "R1305", at, "{what} needs too much memory");
+            return problem.with_help("create it while the program runs");
+        }
+        .TooLong => {
+            val problem = Diagnostic.error(
+                "E1303",
+                "R1305",
+                at,
+                "{what} took more than {steps} steps",
+            );
+            return problem.with_help(
+                "if it does end, raise `comptime_steps` under `[build]` in `tsootr.toml`",
+            );
+        }
+        .Unfixed(t, lines) => {
+            (
+                "{what} needs the size of `{t}`, which isn't known while the program is checked",
+                lines.copy(),
+            )
+        }
+        .Asked(n) => { ("{what} uses what can't run during compilation: the system call {n}", []) }
+        .Reported | .NotYet => panic("this has an error of its own"),
+    };
+    val here = lines.first().map_or(at, fn(l) => l.at);
+    val rule = if why is .Unfixed(_, _) { "R1947" } else { "R1309" };
+    mut problem = Diagnostic.error("E1302", rule, here, message);
+    for l in lines.slice(1.min(lines.len())..9.min(lines.len())) {
+        problem = problem.note(l.at, "called in `{l.name}`");
+    }
+    val is_inside = here.file == at.file && at.start <= here.start && here.end <= at.end;
+    if !is_inside && lines.len() < 2 { problem = problem.note(at, "while computing {what}"); }
+    problem
+}
+
+/// The message of a panic without the lines that say who is to blame for a broken contract. The
+/// error shows that place (R1740).
+fn without_places(message: Str) -> Str {
+    val labels = ["  caller: ", "  callee: ", "  function: ", "  type: "];
+    message.lines().filter(fn(l) => !labels.any(fn(x) => l.starts_with(x))).join("\n")
+}
+
+/// Writes the lowest bytes of a number, the lowest one first.
+fn put(mut memory: List<Byte>, start: Int, size: Int, n: Int128) -> () {
+    mut left = n;
+    for i in 0..size {
+        memory[start + i] = Byte(left & 0xFF);
+        left = left >> 8;
+    }
+}

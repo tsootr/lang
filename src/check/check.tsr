@@ -47,6 +47,7 @@ pub fn check_bodies(p: Program, own implementations: Implementations) -> (
         numbers: [:],
         deprecated: [],
         used: Set.new(),
+        guessed: [],
         implementations,
     };
     val (checked, types, found) = check_places(p, bodies, p.names.checked_places(p.packages));
@@ -123,6 +124,7 @@ struct Here {
     system: List<Id<Expr>>,
     /// The variables that are written as a field alone: `T { name }`.
     short_fields: List<Span>,
+    computed: List<Id<Expr>>,
     /// Where the statements of each finished block are.
     statements: Map<Id<Expr>, List<Span>>,
     patterns: Table<Pattern>,
@@ -212,6 +214,7 @@ impl Here {
         wrong: [],
         system: [],
         short_fields: [],
+        computed: [],
         statements: [:],
         patterns: Table.new(),
         all_loops: Table.new(),
@@ -260,6 +263,7 @@ impl Here {
             wrong: self.wrong.copy(),
             system: self.system.copy(),
             short_fields: self.short_fields.copy(),
+            computed: self.computed.copy(),
             statements: self.statements.copy(),
             patterns: self.patterns.take(),
             all_loops: self.all_loops.take(),
@@ -492,15 +496,27 @@ impl Checker {
         self.decide_rest(p);
         self.report_tasks_of_others(p, value);
         self.close(p);
-        if self.solver.open.has_guessed {
-            val at = self.here.exprs[value].at;
-            self.problems.push(Diagnostic.not_yet(at, "lengths that need a computed value"));
+        for length in self.solver.open.guessed {
+            if self.solver.types[length] == .Later {
+                val at = self.here.exprs[value].at;
+                self.problems.push(Diagnostic.not_yet(at, "lengths that are the size of a type"));
+                break;
+            }
+            self.bodies.guessed.push(self.solver.types[length].copy());
         }
         for e in self.here.exprs.ids() {
+            // R1307: only one of the branches is compiled.
+            if self.here.exprs[e].kind is .If(condition, _, _)
+                && self.here.exprs[condition].kind is .Compiled(_) {
+                self.here.computed.push(condition);
+            }
             if self.here.exprs[e].kind is .Compiled(v) {
                 val (t, at) = (self.here.exprs[v].ty, self.here.exprs[e].at);
                 self.can_be_constant(p, t, at, "the value of a `comptime` expression");
             }
+        }
+        if of is .Default(f, i) && p.functions[f].params[i].length.is_some() {
+            self.here.computed.push(value);
         }
         val ty = self.here.exprs[value].ty;
         val id = self.bodies.all.add(Body {
@@ -513,6 +529,7 @@ impl Checker {
             arguments: self.here.arguments.take(),
             system: self.here.system.copy(),
             short_fields: self.here.short_fields.copy(),
+            computed: self.here.computed.copy(),
             statements: self.here.statements.copy(),
             value,
         });
@@ -600,7 +617,20 @@ impl Checker {
         Expr,
     > {
         val message = "expected {self.shown(p, wanted)}, found {self.shown(p, found)}";
-        self.wrong(p, at, Diagnostic.error("E0201", rule, at, message))
+        val problem = Diagnostic.error("E0201", rule, at, message);
+        val is_open = [wanted, found].any(fn(t) => {
+            val inside = self.solver.types.contents(t);
+            inside.computed && inside.parameter
+        });
+        self.wrong(
+            p,
+            at,
+            if is_open {
+                problem.with_help("the length isn't known while this function is checked")
+            } else {
+                problem
+            },
+        )
     }
 
     /// Reports something, and gives an expression that fits everywhere.

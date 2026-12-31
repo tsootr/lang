@@ -27,13 +27,13 @@ import ~/base.{Along, Id, Span, Table};
 import ~/check.{Bodies, BodyOf, check_bodies, check_places, NumberFunction};
 import ~/diag.{Diagnostic};
 import ~/lower.{Functions, Learned, lower_bodies};
-import ~/names.{Block as BlockOfItems, collect_names, Declared, DeclaredFunction, Place};
+import ~/names.{Block as BlockOfItems, collect_names, Declared, DeclaredFunction, Names, Place};
 import ~/own.{check_ownership};
 import ~/package.{load_texts};
 import ~/sir;
 import ~/sir.{Facts, Local, Value};
 import ~/traits.{check_traits};
-import ~/types.{declare_types, Parameter, Program, Type};
+import ~/types.{declare_types, Parameter, Program, Type, Types};
 
 /// A program without errors, and what the stages have made of it.
 pub struct Checked { pub program: Program, pub bodies: Bodies, pub functions: Functions }
@@ -41,6 +41,11 @@ pub struct Checked { pub program: Program, pub bodies: Bodies, pub functions: Fu
 /// A program in which each type is known.
 pub struct Collected {
     pub program: Program,
+    /// The lengths that have to be computed before all of it is known, with the code that gives
+    /// them.
+    pub lengths: List<(Type, Id<Instance>)>,
+    /// The code that needed an instance first, and where.
+    asked_by: Map<Id<Instance>, (Id<Instance>, Span)>,
     /// What the stages have made, now also for the library as far as it is used.
     bodies: Bodies,
     functions: Functions,
@@ -125,7 +130,7 @@ impl Collected {
         mut now = id;
         loop {
             match self.instances[now].of {
-                .Closure(outside, _) | .Rest(outside) => now = outside,
+                .Closure(outside, _) | .Compiled(outside, _) | .Rest(outside) => now = outside,
                 of => return of,
             }
         }
@@ -179,6 +184,86 @@ impl Collected {
     pub fn kept_in(self, t: Id<Type>) -> List<Int> {
         if self.provided.is_empty() { return []; }
         kept_by(self.program, t).filter_map(fn(d) => self.provided.position(fn(x) => x == d))
+    }
+
+    /// What the errors of a computed value call it.
+    pub fn what_is_computed(self, id: Id<Instance>) -> Str => match self.instances[id].of {
+        .Computed(inside) => match self.instances[inside].of {
+            .Body(.Computed(_, _)) => "the `comptime` expression",
+            .Body(_) => "the value of `{self.name(inside)}`",
+            _ => "the `comptime` expression",
+        }
+        _ => "the `comptime` expression",
+    };
+
+    /// For the code of a copy, the place in the program that needs this copy, and what the parameters
+    /// of the copy are. `none` if no parameter changes the code.
+    pub fn copied_for(self, id: Id<Instance>) -> Option<(Span, Str)> {
+        val inside = match self.instances[id].of {
+            .Computed(inside) => inside,
+            _ => id,
+        };
+        val at = try place_of_need(self.instances, self.asked_by, inside);
+        some(
+            (
+                at,
+                "`{self.name(inside)}` with {shown(self.program.types, self.program.names, self.instances[inside].types)}",
+            ),
+        )
+    }
+
+    /// The code that gives the value of this one.
+    pub fn computed_for(self, of: BodyOf) -> Option<Id<Instance>> => self.instances.ids().find(
+        fn(id) => self.instances[id].of is .Computed(inside)
+            && self.instances[inside].types.is_empty()
+            && self.instances[inside].of is .Body(other)
+            && other == of,
+    );
+
+    /// Where its code is.
+    pub fn place_of_value(self, id: Id<Instance>) -> Span {
+        val inside = match self.instances[id].of {
+            .Computed(inside) => inside,
+            _ => id,
+        };
+        match self.instances[inside].of {
+            .Compiled(around, n) => self.place_of_compiled(self.copies[around].function, n),
+            .Body(.Computed(_, at)) => at,
+            _ => {
+                val b = self.copies[inside].function.body;
+                self.bodies.all[b].exprs[self.bodies.all[b].value].at
+            }
+        }
+    }
+
+    /// Where an error comes from that leaves this code: behind its `try`, if that is all of it.
+    pub fn place_of_failure(self, id: Id<Instance>) -> Span {
+        val at = self.place_of_value(id);
+        val inside = match self.instances[id].of {
+            .Computed(inside) => inside,
+            _ => id,
+        };
+        val body = self.copies[inside].function.body;
+        mut found = at;
+        // The parts of an expression come before it in the tree.
+        for e in self.bodies.all[body].exprs.ids().reversed() {
+            if self.bodies.all[body].exprs[e].at != found { continue; }
+            match self.bodies.all[body].exprs[e].kind {
+                .Compiled(of) | .Try(of, _, _) => found = self.bodies.all[body].exprs[of].at,
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// Where the `comptime` expression with this number is.
+    fn place_of_compiled(self, f: sir.Function, n: Int) -> Span {
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                if s.kind is .Let(_, .Compiled(m)) && m == n { return s.at; }
+            }
+        }
+        panic("a step makes its value")
     }
 
     /// Whether it stands in the source.
@@ -243,6 +328,10 @@ pub enum Origin {
     Fitting(Id<Type>, Id<Type>, owned: Bool),
     /// It destroys what the code of a function value has captured.
     Captured(Id<Instance>),
+    /// The value of the `comptime` expression with this number in the code of an instance.
+    Compiled(Id<Instance>, Int),
+    /// It gives the value of a constant, whose code is this instance. An error of it is written.
+    Computed(Id<Instance>),
     /// It runs `main`, with the arguments of the program, and writes its error.
     Entry(Id<DeclaredFunction>),
     // Those of trait types.
@@ -315,6 +404,8 @@ impl Origin {
             | .StepParts(_)
             | .Either(_)
             | .Entry(_)
+            | .Compiled(_, _)
+            | .Computed(_)
             | .Rest(_) => false,
         _ => !self.is_value(),
     };
@@ -336,6 +427,8 @@ pub struct Code {
     pub lent: Map<Id<Local>, (Id<Instance>, Id<Instance>)>,
     /// For code that can find a broken contract.
     pub report: Option<Report>,
+    /// Whether something in it depends on a length that isn't computed yet.
+    pub waits: Bool,
 }
 
 /// What a call runs.
@@ -560,6 +653,10 @@ struct Collector {
     learned: Learned,
     /// The types of which everything is found that a program needs for them.
     known: Set<Id<Type>>,
+    /// The lengths that aren't computed yet, with the code that gives them.
+    lengths: List<(Type, Id<Instance>)>,
+    /// The code that needed an instance first, and where.
+    asked_by: Map<Id<Instance>, (Id<Instance>, Span)>,
     /// What can't be done yet.
     later: List<Diagnostic>,
 }
@@ -567,11 +664,19 @@ struct Collector {
 /// Everything that `main` can reach. If a function of the library can't go through all stages
 /// yet, this says so.
 pub fn collect(own checked: Checked, main: Id<DeclaredFunction>) -> (Collected, List<Diagnostic>) {
-    collect_with(checked, main, ALWAYS)
+    collect_with(checked, .Main(main), ALWAYS)
 }
 
+/// Everything that the code of these declarations can reach.
+pub fn collect_all(own checked: Checked, those: List<BodyOf>) -> (Collected, List<Diagnostic>) {
+    collect_with(checked, .All(those.copy()), ALWAYS)
+}
+
+/// Where the code begins that is collected.
+enum Roots { Main(Id<DeclaredFunction>), All(List<BodyOf>) }
+
 /// The same with these functions of the runtime, for tests that don't need them.
-fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<Helper>) -> (
+fn collect_with(own checked: Checked, own roots: Roots, needed: List<Helper>) -> (
     Collected,
     List<Diagnostic>,
 ) {
@@ -601,12 +706,28 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         through: [],
         learned: Learned.new(p, bodies.implementations),
         known: Set.new(),
+        lengths: [],
+        asked_by: [:],
         later: [],
     };
-    val whole = Instance { of: .Body(.Function(main)), types: [], of_trait: none };
-    val entry = match c.checked(p, whole) {
-        .Instance(id) => c.entry(p, main, id),
-        _ => panic("`main` has a body"),
+    val entry = match roots {
+        .Main(main) => {
+            val whole = Instance { of: .Body(.Function(main)), types: [], of_trait: none };
+            match c.checked(p, whole) {
+                .Instance(id) => c.entry(p, main, id),
+                _ => panic("`main` has a body"),
+            }
+        }
+        .All(those) => {
+            val first = c.help(p, .StartProgram);
+            for of in those {
+                val id = c.instance(Instance { of: .Body(of), types: [], of_trait: none });
+                if of is .Constant(_) | .BlockConstant(_, _) | .Computed(_, _) {
+                    _ = c.computed(id);
+                }
+            }
+            first
+        }
     };
     for h in needed { _ = c.help(p, h); }
     mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
@@ -623,6 +744,11 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         }
         val id = c.instances.id(copies.len());
         val i = c.instances[id].copy();
+        if i.types.any(fn(a) => c.learned.solver.types.contents(a.1).computed) {
+            // It gets its code when its types are known.
+            copies.push(c.waiting_code(p));
+            continue;
+        }
         val written = match i.of {
             .Destroy(t) => some(c.destroying(p, t)),
             .Derived(f) => some(c.derived_code(p, f, i)),
@@ -635,6 +761,14 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             .Numbering(t, f) => some(c.numbering_code(p, t, f)),
             .Fitting(from, to, _) => some(c.fitting_code(p, from, to)),
             .Entry(f) => some(c.entry_code(p, f, i)),
+            .Computed(inside) if copies[inside].waits => some(c.waiting_code(p)),
+            .Computed(inside) => some(c.computed_code(p, inside, copies[inside].function.result)),
+            .Compiled(around, n) => {
+                val f = copies[around].function.closures[n].copy();
+                mut code = c.copy_of(p, f, bodies, i);
+                code.function.name = copies[around].function.name.copy();
+                some(code)
+            }
             .StepAny | .StepFunction | .StepOf(_) | .StepParts(_) | .Either(_) => some(c.no_code(
                 p,
             )),
@@ -703,6 +837,8 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
         for_tasks,
         clock_line,
         learned,
+        lengths,
+        asked_by,
         ..,
     } = c;
     p.types = learned.solver.types.copy();
@@ -729,6 +865,8 @@ fn collect_with(own checked: Checked, main: Id<DeclaredFunction>, needed: List<H
             clock_line,
             with_context,
             methods_with_context,
+            lengths,
+            asked_by,
             facts: learned.everywhere(),
         },
         problems,
@@ -788,6 +926,28 @@ impl Collector {
     }
 }
 
+/// The place in the program that needs a copy of some code. `none` if no parameter changes the code.
+fn place_of_need(
+    instances: Table<Instance>,
+    asked_by: Map<Id<Instance>, (Id<Instance>, Span)>,
+    copy: Id<Instance>,
+) -> Option<Span> {
+    if instances[copy].types.is_empty() { return none; }
+    mut now = copy;
+    mut seen = Set.of([now]);
+    loop {
+        val (by, at) = try asked_by.get(now);
+        if instances[by].types.is_empty() { return some(at); }
+        if !seen.insert(by) { return none; }
+        now = by;
+    }
+}
+
+/// The parameters of a copy with what they are.
+fn shown(types: Types, names: Names, all: List<(Id<Parameter>, Id<Type>)>) -> Str => all.map(
+    fn((q, t)) => "{types.parameter(q).text} = {types.show(names, t)}",
+).join(", ");
+
 /// The declaration that has some code in it.
 fn place_of(of: BodyOf) -> Place => match of {
     .Function(f) | .Before(f) | .After(f) | .Default(f, _) => .Function(f),
@@ -798,6 +958,7 @@ fn place_of(of: BodyOf) -> Place => match of {
         | .Message(d, _) => .Declared(d),
     .BlockConstant(b, _) | .Subscript(b, _) | .IndexDefault(b, _, _) => .Block(b),
     .Test(t) => .Test(t),
+    .Computed(place, _) => place,
 };
 
 /// Everything that a program of one file uses, for the tests of the stages. It has no error.
@@ -816,5 +977,5 @@ pub fn collected_of(text: Str) -> Collected {
     val (functions, _) = check_ownership(p, bodies, steps);
     val main = p.names.functions.ids().find(fn(f) => p.functions[f].name.text == "main")
         ?? panic("the text has a `main`");
-    collect_with(Checked { program: p, bodies, functions }, main, []).0
+    collect_with(Checked { program: p, bodies, functions }, .Main(main), []).0
 }

@@ -2,7 +2,6 @@ import ~/base.{Along, Id, Span, Table};
 import ~/check.{Format};
 import ~/collect.{Code, Collected, Helper, Instance, Target};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared};
 import ~/sir;
 import ~/sir.{AfterPanic, Condition, Literal, Op, Place};
 import ~/types.{Program, Simple, Type, WholeNumber};
@@ -34,8 +33,16 @@ struct Translator {
     data: Table<Data>,
     /// The texts that the program can write, each once.
     texts: Map<Bytes, Id<Data>>,
-    /// The values of the constants of modules.
-    constants: Map<Id<Declared>, Id<Data>>,
+    /// The values that are computed, by the code that gives them.
+    values: Map<Id<Instance>, Id<Data>>,
+    /// Those in work, the outermost first, and those that have an error.
+    computing: List<Id<Instance>>,
+    failed: Set<Id<Instance>>,
+    wrong: List<Diagnostic>,
+    /// Whether a value needs a length that isn't computed yet.
+    waits: Bool,
+    /// The functions that have run for them.
+    code: CodeTable,
     /// The table of each type whose values become values of a trait type.
     tables: Map<Id<Type>, Id<Data>>,
     /// The functions in the tables that were made last.
@@ -87,6 +94,8 @@ struct Now {
     guards: Map<(Id<Block>, Option<Id<Block>>), Id<Block>>,
     /// Whether a stack trace shows the function.
     is_shown: Bool,
+    /// What `Function.unfixed` becomes.
+    unfixed: List<(Id<Block>, Str, Span)>,
     /// Where the address for the result is, if the function writes it into memory.
     result: Option<Id<Slot>>,
     /// Where the text of a report lies, for code that can find a broken contract.
@@ -133,6 +142,7 @@ impl Now {
             is_drop: false,
             guards: [:],
             is_shown: true,
+            unfixed: [],
             result: none,
             report: .Nowhere,
             asked: [:],
@@ -154,7 +164,12 @@ impl Translator {
         layouts: Layouts { known: [:] },
         data: Table.new(),
         texts: [:],
-        constants: [:],
+        values: [:],
+        computing: [],
+        failed: Set.new(),
+        wrong: [],
+        waits: false,
+        code: CodeTable.new(),
         tables: [:],
         in_tables: [],
         statics: [:],
@@ -204,6 +219,7 @@ impl Translator {
             is_checked: !is_of_runtime(all, id),
             is_small: false,
             is_hidden,
+            unfixed: self.now.unfixed.copy(),
         };
         if !self.later.is_empty() { return made; }
         match of {
@@ -469,7 +485,7 @@ impl Translator {
         for l in f.locals.ids() {
             if f.params.contains(l) { continue; }
             if f.locals[l].owner is .Program(d) {
-                val data = try self.constant(all, d);
+                val data = self.constant(all, d);
                 self.now.homes[l] = .At(Address { base: .Data(data), offset: 0 });
                 continue;
             }
@@ -839,9 +855,9 @@ impl Translator {
                 some(.Instance(id)) => some(self.call(all, .Instance(id), [], ty, at)),
                 _ => self.refuse(at, "this default value"),
             }
-            .Constant(_) => match code.targets.get(v) {
+            .Constant(_) | .Compiled(_) => match code.targets.get(v) {
                 some(.Instance(id)) => {
-                    val data = try self.value_of(all, id, at);
+                    val data = self.value_of(all, id);
                     val from = Address { base: .Data(data), offset: 0 };
                     some(self.read_at(all, from, ty))
                 }

@@ -1,5 +1,5 @@
-import ~/base.{Along, Id, Table};
-import ~/names.{Declared, Names};
+import ~/base.{Along, Id, Span, Table};
+import ~/names.{Declared, Names, Place};
 import ~/syntax.{Convention, GenericItem, Name};
 
 /// What a type is. Its parts are numbers in the same table.
@@ -15,8 +15,11 @@ pub enum Type {
     Length(Int),
     /// A length whose value isn't computed yet: that of a constant.
     Constant(Id<Declared>),
-    /// One that is the value of other code that runs during compilation, or an argument that is
-    /// no `Int`.
+    /// One that is the value of an expression in the code of a declaration, or an argument of a
+    /// `comptime` parameter. It depends on these parameters. As long as they aren't known, it is
+    /// equal only to itself (R2335).
+    Computed(Place, Span, List<(Id<Parameter>, Id<Type>)>),
+    /// The size of a type, whose layout is known only when machine code is made.
     Later,
     /// A struct or an enum, with its type arguments.
     Declared(Id<Declared>, List<Id<Type>>),
@@ -68,6 +71,15 @@ pub enum Simple {
     Duration,
 }
 
+/// A value that is computed during compilation and becomes a part of a type.
+@derive(Eq, Debug, Copy)
+pub enum Value {
+    /// A number, a `Bool` as 0 or 1, or the position of a variant.
+    Number(Int),
+    /// The elements of an array.
+    Several(List<Value>),
+}
+
 /// One trait of an `Any`, and what is said about its associated types: `Item = Int`.
 /// These are sorted by their names.
 @derive(Eq, Hash, Debug, Copy)
@@ -100,6 +112,8 @@ pub struct Contents {
     pub associated: Bool,
     /// A type parameter, or `Self`.
     pub parameter: Bool,
+    /// A length whose value isn't computed yet.
+    pub computed: Bool,
 }
 
 /// All types of a program, each of them once. So two types are the same when their
@@ -113,6 +127,8 @@ pub struct Types {
     /// What each of them has in it.
     contents: Along<Type, Contents>,
     numbers: Map<Type, Id<Type>>,
+    /// The lengths that are computed by now.
+    values: Map<Type, Value>,
     pub parameters: Table<Parameter>,
     pub known: KnownTypes,
 }
@@ -163,9 +179,14 @@ impl Types {
             wrong: all.add(.Wrong),
         };
         val numbers = all.ids().map(fn(id) => (all[id].copy(), id)).to_map();
-        val nothing = Contents { open: false, associated: false, parameter: false };
+        val nothing = Contents {
+            open: false,
+            associated: false,
+            parameter: false,
+            computed: false,
+        };
         val contents = Along.new(all, fn(_, _) => nothing);
-        Types { all, contents, numbers, parameters: Table.new(), known }
+        Types { all, contents, numbers, values: [:], parameters: Table.new(), known }
     }
 
     /// What the type with this number is.
@@ -178,12 +199,47 @@ impl Types {
 
     /// The number of a type.
     pub fn add(mut self, own t: Type) -> Id<Type> {
+        if t is .Constant(_) | .Computed(_, _, _) && self.values.get(t) is some(v) {
+            val known = v.copy();
+            return self.add_value(known);
+        }
         if self.numbers.get(t) is some(id) { return id; }
         val id = self.all.add(t.copy());
         self.contents.push(self.contents_of(t));
         self.numbers[t] = id;
         id
     }
+
+    /// The type that stands for a value.
+    fn add_value(mut self, v: Value) -> Id<Type> {
+        match v {
+            .Number(n) => self.add(.Length(n)),
+            .Several(all) => {
+                mut parts: List<Id<Type>> = [];
+                for one in all { parts.push(self.add_value(one)); }
+                self.add(.Tuple(parts))
+            }
+        }
+    }
+
+    /// Notes what these lengths are. From now on, `add` gives their values.
+    pub fn compute(mut self, all: List<(Type, Value)>) -> () {
+        for (t, v) in all { self.values[t.copy()] = v.copy(); }
+    }
+
+    /// All lengths that are known by now.
+    pub fn computed(self) -> List<(Type, Value)> {
+        self.values.iter().map(fn((t, v)) => (t.copy(), v.copy())).to_list()
+    }
+
+    /// The constants whose values a length needs.
+    pub fn waiting_constants(self) -> List<Type> => self.all.ids().filter_map(
+        fn(t) => if self[t] is .Constant(_) && !self.values.contains_key(self[t]) {
+            some(self[t].copy())
+        } else {
+            none
+        },
+    );
 
     /// What a type is or has in it.
     pub fn contents(self, t: Id<Type>) -> Contents => self.contents[t];
@@ -195,6 +251,7 @@ impl Types {
             open: t is .Open(_) || inside.any(fn(c) => c.open),
             associated: t is .Associated(_, _, _) || inside.any(fn(c) => c.associated),
             parameter: t is .Param(_) | .SelfType || inside.any(fn(c) => c.parameter),
+            computed: t is .Constant(_) | .Computed(_, _, _) || inside.any(fn(c) => c.computed),
         }
     }
 
@@ -212,7 +269,7 @@ impl Types {
 
     /// Whether it stands for a number, and not for a type.
     pub fn is_length(self, t: Id<Type>) -> Bool => match self[t] {
-        .Length(_) | .Constant(_) | .Later => true,
+        .Length(_) | .Constant(_) | .Computed(_, _, _) | .Later => true,
         .Param(p) => self.parameters[p].is_length,
         _ => false,
     };
@@ -321,6 +378,9 @@ impl Types {
                 errors: parts[f.params.len() + 1],
             }),
             .Associated(_, name, _) => .Associated(of: parts[0], name, from: parts.get(1)),
+            .Computed(place, at, old) => {
+                .Computed(place, at, old.zip(parts).map(fn((a, new)) => (a.0, new)))
+            }
             .Simple(_)
                 | .Length(_)
                 | .Constant(_)
@@ -346,7 +406,7 @@ impl Types {
             .Array(item, length) => "[{self.show(names, item)}; {self.show(names, length)}]",
             .Length(n) => "{n}",
             .Constant(d) => names.declared[d].name.text.copy(),
-            .Later => "comptime _",
+            .Computed(_, _, _) | .Later => "comptime _",
             .Declared(d, arguments) | .Trait(d, arguments) => {
                 val name = names.declared[d].name.text.copy();
                 if arguments.is_empty() {
@@ -430,6 +490,7 @@ fn parts_of(t: Type) -> List<Id<Type>> => match t {
         inside.push(f.errors);
         inside
     }
+    .Computed(_, _, arguments) => arguments.map(fn(a) => a.1),
     .Associated(of, _, none) => [of],
     .Associated(of, _, some(from)) => [of, from],
     .Simple(_)

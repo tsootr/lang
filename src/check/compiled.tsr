@@ -1,12 +1,12 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/names.{DeclaredFunction};
+import ~/names.{DeclaredFunction, Place};
 import ~/syntax.{Name, Node, QuotePart};
 import ~/types.{number_of, Parameter, Program, small_number, Type};
 
 // Code that runs during compilation. Its types are found here like those of all code. A pass
-// of `rules` finds what such code can't do, and what only such code can. No value is computed
-// yet.
+// of `rules` finds what such code can't do, and what only such code can. The values are computed
+// later, by `lir`. If the types of a program depend on one, all of it is checked again then.
 impl Checker {
     /// `comptime value`, which is a body of its own (R1301).
     fn compiled(mut self, p: Program, n: Id<Node>, at: Span, context: Context) -> Id<Expr> {
@@ -136,33 +136,65 @@ impl Checker {
         val new: Type = match self.here.exprs[e].kind {
             .Number(n) if self.type_of(e) == int => match n.to_int() {
                 some(value) => .Length(value),
-                none => .Later,
+                none => return self.computed_length(p, e),
             }
             .Length(q) => .Param(q),
             .Local(l) if self.here.locals[l].kind == .Compiled => {
-                match self.param_of(p, self.here.locals[l].name) {
+                match param_at(p, self.here.place, self.here.locals[l].name) {
                     some(q) => .Param(q),
-                    none => .Later,
+                    none => return self.computed_length(p, e),
                 }
             }
-            .Constant(d) => match number_of(p.packages, p.names, d, depth: 0) {
+            .Constant(d) if self.type_of(e) == int => match number_of(
+                p.packages,
+                p.names,
+                d,
+                depth: 0,
+            ) {
                 some(n) => .Length(n),
                 none => .Constant(d),
             }
+            .Bool(value) => .Length(if value { 1 } else { 0 }),
             .Wrong(_) => .Wrong,
-            _ => .Later,
+            _ => return self.computed_length(p, e),
         };
         self.solver.types.add(new)
     }
 
-    /// The length that a `comptime` parameter of the function around the place is.
-    fn param_of(self, p: Program, name: Str) -> Option<Id<Parameter>> {
-        match self.here.place {
-            .Function(f) => p.functions[f].params.find(fn(q) => q.name.text == name).and_then(
-                fn(q) => q.length,
-            ),
-            _ => none,
+    /// The length that is the value of an expression, with the parameters that it uses.
+    fn computed_length(mut self, p: Program, e: Id<Expr>) -> Id<Type> {
+        mut used: List<Id<Type>> = [];
+        mut waiting = [e];
+        while waiting.pop() is some(x) {
+            used.push(self.type_of(x));
+            match self.here.exprs[x].kind {
+                .Length(q) => used.push(self.solver.types.add(.Param(q))),
+                .Local(l) if self.here.locals[l].kind == .Compiled => {
+                    if param_at(p, self.here.place, self.here.locals[l].name) is some(q) {
+                        used.push(self.solver.types.add(.Param(q)));
+                    }
+                }
+                _ => {}
+            }
+            if self.here.exprs[x].kind.generic() is some((_, given, _)) {
+                val those = self.here.arguments[given].all.copy();
+                for (_, t) in those { used.push(self.now(p, t)); }
+                if self.here.arguments[given].of_trait is some((on, _)) {
+                    used.push(self.now(p, on));
+                }
+            }
+            waiting.extend(self.here.exprs[x].parts());
         }
+        mut params: List<(Id<Parameter>, Id<Type>)> = [];
+        while used.pop() is some(t) {
+            if self.solver.types[t] is .Param(q) && !params.any(fn(a) => a.0 == q) {
+                params.push((q, t));
+            }
+            used.extend(self.solver.types.parts(t));
+        }
+        params.sort_by_key(fn(a) => a.0.index());
+        if !self.here.computed.contains(e) { self.here.computed.push(e); }
+        self.solver.types.add(.Computed(self.here.place, self.here.exprs[e].at, params))
     }
 
     /// The length that a default value is, by the position of its parameter.
@@ -171,14 +203,27 @@ impl Checker {
         val file = p.names.functions[f].file;
         val new: Type = match params[i].default {
             some(n) => match p[file].expr(n) {
-                .Number(digits) => small_number(digits).map_or(Type.Later, fn(x) => .Length(x)),
-                _ => .Later,
+                .Number(digits) if small_number(digits) is some(x) => .Length(x),
+                _ => .Computed(.Function(f), p[file].at(n), []),
             }
             none => .Wrong,
         };
         self.solver.types.add(new)
     }
 }
+
+/// The length that a `comptime` parameter of the function around a tree is, by its name.
+pub fn param_of(p: Program, body: Body, name: Str) -> Option<Id<Parameter>> {
+    param_at(p, body.place, name)
+}
+
+/// The same for the function that is this place.
+fn param_at(p: Program, place: Place, name: Str) -> Option<Id<Parameter>> => match place {
+    .Function(f) => p.functions[f].params.find(fn(q) => q.name.text == name).and_then(
+        fn(q) => q.length,
+    ),
+    _ => none,
+};
 
 impl Body {
     /// Whether an argument is known during compilation (R0422): a literal, a constant or a part

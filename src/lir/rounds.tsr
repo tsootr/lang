@@ -1,0 +1,128 @@
+import ~/base.{Id};
+import ~/check.{Bodies, BodyOf};
+import ~/collect.{Checked, collect, collect_all, Collected};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/types.{Program, Type, Value};
+
+// Values that decide what the program is: a computed length is a part of a type, an argument of a
+// `comptime` parameter chooses a copy of a function, and `if comptime` chooses a branch. So they are
+// computed before the rest of the program is known. `collect` goes as far as it can and says which
+// values it needs. They are computed here, and it begins again, until nothing is missing.
+
+/// Everything that `main` can reach, with all lengths computed.
+pub fn collect_program(own checked: Checked, main: Id<DeclaredFunction>) -> (
+    Collected,
+    List<Diagnostic>,
+) {
+    in_rounds(checked, fn(own now) => collect(now, main))
+}
+
+/// Computes the values that the program has without its running: those of all its constants and
+/// `comptime` expressions that no parameter changes, and of the copies of functions that they
+/// belong to (R1309).
+pub fn compute_all(own checked: Checked) -> (Checked, List<Diagnostic>) {
+    val those = with_values(checked.program, checked.bodies);
+    if those.is_empty() { return (checked, []); }
+    val (all, missing) = in_rounds(checked, fn(own now) => collect_all(now, those));
+    if !missing.is_empty() { return (all.checked(), missing); }
+    mut t = Translator.new(all);
+    for id in all.instances.ids() {
+        if all.instances[id].of is .Computed(_) { _ = t.value_of(all, id); }
+    }
+    mut problems = t.wrong;
+    problems.extend(t.later);
+    (all.checked(), problems)
+}
+
+/// Computes the lengths that decide whether the types of a program are right.
+pub fn compute_guessed(own checked: Checked, guessed: List<Type>) -> (
+    Checked,
+    List<(Type, Value)>,
+    List<Diagnostic>,
+) {
+    val those = guessed.filter_map(
+        fn(t) => match t {
+            .Constant(d) => some(BodyOf.Constant(d)),
+            .Computed(place, at, _) => some(.Computed(place, at)),
+            _ => none,
+        },
+    );
+    val (all, missing) = in_rounds(checked, fn(own now) => collect_all(now, those));
+    if !missing.is_empty() { return (all.checked(), [], missing); }
+    mut t = Translator.new(all);
+    mut found: List<(Type, Value)> = [];
+    for i, of in those.enumerate() {
+        if all.computed_for(of) is some(id) && t.known_value(all, id) is some(v) {
+            found.push((guessed[i].copy(), v));
+        }
+    }
+    mut problems = t.wrong;
+    problems.extend(t.later);
+    (all.checked(), found, problems)
+}
+
+/// Collects until all lengths are computed.
+fn in_rounds(own checked: Checked, collect: fn(own Checked) -> (Collected, List<Diagnostic>)) -> (
+    Collected,
+    List<Diagnostic>,
+) {
+    mut now = checked;
+    loop {
+        val (all, missing) = collect(now);
+        if all.lengths.is_empty() || !missing.is_empty() { return (all, missing); }
+        mut t = Translator.new(all);
+        mut found: List<(Type, Value)> = [];
+        for (length, id) in all.lengths {
+            t.waits = false;
+            if t.known_value(all, id) is some(v) { found.push((length.copy(), v)); }
+        }
+        mut problems = t.wrong;
+        problems.extend(t.later);
+        if found.is_empty() && problems.is_empty() {
+            val id = all.lengths[0].1;
+            val message = "{all.what_is_computed(id)} depends on itself";
+            problems.push(Diagnostic.error("E1305", "R1314", all.place_of_value(id), message));
+        }
+        if !problems.is_empty() { return (all, problems); }
+        now = all.checked();
+        now.program.types.compute(found);
+    }
+}
+
+/// The code of the program's packages in which something is computed during compilation, and which
+/// no parameter changes.
+fn with_values(p: Program, bodies: Bodies) -> List<BodyOf> {
+    // A function without parameters of types can call one with them, whose copy has such code.
+    mut has: Set<BodyOf> = Set.new();
+    loop {
+        val before = has.len();
+        for b in bodies.all.ids() {
+            if has.contains(bodies.all[b].of) { continue; }
+            val found = bodies.all[b].is_computed_value(p)
+                || bodies.all[b].exprs.ids().any(
+                    fn(e) => match bodies.all[b].exprs[e].kind {
+                        .Compiled(_) => true,
+                        .Call(f, _, _, _, _) | .Function(f, _) => {
+                            p.depends_on_types(.Function(f)) && has.contains(.Function(f))
+                        }
+                        _ => false,
+                    },
+                );
+            if found { _ = has.insert(bodies.all[b].of); }
+        }
+        if has.len() == before { break; }
+    }
+    mut roots = bodies.all.ids().filter(fn(b) {
+        val at = bodies.all[b].exprs[bodies.all[b].value].at;
+        has.contains(bodies.all[b].of)
+            && p.packages.is_checked_at(at)
+            && !p.depends_on_types(bodies.all[b].place)
+    });
+    // An error stands at the first of several constants that need each other.
+    roots.sort_by_key(fn(b) {
+        val at = bodies.all[b].exprs[bodies.all[b].value].at;
+        (at.file.index(), at.start)
+    });
+    roots.map(fn(b) => bodies.all[b].of)
+}

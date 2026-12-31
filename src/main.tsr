@@ -115,19 +115,19 @@ import std/os.{Env, Process};
 
 import ~/base.{Id, Source, Sources};
 import ~/check.{Bodies, check_bodies};
-import ~/collect.{Checked, collect, Collected};
+import ~/collect.{Checked, Collected};
 import ~/diag.{Diagnostic, has_errors};
 import ~/fmt.{format_files};
 import ~/link.{link};
-import ~/lir.{Lowered, translate};
+import ~/lir.{collect_program, compute_all, compute_guessed, Lowered, translate};
 import ~/lower.{Functions, lower_bodies};
-import ~/names.{collect_names, DeclaredFunction};
+import ~/names.{collect_names, DeclaredFunction, Names};
 import ~/own.{check_ownership};
 import ~/package.{LibraryUse, load, Packages};
 import ~/rules.{check_lints, check_rules, imports_without_use};
 import ~/syntax.{parse, parse_example, show_tokens};
 import ~/traits.{check_traits};
-import ~/types.{declare_types, Program};
+import ~/types.{declare_types_with, Program, Type, Value};
 import ~/x64.{compile, fixed, limit, Piece, start_of, Symbol};
 
 /// What the compiler writes for a command that it doesn't know.
@@ -172,10 +172,11 @@ impl Request {
     /// How much of the standard library the command needs.
     fn library_use(self) -> LibraryUse => if self.with_library {
         .Checked
-    } else if self.command == "build" || self.command == "dump lir" {
-        .Run
-    } else {
+    } else if self.command == "dump sir" {
         .Declared
+    } else {
+        // Code of the library can run during compilation.
+        .Run
     };
 }
 
@@ -208,11 +209,7 @@ fn main(args: List<Str>) -> () fails Error {
         request.as_json,
     );
     if has_errors(found) { os.exit(1); }
-    val (bodies, functions, not_computed) = checked ?? os.exit(1);
-    if not_computed > 0 {
-        val many = if not_computed == 1 { "" } else { "s" };
-        eprintln("note: values aren't computed yet in {not_computed} place{many}");
-    }
+    val (bodies, functions) = checked ?? os.exit(1);
     match request.command {
         "check" => { if !request.as_json { println("no errors"); } }
         "dump sir" => { for of in functions.codes() { println(functions[of].show(program)); } }
@@ -391,24 +388,60 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
 }
 
 /// Everything that can find an error after the files are read. `mistakes` are those that
-/// are known already. The functions are `none` if there is an error. With them stands how many
-/// values wait for the code that computes them.
+/// are known already. The functions are `none` if there is an error.
 ///
 /// A stage needs a program without errors from the stage before. Only the names
 /// and types of a program are collected to the end, so that one wrong name
 /// doesn't hide the errors in all bodies.
 fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) -> (
     Program,
-    Option<(Bodies, Functions, Int)>,
+    Option<(Bodies, Functions)>,
     List<Diagnostic>,
 ) {
     val (names, wrong_names) = collect_names(packages);
-    mut (program, declared) = declare_types(packages, names);
+    mut before = mistakes;
+    before.extend(wrong_names);
+    mut (program, checked, problems) = check_code(packages, names, before, []);
+    // Whether the types are right can depend on values that are computed during compilation. Then
+    // everything is checked again with these values, until no other one is needed.
+    loop {
+        val (bodies, functions) = checked ?? return (program, none, problems);
+        mut guessed = bodies.guessed.copy();
+        guessed.extend(program.types.waiting_constants());
+        if guessed.is_empty() {
+            problems.extend(check_lints(program, bodies, on_ci));
+            problems.extend(imports_without_use(program, bodies));
+            val (all, wrong) = compute_all(Checked { program, bodies, functions });
+            problems.extend(wrong);
+            return (all.program, some((all.bodies, all.functions)), problems);
+        }
+        mut known = program.types.computed();
+        val (all, values, wrong) = compute_guessed(Checked { program, bodies, functions }, guessed);
+        if !wrong.is_empty() {
+            problems.extend(wrong);
+            return (all.program, none, problems);
+        }
+        known.extend(values);
+        val Program { packages: same, names: those, .. } = all.program;
+        val (new, again, found) = check_code(same, those, before, known);
+        program = new;
+        checked = again;
+        problems = found;
+    }
+}
+
+/// The stages up to the one that checks ownership, where these lengths are computed already.
+fn check_code(
+    own packages: Packages,
+    own names: Names,
+    before: List<Diagnostic>,
+    values: List<(Type, Value)>,
+) -> (Program, Option<(Bodies, Functions)>, List<Diagnostic>) {
+    mut (program, declared) = declare_types_with(packages, names, values);
     val (implementations, wrong_blocks) = check_traits(&program);
     val (bodies, types, typed) = check_bodies(program, implementations);
     program.types = types;
-    mut problems = mistakes;
-    problems.extend(wrong_names);
+    mut problems = before.copy();
     problems.extend(declared);
     problems.extend(wrong_blocks);
     problems.retain(fn(d) => program.packages.is_checked_at(d.at));
@@ -420,10 +453,7 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
     val (functions, moves) = check_ownership(program, bodies, steps);
     problems.extend(moves);
     if has_errors(problems) { return (program, none, problems); }
-    problems.extend(check_lints(program, bodies, on_ci));
-    problems.extend(imports_without_use(program, bodies));
-    val not_computed = bodies.not_computed(program);
-    (program, some((bodies, functions, not_computed)), problems)
+    (program, some((bodies, functions)), problems)
 }
 
 /// Everything that a program uses, as LIR. If something of it can't become machine code yet, the
@@ -431,7 +461,7 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
 fn lowered(own checked: Checked, main: Id<DeclaredFunction>, as_json: Bool) -> (Collected, Lowered)
     with Process, Stdio
 {
-    val (all, missing) = collect(checked, main);
+    val (all, missing) = collect_program(checked, main);
     if !missing.is_empty() {
         report(all.program.packages.sources, missing, as_json);
         os.exit(1);

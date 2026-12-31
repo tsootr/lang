@@ -1,0 +1,837 @@
+import ~/base.{Id, round_up, Span};
+import ~/check.{Comparison};
+import ~/collect.{Collected, Instance};
+
+// Runs LIR while the compiler runs. It does what the processor does with the machine code: the
+// frames of the functions lie in memory, one points to the next, and a call leaves the address
+// where it returns. So `std/runtime` works here as it is, with its panics, tasks and lists.
+//
+// A frame, from its address on:
+//
+//     + 8       where the function returns
+//     + 0       the address of the frame around it
+//     - 8       the first word of the function, then the others
+//     below     its slots
+//
+// The system gives it memory and nothing else.
+
+/// Where the numbers begin that are addresses of code: each block and each step has one.
+val CODE: Int = 0x1_0000;
+/// Each function has one more, for what calls it through its address.
+val ENTRIES: Int = 0x4000_0000;
+/// Where a call returns that the compiler itself has made.
+val BACK: Int = 1;
+/// Where the table of calls begins that `std/runtime` searches after a panic.
+val SITES: Int = 0x100_0000;
+/// Where the lines of these calls begin.
+val LINES: Int = 0x200_0000;
+/// Where data begins, and the stack.
+val DATA: Int = 0x400_0000;
+/// The first address of the stack, and the one after its last.
+val STACK: Int = 0x800_0000;
+/// The same for its end.
+val STACK_END: Int = 0xC00_0000;
+/// Where the memory begins that the program asks for.
+val HEAP: Int = 0x1000_0000;
+/// How much memory it can use.
+val MOST_MEMORY: Int = 0x4000_0000;
+
+/// The numbers that the system gives for a wrong call.
+val NO_MEMORY: Int = -12;
+
+/// A function that can run here.
+struct Ready {
+    id: Id<Instance>,
+    f: Function,
+    /// Where each slot is, from the address of the frame on.
+    slots: List<Int>,
+    /// How many bytes are below that address.
+    size: Int,
+    /// The address of each block. Those of its steps follow it: a call returns to that of its step.
+    starts: List<Int>,
+}
+
+/// The functions that have run here.
+struct CodeTable {
+    functions: List<Arc<Ready>>,
+    /// Their positions.
+    known: Map<Id<Instance>, Int>,
+    /// For each address from `CODE` on, the position of its function.
+    owners: List<Int>,
+    sites: List<Site>,
+}
+
+/// A call, as `std/runtime` knows it after a panic.
+@derive(Copy)
+struct Site {
+    /// Where it returns.
+    back: Int,
+    /// Where the function cleans up, or 0.
+    cleanup: Int,
+    stops_panics: Bool,
+    line: Option<Line>,
+    is_hidden: Bool,
+}
+
+/// A place in the program where something went wrong, and the name of the function.
+@derive(Copy)
+struct Line { at: Span, name: Str }
+
+/// How a run ended without a value.
+enum Broken {
+    /// A panic with this message, whether it happened while another one cleaned up, and the
+    /// functions that ran, the innermost first.
+    Panic(Str, List<Line>, twice: Bool),
+    /// The stack is full.
+    TooDeep(List<Line>),
+    /// Every task waits for another one.
+    Waiting(List<Line>),
+    /// It gives an error with this text.
+    Failed(Str),
+    /// It needs the size of this type, whose layout the compiler chooses.
+    Unfixed(Str, List<Line>),
+    /// It needs a length that isn't computed yet.
+    NotYet,
+    /// It needs more memory than `MOST_MEMORY`.
+    TooLarge,
+    /// It took too many steps.
+    TooLong,
+    /// It asked the system for something else than memory, with this number.
+    Asked(Int),
+    /// `Translator.later` says why.
+    Reported,
+}
+
+/// A run.
+struct Machine {
+    memory: Memory,
+    /// The function that runs, its block and the next step there.
+    now: Option<Arc<Ready>>,
+    block: Int,
+    next: Int,
+    /// The address of its frame.
+    frame: Int,
+    /// What the last function gave that the compiler called.
+    value: Option<Int>,
+    /// The arguments of the function that begins.
+    arguments: List<Int>,
+    /// The address of the memory of the thread.
+    locals: Int,
+    /// Where data is.
+    data: Map<Id<Data>, Int>,
+    next_data: Int,
+    next_free: Int,
+    /// How many entries the table of calls has in memory, and where the next line begins.
+    sites: Int,
+    next_line: Int,
+    /// The frames that wait on other stacks, by where their addresses are kept.
+    kept: Map<Int, Int>,
+    /// How many steps are left.
+    left: Int,
+    /// What the program wrote.
+    output: BytesBuilder,
+    /// The panics that began, with their messages.
+    panics: List<(Str, List<Line>)>,
+    broken: Option<Broken>,
+}
+
+impl CodeTable {
+    /// Nothing has run yet.
+    fn new() -> CodeTable => CodeTable { functions: [], known: [:], owners: [], sites: [] };
+
+    /// Gives each block and each step of a function an address, and each slot its place.
+    fn add(mut self, id: Id<Instance>, own f: Function) -> Int {
+        mut below = f.words.len() * 8;
+        val slots = f.slots.ids().map(fn(s) {
+            below = round_up(below + f.slots[s].size, f.slots[s].align.max(8));
+            -below
+        });
+        val number = self.functions.len();
+        mut starts: List<Int> = [];
+        for b in f.blocks.ids() {
+            starts.push(CODE + self.owners.len());
+            for _ in 0..f.blocks[b].steps.len() + 1 { self.owners.push(number); }
+        }
+        for b in f.blocks.ids() {
+            for i, s in f.blocks[b].steps.enumerate() {
+                val site = match s {
+                    .Call(_, _, _, site) => site,
+                    _ => continue,
+                };
+                val cleanup = site.after.map_or(0, fn(to) => starts[to.index()]);
+                val marked = if site.guarded { cleanup + GUARDED } else { cleanup };
+                self.sites.push(Site {
+                    back: starts[b.index()] + 1 + i,
+                    cleanup: marked,
+                    stops_panics: site.catches,
+                    line: site.at.map(fn(at) => Line { at, name: f.name.copy() }),
+                    is_hidden: f.is_hidden,
+                });
+            }
+        }
+        self.functions.push(Arc.new(Ready { id, f, slots, size: round_up(below, 16), starts }));
+        self.known[id] = number;
+        number
+    }
+
+    /// The function, the block and the step that an address belongs to. The step is -1 for the
+    /// beginning of the block.
+    fn place(self, at: Int) -> (Arc<Ready>, Int, Int) {
+        val r = self.functions[self.owners[at - CODE]].copy();
+        mut (low, high) = (0, r.starts.len());
+        while high - low > 1 {
+            val middle = (low + high) / 2;
+            if r.starts[middle] <= at { low = middle; } else { high = middle; }
+        }
+        val step = at - r.starts[low] - 1;
+        (r, low, step)
+    }
+}
+
+/// Is added to where a function cleans up if a failed task can cut off the call, and in another
+/// number of the table if the call stops a panic.
+val GUARDED: Int = 0x8000_0000;
+
+impl Translator {
+    /// The function with this number, which is translated when it runs for the first time.
+    fn ready(mut self, all: Collected, id: Id<Instance>) -> Arc<Ready> {
+        if self.code.known.get(id) is some(n) { return self.code.functions[n].copy(); }
+        // Something else can be in work: the function that needs this value.
+        val f = self.inside(all, id);
+        val n = self.code.add(id, f);
+        self.code.functions[n].copy()
+    }
+}
+
+impl Machine {
+    /// Nothing has run. So many steps are allowed.
+    fn new(steps: Int) -> Machine => Machine {
+        memory: Memory.new(),
+        now: none,
+        block: 0,
+        next: 0,
+        frame: 0,
+        value: none,
+        arguments: [],
+        locals: 0,
+        data: [:],
+        next_data: DATA,
+        next_free: HEAP,
+        sites: 0,
+        next_line: LINES,
+        kept: [:],
+        left: steps,
+        output: BytesBuilder.new(),
+        panics: [],
+        broken: none,
+    };
+
+    /// Runs a function with these arguments, and gives what it returns. The runtime starts first,
+    /// except for its own constants, which it needs for that.
+    fn run(
+        mut self,
+        mut t: Translator,
+        all: Collected,
+        id: Id<Instance>,
+        arguments: List<Int>,
+        with_runtime: Bool,
+    ) -> Result<Int, Broken> {
+        // As the system leaves the stack: no arguments and no variables.
+        val first = STACK_END - 256;
+        if with_runtime && all.helpers.get(.StartProgram) is some(start) {
+            self.frame = first;
+            _ = self.follow(&t, all, start, [first, 0]);
+        }
+        self.frame = first;
+        val found = if self.broken.is_none() { self.follow(&t, all, id, arguments) } else { 0 };
+        match self.broken.take() {
+            some(why) => err(why),
+            none => ok(found),
+        }
+    }
+
+    /// Runs a function until it returns, and gives its value.
+    fn follow(
+        mut self,
+        mut t: Translator,
+        all: Collected,
+        id: Id<Instance>,
+        arguments: List<Int>,
+    ) -> Int {
+        self.memory.set_word(self.frame - 8, BACK);
+        self.value = none;
+        self.enter(&t, all, id, self.frame - 8, arguments);
+        while self.broken.is_none() && self.value.is_none() {
+            val r = self.now.copy() ?? panic("a function runs");
+            self.steps(&t, all, r);
+        }
+        self.value ?? 0
+    }
+
+    /// Runs the steps of a function until another one goes on.
+    fn steps(mut self, mut t: Translator, all: Collected, r: Ready) -> () {
+        loop {
+            val b = r.f.blocks.id(self.block);
+            if !r.f.unfixed.is_empty() && r.f.unfixed.find(fn(u) => u.0 == b) is some((_, of, at)) {
+                mut lines = [Line { at, name: r.f.name.copy() }];
+                lines.extend(self.lines(t.code, self.frame));
+                return self.stop(.Unfixed(of.copy(), lines));
+            }
+            for i in self.next..r.f.blocks[b].steps.len() {
+                self.left -= 1;
+                if self.left < 0 { return self.stop(.TooLong); }
+                match r.f.blocks[b].steps[i] {
+                    .Call(_, callee, given, _) => {
+                        self.next = i;
+                        val arguments = given.map(fn(w) => self.word(w));
+                        return self.call(&t, all, r, callee, arguments);
+                    }
+                    .Land(frame, to) => {
+                        val at = self.word(to);
+                        self.frame = self.word(frame);
+                        return self.go_on(&t, all, at, value: 0);
+                    }
+                    s => self.step(all, t, r, s),
+                }
+                if self.broken.is_some() { return; }
+            }
+            self.left -= 1;
+            self.next = 0;
+            match r.f.blocks[b].end {
+                .Goto(to) => self.block = to.index(),
+                .If(w, then, other) => {
+                    self.block = (if self.word(w) != 0 { then } else { other }).index();
+                }
+                .Switch(w, cases, other) => {
+                    val n = self.word(w);
+                    val to = cases.find(fn(c) => c.0 == n).map(fn(c) => c.1) ?? other;
+                    self.block = to.index();
+                }
+                .Return(w) => {
+                    val value = w.map_or(0, fn(x) => self.word(x));
+                    return self.leave(&t, all, value);
+                }
+                _ => panic("nothing runs after a call that doesn't come back"),
+            }
+        }
+    }
+
+    /// The run ends without a value. Only the first reason counts.
+    fn stop(mut self, own why: Broken) -> () {
+        if self.broken.is_none() { self.broken = some(why); }
+    }
+
+    // ---- Calls -------------------------------------------------------------------
+
+    /// Calls something from the step `next` of a function.
+    fn call(
+        mut self,
+        mut t: Translator,
+        all: Collected,
+        r: Ready,
+        callee: Callee,
+        arguments: List<Int>,
+    ) -> () {
+        val low = self.frame - r.size - 8;
+        self.memory.set_word(low, r.starts[self.block] + 1 + self.next);
+        match callee {
+            .Instance(id) => {
+                if all.helpers.get(.StartPanic) == some(id) {
+                    self.note_panic(t, all, arguments[0]);
+                }
+                self.enter(&t, all, id, low, arguments);
+            }
+            .At(w) => {
+                val id = all.instances.id(self.word(w) - ENTRIES);
+                self.enter(&t, all, id, low, arguments);
+            }
+            .Fixed(.SwitchStack) => {
+                self.memory.set_word(low - 8, self.frame);
+                self.memory.set_word(arguments[0], low - 8);
+                self.kept[arguments[0]] = low - 8;
+                self.frame = arguments[1];
+                self.leave(&t, all, value: 0);
+            }
+            // Only one thread runs. What would watch it isn't needed.
+            .Fixed(_) => self.go_on(&t, all, r.starts[self.block] + 1 + self.next, value: 1),
+        }
+    }
+
+    /// Begins a function. The address where it returns is at `low`.
+    fn enter(
+        mut self,
+        mut t: Translator,
+        all: Collected,
+        id: Id<Instance>,
+        low: Int,
+        arguments: List<Int>,
+    ) -> () {
+        if all.copies[id].waits { return self.stop(.NotYet); }
+        val r = t.ready(all, id);
+        if !t.later.is_empty() { return self.stop(.Reported); }
+        self.memory.set_word(low - 8, self.frame);
+        self.frame = low - 8;
+        self.now = some(r);
+        self.block = 0;
+        self.next = 0;
+        self.arguments = arguments.copy();
+        // The function would call the runtime at its start, which reports it.
+        if r.f.is_checked && self.locals != 0 && !self.has_room(r.size) {
+            val lines = self.lines(t.code, self.frame);
+            self.stop(.TooDeep(lines));
+        }
+    }
+
+    /// Whether a frame that begins now can have so many bytes.
+    fn has_room(self, size: Int) -> Bool {
+        val limit = self.memory.word(self.locals);
+        (self.frame - size).truncate<UInt>() >= limit.truncate<UInt>()
+    }
+
+    /// Ends the function that runs, and goes on where it returns.
+    fn leave(mut self, mut t: Translator, all: Collected, value: Int) -> () {
+        val at = self.memory.word(self.frame + 8);
+        val low = self.frame + 16;
+        self.frame = self.memory.word(self.frame);
+        if at >= ENTRIES {
+            // The first function of a new stack.
+            return self.enter(&t, all, all.instances.id(at - ENTRIES), low, []);
+        }
+        self.go_on(&t, all, at, value);
+    }
+
+    /// Goes on at an address, in the frame that is set already.
+    fn go_on(mut self, mut t: Translator, all: Collected, at: Int, value: Int) -> () {
+        if at == BACK {
+            self.value = some(value);
+            return;
+        }
+        if at < CODE || at - CODE >= t.code.owners.len() { panic("the address {at} has no code"); }
+        val (r, block, step) = t.code.place(at);
+        self.block = block;
+        self.next = step + 1;
+        if step >= 0 {
+            match r.f.blocks[r.f.blocks.id(block)].steps[step] {
+                .Call(some(to), _, _, _) => self.set(to, value),
+                _ => {}
+            }
+        }
+        self.now = some(r);
+    }
+
+    /// The functions that are active, the innermost first, as far as the program has written them.
+    /// `from` is a frame, and the first function is the one that called its function.
+    fn lines(self, code: CodeTable, from: Int) -> List<Line> {
+        mut all: List<Line> = [];
+        mut at = from;
+        while at != 0 && all.len() < MOST_LINES {
+            val back = self.memory.word(at + 8);
+            at = self.memory.word(at);
+            if back < CODE || back - CODE >= code.owners.len() { continue; }
+            val (r, block, step) = code.place(back);
+            if step < 0 || r.f.is_hidden { continue; }
+            match r.f.blocks[r.f.blocks.id(block)].steps[step] {
+                .Call(_, _, _, CallSite { at: some(place), .. }) => {
+                    all.push(Line { at: place, name: r.f.name.copy() });
+                }
+                _ => {}
+            }
+        }
+        all
+    }
+
+    /// A panic begins, whose message is the text at an address.
+    fn note_panic(mut self, t: Translator, all: Collected, message: Int) -> () {
+        val text = self.memory.bytes(self.memory.word(message), self.memory.word(message + 8));
+        // The function that calls the runtime is the first one.
+        mut lines = self.lines(t.code, self.frame);
+        val r = self.now.copy() ?? panic("a function runs");
+        match r.f.blocks[r.f.blocks.id(self.block)].steps[self.next] {
+            .Call(_, _, _, CallSite { at: some(place), .. }) if !r.f.is_hidden => {
+                lines.insert(Line { at: place, name: r.f.name.copy() }, at: 0);
+            }
+            _ => {}
+        }
+        self.panics.push((Str.from_utf8_lossy(text), lines));
+    }
+
+    // ---- Words and memory --------------------------------------------------------
+
+    /// A word of the function that runs.
+    fn word(self, w: Id<Word>) -> Int => self.memory.word(self.frame - 8 * (w.index() + 1));
+
+    /// Writes one.
+    fn set(mut self, w: Id<Word>, x: Int) -> () {
+        self.memory.set_word(self.frame - 8 * (w.index() + 1), x);
+    }
+
+    /// The number that an address is.
+    fn reach(mut self, all: Collected, t: Translator, r: Ready, a: Address) -> Int {
+        a.offset
+            + match a.base {
+                .Slot(s) => self.frame + r.slots[s.index()],
+                .Word(w) => self.word(w),
+                .Data(d) => self.data_at(t, d),
+                .Code(id) => ENTRIES + id.index(),
+                .Calls => {
+                    self.write_sites(t.code, all);
+                    SITES
+                }
+                // Nothing here calls C, or gets a signal.
+                .Fixed(_) | .Import(_) => 0,
+            }
+    }
+
+    /// Where some data lies, which is written there when something needs it first.
+    fn data_at(mut self, t: Translator, d: Id<Data>) -> Int {
+        if self.data.get(d) is some(known) { return known; }
+        val at = round_up(self.next_data, t.data[d].align.max(16));
+        self.data[d] = at;
+        self.next_data = at + t.data[d].content.len();
+        assert(self.next_data < STACK, "the data has room");
+        if t.data[d].content is .Bytes(bytes, links) {
+            self.memory.put(at, bytes);
+            for (offset, to) in links {
+                val there = match to {
+                    .Data(other) => self.data_at(t, other),
+                    .Code(id) => ENTRIES + id.index(),
+                };
+                self.memory.set(at + offset, there, size: 8);
+            }
+        }
+        at
+    }
+
+    /// Adds the calls of the functions that ran since the last time to the table in memory.
+    fn write_sites(mut self, code: CodeTable, all: Collected) -> () {
+        for n in self.sites..code.sites.len() {
+            val s = code.sites[n].copy();
+            val at = SITES + 8 + 12 * n;
+            val line = if s.line is some(line) {
+                val place = all.program.packages.sources.start(line.at);
+                val name = all.program.packages.sources[line.at.file].name.copy();
+                val text = "at {name}:{place.line}:{place.column} in `{line.name}`".to_bytes();
+                val here = self.next_line;
+                self.memory.set(
+                    here,
+                    if s.is_hidden { text.len() + Int.MIN } else { text.len() },
+                    size: 8,
+                );
+                self.memory.put(here + 8, text);
+                self.next_line = round_up(here + 8 + text.len(), 8);
+                here
+            } else {
+                0
+            };
+            self.memory.set(at, s.back, size: 4);
+            self.memory.set(at + 4, s.cleanup, size: 4);
+            self.memory.set(at + 8, if s.stops_panics { line + GUARDED } else { line }, size: 4);
+        }
+        self.sites = code.sites.len();
+        self.memory.set_word(SITES, self.sites);
+    }
+
+    // ---- Steps -------------------------------------------------------------------
+
+    /// One step that stays in the function.
+    fn step(mut self, all: Collected, t: Translator, r: Ready, s: Step) -> () {
+        match s {
+            .Arguments(words) => {
+                // The first function of a new stack gets nothing.
+                for i, w in words.enumerate() { self.set(w, self.arguments.get(i) ?? 0); }
+            }
+            .Number(to, value) => self.set(to, value),
+            .AddressOf(to, a) => {
+                val at = self.reach(all, t, r, a);
+                self.set(to, at);
+            }
+            .Load(to, from, width, signed) => {
+                val at = self.reach(all, t, r, from);
+                self.set(to, extended(self.memory.get(at, width.size()), width, signed));
+            }
+            .Store(to, from, width) => {
+                val at = self.reach(all, t, r, to);
+                self.memory.set(at, self.word(from), width.size());
+            }
+            .Copy(to, from, size) => {
+                val (there, here) = (self.reach(all, t, r, to), self.reach(all, t, r, from));
+                self.left -= size / 64;
+                self.memory.copy_bytes(there, here, size);
+            }
+            .Move(to, from, count) => {
+                val size = self.word(count);
+                self.left -= size / 64;
+                self.memory.copy_bytes(self.word(to), self.word(from), size);
+            }
+            .Compute(to, left, operation, right) => {
+                val (a, b) = (self.word(left), self.word(right));
+                val x = match r.f.words[to].kind {
+                    .Whole => computed(a, operation, b),
+                    .Float64 => bits_in(computed_float(float_of(a), operation, float_of(b))),
+                    .Float32 => small_bits(computed_small(
+                        small_float(a),
+                        operation,
+                        small_float(b),
+                    )),
+                };
+                self.set(to, x);
+            }
+            .Checked(to, failed, left, operation, right, signed) => {
+                val (x, too_large) = checked(self.word(left), operation, self.word(right), signed);
+                self.set(to, x);
+                self.set(failed, if too_large { 1 } else { 0 });
+            }
+            .Compare(to, left, comparison, right, signed) => {
+                val (a, b) = (self.word(left), self.word(right));
+                val holds = match r.f.words[left].kind {
+                    .Whole if signed => compared(a, comparison, b),
+                    .Whole => compared(a.truncate<UInt>(), comparison, b.truncate<UInt>()),
+                    .Float64 => compared_floats(float_of(a), comparison, float_of(b)),
+                    .Float32 => compared_floats(
+                        Float(small_float(a)),
+                        comparison,
+                        Float(small_float(b)),
+                    ),
+                };
+                self.set(to, if holds { 1 } else { 0 });
+            }
+            .Extend(to, of, width, signed) => {
+                self.set(to, extended(self.word(of), width, signed));
+            }
+            .Convert(to, of, how) => {
+                val x = self.word(of);
+                val new = match how {
+                    .Bits => x,
+                    .Root => bits_in(float_of(x).sqrt()),
+                    .Resize if r.f.words[of].kind == .Float64 => small_bits(Float32(float_of(x))),
+                    .Resize => bits_in(Float(small_float(x))),
+                    .ToFloat(signed: true) => bits_in(Float(x)),
+                    .ToFloat(signed: false) => bits_in(Float(x.truncate<UInt>())),
+                    // What doesn't fit gives this number, as the processor does it.
+                    .ToWhole => float_of(x).to_int() ?? Int.MIN,
+                };
+                self.set(to, new);
+            }
+            .Shared(to, at, how, width) => {
+                val there = self.word(at);
+                val old = self.memory.get(there, width.size());
+                match how {
+                    .Swap(w) => self.memory.set(there, self.word(w), width.size()),
+                    .Add(w) => {
+                        self.memory.set(there, old.wrapping_add(self.word(w)), width.size());
+                    }
+                    .CompareSwap(expected, new) => {
+                        val wanted = extended(self.word(expected), width, signed: false);
+                        if old == wanted { self.memory.set(there, self.word(new), width.size()); }
+                    }
+                }
+                self.set(to, old);
+            }
+            .CompareWide(at, found, new) => {
+                val there = self.reach(all, t, r, at);
+                val (expected, next) = (self.reach(all, t, r, found), self.reach(all, t, r, new));
+                val old = (self.memory.word(there), self.memory.word(there + 8));
+                if old == (self.memory.word(expected), self.memory.word(expected + 8)) {
+                    self.memory.copy_bytes(there, next, size: 16);
+                }
+                self.memory.set_word(expected, old.0);
+                self.memory.set_word(expected + 8, old.1);
+            }
+            .Fence => {}
+            .Frame(to) => self.set(to, self.frame),
+            .Local(to, offset) => self.set(to, self.locals + offset),
+            .System(to, words) => {
+                val arguments = words.map(fn(w) => self.word(w));
+                val x = self.system(t.code, arguments);
+                self.set(to, x);
+            }
+            .Call(_, _, _, _) | .Land(_, _) => panic("another function goes on after it"),
+        }
+    }
+
+    /// What the system would do. It has only memory and one worker.
+    fn system(mut self, code: CodeTable, all: List<Int>) -> Int {
+        match all[0] {
+            // Memory: new, larger, protected and given back.
+            9 => self.new_memory(all[2]),
+            25 => {
+                val at = self.new_memory(all[3]);
+                if at > 0 {
+                    self.memory.copy_bytes(at, all[1], all[2].min(all[3]));
+                    self.memory.forget(all[1], all[2]);
+                }
+                at
+            }
+            10 => 0,
+            11 => {
+                self.memory.forget(all[1], all[2]);
+                0
+            }
+            // The memory of the thread.
+            158 => {
+                self.locals = all[2];
+                0
+            }
+            // The size of the stack.
+            97 => {
+                self.memory.set_word(all[2], STACK_END - STACK);
+                0
+            }
+            // The cores: one.
+            204 => {
+                self.memory.set_word(all[3], 1);
+                8
+            }
+            1 => {
+                self.output.write(self.memory.bytes(all[2], all[3]));
+                all[3]
+            }
+            // Signals, and threads that wait for another one: there is none.
+            13 | 14 | 202 => 0,
+            231 => {
+                val why = self.end_of(code, all[1]);
+                self.stop(why);
+                0
+            }
+            n => {
+                self.stop(.Asked(n));
+                0
+            }
+        }
+    }
+
+    /// Memory of this size, whose bytes are 0.
+    fn new_memory(mut self, size: Int) -> Int {
+        val at = self.next_free;
+        val next = round_up(at + size, 1 << PAGE_BITS);
+        if size < 0 || next > HEAP + MOST_MEMORY { return NO_MEMORY; }
+        self.next_free = next;
+        at
+    }
+
+    /// Why the program ends itself with this code.
+    fn end_of(mut self, code: CodeTable, number: Int) -> Broken {
+        val text = Str.from_utf8_lossy(self.output.take());
+        if number == 101 || number == 134 {
+            val twice = number == 134;
+            // Only one is reported at the end: the last of those that nothing caught.
+            for (message, lines) in self.panics.reversed() {
+                if twice || text.contains("panic: {message}") {
+                    return .Panic(message.copy(), lines.copy(), twice);
+                }
+            }
+        }
+        if text == "error: out of memory\n" { return .TooLarge; }
+        if text.starts_with("error: deadlock") {
+            // For each task, the place where it waits.
+            mut waiting: List<Line> = [];
+            for frame in self.kept.values() {
+                if self.lines(code, frame).first() is some(l) { waiting.push(l.copy()); }
+            }
+            return .Waiting(waiting);
+        }
+        if number == 1 && text.starts_with("error: ") {
+            return .Failed(text.slice(7..text.len()).trim());
+        }
+        .Panic(text.trim(), [], twice: false)
+    }
+}
+
+/// How many active functions are remembered.
+val MOST_LINES: Int = 100;
+
+/// The number that the lowest bytes are.
+fn extended(x: Int, width: Width, signed: Bool) -> Int {
+    val shift = 64 - width.size() * 8;
+    if shift == 0 { return x; }
+    if signed { x << shift >> shift } else { x & (1 << width.size() * 8) - 1 }
+}
+
+/// What an operation gives, with the 64 lowest bits.
+fn computed(a: Int, operation: Operation, b: Int) -> Int => match operation {
+    .Add => a.wrapping_add(b),
+    .Subtract => a.wrapping_sub(b),
+    .Multiply => a.wrapping_mul(b),
+    .Divide(signed: true) => a / b,
+    .Divide(signed: false) => (a.truncate<UInt>() / b.truncate<UInt>()).truncate<Int>(),
+    .Remainder(signed: true) => a % b,
+    .Remainder(signed: false) => (a.truncate<UInt>() % b.truncate<UInt>()).truncate<Int>(),
+    .And => a & b,
+    .Or => a | b,
+    .Xor => a ^ b,
+    .ShiftLeft => a << (b & 63),
+    .ShiftRight(signed: true) => a >> (b & 63),
+    .ShiftRight(signed: false) => (a.truncate<UInt>() >> (b & 63)).truncate<Int>(),
+};
+
+/// The same with whether the exact result has more than 64 bits.
+fn checked(a: Int, operation: Operation, b: Int, signed: Bool) -> (Int, Bool) {
+    val fits = if signed {
+        match operation {
+            .Add => a.checked_add(b).is_some(),
+            .Subtract => a.checked_sub(b).is_some(),
+            _ => a.checked_mul(b).is_some(),
+        }
+    } else {
+        val (x, y) = (a.truncate<UInt>(), b.truncate<UInt>());
+        match operation {
+            .Add => x.checked_add(y).is_some(),
+            .Subtract => x >= y,
+            _ => x.checked_mul(y).is_some(),
+        }
+    };
+    (computed(a, operation, b), !fits)
+}
+
+/// Whether a comparison of two whole numbers holds.
+fn compared<T: Ord>(a: T, comparison: Comparison, b: T) -> Bool => match comparison {
+    .Equal => a == b,
+    .NotEqual => a != b,
+    .Less => a < b,
+    .LessEqual => a <= b,
+    .Greater => a > b,
+    .GreaterEqual => a >= b,
+};
+
+/// The same for floats. One with a `NaN` holds only for `!=`.
+fn compared_floats(a: Float, comparison: Comparison, b: Float) -> Bool {
+    if a.is_nan() || b.is_nan() { return comparison == .NotEqual; }
+    match comparison {
+        .Equal => a == b,
+        .NotEqual => a != b,
+        .Less => a < b,
+        .LessEqual => a <= b,
+        .Greater => a > b,
+        .GreaterEqual => a >= b,
+    }
+}
+
+/// The float that these bits are.
+fn float_of(x: Int) -> Float => Float.from_bits(x.truncate<UInt>());
+
+/// The bits of a float.
+fn bits_in(x: Float) -> Int => x.to_bits().truncate<Int>();
+
+/// The same for the lowest 32 bits.
+fn small_float(x: Int) -> Float32 => Float32.from_bits(x.truncate<UInt32>());
+
+/// The bits of a small float.
+fn small_bits(x: Float32) -> Int => Int(x.to_bits());
+
+/// What an operation of floats gives.
+fn computed_float(a: Float, operation: Operation, b: Float) -> Float => match operation {
+    .Add => a + b,
+    .Subtract => a - b,
+    .Multiply => a * b,
+    .Divide(_) => a / b,
+    _ => panic("floats don't have this operation"),
+};
+
+/// The same for small ones.
+fn computed_small(a: Float32, operation: Operation, b: Float32) -> Float32 => match operation {
+    .Add => a + b,
+    .Subtract => a - b,
+    .Multiply => a * b,
+    .Divide(_) => a / b,
+    _ => panic("floats don't have this operation"),
+};

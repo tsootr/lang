@@ -1,10 +1,10 @@
 import ~/base.{Id, Table};
-import ~/check.{Bodies, Expr, Format};
+import ~/check.{Bodies, Body, BodyOf, Expr, Format};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
 import ~/sir;
 import ~/sir.{Facts, Local, Op, Step, Value};
-import ~/types.{Program, Type, Types, WholeNumber};
+import ~/types.{Parameter, Program, Type, WholeNumber};
 
 impl Collector {
     /// The SIR of an instance: that of its function, with the types of the instance.
@@ -16,15 +16,26 @@ impl Collector {
             if self.learned.solver.types.contents(t).associated { self.unclear(p, f, t); }
             self.learn(p, t);
         }
+        mut waits = types.values().any(fn(t) => self.learned.solver.types.contents(t).computed);
         mut (targets, blocks): (Map<Id<Value>, Target>, Table<sir.Block>) = ([:], Table.new());
+        self.refuse_negative(p, f, bodies.all[f.body], i, types);
+        val chosen = self.chosen(p, f, bodies.all[f.body], i, &waits);
+        val reached = reached_with(f, chosen);
         mut lent: Map<Id<Local>, (Id<Instance>, Id<Instance>)> = [:];
         mut report = self.report_of(p, bodies.all[f.body], i);
         if report is some(r) && !r.places.is_empty() { _ = self.help(p, .ClausePanicked); }
         // Whether something is reported is known for each copy.
         mut asks: Set<Id<Value>> = Set.new();
+        // The values that stand for the elements of arrays.
+        mut more: List<Id<Type>> = [];
         for b in f.blocks.ids() {
+            if !reached.contains(b) {
+                _ = blocks.add(sir.Block { steps: [], end: .Nowhere });
+                continue;
+            }
             mut steps: List<Step> = [];
             for s in f.blocks[b].steps {
+                val first = self.instances.len();
                 mut kind = s.kind.copy();
                 match s.kind {
                     .Let(v, op) => {
@@ -45,6 +56,14 @@ impl Collector {
                                 on: types[f.values[x].ty] ?? f.values[x].ty,
                                 all: it.types.copy(),
                             });
+                        }
+                        if op is .Compiled(n) {
+                            val here = self.numbers[i] ?? panic("the instance has a number");
+                            val it = Instance { of: .Compiled(here, n), ..i.copy() };
+                            targets[v] = .Instance(self.computed(self.instance(it)));
+                        }
+                        if op is .Constant(_) && targets.get(v) is some(.Instance(id)) {
+                            targets[v] = .Instance(self.computed(id));
                         }
                         if op is .IsReported { _ = asks.insert(v); }
                         if op is .Run(.Function(g), _) {
@@ -154,7 +173,8 @@ impl Collector {
                         if op is .Constant(.Length(q)) {
                             val param = self.learned.solver.types.add(.Param(q));
                             val n = self.concrete(p, param, i);
-                            kind = .Let(v, length(self.learned.solver.types, n));
+                            val t = types[f.values[v].ty] ?? f.values[v].ty;
+                            kind = .Let(v, self.known_value(p, f, n, t, s, &steps, &more, &types));
                         }
                     }
                     .Open(l, .Using(d)) => {
@@ -174,8 +194,12 @@ impl Collector {
                     _ => {}
                 }
                 steps.push(Step { kind, at: s.at, of: s.of, after: s.after });
+                if self.numbers.get(i) is some(here) {
+                    for id in self.instances.ids_after(first) { self.asked_by[id] = (here, s.at); }
+                }
             }
             val end: sir.End = match f.blocks[b].end {
+                .If(_, _, _) if chosen.get(b) is some(next) => .Goto(next),
                 .If(v, then, other) if asks.contains(v) => {
                     .Goto(if report.is_some() { then } else { other })
                 }
@@ -199,6 +223,7 @@ impl Collector {
         for v in f.values.ids() {
             _ = values.add(Value { ty: types[f.values[v].ty] ?? f.values[v].ty });
         }
+        for t in more { _ = values.add(Value { ty: t }); }
         mut facts: Map<Id<Type>, Arc<Facts>> = [:];
         for (_, t) in types { facts[t] = self.learned.of(p, t); }
         val function = sir.Function {
@@ -224,7 +249,7 @@ impl Collector {
                 }
             }
         }
-        Code { function, targets, lent, report }
+        Code { function, targets, lent, report, waits }
     }
 
     /// The target of a call, with everything that `lir` needs for it.
@@ -263,8 +288,133 @@ impl Collector {
     /// A type that the code of an instance has, as it is there.
     fn concrete(mut self, p: Program, t: Id<Type>, i: Instance) -> Id<Type> {
         val self_type = i.of_trait.map(fn(of) => of.0) ?? p.types.known.wrong;
-        val now = self.learned.solver.put(p, t, i.types, self_type);
-        self.learned.settled(p, now)
+        val put = self.learned.solver.put(p, t, i.types, self_type);
+        val now = self.learned.settled(p, put);
+        if self.learned.solver.types.contents(now).computed { self.need(p, now); }
+        now
+    }
+
+    /// R2332: a length that only this copy knows can be negative.
+    fn refuse_negative(
+        mut self,
+        p: Program,
+        f: sir.Function,
+        body: Body,
+        i: Instance,
+        types: Map<Id<Type>, Id<Type>>,
+    ) -> () {
+        for (old, new) in types {
+            val n = match self.learned.solver.types[new] {
+                .Array(_, length) => match self.learned.solver.types[length] {
+                    .Length(n) if n < 0 => n,
+                    _ => continue,
+                }
+                _ => continue,
+            };
+            val e = body.exprs.ids().find(fn(e) => body.exprs[e].ty == old) ?? body.value;
+            val place = body.exprs[e].at;
+            val here = self.numbers[i] ?? panic("the instance has a number");
+            val message = "a length can't be negative, and this one is {n}";
+            val problem = match place_of_need(self.instances, self.asked_by, here) {
+                some(call) => Diagnostic.error("E1302", "R2332", call, message).note(
+                    place,
+                    "checked here, in `{f.name}` with {shown(self.learned.solver.types, p.names, i.types)}",
+                ),
+                none => Diagnostic.error("E0410", "R2332", place, message),
+            };
+            if !self.later.any(fn(d) => d.at == problem.at) { self.later.push(problem); }
+        }
+    }
+
+    /// Notes the lengths in a type that have to be computed.
+    fn need(mut self, p: Program, t: Id<Type>) -> () {
+        val parts = self.learned.solver.types.parts(t);
+        val known = !parts.any(fn(part) => self.learned.solver.types.contents(part).computed);
+        val found = self.learned.solver.types[t].copy();
+        if known && !self.lengths.any(fn(l) => l.0 == found) {
+            val (of, types): (BodyOf, List<(Id<Parameter>, Id<Type>)>) = match found {
+                .Constant(d) => (.Constant(d), []),
+                .Computed(place, at, all) => (.Computed(place, at), all.copy()),
+                _ => return,
+            };
+            val code = self.instance(Instance { of: .Body(of), types, of_trait: none });
+            self.lengths.push((found, self.computed(code)));
+        }
+        for part in parts { self.need(p, part); }
+    }
+
+    /// For each block that ends with `if comptime`, the block that is next (R1307). If a condition
+    /// isn't computed yet, the code has to wait.
+    fn chosen(
+        mut self,
+        p: Program,
+        f: sir.Function,
+        body: Body,
+        i: Instance,
+        mut waits: Bool,
+    ) -> Map<Id<sir.Block>, Id<sir.Block>> {
+        mut found: Map<Id<sir.Block>, Id<sir.Block>> = [:];
+        for b in f.blocks.ids() {
+            val (v, then, other) = match f.blocks[b].end {
+                .If(v, then, other) => (v, then, other),
+                _ => continue,
+            };
+            val at = f.blocks[b].steps.find(fn(s) => s.kind is .Let(w, .Compiled(_)) && w == v)
+                ?? continue;
+            val condition = self.learned.solver.types.add(
+                .Computed(body.place, at.at, i.types.copy()),
+            );
+            match self.learned.solver.types[condition] {
+                .Length(n) => found[b] = if n == 1 { then } else { other },
+                _ => {
+                    self.need(p, condition);
+                    waits = true;
+                }
+            }
+        }
+        found
+    }
+
+    /// The step that makes the value of a `comptime` parameter. Those before it make the elements of
+    /// an array.
+    fn known_value(
+        mut self,
+        p: Program,
+        f: sir.Function,
+        n: Id<Type>,
+        t: Id<Type>,
+        s: Step,
+        mut steps: List<Step>,
+        mut more: List<Id<Type>>,
+        mut types: Map<Id<Type>, Id<Type>>,
+    ) -> Op {
+        match self.learned.solver.types[n].copy() {
+            .Length(x) => match self.learned.solver.types[t] {
+                .Simple(.Bool) => .Literal(.Bool(x == 1)),
+                .Simple(_) => .Literal(
+                    .Number(WholeNumber { negative: x < 0, size: UInt128(Int128(x).abs()) }),
+                ),
+                _ => .Variant(x, []),
+            }
+            .Tuple(parts) => {
+                val item = match self.learned.solver.types[t] {
+                    .Array(item, _) => item,
+                    _ => panic("only an array has several values"),
+                };
+                types[item] = item;
+                self.learn(p, item);
+                mut values: List<Id<Value>> = [];
+                for part in parts {
+                    val op = self.known_value(p, f, part, item, s, &steps, &more, &types);
+                    val v = f.values.next_after(more.len());
+                    more.push(item);
+                    steps.push(Step { kind: .Let(v, op), at: s.at, of: s.of, after: s.after });
+                    values.push(v);
+                }
+                .Collection(.List, values)
+            }
+            _ => panic("the values of an instance are known"),
+        }
     }
 
     /// Finds out everything about a type, and about those that lie in its values.
@@ -405,18 +555,23 @@ impl Collector {
     /// The constant of a module is used.
     fn constant(mut self, d: Id<Declared>) -> () {
         if self.constants.contains_key(d) { return; }
-        self.constants[d] = self.instance(Instance {
-            of: .Body(.Constant(d)),
-            types: [],
-            of_trait: none,
-        });
+        val code = self.instance(Instance { of: .Body(.Constant(d)), types: [], of_trait: none });
+        self.constants[d] = self.computed(code);
     }
 }
 
-/// The literal for a length.
-fn length(types: Types, t: Id<Type>) -> Op => match types[t] {
-    .Length(n) => .Literal(
-        .Number(WholeNumber { negative: n < 0, size: UInt128(Int128(n).abs()) }),
-    ),
-    _ => panic("the length of an instance is known"),
-};
+/// The blocks that can be reached where these ones are next after an `if comptime`.
+fn reached_with(f: sir.Function, chosen: Map<Id<sir.Block>, Id<sir.Block>>) -> Set<Id<sir.Block>> {
+    mut seen: Set<Id<sir.Block>> = Set.new();
+    mut waiting = f.blocks.ids().slice(0..1).copy();
+    while waiting.pop() is some(b) {
+        if !seen.insert(b) { continue; }
+        if chosen.get(b) is some(next) {
+            waiting.push(next);
+            continue;
+        }
+        waiting.extend(f.blocks[b].end.next());
+        for s in f.blocks[b].steps { if s.after is .Block(after) { waiting.push(after); } }
+    }
+    seen
+}
