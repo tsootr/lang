@@ -1,0 +1,323 @@
+import ~/base.{Position, Span};
+
+/// An assertion that didn't hold.
+@derive(Copy)
+pub struct Failure {
+    /// Where it is, if it is in the package.
+    pub at: Option<Span>,
+    /// Its text in the program.
+    pub what: Str,
+    /// What is known about it: names and texts.
+    pub about: List<(Str, Str)>,
+    /// The text of a snapshot, which may be the stored one.
+    pub snapshot: Option<Str>,
+}
+
+/// How a row ended, or a test without a table.
+@derive(Copy, Eq)
+pub enum Ending {
+    /// Its last statement was reached.
+    Done,
+    /// An error, or the reason why it doesn't run any more.
+    Error(Str),
+    Panic(message: Str, trace: Str),
+}
+
+/// The smallest input for which a property test fails (R2430).
+@derive(Copy)
+pub struct Input {
+    /// The names and the values of its variables.
+    pub values: List<(Str, Str)>,
+    /// Which input was the first to fail, from 1.
+    pub number: Int,
+    /// How many smaller ones were found after it.
+    pub steps: Int,
+}
+
+/// A row that ended. A test without a table has one without a name.
+@derive(Copy)
+pub struct Row {
+    pub name: Str,
+    pub time: Duration,
+    pub failures: List<Failure>,
+    pub ending: Ending,
+    /// For a property test that failed.
+    pub input: Option<Input>,
+}
+
+/// How an input failed. A smaller one has to fail in the same way (R2430).
+@derive(Copy, Eq)
+enum Way {
+    Assertion(Option<Span>),
+    Error,
+    /// The first line of the trace.
+    Panic(Str),
+}
+
+/// A property test that runs.
+@derive(Copy)
+struct Property {
+    /// Its inputs follow from this number (R2431).
+    seed: UInt,
+    cases: Int,
+    /// How the first input that failed did so.
+    way: Option<Way>,
+    /// What happened to the last input. `none` if it was left out.
+    last: Option<Row>,
+    /// The input that runs, if it is the one to report.
+    shown: Option<Input>,
+}
+
+/// What is known about a test that runs in another process, which sends messages about it.
+pub struct Running {
+    /// Where the test is.
+    test_at: Region,
+    /// The rows that run. `none` for all of them.
+    wanted: Option<Wanted>,
+    /// Those of the row that runs, or of the test.
+    failures: List<Failure>,
+    /// What is known about the assertion that is about to fail.
+    about: List<(Str, Str)>,
+    /// The row that runs, and since when.
+    row: Option<(Str, Instant)>,
+    property: Option<Property>,
+    pub rows: List<Row>,
+}
+
+/// Where a test is, as a trace names places.
+@derive(Copy)
+pub struct Region { pub file: Str, pub first: Position, pub last: Position }
+
+impl Region {
+    /// Whether a place such as `src/main.tsr:2:5` is in it.
+    fn has(self, place: Str) -> Bool {
+        val (file, at) = place_named(place) ?? return false;
+        file == self.file && !is_before(at, self.first) && !is_before(self.last, at)
+    }
+}
+
+fn is_before(a: Position, b: Position) -> Bool => a.line < b.line
+    || a.line == b.line && a.column < b.column;
+
+/// The file and the position of a place such as `src/main.tsr:2:5`.
+pub fn place_named(place: Str) -> Option<(Str, Position)> {
+    val (start, column) = try place.rsplit_once(":");
+    val (file, line) = try start.rsplit_once(":");
+    val at = Position {
+        line: line.parse<Int>() catch { _ => return none },
+        column: column.parse<Int>() catch { _ => return none },
+    };
+    some((file, at))
+}
+
+/// Which rows of a table run.
+@derive(Copy)
+pub enum Wanted {
+    /// Those whose name, with that of the test, has this text in it.
+    Containing(name: Str, text: Str),
+    /// Only the one with this name.
+    Only(Str),
+}
+
+impl Wanted {
+    fn has(self, row: Str) -> Bool => match self {
+        .Containing(name, text) => name_of_row(name, row).contains(text),
+        .Only(name) => row == name,
+    };
+}
+
+/// The name of a row in a report: that of the test, and the values of its variables.
+pub fn name_of_row(test_name: Str, row: Str) -> Str {
+    if row.is_empty() { test_name.copy() } else { "{test_name} [{row}]" }
+}
+
+/// What the panic of an assertion says that stops the test.
+val STOPPED: Str = "the test stopped at an assertion";
+
+impl Running {
+    pub fn new(
+        own test_at: Region,
+        wanted: Option<Wanted>,
+        property: Option<(UInt, Int)>,
+    ) -> Running {
+        Running {
+            test_at,
+            wanted: wanted.copy(),
+            failures: [],
+            about: [],
+            row: none,
+            property: property.map(
+                fn((seed, cases)) => Property { seed, cases, way: none, last: none, shown: none },
+            ),
+            rows: [],
+        }
+    }
+
+    /// Does what a message says. The result is the answer to it, or `none` if there is no such
+    /// message. `at` is the assertion that it is about, and its text.
+    fn answer(
+        mut self,
+        name: Str,
+        texts: List<Str>,
+        at: Option<(Span, Str)>,
+        now: Instant,
+    ) -> Option<UInt> {
+        match (name, texts.copy()) {
+            ("note_text", [label, text]) => self.about.push((label.copy(), text.copy())),
+            ("check_fails", _) => self.fails(at, none),
+            ("check_snapshot", [_, text]) => self.fails(at, some(text.copy())),
+            ("row_starts", [row]) => {
+                if self.wanted is some(w) && !w.has(row) { return some(0); }
+                self.row = some((row.copy(), now));
+                return some(1);
+            }
+            ("row_passes", _) => self.row_ends(.Done, now, broken_by: none),
+            ("row_fails", [error]) => self.row_ends(.Error(error.copy()), now, broken_by: none),
+            ("row_panics", [message, trace]) => {
+                val end: Ending = .Panic(message: message.copy(), trace: trace.copy());
+                self.row_ends(end, now, broken_by: caller_in(message));
+            }
+            ("property_seed", _) => return self.property.copy().map(fn(x) => x.seed),
+            ("property_cases", _) => return self.property.copy().map(fn(x) => UInt(x.cases)),
+            ("case_ended", _) => return some(self.case_ended()),
+            ("property_reports", [number, steps]) => {
+                val input = Input {
+                    values: [],
+                    number: number.parse<Int>() catch { _ => return none },
+                    steps: steps.parse<Int>() catch { _ => return none },
+                };
+                if self.property.copy() is some(mut x) {
+                    x.shown = some(input);
+                    self.property = some(x);
+                }
+            }
+            ("property_gives_up", [used, left_out]) => {
+                val why = "the test tried too little: it ran for {used} inputs, and `where`, `filter` or `requires` left out {left_out}\ngenerate the inputs so that more of them fit, for example with `gen.range`";
+                self.rows.push(Row {
+                    name: "",
+                    time: 0s,
+                    failures: [],
+                    ending: .Error(why),
+                    input: none,
+                });
+            }
+            ("input_shows", _) => {
+                return some(
+                    if self.property.copy().and_then(fn(x) => x.shown) is some(_) { 1 } else { 0 },
+                );
+            }
+            ("input_is", [label, text]) => {
+                if self.property.copy() is some(mut x) && x.shown is some(mut input) {
+                    input.values.push((label.copy(), text.copy()));
+                    x.shown = some(input);
+                    self.property = some(x);
+                }
+            }
+            _ => return none,
+        }
+        some(0)
+    }
+
+    /// The assertion at this place doesn't hold.
+    fn fails(mut self, at: Option<(Span, Str)>, own snapshot: Option<Str>) -> () {
+        val about = self.about.copy();
+        self.about = [];
+        self.failures.push(Failure {
+            at: at.map(fn(a) => a.0),
+            what: at.map_or("", fn(a) => a.1.copy()),
+            about,
+            snapshot,
+        });
+    }
+
+    /// The row that runs ends, or the test itself if it has no table. `broken_by` is the place of
+    /// the call that broke the `requires` of a function.
+    pub fn row_ends(mut self, own ending: Ending, now: Instant, own broken_by: Option<Str>) -> () {
+        val (name, start) = self.row.copy() ?? return;
+        self.row = none;
+        mut failures = self.failures.copy();
+        self.failures = [];
+        val is_known = ending is .Panic(message, _) && message == STOPPED && !failures.is_empty();
+        mut row = Row {
+            name,
+            time: now - start,
+            failures: [],
+            ending: if is_known { .Done } else { ending },
+            input: none,
+        };
+        mut x = self.property.copy()
+            ?? {
+                row.failures = failures;
+                self.rows.push(row);
+                return;
+            };
+        // An input that the called function doesn't take is left out (R2428).
+        if failures.is_empty() && broken_by is some(place) && self.test_at.has(place) { return; }
+        for i in 0..failures.len() {
+            if failures[i].snapshot is none { continue; }
+            val why = "a property test has another text for each input";
+            failures[i] = Failure {
+                about: [("snapshot", why)],
+                snapshot: none,
+                ..failures[i].copy(),
+            };
+        }
+        row.failures = failures;
+        match x.shown.copy() {
+            none => x.last = some(row),
+            some(input) => {
+                if row.ending == .Done && row.failures.is_empty() {
+                    val why = "this input failed, and then passed: the test depends on more than its input";
+                    row.ending = .Error(why);
+                }
+                row.input = some(input);
+                x.shown = none;
+                self.rows.push(row);
+            }
+        }
+        self.property = some(x);
+    }
+
+    /// What ended the process ends the row that ran, or the test itself.
+    pub fn ends_with(mut self, own ending: Ending, start: Instant, now: Instant) -> () {
+        self.property = none;
+        if self.row.is_none() { self.row = some(("", start)); }
+        self.row_ends(ending, now, broken_by: none);
+    }
+
+    /// What happened to the last input, as `std/testing/property.tsr` numbers it: it was left out,
+    /// it held, or it failed in the same way as the first one that did.
+    fn case_ended(mut self) -> UInt {
+        mut x = self.property.copy() ?? return 0;
+        val row = x.last.copy() ?? return 0;
+        x.last = none;
+        val way: Option<Way> = match (row.failures.first(), row.ending) {
+            (some(f), _) => some(.Assertion(f.at)),
+            (none, .Done) => none,
+            (none, .Error(_)) => some(.Error),
+            (none, .Panic(_, trace)) => some(.Panic(trace.lines().first() ?? "")),
+        };
+        val answer: UInt = match way {
+            none => 1,
+            some(found) => {
+                val first = x.way.copy() ?? found.copy();
+                x.way = some(first.copy());
+                if first == found { 2 } else { 1 }
+            }
+        };
+        self.property = some(x);
+        answer
+    }
+
+    /// Whether the test runs for made-up inputs.
+    fn is_property(self) -> Bool => self.property.is_some();
+}
+
+/// The place of the call that broke the `requires` of a function, in the message of its panic.
+fn caller_in(message: Str) -> Option<Str> {
+    if !message.starts_with("contract violated: ") { return none; }
+    message
+        .lines()
+        .filter_map(fn(l) => try (try l.strip_prefix("  caller:   ")).strip_suffix("  <- blamed"))
+        .first()
+}

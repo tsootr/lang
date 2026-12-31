@@ -1,0 +1,426 @@
+import ~/base.{Id};
+import ~/check.{Body, ErrorPattern, Expr, Pattern, TypeArguments};
+import ~/names.{DeclaredFunction};
+import ~/sir.{Block, Op, Place, Value};
+import ~/syntax.{Convention};
+import ~/types.{Program, Type};
+
+/// A part of a condition whose value the report shows, with its text.
+@derive(Copy)
+struct Shown { of: Id<Expr>, text: Str }
+
+/// An `expect` or a `require` on the way through its condition.
+struct Asserted {
+    /// The whole assertion.
+    e: Id<Expr>,
+    /// Whether the test ends if it doesn't hold.
+    stops: Bool,
+    /// What was in use before it.
+    length: Int,
+    /// The block after it.
+    done: Option<Id<Block>>,
+    parts: List<Shown>,
+}
+
+// Assertions. The parts of a condition wait in places, so each is computed once, and the report
+// can show them where the condition is false (R2411):
+//
+//     expect(f(x) == y)        tmp = f(x)
+//                              if tmp == y → done
+//                              else note("f(x)", tmp), note("y", y), check_fails() → done
+impl Builder {
+    /// Lowers a call if it is `expect` or `require`.
+    fn asserted(mut self, p: Program, body: Body, e: Id<Expr>) -> Option<Option<Id<Value>>> {
+        val (f, condition) = match body.exprs[e].kind {
+            .Call(f, _, _, none, [(_, condition)]) => (f, condition),
+            _ => return none,
+        };
+        val stops = p.names.assertion(p.packages, "require") == some(f);
+        if !stops && p.names.assertion(p.packages, "expect") != some(f) { return none; }
+        some(self.expect(p, body, condition, stops, e))
+    }
+
+    fn expect(
+        mut self,
+        p: Program,
+        body: Body,
+        condition: Id<Expr>,
+        stops: Bool,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (length, given) = (self.now.in_use.len(), self.now.given.len());
+        mut a = Asserted { e, stops, length, done: none, parts: [] };
+        if self.holds(p, body, condition, want: true, a: &a).is_some() {
+            self.end_since(p, body, length, body.exprs[e].at, e);
+            self.go_to(&a.done);
+        }
+        self.now.given.truncate(given);
+        self.open(try a.done, length);
+        some(self.unit(p, body.exprs[e].at, e))
+    }
+
+    /// Goes on where a condition is `want`. Elsewhere it writes the report about the parts that
+    /// were computed on the way.
+    fn holds(mut self, p: Program, body: Body, e: Id<Expr>, want: Bool, mut a: Asserted) -> Option<
+        (),
+    > {
+        match body.exprs[e].kind {
+            .Not(of) => return self.holds(p, body, of, !want, &a),
+            .Both(left, right) if want => {
+                try self.holds(p, body, left, want, &a);
+                return self.holds(p, body, right, want, &a);
+            }
+            .Either(left, right) if !want => {
+                try self.holds(p, body, left, want, &a);
+                return self.holds(p, body, right, want, &a);
+            }
+            .Both(left, right) | .Either(left, right) => {
+                return self.one_holds(p, body, left, right, want, &a);
+            }
+            _ => {}
+        }
+        try self.keep_parts(p, body, e, &a);
+        val length = self.now.in_use.len();
+        mut no: Option<Id<Block>> = none;
+        val goes_on = if want {
+            // The names of `x is some(y)` are there for what comes after it.
+            self.test(p, body, e, &no, length)
+        } else {
+            val v = try self.value(p, body, e);
+            val (yes, other) = (self.new_block(), self.new_block());
+            self.finish(.If(v, then: yes, other: other));
+            no = some(yes);
+            self.open(other, length);
+            some(())
+        };
+        val (block, in_use) = (self.now.block, self.now.in_use.copy());
+        if no is some(b) {
+            self.open(b, length);
+            for part in a.parts.copy() { self.note_part(p, body, part); }
+            self.fails(p, body, &a.done, a.length, a.stops, a.e);
+        }
+        try goes_on;
+        self.now.block = block;
+        self.now.in_use = in_use;
+        some(())
+    }
+
+    /// The same where one of two sides is enough.
+    fn one_holds(
+        mut self,
+        p: Program,
+        body: Body,
+        left: Id<Expr>,
+        right: Id<Expr>,
+        want: Bool,
+        mut a: Asserted,
+    ) -> Option<()> {
+        try self.keep_parts(p, body, left, &a);
+        val (known, length, given) = (a.parts.len(), self.now.in_use.len(), self.now.given.len());
+        val v = try self.value(p, body, left);
+        val (yes, next) = (self.new_block(), self.new_block());
+        self.finish(
+            .If(v, then: if want { yes } else { next }, other: if want { next } else { yes }),
+        );
+        self.open(next, length);
+        if self.holds(p, body, right, want, &a).is_some() {
+            self.end_since(p, body, length, body.exprs[right].at, right);
+            self.finish(.Goto(yes));
+        }
+        a.parts.truncate(known);
+        self.now.given.truncate(given);
+        self.open(yes, length);
+        some(())
+    }
+
+    /// Computes the parts of a condition that can be shown, in the order of the text: the sides of
+    /// a comparison, and what a call is given. `none` if one of them never has a value.
+    fn keep_parts(mut self, p: Program, body: Body, e: Id<Expr>, mut a: Asserted) -> Option<()> {
+        val is_match = body.exprs[e].kind is .Is(_, _, _);
+        for (x, how) in parts_to_show(p, body, e) {
+            val of = without_conversion(body, x);
+            if is_literal(body, of) { continue; }
+            val ty = body.exprs[of].ty;
+            self.learn(p, ty);
+            val kind = self.learned.of(p, ty).kind;
+            // An entry that is matched stays in the map.
+            if is_match && body.exprs[of].kind is .Entry(_, _) && kind == .Moved { continue; }
+            val (has_place, calls) = (is_place(body.exprs[of].kind), has_call(body, of));
+            val is_safe = match how {
+                .Borrow => true,
+                .Own => kind == .Plain,
+                .Change => false,
+            };
+            if !is_safe || body.exprs[of].kind is .Closure(_) || has_place && calls {
+                // What follows can't be computed before it.
+                if has_place && !calls { continue; }
+                return some(());
+            }
+            if !has_place {
+                val v = try self.value(p, body, of);
+                self.now.given.push((of, Place.whole(self.stored(v, body, of))));
+            }
+            val text = source_of(p, body, of);
+            if !a.parts.any(fn(other) => other.text == text) { a.parts.push(Shown { of, text }); }
+        }
+        some(())
+    }
+
+    /// Shows the value of a part, if its type has `Debug`.
+    fn note_part(mut self, p: Program, body: Body, part: Shown) -> () {
+        val place = self.place(p, body, part.of) ?? return;
+        _ = self.note(p, body, part.text, place, part.of);
+    }
+
+    /// Shows what is in a place, with a name before it. Gives whether it can.
+    fn note(mut self, p: Program, body: Body, label: Str, place: Place, of: Id<Expr>) -> Bool {
+        val ty = body.exprs[of].ty;
+        if !self.learned.is(p, ty, .Debug) { return false; }
+        val length = self.now.in_use.len();
+        val name = self.lent_text(p, body, label, of);
+        val value = self.make(.Borrow(place.copy()), ty, body.exprs[of].at, of);
+        self.for_test(p, body, "note", [ty], [name, value], of);
+        self.end_since(p, body, length, body.exprs[of].at, of);
+        true
+    }
+
+    /// Shows a text, with a name before it.
+    fn note_text(mut self, p: Program, body: Body, label: Str, text: Str, of: Id<Expr>) -> () {
+        val length = self.now.in_use.len();
+        val name = self.lent_text(p, body, label, of);
+        val value = self.lent_text(p, body, text, of);
+        self.for_test(p, body, "note_text", [], [name, value], of);
+        self.end_since(p, body, length, body.exprs[of].at, of);
+    }
+
+    /// Says that the assertion doesn't hold. Afterwards no block is open.
+    fn fails(
+        mut self,
+        p: Program,
+        body: Body,
+        mut done: Option<Id<Block>>,
+        length: Int,
+        stops: Bool,
+        e: Id<Expr>,
+    ) -> () {
+        val at = body.exprs[e].at;
+        if stops {
+            self.learn(p, p.types.known.never);
+            val op = self.library_call(p, "check_stops", [], []);
+            _ = self.make(op, p.types.known.never, at, e);
+            self.finish(.Nowhere);
+            return;
+        }
+        self.for_test(p, body, "check_fails", [], [], e);
+        self.go_out(p, body, &done, length, at, e, .Normal, waiting: none);
+    }
+
+    /// `expect_match` and `expect_err`. The pattern only looks at the value (R2415).
+    fn expected(
+        mut self,
+        p: Program,
+        body: Body,
+        value: Id<Expr>,
+        pattern: Expected,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (outside, at) = (self.now.in_use.len(), body.exprs[e].at);
+        val place = try self.place(p, body, value);
+        val length = self.now.in_use.len();
+        mut (no, done): (Option<Id<Block>>, Option<Id<Block>>) = (none, none);
+        val matches = match pattern {
+            .Match(q) => {
+                val look = Look { place: place.copy(), pattern: q, seen: .Value };
+                self.names_of(p, body, look, value, &no, length, can_fail: true)
+            }
+            .Error(errors) => self.is_error(p, body, place, value, errors, &no, length),
+        };
+        // The value is destroyed on both ways, so the one that fails comes first: the other one
+        // forgets the value.
+        val yes = self.new_block();
+        if matches.is_some() { self.finish(.Goto(yes)); }
+        if no is some(b) {
+            self.open(b, length);
+            if !self.note(p, body, "actual", place, value) {
+                val what = p.show(body.exprs[value].ty);
+                val text = "a value of type `{what}`, which has no `Debug`";
+                self.note_text(p, body, "actual", text, value);
+            }
+            self.note_text(p, body, "expected", pattern.text(p, body), value);
+            self.fails(p, body, &done, outside, stops: false, e);
+        }
+        if matches.is_some() {
+            self.open(yes, length);
+            self.end_since(p, body, outside, at, e);
+            self.go_to(&done);
+        }
+        self.open(try done, outside);
+        some(self.unit(p, at, e))
+    }
+
+    /// Goes on where the `Result` in a place has one of these errors.
+    fn is_error(
+        mut self,
+        p: Program,
+        body: Body,
+        place: Place,
+        value: Id<Expr>,
+        errors: List<ErrorPattern>,
+        mut no: Option<Id<Block>>,
+        length: Int,
+    ) -> Option<()> {
+        val ty = body.exprs[value].ty;
+        val (blocks, _) = self.apart(p, place, ty, [ERR, OK], body, value);
+        self.open(blocks[1], length);
+        self.go_to(&no);
+        self.open(blocks[0], length);
+        val error = self.in_variant(p, place, ty, ERR);
+        val from = self.learned.of(p, ty).variants[ERR][0];
+        self.learn(p, from);
+        val rows = self.rows_of_errors(p, body, error, from, errors);
+        mut c = Choice {
+            of: value,
+            cases: [Case { names: [], whole: none, condition: none, body: none }],
+            length,
+            can_fail: true,
+            no,
+            result: none,
+            join: none,
+            landings: [],
+        };
+        self.choose(p, body, rows, &c);
+        no = c.no;
+        self.land(try c.landings.first());
+        some(())
+    }
+
+    /// A row for each of these patterns, which look at the error in a place.
+    fn rows_of_errors(
+        mut self,
+        p: Program,
+        body: Body,
+        error: Place,
+        from: Id<Type>,
+        errors: List<ErrorPattern>,
+    ) -> List<Row> {
+        val set = self.learned.solver.types.members(from).copy();
+        mut rows: List<Row> = [];
+        for q in errors {
+            mut looks = [Look { place: error.copy(), pattern: q.pattern, seen: .Value }];
+            if set.len() > 1 && q.is_rest {
+                looks = [];
+            } else if set.len() > 1 {
+                val ty = body.patterns[q.pattern].ty;
+                val n = set.position(fn(t) => t == ty) ?? panic("the set has the error");
+                looks[0].seen = .Error(n);
+            }
+            rows.extend(self.simple(p, body, Row { arm: 0, looks, names: [] }));
+        }
+        rows
+    }
+
+    // ---- What the library does for a test ----------------------------------------------
+
+    /// The call of a function of the prelude that only the compiler calls, or of `std/testing`.
+    fn library_call(
+        self,
+        p: Program,
+        name: Str,
+        own types: List<Id<Type>>,
+        own values: List<Id<Value>>,
+    ) -> Op {
+        val f = function_for_tests(p, name);
+        val all = p.functions[f].generics.params.map(fn(q) => q.0).zip(types);
+        .OfLibrary(f, TypeArguments.of(all), values)
+    }
+
+    /// Calls such a function that gives nothing.
+    fn for_test(
+        mut self,
+        p: Program,
+        body: Body,
+        name: Str,
+        own types: List<Id<Type>>,
+        own values: List<Id<Value>>,
+        e: Id<Expr>,
+    ) -> () {
+        val unit = p.types.known.unit;
+        self.learn(p, unit);
+        val op = self.library_call(p, name, types, values);
+        _ = self.make(op, unit, body.exprs[e].at, e);
+    }
+
+    /// A text that a call borrows.
+    fn lent_text(mut self, p: Program, body: Body, text: Str, e: Id<Expr>) -> Id<Value> {
+        val (ty, at) = (self.known_with(p, .Str, []), body.exprs[e].at);
+        self.learn(p, ty);
+        val v = self.make(.Literal(.Text(text.copy())), ty, at, e);
+        self.make(.Borrow(Place.whole(self.put(v, ty, at, e))), ty, at, e)
+    }
+}
+
+/// What the second argument of `expect_match` or `expect_err` is.
+enum Expected { Match(Id<Pattern>), Error(List<ErrorPattern>) }
+
+impl Expected {
+    /// Its text in the program.
+    fn text(self, p: Program, body: Body) -> Str {
+        val all = match self {
+            .Match(q) => [q],
+            .Error(errors) => errors.map(fn(x) => x.pattern),
+        };
+        val first = all.first() ?? return "";
+        val last = all.last() ?? first;
+        in_one_line(p.text(body.patterns[first].at.to(body.patterns[last].at)))
+    }
+}
+
+/// A function that only the compiler calls, for a test.
+pub fn function_for_tests(p: Program, name: Str) -> Id<DeclaredFunction> {
+    val module = if name == "property" { "testing" } else { "prelude" };
+    val m = p.packages.module(p.packages.library, module) ?? panic("the library has `{module}`");
+    p.names.function_in(m, name) ?? panic("the library has `{name}`")
+}
+
+/// What a condition is computed from, with how each is passed.
+fn parts_to_show(p: Program, body: Body, e: Id<Expr>) -> List<(Id<Expr>, Convention)> {
+    match body.exprs[e].kind {
+        .Compare(left, _, right) => [(left, .Borrow), (right, .Borrow)],
+        .Order(of, _) => parts_to_show(p, body, of),
+        .Is(value, _, _) => [(value, .Borrow)],
+        .In(value, of, _, _) => [(value, .Borrow), (of, .Borrow)],
+        .Call(f, _, _, receiver, arguments) => {
+            mut all: List<(Id<Expr>, Convention)> = [];
+            if receiver is some(r) { all.push((r, p.functions[f].receiver ?? .Borrow)); }
+            for (n, x) in arguments { all.push((x, p.functions[f].params[n].convention)); }
+            all
+        }
+        .CallValue(_, arguments) => arguments.map(fn((how, x)) => (x, how)),
+        _ => [],
+    }
+}
+
+/// The expression without the conversions that nobody wrote.
+fn without_conversion(body: Body, e: Id<Expr>) -> Id<Expr> => match body.exprs[e].kind {
+    .AsTrait(of) | .AsOption(of) | .AsList(of) | .AsFunction(of) => without_conversion(body, of),
+    _ => e,
+};
+
+/// Whether the value would only repeat the text.
+fn is_literal(body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Unit | .Number(_) | .Fraction(_) | .Bool(_) | .Char(_) | .Duration(_) | .Bytes(_) => true,
+    .Text(_, values) => values.is_empty(),
+    .Negate(of, _) | .Not(of) | .Invert(of) => is_literal(body, of),
+    .List(items) | .Tuple(items) => items.all(fn(x) => is_literal(body, x)),
+    _ => false,
+};
+
+fn has_call(body: Body, e: Id<Expr>) -> Bool => match body.exprs[e].kind {
+    .Call(_, _, _, _, _) | .CallValue(_, _) | .CallKnown(_, _, _) => true,
+    _ => body.exprs[e].parts().any(fn(x) => has_call(body, x)),
+};
+
+/// The text of an expression, in one line.
+fn source_of(p: Program, body: Body, e: Id<Expr>) -> Str => in_one_line(p.text(body.exprs[e].at));
+
+fn in_one_line(text: Str) -> Str => text.split_whitespace().join(" ");

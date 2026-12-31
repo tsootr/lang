@@ -1,0 +1,150 @@
+import std/io;
+import std/io.{Read, Reader, Write};
+import std/os.{ChildInput, Command, Programs};
+
+import ~/base.{Span};
+
+/// A test that runs in a process of its own. The process reads the answers to its messages from
+/// its standard input, and writes the messages to its standard error. Its standard output has all
+/// that the test writes (`std/runtime/tests.tsr`).
+pub struct Process {
+    /// The program with all tests, and the number of the one that runs.
+    pub program: Path,
+    pub number: Int,
+    pub directory: Path,
+    /// How long the test may take, or each of its rows (R2439).
+    pub limit: Option<Duration>,
+}
+
+/// Why no message comes any more.
+enum Silence { Closed, TooLate }
+
+/// What the output of a test has in it where a row begins.
+val ROW_BEGINS: Str = "\0row\0";
+
+impl Process {
+    /// Runs the test, and answers its messages. The result is how it ended, and what it wrote.
+    /// `find` gives the assertion at a place in a trace.
+    pub fn run(self, mut test_run: Running, find: fn(Str) -> Option<(Span, Str)>) -> (Ending, Str)
+        with Clock, Env, Programs
+    {
+        mut command = Command.new(self.program.to_str()).dir(self.directory);
+        if env.var("TSOOTR_WORKERS").is_none() { command = command.env("TSOOTR_WORKERS", "1"); }
+        mut child = command.spawn() catch e { return (.Error("cannot run it: {e}"), "") };
+        // The streams are used at the same time: a program that waits until somebody reads one of
+        // them doesn't go on with the other one.
+        mut (output, from) = (child.stdout, child.stderr);
+        child.stdout = io.empty();
+        child.stderr = io.empty();
+        val (ending, written) = scope {
+            val written = spawn { output.read_all() catch { _ => b"" } };
+            val ending = self.talk(&test_run, &child.stdin, &from, find)
+                ?? {
+                    child.kill();
+                    some(.Error("error: it took longer than its `@timeout`"))
+                };
+            (ending, written.join())
+        };
+        val code = child.wait();
+        val shown = own_output(Str.from_utf8_lossy(written), test_run.is_property());
+        val whole: Ending = match ending {
+            some(.Done) if code != 0 => .Error(why_ended(code)),
+            some(e) => e,
+            none => .Error(why_ended(code)),
+        };
+        (whole, shown)
+    }
+
+    /// Answers what the test asks, until it says no more. Then the result is how it ended, if it
+    /// said so. `none` if it takes too long.
+    fn talk(
+        self,
+        mut test_run: Running,
+        mut to: ChildInput,
+        mut from: Reader,
+        find: fn(Str) -> Option<(Span, Str)>,
+    ) -> Option<Option<Ending>>
+        with Clock
+    {
+        mut ending: Option<Ending> = none;
+        mut since = Instant.now();
+        loop {
+            val found = match self.limit {
+                none => next_message(&from),
+                some(limit) => {
+                    val left = (limit - since.elapsed()).max(0s);
+                    timeout(left) { next_message(&from) } catch { TimedOut => return none }
+                }
+            };
+            val texts = found ?? return some(ending);
+            val name = texts.first() ?? return some(ending);
+            val rest = texts.slice(1..texts.len());
+            match (name, rest.copy()) {
+                ("done", _) => ending = some(.Done),
+                ("stopped", [text]) => ending = some(.Error(text.copy())),
+                ("panic", [message, trace]) => {
+                    ending = some(.Panic(message: message.copy(), trace: trace.copy()));
+                }
+                _ => {
+                    val now = Instant.now();
+                    val at = if name.starts_with("check_") { find(rest[0]) } else { none };
+                    val given = if name == "which_test" {
+                        some(UInt(self.number))
+                    } else {
+                        test_run.answer(name, rest, at, now)
+                    };
+                    // Without an answer, the test ends.
+                    val answer = given
+                        ?? {
+                            to.close();
+                            continue;
+                        };
+                    if name == "row_starts" && !test_run.is_property() { since = now; }
+                    // A process that has ended is noticed at the next message.
+                    to.write(bytes_of(answer)) catch { _ => {} };
+                }
+            }
+        }
+    }
+}
+
+/// The next message of a test: how many texts it has, and the length and the bytes of each.
+/// `none` if there is no other one.
+fn next_message(mut from: Reader) -> Option<List<Str>> {
+    mut texts: List<Str> = [];
+    for _ in 0..try next_number(&from) {
+        val length = try next_number(&from);
+        val b = from.read_exact(length) catch { _ => return none };
+        texts.push(Str.from_utf8_lossy(b));
+    }
+    some(texts)
+}
+
+/// A number of 8 bytes, the lowest one first.
+fn next_number(mut from: Reader) -> Option<Int> {
+    val b = from.read_exact(8) catch { _ => return none };
+    mut n = 0;
+    for x in b.iter().rev() { n = n * 256 + Int(x); }
+    some(n)
+}
+
+/// The same the other way round.
+fn bytes_of(n: UInt) -> Bytes {
+    mut out = BytesBuilder.new();
+    out.put_u64_le(n);
+    out.finish()
+}
+
+/// What a test wrote. For made-up inputs, it is only what it wrote for the last one.
+fn own_output(all: Str, is_property: Bool) -> Str {
+    val parts = all.split(ROW_BEGINS);
+    if is_property { parts.last() ?? "" } else { parts.join("") }
+}
+
+/// How a process ended that didn't say why.
+fn why_ended(code: Int) -> Str => match code {
+    139 => "the process used memory that isn't its own (SIGSEGV)",
+    134 => "a C library stopped the process (SIGABRT)",
+    n if n > 128 && n < 193 => "signal {n - 128} ended the process",
+    n => "the process ended with exit code {n}",
+};

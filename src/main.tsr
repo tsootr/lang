@@ -112,7 +112,7 @@
 import std/fs;
 import std/fs.{Fs, Path};
 import std/os;
-import std/os.{Command, Env, Process};
+import std/os.{Command, Env, Process, Programs};
 
 import ~/base.{Id, Source, Sources};
 import ~/check.{Bodies, check_bodies};
@@ -121,13 +121,22 @@ import ~/diag.{all_placed, Diagnostic, has_errors};
 import ~/expand.{expand, Expanded, shown};
 import ~/fmt.{format_files};
 import ~/link.{link};
-import ~/lir.{collect_program, compute_all, compute_guessed, DeriveUse, Lowered, translate};
+import ~/lir.{
+    collect_program,
+    collect_tests_of,
+    compute_all,
+    compute_guessed,
+    DeriveUse,
+    Lowered,
+    translate,
+};
 import ~/lower.{Functions, lower_bodies};
 import ~/names.{collect_names, DeclaredFunction, Names};
 import ~/own.{check_ownership};
 import ~/package.{LibraryUse, load, Packages};
 import ~/rules.{check_lints, check_rules, imports_without_use};
 import ~/syntax.{parse, parse_example, show_tokens};
+import ~/testing.{Arguments, read_arguments, Runner, tests_of};
 import ~/traits.{check_traits};
 import ~/types.{declare_types_with, Inserted, Program, Type, Value};
 import ~/x64.{compile, fixed, limit, Piece, start_of, Symbol};
@@ -136,6 +145,7 @@ import ~/x64.{compile, fixed, limit, Piece, start_of, Symbol};
 val USAGE: Str = """
     usage: tsootr <command> [path]
            tsootr run [path] [-- arguments]
+           tsootr test [filter]
            tsootr fmt [--check] [paths]
 
     The path is a package, a workspace, or a file outside of packages. Without one, it
@@ -145,6 +155,7 @@ val USAGE: Str = """
       check       report the errors of a program
       build       write its executables to target/debug
       run         build one of them and start it (R2923)
+      test        run the tests of a package, or those with `filter` in their name (R2446)
       expand      print the code that the derives of a file give (R1334)
       dump sir    print the steps of its functions
       dump lir    print them as words and memory
@@ -158,6 +169,12 @@ val USAGE: Str = """
       --bin <name>    build only this program (R2907)
       --contracts=<mode>
                       which contracts are checked: all, pub or none (R1737)
+      --json          `test`: write the report as JSON, a line for each test
+      --integration   `test`: also run the tests with `@integration`
+      --update-snapshots
+                      `test`: store the snapshots that changed (R2444)
+      --cases <n>, --seed <n>
+                      `test`: how many inputs a property test has, and which (R2431)
       --std           check the standard library as well, for working on it
 
     TSOOTR_STD is the directory with the sources of the standard library (R2929).
@@ -194,6 +211,7 @@ impl Request {
 /// can't run (R2922).
 fn main(args: List<Str>) -> () fails Error {
     if args.first() == some("fmt") { return try format_command(args.slice(1..args.len())); }
+    if args.first() == some("test") { return try test_command(args.slice(1..args.len())); }
     val request = read_request(args) ?? stop(USAGE);
     match request.command {
         "dump tokens" | "dump tree" | "dump example" => return try dump_file(request),
@@ -434,6 +452,57 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
     if !done.problems.is_empty() || check && !done.changed.is_empty() { os.exit(1); }
 }
 
+/// `tsootr test [filter]` (R2446): builds one program with all tests of the package, and runs it for
+/// each of them.
+fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process, Programs, Stdio {
+    val on_ci = env.var("CI").is_some();
+    val now = (Time.now() - Time.from_unix(0)).as_nanos();
+    val Arguments { options, as_json, contracts } = match read_arguments(args, on_ci, now) {
+        ok(read) => read,
+        err(e) => stop("error: {e}"),
+    };
+    val library = env.var("TSOOTR_STD")
+        ?? stop("error: set `TSOOTR_STD` to the directory of the standard library");
+    val here = env.cwd();
+    val (packages, mistakes) = load(Path.new("."), here, Path.new(library), .Run) catch e {
+        stop("error: {e}")
+    };
+    if !packages.readable {
+        report(packages.sources, mistakes, as_json);
+        os.exit(1);
+    }
+    val (program, checked, problems, _) = check(packages, mistakes, on_ci);
+    val sorted = problems.sorted_by_key(fn(d) => (d.at.file.index(), d.at.start));
+    report(program.packages.sources, sorted, as_json);
+    if has_errors(problems) { os.exit(1); }
+    val (bodies, functions) = checked ?? os.exit(1);
+    val (tests, only) = tests_of(program, fn(t) => bodies.has_made_up_inputs(t), options);
+    val first = program.packages.packages.ids()[0];
+    val directory = program.packages.packages[first].directory.copy();
+    val file = directory / "target/debug/tests-of-{program.packages.program_name(first)}";
+    // The report names files as the errors do.
+    val root = if directory == here { Path.new(".") } else { here };
+    mut runner = Runner.new(file.copy(), directory.copy(), root, options);
+    val passed = if tests.is_empty() {
+        runner.run_all(program, [], as_json)
+    } else {
+        val those = tests.map(fn(t) => t.id);
+        val (found, missing) = collect_tests_of(
+            Checked { program, bodies, functions },
+            those,
+            contracts,
+        );
+        val (all, lir) = translated(found, missing, as_json);
+        try fs.create_dir_all(directory / "target/debug");
+        if fs.exists(file) { try fs.remove(file); }
+        try fs.write(file, build(all, lir));
+        try fs.set_executable(file, true);
+        runner.run_all(all.program, tests, as_json)
+    };
+    if only { eprintln("only the tests with `@only` ran"); }
+    if !passed { os.exit(1); }
+}
+
 /// Everything that can find an error after the files are read. `mistakes` are those that
 /// are known already. The functions are `none` if there is an error. The code of the derives comes
 /// last.
@@ -533,13 +602,20 @@ fn lowered(own checked: Checked, main: Id<DeclaredFunction>, request: Request) -
     with Process, Stdio
 {
     val (all, missing) = collect_program(checked, main, request.contracts);
+    translated(all, missing, request.as_json)
+}
+
+/// The LIR of what `collect` found, where `missing` is what it can't do yet.
+fn translated(own all: Collected, missing: List<Diagnostic>, as_json: Bool) -> (Collected, Lowered)
+    with Process, Stdio
+{
     if !missing.is_empty() {
-        report(all.program.packages.sources, missing, request.as_json);
+        report(all.program.packages.sources, missing, as_json);
         os.exit(1);
     }
     val (lir, waiting) = translate(all);
     if !waiting.is_empty() {
-        report(all.program.packages.sources, waiting, request.as_json);
+        report(all.program.packages.sources, waiting, as_json);
         os.exit(1);
     }
     (all, lir)

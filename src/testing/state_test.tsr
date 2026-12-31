@@ -1,0 +1,103 @@
+import std/testing.{FakeClock};
+
+import ~/base.{Position};
+
+/// A test from line 1 to line 9 that has begun.
+fn started(property: Option<(UInt, Int)>) -> Running {
+    val region = Region {
+        file: "src/main.tsr",
+        first: Position { line: 1, column: 1 },
+        last: Position { line: 9, column: 1 },
+    };
+    Running.new(region, none, property)
+}
+
+/// Sends messages, and gives the last answer.
+fn send(mut to: Running, all: List<(Str, List<Str>)>) -> Option<UInt> {
+    mut answer: Option<UInt> = none;
+    for (name, texts) in all { answer = to.answer(name, texts, none, now()); }
+    answer
+}
+
+fn now() -> Instant {
+    using Clock = FakeClock.epoch() { Instant.now() }
+}
+
+test "a row keeps its failures, with what was known about each" {
+    mut t = started(none);
+    val last = send(
+        &t,
+        [
+            ("row_starts", ["n=1"]),
+            ("note_text", ["n", "1"]),
+            ("check_fails", ["at src/main.tsr:2:5 in `f`"]),
+            ("check_fails", ["at src/main.tsr:3:5 in `f`"]),
+            ("row_passes", []),
+            ("row_starts", ["n=2"]),
+            ("row_fails", ["error: bad\n"]),
+        ],
+    );
+    expect(last == some(0));
+    expect(t.rows.map(fn(r) => r.name.copy()) == ["n=1", "n=2"]);
+    expect(t.rows[0].failures.map(fn(f) => f.about.copy()) == [[("n", "1")], []]);
+    expect(t.rows[1].failures.is_empty() && t.rows[1].ending == .Error("error: bad\n"));
+}
+
+test "a panic of an assertion says nothing new" {
+    mut t = started(none);
+    _ = send(
+        &t,
+        [
+            ("row_starts", ["n=1"]),
+            ("check_fails", [""]),
+            ("row_panics", ["the test stopped at an assertion", ""]),
+            ("row_starts", ["n=2"]),
+            ("row_panics", ["the test stopped at an assertion", ""]),
+        ],
+    );
+    expect(t.rows[0].ending == .Done);
+    expect(t.rows[1].ending is .Panic(_, _));
+}
+
+test "R2428: an input is left out when the test itself breaks the `requires`" for (
+    line,
+    answer,
+) in [(5, 0), (12, 2)] {
+    mut t = started(some((7, 100)));
+    val message = "contract violated: requires `b != 0` of `div`\n  caller:   src/main.tsr:{line}:3  <- blamed\n";
+    val last = send(
+        &t,
+        [
+            ("row_starts", [""]),
+            ("row_panics", [message, "at src/main.tsr:{line}:3 in `f`"]),
+            ("case_ended", []),
+        ],
+    );
+    expect(last == some(answer));
+}
+
+test "R2430: a smaller input fails in the same way as the first one" {
+    mut t = started(some((7, 100)));
+    val panics = [("row_starts", [""]), ("row_panics", ["x", "at a:1:1"]), ("case_ended", [])];
+    val other = [("row_starts", [""]), ("row_fails", ["error: x"]), ("case_ended", [])];
+    expect(send(&t, [("property_seed", [])]) == some(7));
+    expect(send(&t, [("property_cases", [])]) == some(100));
+    expect(send(&t, panics) == some(2));
+    expect(send(&t, other) == some(1));
+    expect(send(&t, panics) == some(2));
+    _ = send(&t, [("property_reports", ["3", "4"]), ("input_is", ["n", "8"])]);
+    _ = send(&t, panics.slice(0..2));
+    expect(t.rows.len() == 1);
+    val input = require_input(t.rows[0]);
+    expect(input == ([("n", "8")], 3, 4));
+}
+
+fn require_input(r: Row) -> (List<(Str, Str)>, Int, Int) {
+    val i = r.input.copy() ?? panic("the row has its input");
+    (i.values, i.number, i.steps)
+}
+
+test "an unknown message has no answer" {
+    mut t = started(none);
+    expect(send(&t, [("other", [])]).is_none());
+}

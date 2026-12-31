@@ -1,0 +1,261 @@
+import std/json;
+
+import ~/base.{Sources, Span};
+import ~/syntax.{text_in_quotes};
+
+/// What happened to a test.
+@derive(Eq, Copy)
+pub enum Status {
+    Passed,
+    Failed,
+    /// It failed, and passed when it ran again (R2440).
+    Flaky,
+    /// It didn't run, for this reason.
+    Skipped(Str),
+}
+
+/// What happened to a test, or to a row of one.
+@derive(Copy)
+pub struct Outcome {
+    /// With the values of the row: `parse_port [input="8x"]`.
+    pub name: Str,
+    pub at: Span,
+    pub status: Status,
+    pub time: Duration,
+    pub failures: List<Failure>,
+    /// The error or the panic that ended it.
+    pub ended_by: Option<Str>,
+    /// What it wrote.
+    pub output: Str,
+    /// For a property test that failed: the smallest input.
+    pub input: Option<Input>,
+    /// For how many inputs a property test runs, and the seed of the run.
+    pub cases: Int,
+    pub seed: Int,
+    /// Whether the number of inputs comes from `--cases`.
+    pub has_flag: Bool,
+}
+
+/// How many lines around a change are shown.
+val AROUND: Int = 3;
+
+fn in_millis(t: Duration) -> Float => Float(t.as_nanos()) / 1e6;
+
+/// `0.1 ms`
+fn millis(t: Duration) -> Str => "{in_millis(t):.1} ms";
+
+impl Outcome {
+    /// The line about it. Its name gets this much room.
+    pub fn line(self, width: Int) -> Str {
+        val (mark, after) = match self.status {
+            .Passed => ("✓", millis(self.time)),
+            .Failed => ("✗", millis(self.time)),
+            .Flaky => ("~", "{millis(self.time)}  flaky"),
+            .Skipped(why) => ("-", "skipped: {why}"),
+        };
+        "  {mark} {self.name.pad_end(width)}  {after}"
+    }
+
+    /// Why it failed. It is empty for a test that didn't.
+    pub fn details(self, sources: Sources) -> Str {
+        val then = match self.status {
+            .Failed => "",
+            .Flaky => " ── passed when it ran again",
+            _ => return "",
+        };
+        val path = sources[self.at.file].name.copy();
+        mut out = ["── {self.name} ── {path}:{sources.start(self.at).line}{then}"];
+        if self.input is some(input) {
+            val is_empty = input.values.is_empty();
+            val none_shown = "  fails for an input that has no `Debug`";
+            out.push(if is_empty { none_shown } else { "  fails for:" });
+            out.extend(lines_about(input.values));
+        }
+        for f in self.failures {
+            val place = match f.at {
+                some(at) => {
+                    val (other, line) = (sources[at.file].name.copy(), sources.start(at).line);
+                    if other == path { "  (line {line})" } else { "  ({other}:{line})" }
+                }
+                none => "",
+            };
+            out.push("  {hanging(f.what, "  ")}{place}");
+            out.extend(lines_about(f.about));
+        }
+        if self.ended_by is some(why) { out.push("  {hanging(why, "  ")}"); }
+        if self.input is some(input) { out.push(self.line_about_input(input)); }
+        if !self.output.is_empty() {
+            out.push("  output:");
+            out.push("    {hanging(self.output, "    ")}");
+        }
+        out.join("\n")
+    }
+
+    /// Which input it was, and the flags that repeat the failure (R2431).
+    fn line_about_input(self, input: Input) -> Str {
+        val smaller = match input.steps {
+            0 => "",
+            1 => ", made smaller in 1 step",
+            n => ", made smaller in {n} steps",
+        };
+        val seed = if self.seed == 0 { "" } else { " --seed {self.seed}" };
+        val cases = if self.has_flag { " --cases {self.cases}" } else { "" };
+        val again = if seed.is_empty() && cases.is_empty() {
+            ""
+        } else {
+            "; to repeat it, use{seed}{cases}"
+        };
+        "  input {input.number} of {self.cases}{smaller}{again}"
+    }
+
+    /// It as one line of JSON.
+    pub fn to_json(self, sources: Sources) -> Str {
+        val (status, reason) = match self.status {
+            .Passed => ("passed", none),
+            .Failed => ("failed", none),
+            .Flaky => ("flaky", none),
+            .Skipped(why) => ("skipped", some(why.copy())),
+        };
+        val failures = self.failures.map(fn(f) {
+            val file = f.at.map(fn(at) => sources[at.file].name.copy());
+            val line = f.at.map_or("null", fn(at) => "{sources.start(at).line}");
+            val what = json.encode(f.what);
+            "\{\"assertion\":{what},\"file\":{json.encode(file)},\"line\":{line},\"values\":{values(f.about)}\}"
+        }).join(",");
+        val input = self.input.copy().map_or("null", fn(x) {
+            "\{\"values\":{values(x.values)},\"number\":{x.number},\"steps\":{x.steps},\"seed\":{self.seed}\}"
+        });
+        val file = json.encode(sources[self.at.file].name);
+        val start = "\"name\":{json.encode(self.name)},\"file\":{file},\"line\":{sources.start(self.at).line}";
+        val time = "{in_millis(self.time):.3}";
+        val end = "\"ended_by\":{json.encode(self.ended_by)},\"input\":{input},\"reason\":{json.encode(reason)},\"output\":{json.encode(self.output)}";
+        "\{{start},\"status\":\"{status}\",\"time_ms\":{time},\"failures\":[{failures}],{end}\}"
+    }
+}
+
+/// Names and texts as JSON.
+fn values(all: List<(Str, Str)>) -> Str {
+    val each = all.map(
+        fn((label, text)) => "\{\"label\":{json.encode(label)},\"text\":{json.encode(text)}\}",
+    );
+    "[{each.join(",")}]"
+}
+
+/// `1 passed, 1 failed (0.3 ms)`
+pub fn summary(all: List<Outcome>, time: Duration) -> Str {
+    mut out = "{all.count(fn(o) => o.status == .Passed)} passed";
+    val others = [
+        (all.count(fn(o) => o.status == .Failed), "failed"),
+        (all.count(fn(o) => o.status == .Flaky), "flaky"),
+        (all.count(fn(o) => o.status is .Skipped(_)), "skipped"),
+    ];
+    for (n, what) in others { if n > 0 { out.push_str(", {n} {what}"); } }
+    "{out} ({millis(time)})"
+}
+
+/// A text with each line after the first one indented.
+fn hanging(text: Str, indent: Str) -> Str => text.lines().join("\n{indent}");
+
+/// What is known about a failure. Values of several lines are compared line by line.
+fn lines_about(parts: List<(Str, Str)>) -> List<Str> {
+    if parts is [("actual", actual), ("expected", expected)]
+        && in_lines(actual, expected) is some((a, e)) {
+        return compared(e, a).map(fn(l) => "    {l}".trim_end());
+    }
+    val width = (parts.map(fn(x) => x.0.chars().count()).max() ?? 0) + 1;
+    mut out: List<Str> = [];
+    for (label, text) in parts {
+        if text.contains("\n") {
+            out.push("    {label}:");
+            out.push("      {hanging(text, "      ")}");
+        } else {
+            out.push("    {"{label}:".pad_end(width)} {text}");
+        }
+    }
+    out
+}
+
+/// The lines in which two texts differ.
+fn compared(expected: List<Str>, actual: List<Str>) -> List<Str> {
+    mut out = ["- expected, + actual"];
+    for (mark, line) in difference(expected, actual) { out.push("{mark} {line}".trim_end()); }
+    out
+}
+
+/// Two values as lines, if one of them has several. A `Str` is shown as its text.
+fn in_lines(a: Str, b: Str) -> Option<(List<Str>, List<Str>)> {
+    val (x, y) = match (text_in_quotes(a), text_in_quotes(b)) {
+        (some(x), some(y)) => (x, y),
+        _ => (a.copy(), b.copy()),
+    };
+    if !x.contains("\n") && !y.contains("\n") { return none; }
+    some((x.split("\n"), y.split("\n")))
+}
+
+/// The lines of the first list that are left out, and those of the second one that are added,
+/// with some of the lines around them.
+fn difference(old: List<Str>, new: List<Str>) -> List<(Char, Str)> {
+    // What both begin and end with needs no table.
+    val shorter = old.len().min(new.len());
+    mut head = 0;
+    while head < shorter && old[head] == new[head] { head += 1; }
+    mut tail = 0;
+    while tail < shorter - head && old[old.len() - 1 - tail] == new[new.len() - 1 - tail] {
+        tail += 1;
+    }
+    val (a, b) = (old.slice(head..old.len() - tail), new.slice(head..new.len() - tail));
+    mut all = old.slice(0..head).map(fn(l) => (' ', l.copy()));
+    if a.len() * b.len() > 4_000_000 {
+        all.extend(a.map(fn(l) => ('-', l.copy())));
+        all.extend(b.map(fn(l) => ('+', l.copy())));
+    } else {
+        all.extend(changes(a, b));
+    }
+    all.extend(old.slice(old.len() - tail..old.len()).map(fn(l) => (' ', l.copy())));
+    val changed = (0..all.len()).to_list().filter(fn(i) => all[i].0 != ' ');
+    mut out: List<(Char, Str)> = [];
+    mut is_hidden = false;
+    for i, (mark, line) in all.enumerate() {
+        if changed.any(fn(c) => (c - i).abs() <= AROUND) {
+            is_hidden = false;
+            out.push((mark, line.copy()));
+        } else if !is_hidden {
+            is_hidden = true;
+            out.push((' ', "…"));
+        }
+    }
+    out
+}
+
+/// The same for all lines of both.
+fn changes(a: List<Str>, b: List<Str>) -> List<(Char, Str)> {
+    // How many lines both have in common from each pair of positions on.
+    val width = b.len() + 1;
+    mut longest = List.filled(0, (a.len() + 1) * width);
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            longest[i * width + j] = if a[i] == b[j] {
+                longest[(i + 1) * width + j + 1] + 1
+            } else {
+                longest[(i + 1) * width + j].max(longest[i * width + j + 1])
+            };
+        }
+    }
+    mut (i, j) = (0, 0);
+    mut all: List<(Char, Str)> = [];
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            all.push((' ', a[i].copy()));
+            i += 1;
+            j += 1;
+        } else if j == b.len()
+            || i < a.len() && longest[(i + 1) * width + j] >= longest[i * width + j + 1] {
+            all.push(('-', a[i].copy()));
+            i += 1;
+        } else {
+            all.push(('+', b[j].copy()));
+            j += 1;
+        }
+    }
+    all
+}

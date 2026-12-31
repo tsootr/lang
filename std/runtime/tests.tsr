@@ -1,12 +1,15 @@
 //! A compiled test and the `tsootr test` that runs it
-//! (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, compiled tests). They talk through a socket.
+//! (`https://github.com/tsootr/bootstrap/blob/main/docs/internals/specs/lir.md`, compiled tests). They talk through a socket, or
+//! through two pipes.
 
 import std/sys.{PtrMut, read_at, static_of, syscall, this_frame};
 
-/// The descriptor of the socket, or 0 outside a test.
+/// The descriptor that the test writes to, or 0 outside a test.
 struct Runner { to: UInt }
 
-val OF_RUNNER: UInt = 3;
+/// The descriptor that it reads answers from. A socket is for both.
+val ANSWERS: UInt = 3;
+val MESSAGES: UInt = 4;
 
 fn runner() -> PtrMut<UInt> {
     // Safety: the number may start with 0.
@@ -16,16 +19,43 @@ fn runner() -> PtrMut<UInt> {
 /// Called at the start of a test. The socket is the standard input, which is
 /// empty from now on.
 pub fn start_test() -> () {
+    // Safety: the standard input is the socket.
+    @system {
+        _ = syscall(292, [0, ANSWERS, 524288]);
+        begin_test(ANSWERS);
+    }
+}
+
+/// The same for a runner that gave the test pipes: it reads answers from the
+/// standard input, and writes messages to the standard error. From now on, what
+/// the test writes there goes to the standard output, so its order stays. The
+/// result is the number of the test to run, because all tests of a package are
+/// one program.
+pub fn start_piped_test() -> Int {
+    // Safety: the three descriptors are pipes that nobody else uses.
+    @system {
+        _ = syscall(292, [0, ANSWERS, 524288]);
+        _ = syscall(292, [2, MESSAGES, 524288]);
+        _ = syscall(33, [1, 2]);
+        begin_test(MESSAGES);
+        ask_runner("which_test", [])
+    }
+}
+
+/// Writes messages to `to` from now on.
+///
+/// Safety: `to` is open.
+@system
+fn begin_test(to: UInt) -> () {
     // Safety: the path ends with a 0, and the memory has room for both numbers.
     @system {
-        _ = syscall(292, [0, OF_RUNNER, 524288]);
         val path = text_of("/dev/null\0");
         val empty = syscall(2, [path.data, 0, 0]);
         if empty > 0 {
             _ = syscall(33, [UInt(empty), 0]);
             _ = syscall(3, [UInt(empty)]);
         }
-        runner().write(OF_RUNNER);
+        runner().write(to);
         // A test that C stops is reported, so nobody needs a copy of its memory.
         val limit = zeros(16);
         number_at(limit).write(1);
@@ -89,7 +119,7 @@ fn tell(about: Str, texts: List<Str>) -> () {
             add_number(&out, t.len());
             add_str(&out, t);
         }
-        _ = write_all(OF_RUNNER, out);
+        _ = write_all(runner().read(), out);
         end_text(out);
     }
 }
@@ -114,11 +144,16 @@ pub fn ask_runner(name: Str, texts: List<Str>) -> Int {
     @system {
         // Outside a test, nobody answers.
         if runner().read() == 0 { return 0; }
+        // The output has a mark where a row or an input begins, because a pipe
+        // of its own says nothing about the messages.
+        if name == "row_starts" && runner().read() == MESSAGES {
+            _ = write_all(1, text_of("\0row\0"));
+        }
         tell(name, texts);
         val at = allocate(8);
         mut done = 0;
         while done < 8 {
-            val n = syscall(0, [OF_RUNNER, at + UInt(done), UInt(8 - done)]);
+            val n = syscall(0, [ANSWERS, at + UInt(done), UInt(8 - done)]);
             if n > 0 { done += n; } else if n != -4 { end_process(1); }
         }
         val answer = read_at<Int>(at);

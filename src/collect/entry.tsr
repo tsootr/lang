@@ -1,7 +1,7 @@
 import ~/base.{Id};
-import ~/names.{DeclaredFunction};
+import ~/names.{DeclaredFunction, DeclaredTest};
 import ~/sir;
-import ~/sir.{Op, Place};
+import ~/sir.{Block, Literal, Op, Place};
 import ~/types.{Program, Type};
 
 // What a program runs: `main`. If it takes the arguments of the program or can fail, a function
@@ -11,6 +11,15 @@ import ~/types.{Program, Type};
 //                v1 = main(v0)
 //                switch which v1   0: return
 //                                  1: write_report(report_error(…)), end_process(1)
+
+/// The time at which a test runs that has no real clock: the first day of 2026, in nanoseconds.
+val TIME_OF_TESTS: Int = 1_767_225_600_000_000_000;
+
+/// Whether time passes in a test, because it asks for the clock of the system.
+fn has_real_clock(p: Program, t: Id<DeclaredTest>) -> Bool {
+    val file = p.names.tests[t].file;
+    p.names.tests[t].item.needs.any(fn(n) => ["Clock", "Std"].contains(p.text(p[file].at(n))))
+}
 
 impl Collector {
     /// What gives the value of a constant or a `comptime` expression, whose code can fail.
@@ -111,6 +120,73 @@ impl Collector {
         }
         val done = d.make(.Literal(.Unit), known.unit);
         d.gives(done);
+        d.w.code()
+    }
+
+    /// The body of a test.
+    fn test_instance(mut self, t: Id<DeclaredTest>) -> Id<Instance> {
+        self.instance(Instance { of: .Body(.Test(t)), types: [], of_trait: none })
+    }
+
+    /// The bodies of all tests that the program has.
+    fn test_instances(mut self) -> List<Id<Instance>> {
+        val tests = self.tests.copy();
+        tests.map(fn(t) => self.test_instance(t))
+    }
+
+    /// The code that a program with tests begins with. `result` is that of every test:
+    ///
+    ///     v0 = start_piped_test()
+    ///     switch v0   0: fix_time(…), v1 = first_test()
+    ///                    switch which v1   0: end_test()
+    ///                                      1: write_report(report_error(…)), end_process(1)
+    ///                 1: …
+    fn tests_code(mut self, p: Program, result: Id<Type>) -> Code {
+        val known = p.types.known;
+        val errors = self.learned.of(p, result).variants[1][0];
+        val fix = self.library_function(p, "runtime", "fix_time", []);
+        val time = match self.instances[fix].of {
+            .Body(.Function(g)) => p.functions[g].params[0].ty,
+            _ => panic("it is a function of the library"),
+        };
+        val facts = self.facts_about(p, [result, errors, known.unit, known.int, time]);
+        val m = p.packages.module(p.packages.library, "runtime")
+            ?? panic("the library has the module `std/runtime`");
+        val f = p.names.function_in(m, "end_test") ?? panic("`std/runtime` has it");
+        mut w = Writer.new("\{tests\}", [], known.unit, facts, p.functions[f].name.at);
+        val now = w.block(.Missing);
+        mut d = Draft { w, f, now, owned: [], after: .Nothing };
+        val start = self.library_function(p, "runtime", "start_piped_test", []);
+        val number = d.call(&self, p, .Instance(start), [], known.int);
+        val first = d.now;
+        mut blocks: List<(Literal, Id<Block>)> = [];
+        val tests = self.tests.copy();
+        for i, t in tests.enumerate() {
+            d.now = d.w.block(.Missing);
+            blocks.push((.Number(whole_number(i)), d.now));
+            if !has_real_clock(p, t) {
+                val at = d.make(.Literal(.Duration(TIME_OF_TESTS)), time);
+                _ = d.call(&self, p, .Instance(fix), [at], known.unit);
+            }
+            val of_test = self.test_instance(t);
+            val v = d.call(&self, p, .Instance(of_test), [], result);
+            val l = d.w.f.locals.add(local(result, .Function));
+            d.w.step(d.now, .Store(Place.whole(l), v), .Nothing);
+            val which = d.which(p, Place.whole(l));
+            val (failed, fine) = (d.w.block(.Missing), d.w.block(.Missing));
+            d.ends(.Switch(which, [(.Number(whole_number(1)), failed)], other: some(fine)));
+            d.now = failed;
+            self.write_error(p, &d, Place.whole(l).part(.Variant(1)).part(.Field(0)), errors);
+            d.now = fine;
+            val end = self.library_function(p, "runtime", "end_test", []);
+            _ = d.call(&self, p, .Instance(end), [], known.unit);
+            val done = d.make(.Literal(.Unit), known.unit);
+            d.gives(done);
+        }
+        // `tsootr test` knows only the numbers of these tests.
+        val last = blocks.pop() ?? panic("there is a test");
+        d.now = first;
+        d.ends(.Switch(number, blocks, other: some(last.1)));
         d.w.code()
     }
 

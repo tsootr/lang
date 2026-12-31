@@ -1,0 +1,376 @@
+//! `tsootr test`: finds the tests of a package, runs each in a process of its own, and reports what
+//! happened (R2446).
+//!
+//! All tests of the package are one program, which is started once for each test. It asks which one
+//! it is, and says what happens in it:
+//!
+//!     tsootr test                            the program
+//!        | <------- which_test ------------- |
+//!        | -------- 3 ---------------------> |
+//!        | <------- note_text "n", "4" ----- |     expect(n == 5)
+//!        | <------- check_fails "at …" ----- |
+//!        | <------- done ------------------- |
+
+import std/os.{Programs};
+
+import ~/base.{Id, Span};
+import ~/names.{DeclaredTest};
+import ~/package.{File};
+import ~/syntax.{nanoseconds, Node, text_in_quotes, whole_number};
+import ~/types.{Program};
+
+/// A test, and what its attributes say (R2437).
+@derive(Copy)
+pub struct Test {
+    pub id: Id<DeclaredTest>,
+    /// With the groups around it: `cart / total`.
+    pub name: Str,
+    pub at: Span,
+    /// Whether each row of its table is a test.
+    is_table: Bool,
+    is_property: Bool,
+    skip: Option<Str>,
+    is_only: Bool,
+    is_slow: Bool,
+    is_integration: Bool,
+    timeout: Option<Duration>,
+    retries: Int,
+    cases: Option<Int>,
+}
+
+/// What to run, and how.
+@derive(Copy)
+pub struct Options {
+    /// A part of the names of the tests that run (R2447).
+    pub filter: Option<Str> = none,
+    /// Runs the tests that need the world outside, too.
+    pub integration: Bool = false,
+    /// For how many inputs each property test runs.
+    pub cases: Option<Int> = none,
+    /// Chooses the inputs of the property tests (R2431).
+    pub seed: Int = 0,
+    /// Stores the snapshots that changed (R2444).
+    pub updates_snapshots: Bool = false,
+    pub on_ci: Bool = false,
+}
+
+/// The tests of the first package that this run is about, in the order in which they run. The
+/// second part says whether only those with `@only` do.
+pub fn tests_of(p: Program, inputs: fn(Id<DeclaredTest>) -> Bool, options: Options) -> (
+    List<Test>,
+    Bool,
+) {
+    val first = p.packages.packages.ids()[0];
+    val here = p.names.tests.ids().filter(
+        fn(t) => p.packages.package_of(p.names.tests[t].file) == first,
+    );
+    val all = here.map(fn(t) => test_with(p, t, is_property: inputs(t)));
+    val only = all.any(fn(t) => t.is_only);
+    val filter = options.filter ?? "";
+    mut chosen = all.filter(fn(t) => t.is_only == only && t.can_match(filter));
+    chosen.sort_by_key(fn(t) => t.is_slow);
+    (chosen, only)
+}
+
+fn test_with(p: Program, id: Id<DeclaredTest>, is_property: Bool) -> Test {
+    mut out = Test {
+        id,
+        name: p.names.tests[id].full_name.copy(),
+        at: p.names.tests[id].item.name.at,
+        is_table: p.names.tests[id].item.cases.is_some() && !is_property,
+        is_property,
+        skip: none,
+        is_only: false,
+        is_slow: false,
+        is_integration: false,
+        timeout: none,
+        retries: 0,
+        cases: none,
+    };
+    for a in p.names.tests[id].attributes {
+        val value = a.arguments.first().map(fn(x) => x.value);
+        match a.name.text {
+            "skip" => out.skip = some(
+                value.and_then(fn(n) => text_at(p, p.names.tests[id].file, n)) ?? "",
+            ),
+            "only" => out.is_only = true,
+            "slow" => out.is_slow = true,
+            "integration" => out.is_integration = true,
+            "timeout" => {
+                out.timeout = match p[p.names.tests[id].file].expr(value ?? continue) {
+                    .Duration(d) => nanoseconds(d).map(fn(n) => 1ns * n),
+                    _ => none,
+                };
+            }
+            "flaky" => out.retries = number_at(p, p.names.tests[id].file, value) ?? 0,
+            "cases" => out.cases = number_at(p, p.names.tests[id].file, value),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The text that an attribute has as its value.
+fn text_at(p: Program, file: Id<File>, n: Id<Node>) -> Option<Str> => match p[file].expr(n) {
+    .Text(t) => some(t.parts[0].copy()),
+    _ => none,
+};
+
+/// The whole number that an attribute has as its value.
+fn number_at(p: Program, file: Id<File>, n: Option<Id<Node>>) -> Option<Int> => match (
+    p[file].expr(try n)
+) {
+    .Number(digits) => whole_number(digits).and_then(fn(x) => Int.try_from(x)),
+    _ => none,
+};
+
+impl Test {
+    /// Whether a filter leaves something of it. One with a `[` can choose rows of a table.
+    fn can_match(self, filter: Str) -> Bool {
+        if self.name.contains(filter) { return true; }
+        match filter.split_once("[") {
+            some((head, _)) => self.is_table && self.name.ends_with(head.trim_end()),
+            none => false,
+        }
+    }
+
+    /// Why it doesn't run, if it doesn't.
+    fn why_skipped(self, options: Options) -> Option<Str> {
+        if self.skip is some(why) { return some(why); }
+        val is_outside = self.is_integration && !options.integration;
+        if is_outside { some("runs with --integration") } else { none }
+    }
+}
+
+/// Runs tests one after the other.
+pub struct Runner {
+    /// The program with all tests.
+    pub program: Path,
+    /// Where the tests run: the directory of the package.
+    pub directory: Path,
+    /// What the paths of the source files are relative to.
+    pub root: Path,
+    pub options: Options,
+    pub snapshots: Snapshots,
+}
+
+impl Runner {
+    /// A runner for this program.
+    pub fn new(own program: Path, own directory: Path, own root: Path, options: Options) -> Runner {
+        val snapshots = Snapshots.new(updates: options.updates_snapshots, on_ci: options.on_ci);
+        Runner { program, directory, root, options: options.copy(), snapshots }
+    }
+
+    /// Runs the test with this number in the program. It gives an outcome for each row of a table,
+    /// and none if the filter leaves out every row.
+    pub fn run(mut self, p: Program, t: Test, number: Int) -> List<Outcome>
+        with Clock, Env, Fs, Programs
+    {
+        if t.why_skipped(self.options) is some(why) {
+            return [
+                Outcome {
+                    name: t.name.copy(),
+                    at: t.at,
+                    status: .Skipped(why),
+                    time: 0s,
+                    failures: [],
+                    ended_by: none,
+                    output: "",
+                    input: none,
+                    cases: 0,
+                    seed: 0,
+                    has_flag: false,
+                },
+            ];
+        }
+        val filter = self.options.filter ?? "";
+        val wanted = if t.name.contains(filter) {
+            none
+        } else {
+            some(Wanted.Containing(name: t.name.copy(), text: filter))
+        };
+        val rows = self.once(p, t, number, wanted);
+        mut out: List<Outcome> = [];
+        for r in rows {
+            mut o = self.outcome(p, t, r.0, r.1);
+            for _ in 0..t.retries {
+                if o.status != .Failed { break; }
+                // Only the rows that failed run again (R2440).
+                val only = if t.is_table { some(Wanted.Only(r.0.name.copy())) } else { none };
+                val again = self.once(p, t, number, only);
+                val passes = again.all(fn(x) => self.outcome(p, t, x.0, x.1).status == .Passed);
+                if !again.is_empty() && passes { o.status = .Flaky; }
+            }
+            out.push(o);
+        }
+        out
+    }
+
+    /// Runs a test, or these rows of it, in a process. The rows have what they wrote.
+    fn once(self, p: Program, t: Test, number: Int, wanted: Option<Wanted>) -> List<(Row, Str)>
+        with Clock, Env, Programs
+    {
+        val property = if t.is_property {
+            some((seed_of(t.name, self.options.seed), self.cases(t)))
+        } else {
+            none
+        };
+        val whole = p.names.tests[t.id].item.body;
+
+        val region = Region {
+            file: p.packages.sources[t.at.file].name.copy(),
+            first: p.packages.sources.start(t.at),
+            last: p.packages.sources.end(p[p.names.tests[t.id].file].at(whole)),
+        };
+        mut now = Running.new(region, wanted, property);
+        val process = Process {
+            program: self.program.copy(),
+            number,
+            directory: self.directory.copy(),
+            limit: t.timeout,
+        };
+        val start = Instant.now();
+        val (ending, written) = process.run(&now, fn(place) => assertion_at(p, place));
+        val end = Instant.now();
+        // What ended the process belongs to the row that ran.
+        val is_reported = t.is_property && !now.rows.is_empty();
+        val is_empty = now.rows.is_empty() && wanted.is_none();
+        if !is_reported && (!t.is_table || ending != .Done || is_empty) {
+            now.ends_with(ending, start, end);
+        }
+        val last = now.rows.len() - 1;
+        now.rows.enumerate().map(fn((i, r)) {
+            // The inputs of a property test have one time together.
+            val time = if t.is_property && i == last { end - start } else { r.time };
+            (Row { time, ..r.copy() }, if i == last { written.copy() } else { "" })
+        })
+    }
+
+    /// For how many inputs a property test runs.
+    fn cases(self, t: Test) -> Int => self.options.cases ?? t.cases ?? 100;
+
+    /// What happened to a row, after a look at its snapshots.
+    fn outcome(mut self, p: Program, t: Test, r: Row, written: Str) -> Outcome with Fs {
+        val name = name_of_row(t.name, r.name);
+        val source = self.root / p.packages.sources[t.at.file].name;
+        mut (failures, number): (List<Failure>, Int) = ([], 0);
+        for f in r.failures {
+            val shown = f.snapshot
+                ?? {
+                    failures.push(f.copy());
+                    continue;
+                };
+            number += 1;
+            val text = text_in_quotes(shown) ?? shown;
+            val folder = source.parent() ?? Path.new(".");
+            if self.snapshots.check(folder, name, number, text) is some(about) {
+                failures.push(Failure { about, snapshot: none, ..f.copy() });
+            }
+        }
+        val ended_by = match r.ending {
+            .Done => none,
+            .Error(text) => some(text.trim_end()),
+            .Panic(message, trace) => {
+                val lines = own_lines(trace, t).map(fn(l) => "\n  {l}").join("");
+                some("panic: {message}{lines}")
+            }
+        };
+        val has_failed = ended_by.is_some() || !failures.is_empty();
+        Outcome {
+            name,
+            at: t.at,
+            status: if has_failed { .Failed } else { .Passed },
+            time: r.time,
+            failures,
+            ended_by,
+            output: written.copy(),
+            input: r.input.copy(),
+            cases: self.cases(t),
+            seed: self.options.seed,
+            has_flag: self.options.cases.is_some(),
+        }
+    }
+}
+
+/// The seed of the inputs of a property test, which depends on its name (R2431).
+fn seed_of(name: Str, seed: Int) -> UInt {
+    hash_of(name).wrapping_add(UInt(seed).wrapping_mul(0x2545_f491_4f6c_dd1d))
+}
+
+/// The lines of a trace, without the functions that the compiler makes around the body of a test
+/// with several inputs.
+fn own_lines(trace: Str, t: Test) -> List<Str> {
+    val around = if t.is_property {
+        ".\{closure 0\}.\{closure 0\}"
+    } else if t.is_table {
+        ".\{closure 0\}"
+    } else {
+        return trace.lines();
+    };
+    mut out: List<Str> = [];
+    for line in trace.lines() {
+        val (at, inside) = line.split_once(" in `test ")
+            ?? {
+                out.push(line);
+                continue;
+            };
+        out.push("{at} in `test {inside.replacen(around, "", 1)}");
+        if inside.ends_with("\"{around}`") { break; }
+    }
+    out
+}
+
+/// The assertion that a line of a trace is about, such as ``at src/main.tsr:2:5 in `f` ``, and its
+/// text.
+fn assertion_at(p: Program, line: Str) -> Option<(Span, Str)> {
+    val (place, _) = try (try line.strip_prefix("at ")).split_once(" in `");
+    val (name, at) = try place_named(place);
+    val file = try p.packages.files.ids().find(
+        fn(f) => p.packages.sources[p.packages.files[f].source].name == name,
+    );
+    val start = try p.packages.sources[p.packages.files[file].source].offset(at);
+    val call = try p[file].call_at(start);
+    val span = p[file].at(call);
+    some((span, p.text(span)))
+}
+
+impl Runner {
+    /// Runs the tests, which have these numbers in the program, and writes the report. The result
+    /// says whether none failed.
+    pub fn run_all(mut self, p: Program, tests: List<Test>, as_json: Bool) -> Bool
+        with Clock, Env, Fs, Programs, Stdio
+    {
+        val start = Instant.now();
+        val width = (tests.map(fn(t) => t.name.chars().count()).max() ?? 0).min(60);
+
+        mut all: List<Outcome> = [];
+        for i, t in tests.enumerate() {
+            for o in self.run(p, t, i) {
+                println(if as_json { o.to_json(p.packages.sources) } else { o.line(width) });
+                all.push(o.copy());
+            }
+        }
+        val time = start.elapsed();
+        if !as_json {
+            for o in all {
+                val text = o.details(p.packages.sources);
+                if !text.is_empty() { println("\n{text.trim_end()}"); }
+            }
+            println(
+                if !all.is_empty() {
+                    "\n{summary(all, time)}"
+                } else if self.options.filter is some(f) {
+                    "no tests to run: no name contains `{f}`"
+                } else {
+                    "no tests to run"
+                },
+            );
+        }
+        match self.snapshots.written {
+            0 => {}
+            1 => eprintln("stored 1 snapshot"),
+            n => eprintln("stored {n} snapshots"),
+        }
+        all.all(fn(o) => o.status != .Failed)
+    }
+}

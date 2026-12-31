@@ -1,49 +1,229 @@
 import ~/base.{Id};
-import ~/check.{Body, Expr, Rows};
-import ~/sir.{Block, Place, Value};
-import ~/types.{Program};
+import ~/check;
+import ~/check.{
+    Body,
+    Expr,
+    ForLoop,
+    Format,
+    Kept,
+    Pattern,
+    Rows,
+    TypeArguments,
+    used_from_outside,
+    variables_in,
+};
+import ~/sir.{Block, Borrower, Function, Local, Place, Value};
+import ~/types.{FunctionType, Program};
 
-// Tests and assertions. A test is a function like any other (R2407). With a table, it lends one
-// row to the names, because each row is a test of its own (R2418, R2421):
+// Tests. A test is a function like any other (R2407). With a table, its body is a function of its
+// own, which the library runs for each row, so the other rows go on when it fails (R2418, R2421):
 //
 //     test "even" for (n, name) in cases() { … }
 //
-//         tmp = cases()
-//         open row: borrow tmp[…]
+//         for (n, name) in cases() { test_row("n=…, name=…", fn() { … }); }
+//
+// With made-up inputs, the library calls a function with each of them (R2422):
+//
+//         property(Gen…, fn((n, name)) { if input_shows() { … } test_row("", fn() { … }); })
 impl Builder {
     /// A test that runs for several inputs.
     fn rows(mut self, p: Program, body: Body, r: Rows, e: Id<Expr>) -> Option<()> {
-        val (outside, at) = (self.now.in_use.len(), body.patterns[r.pattern].at);
-        val item = body.patterns[r.pattern].ty;
-        self.learn(p, item);
-        val place = match r.inputs {
-            .Table(of, _) | .Generator(of) => {
-                val from = try self.place(p, body, of);
-                self.part(p, from, body.exprs[of].ty, .Lent(item))
+        val at = body.exprs[r.body].at;
+        val generator = match r.inputs {
+            .Table(values, source) => {
+                val form = ForLoop {
+                    id: body.loops.next(),
+                    pattern: r.pattern,
+                    values,
+                    source,
+                    takes: false,
+                    changes: false,
+                    parallel: none,
+                    body: r.body,
+                };
+                return self.each(p, body, form, r.body);
             }
-            .Any => {
-                // R2422: whoever runs the test makes the values, and only lends them.
-                val made = self.new_local(item);
-                self.now.locals[made].owner = .Caller;
-                Place.whole(made)
-            }
+            .Generator(of) => try self.value(p, body, of),
+            .Any => self.generator(p, body, r.pattern, e),
         };
-        val row = self.borrow(p, place, item, .Loop(changes: false), at, e);
+        val outside = self.now.in_use.len();
+        val made_by = self.now.values[generator].ty;
+        val waiting = Place.whole(self.put(generator, made_by, at, e));
+        val (item, unit) = (body.patterns[r.pattern].ty, p.types.known.unit);
+        val none_fail = p.types.known.never;
+        val form = FunctionType { params: [(.Borrow, item)], result: unit, errors: none_fail };
+        val ty = self.learned.solver.types.add(.Function(form));
+        self.learn(p, ty);
+        val number = self.now.closures.len();
+        val inside = self.function_of_input(p, body, r, number, e);
+        self.now.closures.push(inside);
+        val run = self.put(self.make(.Closure(number, []), ty, at, e), ty, at, e);
+        val given = self.make(.Use(waiting), made_by, at, e);
+        val lent = self.make(.Borrow(Place.whole(run)), ty, at, e);
+        self.for_test(p, body, "property", [item], [given, lent], e);
+        self.end_since(p, body, outside, at, e);
+        some(())
+    }
+
+    /// What makes up the inputs for `any` (R2423).
+    fn generator(mut self, p: Program, body: Body, q: Id<Pattern>, e: Id<Expr>) -> Id<Value> {
+        val item = body.patterns[q].ty;
+        val d = p.names.known.get(.Arbitrary) ?? panic("the library has `Arbitrary`");
+        val f = match p.items[d] {
+            .Trait(t) => t.members.functions.first(),
+            _ => none,
+        }
+            ?? panic("`Arbitrary` has a function");
+        val from = self.learned.solver.known_traits(p, [.Arbitrary])[0];
+        val ty = self.known_with(p, .Gen, [item]);
+        self.learn(p, ty);
+        val types = TypeArguments { all: [], of_trait: some((item, from)) };
+        self.make(.OfLibrary(f, types, []), ty, body.patterns[q].at, e)
+    }
+
+    /// The function that runs the body for an input of a property test.
+    fn function_of_input(
+        mut self,
+        p: Program,
+        body: Body,
+        r: Rows,
+        number: Int,
+        e: Id<Expr>,
+    ) -> Function {
+        val (item, at) = (body.patterns[r.pattern].ty, body.exprs[r.body].at);
+        val (unit, bool) = (p.types.known.unit, p.types.known.bool);
+        val new = self.begin_function(p, self.now.body, unit, p.types.known.never);
+        val around = self.now;
+        self.now = new;
+        self.declare(p, body, none);
+        self.learn(p, item);
+        val input = self.new_local(item);
+        self.now.locals[input].owner = .Caller;
+        _ = self.take_apart(p, body, Place.whole(input), r.pattern, e)
+            ?? panic("the pattern takes every input");
         val length = self.now.in_use.len();
-        _ = self.take_apart(p, body, Place.whole(row), r.pattern, e)
-            ?? panic("the pattern takes every row");
         mut after: Option<Id<Block>> = none;
         val is_run = match r.condition {
             some(c) => self.test(p, body, c, &after, length).is_some(),
             none => true,
         };
-        if is_run && self.effect(p, body, r.body).is_some() {
-            self.end_since(p, body, length, body.exprs[e].at, e);
+        if is_run {
+            val shows = self.make(self.library_call(p, "input_shows", [], []), bool, at, e);
+            val (yes, run) = (self.new_block(), self.new_block());
+            self.finish(.If(shows, then: yes, other: run));
+            val now = self.now.in_use.len();
+            self.open(yes, now);
+            for l in variables_in(body.patterns, r.pattern) {
+                if self.values_of(p, body, [l], e) is some(text) {
+                    self.for_test(p, body, "note_input", [], [text], e);
+                    self.end_since(p, body, now, at, e);
+                }
+            }
+            self.finish(.Goto(run));
+            self.open(run, now);
+            val name = self.lent_text(p, body, "", e);
+            self.run_row(p, body, r, name, e);
+            self.end_since(p, body, length, at, e);
+            self.go_to(&after);
+        }
+        if after is some(b) {
+            self.open(b, length);
+            self.leave(p, body, self.unit(p, at, e), at, e, .Normal);
+        }
+        self.finish_other_ways(p, body);
+        val made = self.now;
+        self.now = around;
+        made.function("closure {number}", some(Kept.Lent), [input])
+    }
+
+    /// The block of a pass of a `for`. That through a table runs a row, whose names have their
+    /// values.
+    fn row_or_block(mut self, p: Program, body: Body, block: Id<Expr>) -> Option<()> {
+        val e = body.value;
+        match body.exprs[e].kind {
+            .Rows(r) if r.body == block => self.row(p, body, r, e),
+            _ => self.effect(p, body, block),
+        }
+    }
+
+    /// A row of a table.
+    fn row(mut self, p: Program, body: Body, r: Rows, e: Id<Expr>) -> Option<()> {
+        val (length, at) = (self.now.in_use.len(), body.exprs[r.body].at);
+        mut after: Option<Id<Block>> = none;
+        val is_run = match r.condition {
+            some(c) => self.test(p, body, c, &after, length).is_some(),
+            none => true,
+        };
+        if is_run {
+            val names = variables_in(body.patterns, r.pattern);
+            val name = self.values_of(p, body, names, e) ?? self.lent_text(p, body, "", e);
+            self.run_row(p, body, r, name, e);
+            self.end_since(p, body, length, at, e);
             self.go_to(&after);
         }
         self.open(try after, length);
-        self.end_since(p, body, outside, body.exprs[e].at, e);
         some(())
+    }
+
+    /// Runs the body as a function that the library calls.
+    fn run_row(mut self, p: Program, body: Body, r: Rows, name: Id<Value>, e: Id<Expr>) -> () {
+        val at = body.exprs[r.body].at;
+        val used = used_from_outside(body, r.body, at);
+        mut given: List<Id<Value>> = [];
+        for (l, named) in used {
+            val (ty, place) = (body.locals[l].ty, Place.whole(self.local_of(l)));
+            val here = body.exprs[named].at;
+            val by = Borrower.Closure(changes: false, in_chain: false);
+            val lent = self.kept_open(p, place, ty, by, here, named);
+            given.push(self.make(.Borrow(Place.whole(lent)), ty, here, named));
+        }
+        val ty = p.functions[function_for_tests(p, "test_row")].params[1].ty;
+        val form = self.function_type(ty);
+        self.learn(p, ty);
+        val number = self.now.closures.len();
+        val new = self.begin_function(p, self.now.body, form.result, form.errors);
+        val around = self.now;
+        self.now = new;
+        self.declare(p, body, some(e));
+        mut params: List<Id<Local>> = [];
+        for (l, _) in used {
+            val to = self.variable(p, body, l, .Captured(false));
+            self.now.variables[l.index()] = some(to);
+            params.push(to);
+        }
+        self.function_body(p, body, params, [], r.body);
+        val made = self.now;
+        self.now = around;
+        self.now.closures.push(made.function("closure {number}", some(Kept.Row), params));
+        val run = self.put(self.make(.Closure(number, given), ty, at, e), ty, at, e);
+        val lent = self.make(.Borrow(Place.whole(run)), ty, at, e);
+        self.for_test(p, body, "test_row", [], [name, lent], e);
+    }
+
+    /// The text `x=1, y=2` with the values of these variables, which is lent. Those without a
+    /// `Debug` are left out. `none` if there are no others.
+    fn values_of(
+        mut self,
+        p: Program,
+        body: Body,
+        names: List<Id<check.Local>>,
+        e: Id<Expr>,
+    ) -> Option<Id<Value>> {
+        val (text, at) = (self.known_with(p, .Str, []), body.exprs[e].at);
+        self.learn(p, text);
+        mut (parts, shown): (List<Str>, List<Id<Local>>) = ([], []);
+        for l in names {
+            val ty = body.locals[l].ty;
+            if !self.learned.is(p, ty, .Debug) { continue; }
+            parts.push("{if parts.is_empty() { "" } else { ", " }}{body.locals[l].name}=");
+            val read = self.make(.Borrow(Place.whole(self.local_of(l))), ty, at, e);
+            shown.push(self.put(self.make(.Show(read, Format.debug()), text, at, e), text, at, e));
+        }
+        if shown.is_empty() { return none; }
+        parts.push("");
+        val all = shown.map(fn(l) => self.make(.Use(Place.whole(l)), text, at, e));
+        val whole = self.put(self.make(.Join(parts, all), text, at, e), text, at, e);
+        some(self.make(.Borrow(Place.whole(whole)), text, at, e))
     }
 
     /// A call that can fail as an argument of an assertion, which gets its `Result` (R0717).
@@ -79,15 +259,5 @@ impl Builder {
         }
         self.open(try join, length);
         some(self.make(.Use(Place.whole(result)), ty, at, e))
-    }
-
-    /// `expect_match` and `expect_err`. The pattern only looks at the value (R2415).
-    fn expected(mut self, p: Program, body: Body, value: Id<Expr>, e: Id<Expr>) -> Option<
-        Id<Value>,
-    > {
-        val place = try self.place(p, body, value);
-        val unit = p.types.known.unit;
-        self.learn(p, unit);
-        some(self.make(.Expect(place), unit, body.exprs[e].at, e))
     }
 }
