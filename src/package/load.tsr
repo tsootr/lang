@@ -2,9 +2,9 @@ import std/fs;
 import std/fs.{DirEntry, Fs, Path};
 import std/testing.{MemFs};
 
-import ~/base.{Id, Source, Sources, Table};
+import ~/base.{Id, in_shares, SHARES, Source, Sources, Table};
 import ~/diag.{Diagnostic, has_errors};
-import ~/syntax.{Import, parse, parse_signatures, Tree};
+import ~/syntax.{Import, parse, parse_in_task, parse_signatures, Tree};
 
 /// Why a command can't run (R2922).
 @derive(Error, Eq, Debug)
@@ -224,13 +224,18 @@ impl Loader {
 
     /// Finds the modules of a package, and reads their files.
     fn modules_of(mut self, p: Id<Package>) -> () fails CannotLoad with Fs {
+        mut files_of_all: List<(Id<Module>, Path)> = [];
         val directory = self.packages[p].directory.copy();
         val is_built = self.packages[p].origin == .Built;
         for (path, folder, files) in try modules_in(directory / "src", "", nested: false) {
             val wanted = files.filter(fn(f) => is_built || !is_test(f));
-            if !wanted.is_empty() { try self.module(p, .Source, path, folder.copy(), wanted); }
+            if wanted.is_empty() { continue; }
+            files_of_all.extend(self.module(p, .Source, path, folder.copy(), wanted));
         }
-        if !is_built { return; }
+        if !is_built {
+            try self.add_files(files_of_all);
+            return;
+        }
         val programs = self.packages[p].manifest.programs.copy();
         for program in programs {
             val folder = (directory / program.main).normalize().parent() ?? directory.copy();
@@ -238,15 +243,18 @@ impl Loader {
             val path = folder.relative_to(directory).map(fn(r) => r.to_str()) ?? "";
             if known || path == "src" || path.starts_with("src/") { continue; }
             val files = (try entries(folder)).filter(is_source).map(fn(e) => e.path.copy());
-            if !files.is_empty() { try self.module(p, .Program, path, folder, files); }
+            if files.is_empty() { continue; }
+            files_of_all.extend(self.module(p, .Program, path, folder, files));
         }
         for (path, folder, files) in try modules_in(directory / "tests", "", nested: true) {
             val known = self.packages[p].modules.any(fn(m) => self.modules[m].directory == folder);
-            if !known { try self.module(p, .Tests, path, folder.copy(), files); }
+            if known { continue; }
+            files_of_all.extend(self.module(p, .Tests, path, folder.copy(), files));
         }
+        try self.add_files(files_of_all);
     }
 
-    /// Adds a module with its files.
+    /// Adds a module, and gives its files, which nobody has read yet.
     fn module(
         mut self,
         p: Id<Package>,
@@ -254,13 +262,10 @@ impl Loader {
         path: Str,
         own directory: Path,
         files: List<Path>,
-    ) -> ()
-        fails CannotLoad
-        with  Fs
-    {
+    ) -> List<(Id<Module>, Path)> {
         val m = self.add_module(p, place, path, directory);
-        for f in files.filter(fn(f) => !is_test(f)) { try self.add_file(m, f, with_bodies: true); }
-        for f in files.filter(fn(f) => is_test(f)) { try self.add_file(m, f, with_bodies: true); }
+        val (tests, others) = files.partition(is_test);
+        [others, tests].flat_map(fn(those) => those.map(fn(f) => (m, f.copy())))
     }
 
     /// Adds a module without files.
@@ -354,6 +359,31 @@ impl Loader {
         } else {
             parse_signatures(self.sources, source)
         };
+        self.add_parsed(m, path, source, tree, problems)
+    }
+
+    /// Reads the files of several modules, and parses them on all processors.
+    fn add_files(mut self, all: List<(Id<Module>, Path)>) -> () fails CannotLoad with Fs {
+        mut waiting: List<Unparsed> = [];
+        for (module, path) in all {
+            waiting.push(Unparsed { module, path: path.copy(), source: try self.read(path) });
+        }
+        for (f, tree, problems) in own parse_all(self.sources, waiting) {
+            _ = self.add_parsed(f.module, f.path, f.source, tree, problems);
+        }
+    }
+
+    /// Adds a file that is parsed.
+    fn add_parsed(
+        mut self,
+        m: Id<Module>,
+        path: Path,
+        source: Id<Source>,
+        own tree: Tree,
+        own problems: List<Diagnostic>,
+    ) -> Id<File>
+        with Fs
+    {
         self.syntax.extend(problems);
         val embeds = tree.embeds();
         val for_tests = is_test(path) || self.modules[m].place == .Tests;
@@ -387,6 +417,38 @@ impl Loader {
         val up = from.slice(same..from.len()).map(fn(_) => "..");
         [up, to.slice(same..to.len())].flat_map(fn(part) => part.copy()).join("/")
     }
+}
+
+/// A file that is read, but not parsed yet.
+struct Unparsed { module: Id<Module>, path: Path, source: Id<Source> }
+
+/// The files that one task parses.
+struct Share {
+    waiting: Option<List<Unparsed>>,
+    /// `none` for a file that nests too deep for a task.
+    done: List<(Unparsed, Option<(Tree, List<Diagnostic>)>)>,
+}
+
+/// Parses files on all processors. The result has their order.
+fn parse_all(sources: Sources, own files: List<Unparsed>) -> List<
+    (Unparsed, Tree, List<Diagnostic>),
+> {
+    mut shares: List<Share> = [];
+    for s in own in_shares(files, SHARES) { shares.push(Share { waiting: some(s), done: [] }); }
+    parallel for mut s in shares {
+        for f in own s.waiting.take() ?? [] {
+            val found = parse_in_task(sources, f.source);
+            s.done.push((f, found));
+        }
+    }
+    mut all: List<(Unparsed, Tree, List<Diagnostic>)> = [];
+    for s in own shares {
+        for (f, found) in own s.done {
+            val (tree, problems) = found ?? parse(sources, f.source);
+            all.push((f, tree, problems));
+        }
+    }
+    all
 }
 
 impl Packages {
