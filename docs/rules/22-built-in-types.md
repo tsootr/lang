@@ -69,7 +69,7 @@ A type has no fields: `@builtin pub struct Int;`. A method that the compiler imp
 
 ### R2210 A release build warns about `todo`
 
-- Planned: `tsootr build --release` doesn't warn yet.
+- See: R2915
 
 ### R2211 `assert` panics when its condition is false
 
