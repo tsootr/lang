@@ -19,6 +19,11 @@ The compiler is at its beginning. It reads every form of the language, and goes 
 
 `tsootr` is the one of `bootstrap` here. `TSOOTR_STD` tells both compilers to use the library of this repository. The work folder of `compare` is outside every package.
 
+The compiler implemented in this repository currently provides `check`, `build`, `fmt`,
+and the `dump` commands. It does not yet provide `run`, `test`, or the other commands
+listed for the bootstrap tool. Use the bootstrap binary for tests and the other commands
+until this compiler implements them.
+
 ```bash
 export TSOOTR_STD="$PWD/std"
 

@@ -4,43 +4,39 @@ One program is the compiler, the build system, the formatter and the test runner
 
 ## Commands
 
+The full command set below is the language specification and is not implemented
+by every compiler. In this repository, the self-hosted compiler in `src/main.tsr`
+currently supports only `check`, `build`, `fmt`, and `dump`; `tsootr test` and the
+other commands in the table require the bootstrap compiler.
+
 | Command | What it does |
 |---|---|
-| `tsootr new <name> [--lib]` | makes a package with a program that runs, or a library with a test |
 | `tsootr check [path] [--format json]` | reports every error, without building (R2918) |
-| `tsootr run [path] [-- args]` | checks and runs a program (R2923) |
 | `tsootr build [path]` | writes the programs of a package (R2907) |
-| `tsootr test [filter]` | runs the tests whose name contains `filter` (R2447) |
-| `tsootr test --docs [paths]` | tests the examples in documentation, of `docs/` and `examples/` without a path (R2926) |
 | `tsootr fmt [paths] [--check]` | formats files (R2928) |
-| `tsootr explain <code>` | explains an error |
-| `tsootr expand <file>` | shows the code that derives generate |
-| `tsootr audit --system [path] [--std]` | lists the system code of a package and its dependencies (R2931) |
-| `tsootr audit --caps [path]` | lists the capabilities of a program (R2937) |
-| `tsootr parse <file> [--tree]` | reports errors of the grammar, or shows the syntax tree |
-| `tsootr dump sir\|lir [path]` | shows the intermediate code, for working on the compiler |
+| `tsootr dump sir\|lir [path]` | shows the intermediate code |
+| `tsootr dump tokens [file]` | shows the tokens of a source file |
+| `tsootr dump tree [file]` | shows the syntax tree of a source file |
+| `tsootr dump example [file]` | shows the syntax tree of a documentation example |
 
-*Planned:* `add`, `remove`, `update`, `vendor`, `audit` for known weaknesses, `fix`, `doc`, `lsp`, `repl`, `watch`, `ci`, `bench`, `fuzz`, `equiv`, `query`, `context`, `db`, `wire`, `gen`, `debug` and `gpu`. `tsootr` refuses them (R2930).
+The specification also has `tsootr run`, `test`, `new`, `explain`, `expand`, `audit`,
+and `parse`, plus package-management and development commands. This repository's
+compiler refuses commands outside the implemented list (R2930); use the bootstrap
+compiler while those commands are pending.
 
 ## Flags
 
 | Flag | For | Effect |
 |---|---|---|
-| `--bin <name>` | `build`, `run`, `audit --caps` | chooses one program of the package |
-| `--contracts=all\|pub\|none` | `build`, `run`, `test` | which contracts are checked (R2925) |
-| `--release` | `build` | a faster program, without contracts (R2912) |
-| `--target <t>` | `build`, `audit --caps` | the system of the program (R2910) |
-| `--emit=exe\|obj` | `build` | a program or an object file (R2908) |
-| `--strip` | `build` | leaves out what a debugger needs (R2909) |
-| `--sys-check`, `--no-sys-check` | `run`, `test` | checks each address of system code (R1916) |
-| `--format json` | `check`, `audit` | one JSON object for each line (R2921) |
-| `--json` | `test` | the same for tests (R2927) |
-| `--integration` | `test` | runs `@integration` tests, too (R2437) |
-| `--cases <n>`, `--seed <n>\|random` | `test` | how many inputs a property test has, and which |
-| `--deterministic` | `test` | a fixed order of tasks, which tests always have today |
-| `--update-snapshots` | `test` | stores the snapshots that changed (R2444) |
+| `--bin <name>` | `build`, `dump lir` | chooses one program of the package |
+| `--format json` | `check`, `dump` | one JSON object for each line (R2921) |
+| `--check` | `fmt` | reports which files differ without changing them (R2928) |
+| `--std` | `check`, `dump` | includes the standard library in checking |
 
-*Planned* for `test`: `--explore`, `--coverage`, `--mutate`, `--leaks`, `-j` and `--gpu`. *Planned* for `build`: `--panic=abort` and `--alloc=system`.
+The self-hosted implementation currently reads `--format json` and `--format text`
+for `check`, `--bin <name>` for `build` and `dump lir`, `--std` for library-aware
+checking, and `--check` for formatting. The other flags in the language specification
+require a compiler that implements those commands.
 
 ## `tsootr.toml`
 
