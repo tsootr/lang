@@ -1,0 +1,409 @@
+// Functions with `@no_alloc` (R2041 to R2057). LIR has every call, also those that the compiler
+// adds. So it is enough to follow the calls of such a function until one asks for memory.
+
+import ~/base.{Id, Span};
+import ~/collect.{Collected, Instance, Origin, Started};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/traits.{has_attribute};
+import ~/types.{Program};
+
+/// The attribute.
+val NAME: Str = "no_alloc";
+
+/// A function that another one calls, or uses as a value, and the place there.
+type Edge = (Id<Instance>, Option<Span>);
+
+/// A call for which nobody knows whether it asks for memory.
+@derive(Copy)
+struct Unknown { what: Str, help: Option<Str> }
+
+/// Something that a function with the mark can't do.
+@derive(Copy)
+struct Found {
+    at: Span,
+    /// The functions that lead there, the marked one first.
+    names: List<Str>,
+    unknown: Option<Unknown>,
+}
+
+/// Follows the calls of a program.
+struct Follower {
+    functions: Map<Id<Instance>, Int>,
+    /// The functions in the tables of trait types. They count where they are called.
+    in_tables: Set<Id<Instance>>,
+    /// The functions of the runtime that ask for memory.
+    allocate: List<Id<DeclaredFunction>>,
+    /// What each function calls, once it was needed.
+    edges: Map<Id<Instance>, List<Edge>>,
+    /// Whether a function that isn't of the program asks for memory without going through one that
+    /// is.
+    asks: Map<Id<Instance>, Bool>,
+}
+
+/// Whether a function has the mark: its own, or that of the method of the trait that it implements
+/// (R2052).
+fn has_mark(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    if has_attribute(p.names.functions[f].attributes, NAME) { return true; }
+    val trait_type = match p.names.functions[f].owner {
+        .Block(b) => p.blocks[b].of ?? return false,
+        _ => return false,
+    };
+    val d = match p.types[trait_type] {
+        .Trait(d, _) => d,
+        _ => return false,
+    };
+    p.names.functions.ids().any(
+        fn(g) => p.names.functions[g].owner == .Trait(d)
+            && p.functions[g].name.text == p.functions[f].name.text
+            && has_attribute(p.names.functions[g].attributes, NAME),
+    )
+}
+
+/// The errors of all functions with `@no_alloc` in the program (R2056).
+pub fn check_no_alloc(all: Collected, lir: Lowered) -> List<Diagnostic> {
+    if !has_marks(all.program) { return []; }
+    Follower.new(all, lir).wrong_in(all, lir, none)
+}
+
+/// The same for a program of tests and examples: the errors of what each of them reaches, by its
+/// number. The others can run.
+pub fn refused_starts(all: Collected, lir: Lowered, those: List<Started>) -> Map<Int, Str> {
+    mut refused: Map<Int, Str> = [:];
+    if !has_marks(all.program) { return refused; }
+    mut f = Follower.new(all, lir);
+    for n, start in those.enumerate() {
+        val of = Origin.Body(start.body());
+        val id = all.instances.ids().find(fn(x) => all.instances[x].of == of) ?? continue;
+        val reached = f.reached_from(all, lir, id);
+        val wrong = f.wrong_in(all, lir, some(reached));
+        if wrong.is_empty() { continue; }
+        val texts = wrong.map(fn(d) => d.render(all.program.packages.sources));
+        refused[n] = texts.join("\n").trim_end().to_str();
+    }
+    refused
+}
+
+/// The functions of the runtime that ask for memory.
+fn allocating(p: Program) -> List<Id<DeclaredFunction>> {
+    val m = p.packages.module(p.packages.library, "runtime") ?? return [];
+    ["allocate", "checked_allocate"].filter_map(fn(name) => p.names.function_in(m, name))
+}
+
+/// Whether some function has the mark. Most programs don't have one.
+fn has_marks(p: Program) -> Bool => p.names.functions.ids().any(
+    fn(f) => has_attribute(p.names.functions[f].attributes, NAME),
+);
+
+/// What a function with this name, which begins at `start`, does wrong.
+fn wrong_call(name: Str, start: Span, found: Found) -> Diagnostic {
+    val message = match found.unknown {
+        none => "`{name}` can't allocate, and this does",
+        some(u) => "`{name}` can't allocate, and {u.what} may",
+    };
+    mut d = Diagnostic.error("E0312", "R2041", found.at, message);
+    if found.names.len() > 1 {
+        d = d.note(start, "the calls: {found.names.map(fn(n) => "`{n}`").join(", ")}");
+    }
+    if found.unknown is some(Unknown { help: some(help), .. }) { d = d.with_help(help); }
+    d
+}
+
+/// The name of some code for an error: without its module, and without the part that checks a
+/// contract.
+fn short(all: Collected, id: Id<Instance>) -> Str {
+    val name = match all.instances[id].of {
+        .Requires(f) | .Keeps(f) | .Reporting(f) => all.program.function_name(f),
+        _ => all.name(id),
+    };
+    val inside = name.split_once("/").map_or(name.copy(), fn((_, rest)) => rest.to_str());
+    if inside.len() == name.len() { return inside; }
+    inside.split_once(".").map_or(inside.copy(), fn((_, rest)) => rest.to_str())
+}
+
+/// Whether some code is of the program itself, and somebody wrote it.
+fn is_own(all: Collected, id: Id<Instance>) -> Bool {
+    all.is_written(id) && all.library_module(id).is_none()
+}
+
+/// Whether what some code does isn't counted: from the moment when a panic begins (R2047), and for
+/// the end of a very long chain of values (R2045).
+fn is_left_out(all: Collected, id: Id<Instance>) -> Bool {
+    if all.library_module(id) != some("runtime") { return false; }
+    if all.copies[id].function.result == all.program.types.known.never { return true; }
+    val f = all.instances[id].of.function() ?? return false;
+    ["push_step", "destroy_from"].contains(all.program.functions[f].name.text)
+}
+
+impl Function {
+    /// The blocks that run without a panic, and not for the report of a contract.
+    fn usual_blocks(self) -> List<Id<Block>> {
+        val first = self.blocks.ids()[0];
+        mut seen = Set.of([first]);
+        mut usual = [first];
+        mut next = 0;
+        while next < usual.len() {
+            val b = usual[next];
+            next += 1;
+            mut after = match self.blocks[b].end {
+                .If(w, _, other) if self.reports.contains(w) => [other],
+                // The program is compiled with reports, so nothing chooses here any more.
+                .Goto(_) if self.blocks[b].steps.any(
+                    fn(s) => s is .Number(w, _) && self.reports.contains(w),
+                ) => [],
+                end => end.next(),
+            };
+            for s in self.blocks[b].steps {
+                if s is .Call(_, _, _, CallSite { after: some(to), catches: true, .. }) {
+                    after.push(to);
+                }
+            }
+            for to in after { if seen.insert(to) { usual.push(to); } }
+        }
+        usual
+    }
+}
+
+impl Follower {
+    fn new(all: Collected, lir: Lowered) -> Follower {
+        mut in_tables: Set<Id<Instance>> = Set.new();
+        for (_, table) in all.tables {
+            for m in table.methods { if m is some(id) { _ = in_tables.insert(id); } }
+            if table.end is some(.Instance(id)) { _ = in_tables.insert(id); }
+        }
+        val numbers = (0..lir.functions.len()).to_list();
+        Follower {
+            functions: numbers.map(fn(n) => (lir.functions[n].0, n)).to_map(),
+            in_tables,
+            allocate: allocating(all.program),
+            edges: [:],
+            asks: [:],
+        }
+    }
+
+    /// What the marked functions do wrong. With `reached`, only those in it count.
+    fn wrong_in(mut self, all: Collected, lir: Lowered, reached: Option<Set<Id<Instance>>>) -> List<
+        Diagnostic,
+    > {
+        // What each function does wrong, in all its copies.
+        mut wrong: List<(Span, Str, List<Found>)> = [];
+        for (id, _) in lir.functions {
+            if reached is some(those) && !those.contains(id) { continue; }
+            // The code around a method in a table only calls it.
+            if all.instances[id].of is .OnAny(_, _) || all.of_c(id).is_some() { continue; }
+            val g = all.instances[id].of.function() ?? continue;
+            if !has_mark(all.program, g) { continue; }
+            val start = all.program.functions[g].name.at;
+            val new = self.from_root(all, lir, id);
+            match wrong.position(fn(w) => w.0 == start) {
+                some(n) => wrong[n].2.extend(new),
+                none => wrong.push((start, short(all, id), new)),
+            }
+        }
+        mut found: List<Diagnostic> = [];
+        for (start, name, places) in own wrong {
+            for x in inner_ones(places) { found.push(wrong_call(name, start, x)); }
+        }
+        found
+    }
+
+    /// What some code calls, or uses as a value (R2049).
+    fn edges_of(mut self, all: Collected, lir: Lowered, id: Id<Instance>) -> List<Edge> {
+        if self.edges.get(id) is some(known) { return known; }
+        mut found: List<Edge> = [];
+        if self.functions.get(id) is some(n) {
+            for b in lir.functions[n].1.usual_blocks() {
+                for s in lir.functions[n].1.blocks[b].steps {
+                    if s is .Call(_, .Instance(to), _, site) { found.push((to, site.at)); }
+                    for a in s.addresses() {
+                        match a.base {
+                            .Code(to) => {
+                                val named = lir.functions[n].1.named.find(fn(x) => x.0 == to);
+                                found.push((to, named.map(fn(x) => x.1)));
+                            }
+                            .Data(d) => {
+                                for to in self.in_data(lir, d) { found.push((to, none)); }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        found.retain(fn(e) => !is_left_out(all, e.0));
+        self.edges[id] = found.copy();
+        found
+    }
+
+    /// The function values in some memory that the program begins with.
+    fn in_data(self, lir: Lowered, first: Id<Data>) -> List<Id<Instance>> {
+        mut found: List<Id<Instance>> = [];
+        mut seen = [first];
+        mut next = 0;
+        while next < seen.len() {
+            if lir.data[seen[next]].content is .Bytes(_, links) {
+                for (_, to) in links {
+                    match to {
+                        .Data(d) => { if !seen.contains(d) { seen.push(d); } }
+                        .Code(id) => { if !self.in_tables.contains(id) { found.push(id); } }
+                    }
+                }
+            }
+            next += 1;
+        }
+        found
+    }
+
+    /// All code that some code can reach.
+    fn reached_from(mut self, all: Collected, lir: Lowered, id: Id<Instance>) -> Set<Id<Instance>> {
+        mut seen = Set.of([id]);
+        mut waiting = [id];
+        while waiting.pop() is some(now) {
+            for (to, _) in self.edges_of(all, lir, now) { if seen.insert(to) { waiting.push(to); } }
+        }
+        seen
+    }
+
+    /// Whether code that isn't of the program asks for memory by itself.
+    fn asks_for_memory(mut self, all: Collected, lir: Lowered, id: Id<Instance>) -> Bool {
+        if self.asks.get(id) is some(known) { return known; }
+        mut seen = Set.of([id]);
+        mut waiting = [id];
+        mut asks = false;
+        while waiting.pop() is some(now) {
+            if all.instances[now].of.function().map_or(false, fn(g) => self.allocate.contains(g)) {
+                asks = true;
+                break;
+            }
+            for (to, _) in self.edges_of(all, lir, now) {
+                if !is_own(all, to) && seen.insert(to) { waiting.push(to); }
+            }
+        }
+        self.asks[id] = asks;
+        asks
+    }
+
+    /// What a marked function does wrong. It doesn't follow a call of another marked one, which has
+    /// its own errors.
+    fn from_root(mut self, all: Collected, lir: Lowered, root: Id<Instance>) -> List<Found> {
+        // For each function that was reached, from which one, and the place there.
+        mut ways: Map<Id<Instance>, Option<Edge>> = [root: none];
+        mut order = [root];
+        mut wrong: List<(Id<Instance>, Option<Span>, Option<Unknown>)> = [];
+        mut next = 0;
+        while next < order.len() {
+            val id = order[next];
+            next += 1;
+            for (to, at) in self.edges_of(all, lir, id) {
+                val g = all.instances[to].of.function();
+                if to != root && g.map_or(false, fn(f) => has_mark(all.program, f)) { continue; }
+                if all.of_c(to) is some(_) {
+                    val name = all.program.functions[g ?? continue].name.text;
+                    wrong.push(
+                        (id, at, some(Unknown { what: "the C function `{name}`", help: none })),
+                    );
+                    continue;
+                }
+                if (is_own(all, id) || id == root)
+                    && !is_own(all, to)
+                    && self.asks_for_memory(all, lir, to) {
+                    wrong.push((id, at, none));
+                }
+                if !ways.contains_key(to) {
+                    ways[to] = some((id, at));
+                    order.push(to);
+                }
+            }
+        }
+        for id in order { wrong.extend(self.unknown_in(all, lir, id)); }
+        wrong.map(fn((id, at, unknown)) => place_of(all, ways, root, id, at, unknown))
+    }
+
+    /// The calls of methods without the mark for which the code isn't known (R2051).
+    fn unknown_in(self, all: Collected, lir: Lowered, id: Id<Instance>) -> List<
+        (Id<Instance>, Option<Span>, Option<Unknown>),
+    > {
+        val n = self.functions.get(id) ?? return [];
+        mut found: List<(Id<Instance>, Option<Span>, Option<Unknown>)> = [];
+        for b in lir.functions[n].1.usual_blocks() {
+            for s in lir.functions[n].1.blocks[b].steps {
+                val (w, at) = match s {
+                    .Call(_, .At(w), _, site) => (w, site.at),
+                    _ => continue,
+                };
+                val (_, g) = lir.functions[n].1.unknown.find(fn(u) => u.0 == w) ?? continue;
+                if has_mark(all.program, g) { continue; }
+                val d = match all.program.names.functions[g].owner {
+                    .Trait(d) => d,
+                    _ => continue,
+                };
+                val (name, of) = (
+                    all.program.functions[g].name.text,
+                    all.program.names.declared[d].name.text,
+                );
+                val help = if all.program.is_own(g) {
+                    some("write `@{NAME}` above `{name}` in the trait `{of}`")
+                } else {
+                    none
+                };
+                found.push((id, at, some(Unknown { what: "`{of}.{name}`", help })));
+            }
+        }
+        found
+    }
+}
+
+/// These without the ones around another one, which often ask for the same reason. They are in the
+/// order of the source.
+fn inner_ones(own found: List<Found>) -> List<Found> {
+    mut seen: List<Span> = [];
+    mut inner: List<Found> = [];
+    for x in found.sorted_by_key(fn(x) => (x.at.file.index(), x.at.end - x.at.start)) {
+        val is_new = !seen.any(
+            fn(s) => s.file == x.at.file && x.at.start <= s.start && s.end <= x.at.end,
+        );
+        seen.push(x.at);
+        if is_new { inner.push(x.copy()); }
+    }
+    inner.sorted_by_key(fn(x) => (x.at.file.index(), x.at.start))
+}
+
+/// The last place in the code of the program on the way from `root` to a place in some code (R2043).
+fn place_of(
+    all: Collected,
+    ways: Map<Id<Instance>, Option<Edge>>,
+    root: Id<Instance>,
+    id: Id<Instance>,
+    at: Option<Span>,
+    unknown: Option<Unknown>,
+) -> Found {
+    mut now = id;
+    mut place = at;
+    while !is_own(all, now) && ways.get(now) is some(some((by, there))) {
+        now = by;
+        place = there;
+    }
+    val shown = place
+        ?? start_of(all, now)
+        ?? start_of(all, root)
+        ?? panic("a marked function has a name");
+    mut names = [short(all, now)];
+    while ways.get(now) is some(some((by, _))) {
+        now = by;
+        val name = short(all, now);
+        // A function with a contract has two parts.
+        if (is_own(all, now) || now == root) && names.last() != some(name) { names.push(name); }
+    }
+    Found { at: shown, names: names.reversed(), unknown: unknown.copy() }
+}
+
+/// Where the function or the `subscript` is declared that some code is for.
+fn start_of(all: Collected, id: Id<Instance>) -> Option<Span> => match all.around(id) {
+    .Body(.Subscript(b, i)) => all.program.names.blocks[b].members.filter_map(
+        fn(m) => match m.item {
+            .Subscript(s) => some(s.word),
+            _ => none,
+        },
+    ).get(i),
+    of => of.function().map(fn(f) => all.program.functions[f].name.at),
+};

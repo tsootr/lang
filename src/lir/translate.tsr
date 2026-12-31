@@ -2,7 +2,7 @@ import ~/base.{Along, Id, Span, Table};
 import ~/check.{Format};
 import ~/collect.{Code, Collected, Helper, Instance, Target};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared};
+import ~/names.{Declared, DeclaredFunction};
 import ~/sir;
 import ~/sir.{AfterPanic, Condition, Literal, Op, Place};
 import ~/traits.{Solver};
@@ -111,6 +111,13 @@ struct Now {
     is_shown: Bool,
     /// What `Function.unfixed` becomes.
     unfixed: List<(Id<Block>, Str, Span)>,
+    /// What `Function.named` and `Function.reports` become.
+    named: List<(Id<Instance>, Span)>,
+    reports: List<Id<Word>>,
+    /// The method that the step calls, if its code isn't known.
+    method: Option<Id<DeclaredFunction>>,
+    /// What `Function.unknown` becomes.
+    unknown: List<(Id<Word>, Id<DeclaredFunction>)>,
     /// Where the address for the result is, if the function writes it into memory.
     result: Option<Id<Slot>>,
     /// Where the text of a report lies, for code that can find a broken contract.
@@ -158,6 +165,10 @@ impl Now {
             guards: [:],
             is_shown: true,
             unfixed: [],
+            named: [],
+            reports: [],
+            method: none,
+            unknown: [],
             result: none,
             report: .Nowhere,
             asked: [:],
@@ -241,6 +252,9 @@ impl Translator {
             is_small: false,
             is_hidden,
             unfixed: self.now.unfixed.copy(),
+            named: self.now.named.copy(),
+            reports: self.now.reports.copy(),
+            unknown: self.now.unknown.copy(),
         };
         if !self.later.is_empty() { return made; }
         match of {
@@ -501,8 +515,24 @@ impl Translator {
         if captured is some(w) { self.find_captured(all, id, w); }
     }
 
+    /// The other name `l` for a place is opened, and the place lies there.
+    fn begins_at(mut self, l: Id<sir.Local>, there: Address) -> () {
+        if self.now.homes[l] is .Behind(slot) {
+            val from = self.address_word(there);
+            self.push(.Store(to: Address { base: .Slot(slot), offset: 0 }, from, width: .Eight));
+        } else {
+            self.now.homes[l] = .At(there);
+        }
+    }
+
     /// Gives every other local its memory.
     fn find_homes(mut self, all: Collected, f: sir.Function) -> Option<()> {
+        mut opens: Map<Id<sir.Local>, Int> = [:];
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                if s.kind is .Open(l, _) { opens[l] = (opens.get(l) ?? 0) + 1; }
+            }
+        }
         for l in f.locals.ids() {
             if f.params.contains(l) { continue; }
             if f.locals[l].owner is .Program(d) {
@@ -510,8 +540,15 @@ impl Translator {
                 self.now.homes[l] = .At(Address { base: .Data(data), offset: 0 });
                 continue;
             }
-            // Another name for a place gets its address when it is opened.
-            if f.locals[l].stands_for.is_some() { continue; }
+            // Another name for a place gets its address when it is opened. More than one way can
+            // lead to where it is used, and each opens it: then the address is in a slot.
+            if f.locals[l].stands_for.is_some() {
+                if (opens.get(l) ?? 0) > 1 {
+                    val slot = self.new_memory(size: 8, align: 8).slot();
+                    self.now.homes[l] = .Behind(slot ?? panic("the memory is a slot"));
+                }
+                continue;
+            }
             val slot = self.new_slot(self.layouts.of(all, f.locals[l].ty));
             self.now.homes[l] = .At(slot);
         }
@@ -608,7 +645,7 @@ impl Translator {
                 val place = code.function.locals[l].stands_for.copy()
                     ?? panic("`sir` checks that it has a place");
                 val there = try self.address(all, code.function, place, s.at);
-                self.now.homes[l] = .At(there);
+                self.begins_at(l, there);
             }
             .Open(l, .Index(_, _, _, values, changes)) => {
                 try self.open_lent(all, code, l, values, changes, s.at);
@@ -857,10 +894,17 @@ impl Translator {
                 if target is .Instance(id) && all.instances[id].of.writes_report() {
                     return some(self.check(all, code, id, op, values, v, at));
                 }
-                if target is .Current(cap, n, system) {
-                    return self.call_current(all, code, cap, n, system, values, ty, at);
-                }
-                self.call_target(all, code.function, target, values, ty, at)
+                self.now.method = match op {
+                    .Call(g, _, _) | .OfLibrary(g, _, _) => some(g),
+                    _ => none,
+                };
+                val held = if target is .Current(cap, n, system) {
+                    self.call_current(all, code, cap, n, system, values, ty, at)
+                } else {
+                    self.call_target(all, code.function, target, values, ty, at)
+                };
+                self.now.method = none;
+                held
             }
             // The `Option` is only lent too, so nothing in it has another owner.
             .LentAsOption(x) => {
@@ -901,7 +945,11 @@ impl Translator {
                 try self.report(all, code, n, text, at);
                 some(.Nothing)
             }
-            .IsReported => some(.Word(self.number(if code.report.is_some() { 1 } else { 0 }))),
+            .IsReported => {
+                val w = self.number(if code.report.is_some() { 1 } else { 0 });
+                self.now.reports.push(w);
+                some(.Word(w))
+            }
             .Widen(x) => self.widened(all, code.function.values[x].ty, ty, self.held(x), at),
             .Explain(x, text) => {
                 val target = code.targets.get(v) ?? panic("`collect` knows what adds a text");
@@ -1047,6 +1095,7 @@ impl Translator {
         ty: Id<Type>,
         at: Span,
     ) -> Held {
+        if callee is .At(w) && self.now.method is some(g) { self.now.unknown.push((w, g)); }
         val layout = self.layouts.of(all, ty);
         if layout.size == 0 {
             val site = self.site(at);
