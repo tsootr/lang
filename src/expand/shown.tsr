@@ -1,0 +1,361 @@
+import ~/base.{Id};
+import ~/collect.{snake_case};
+import ~/fmt.{format_text};
+import ~/lir.{DeriveUse};
+import ~/names.{Declared, given_as};
+import ~/package.{File};
+import ~/syntax.{Attribute, Node};
+import ~/traits.{derives_of};
+import ~/types.{Program};
+
+// The code of derives as text, for `tsootr expand` (R1334). Those of the compiler have no source:
+// what is shown for them does the same.
+
+/// The code of every derive that a file uses, in order. `made` is what the derives gave that are
+/// written in Tsootr.
+pub fn shown(p: Program, file: Id<File>, made: List<(DeriveUse, Str)>) -> Str {
+    mut out: List<Str> = [];
+    for d in p.names.declared.ids() {
+        if p.names.declared[d].file != file { continue; }
+        val on = p.names.declared[d].name.text.copy();
+        for (name, at) in derives_of(p, d) {
+            val given = made.find(fn(m) => m.0.on == d && m.0.at == at).map(fn(m) => m.1);
+            val (how, code) = match given {
+                some(code) => ("", code),
+                none => {
+                    if p.names.derive(p.packages, file, name).is_some() { continue; }
+                    val code = shape_of(p, d).code_of(name) ?? continue;
+                    (", built into the compiler, does the same as this code", code)
+                }
+            };
+            out.push("// @derive({name}) on `{on}`{how}\n{formatted(code)}");
+        }
+    }
+    out.join("\n")
+}
+
+/// Some code in the canonical form, if it has the right grammar.
+fn formatted(code: Str) -> Str => format_text(code) ?? "{code.trim()}\n";
+
+/// A field: its name, if it has one, the name that a pattern gives it, its type and its default
+/// value.
+@derive(Copy)
+struct Part { name: Option<Str>, bound: Str, form: Str, default: Option<Str> }
+
+/// A variant, or the fields of a struct.
+@derive(Copy)
+struct Case { name: Str, parts: List<Part>, attributes: List<(Str, Str)> }
+
+/// A declaration with what its derives need.
+struct Shape {
+    name: Str,
+    params: List<Written>,
+    /// The struct itself, or the variants.
+    cases: List<Case>,
+    is_enum: Bool,
+    /// Whether its values keep capabilities, so that no `From` makes one.
+    keeps: Bool,
+}
+
+/// What the derives see of a declaration.
+fn shape_of(p: Program, d: Id<Declared>) -> Shape {
+    val file = p.names.declared[d].file;
+    val cases = match p.names.declared[d].item {
+        .Struct(s) => [
+            Case {
+                name: s.name.text,
+                parts: s.fields.enumerate().map(fn((i, f)) {
+                    val name = if f.name.text == "{i}" { none } else { some(f.name.text.copy()) };
+                    val default = f.default.map(fn(n) => written_at(p, file, n));
+                    part_of(i, name, written_at(p, file, f.form), default)
+                }),
+                attributes: values_of(p, file, p.names.declared[d].attributes),
+            },
+        ],
+        .Enum(e) => e.variants.map(
+            fn(v) => Case {
+                name: v.name.text,
+                parts: v.fields.enumerate().map(
+                    fn((i, f)) => part_of(
+                        i,
+                        f.name.copy().map(fn(n) => n.text),
+                        written_at(p, file, f.form),
+                        none,
+                    ),
+                ),
+                attributes: values_of(p, file, v.attributes),
+            },
+        ),
+        _ => [],
+    };
+    Shape {
+        name: p.names.declared[d].name.text,
+        params: params_of(p.packages, p.names, d),
+        cases,
+        is_enum: p.names.declared[d].item is .Enum(_),
+        keeps: p.kept.get(d).map_or(false, fn(all) => !all.is_empty()),
+    }
+}
+
+/// What is written at a node.
+fn written_at(p: Program, file: Id<File>, n: Id<Node>) -> Str => p.text(p[file].at(n)).trim();
+
+/// The attributes with one value, by their names.
+fn values_of(p: Program, file: Id<File>, all: List<Attribute>) -> List<(Str, Str)> => all.flat_map(
+    fn(a) => match given_as(a) {
+        .Value(n) => [(a.name.text.copy(), written_at(p, file, n))],
+        _ => [],
+    },
+);
+
+/// The field with this position.
+fn part_of(i: Int, name: Option<Str>, form: Str, default: Option<Str>) -> Part => Part {
+    name: name.copy(),
+    bound: name.copy() ?? "_{i}",
+    form: form.copy(),
+    default: default.copy(),
+};
+
+impl Part {
+    /// The name that the pattern for another value gives it.
+    fn other(self, prefix: Str) -> Str {
+        if prefix.is_empty() { return self.bound.copy(); }
+        "{prefix}_{self.bound.strip_prefix("_") ?? self.bound}"
+    }
+
+    /// `name: value`, or only the value.
+    fn with(self, value: Str) -> Str {
+        self.name.copy().map_or(value.copy(), fn(n) => "{n}: {value}")
+    }
+
+    /// What stands behind the dot for the field of a struct.
+    fn member(self, i: Int) -> Str => self.name.copy() ?? "{i}";
+}
+
+/// `(a, b)`, or nothing.
+fn listed(all: List<Str>) -> Str => if all.is_empty() { "" } else { "({all.join(", ")})" };
+
+impl Case {
+    /// The pattern of a variant, which names its fields.
+    fn pattern(self, prefix: Str = "") -> Str {
+        ".{self.name}{listed(self.parts.map(fn(f) => f.other(prefix)))}"
+    }
+
+    /// The same for any value of it.
+    fn any(self) -> Str => ".{self.name}{listed(self.parts.map(fn(_) => "_"))}";
+
+    /// What an attribute says.
+    fn says(self, name: Str) -> Option<Str> {
+        self.attributes.find(fn(a) => a.0 == name).map(fn(a) => a.1)
+    }
+}
+
+impl Shape {
+    /// The code of a derive of the compiler. `none` if there is no such derive.
+    fn code_of(self, name: Str) -> Option<Str> {
+        some(
+            match name {
+                "Eq" => {
+                    self.block("Eq", "fn eq(self, other: Self) -> Bool \{ {self.equal()} \}")
+                }
+                "Ord" => {
+                    self.block("Ord", "fn cmp(self, other: Self) -> Ordering \{ {self.order()} \}")
+                }
+                "Hash" => {
+                    self.block("Hash", "fn hash(self, mut h: Hasher) -> () \{ {self.hashed()} \}")
+                }
+                "Show" => self.block("Show", "fn show(self) -> Str \{ {self.shown("")} \}"),
+                "Debug" => self.block("Debug", "fn debug(self) -> Str \{ {self.shown(":?")} \}"),
+                "Copy" => self.block("Copy", "fn copy(self) -> Self \{ {self.copied()} \}"),
+                "Default" => {
+                    self.block("Default", "fn default() -> Self \{ {self.standard()} \}")
+                }
+                "Error" => self.error(),
+                "Plain" => {
+                    "// `Plain` has no code: it is a property that the compiler checks.\n"
+                }
+                _ => return none,
+            },
+        )
+    }
+
+    /// `impl<T: Eq> Eq for Pair<T> { … }`
+    fn block(self, trait_name: Str, body: Str) -> Str {
+        // An error shows its parts, and `From` asks nothing of them.
+        val bound = match trait_name {
+            "Error" => some("Show + Debug"),
+            t if t.starts_with("From<") => none,
+            t => some(t.copy()),
+        };
+        val before = self.params.map(fn(q) => q.with_bound(bound)).join(", ");
+        val after = self.params.map(fn(q) => q.name()).join(", ");
+        val (first, last) = if after.is_empty() { ("", "") } else { ("<{before}>", "<{after}>") };
+        "impl{first} {trait_name} for {self.name}{last} \{ {body} \}\n"
+    }
+
+    /// `match self { … }` with an arm for each variant.
+    fn arms(self, arm: fn(Int, Case) -> Str) -> Str {
+        val all = self.cases.enumerate().map(fn((i, v)) => "{v.pattern()} => {arm(i, v)},\n");
+        "match self \{ {all.join("")} \}"
+    }
+
+    /// The body of `eq`.
+    fn equal(self) -> Str {
+        if !self.is_enum {
+            return all_of(self.cases[0].parts.enumerate().map(
+                fn((i, f)) => "self.{f.member(i)} == other.{f.member(i)}",
+            ));
+        }
+        val rest = if self.cases.len() > 1 { "_ => false," } else { "" };
+        self.arms(fn(_, v) {
+            val same = all_of(v.parts.map(fn(f) => "{f.bound} == {f.other("other")}"));
+            "match other \{ {v.pattern("other")} => {same}, {rest} \}"
+        })
+    }
+
+    /// The body of `cmp`.
+    fn order(self) -> Str {
+        if !self.is_enum {
+            return in_order(self.cases[0].parts.enumerate().map(
+                fn((i, f)) => ("self.{f.member(i)}", "other.{f.member(i)}"),
+            ));
+        }
+        self.arms(fn(i, v) {
+            val same = in_order(v.parts.map(fn(f) => (f.bound.copy(), f.other("other"))));
+            val later = self.cases.slice(i + 1..self.cases.len()).map(fn(x) => x.any());
+            val less = if later.is_empty() { "" } else { " {later.join(" | ")} => Ordering.Less," };
+            val greater = if i > 0 { " _ => Ordering.Greater," } else { "" };
+            "match other \{ {v.pattern("other")} => {same},{less}{greater} \}"
+        })
+    }
+
+    /// The body of `hash`.
+    fn hashed(self) -> Str {
+        if !self.is_enum {
+            val all = self.cases[0].parts.enumerate();
+            return all.map(fn((i, f)) => "self.{f.member(i)}.hash(&h);").join("");
+        }
+        self.arms(fn(i, v) {
+            "\{ {i}.hash(&h);{v.parts.map(fn(f) => " {f.bound}.hash(&h);").join("")} \}"
+        })
+    }
+
+    /// The body of `show` or `debug`, by the format of its parts.
+    fn shown(self, format: Str) -> Str {
+        if self.is_enum {
+            return self.arms(fn(_, v) {
+                val all = v.parts.map(fn(f) => f.with("\{{f.bound}{format}\}"));
+                "\"{v.name}{listed(all)}\""
+            });
+        }
+        val parts = self.cases[0].parts.copy();
+        val all = parts.enumerate().map(fn((i, f)) => f.with("\{self.{f.member(i)}{format}\}"));
+        match parts.first() {
+            none => "\"{self.name} \{\{\}\}\"",
+            some(f) if f.name.is_none() => "\"{self.name}{listed(all)}\"",
+            _ => "\"{self.name} \{\{ {all.join(", ")} \}\}\"",
+        }
+    }
+
+    /// The struct with a value for each field.
+    fn built(self, value: fn(Int, Part) -> Str) -> Str {
+        val parts = self.cases[0].parts.copy();
+        val all = parts.enumerate().map(fn((i, f)) => f.with(value(i, f))).join(", ");
+        if parts.first() is some(f) && f.name.is_none() {
+            "Self({all})"
+        } else {
+            "Self \{ {all} \}"
+        }
+    }
+
+    /// The body of `copy`.
+    fn copied(self) -> Str {
+        if !self.is_enum { return self.built(fn(i, f) => "self.{f.member(i)}.copy()"); }
+        self.arms(fn(_, v) {
+            ".{v.name}{listed(v.parts.map(fn(f) => f.with("{f.bound}.copy()")))}"
+        })
+    }
+
+    /// The body of `default`.
+    fn standard(self) -> Str {
+        if self.is_enum {
+            val first = self.cases.find(fn(v) => v.parts.is_empty());
+            return ".{first.map_or("", fn(v) => v.name.copy())}";
+        }
+        self.built(fn(_, f) => f.default.copy() ?? "{f.form}.default()")
+    }
+
+    // ---- Errors ------------------------------------------------------------------
+
+    /// What an error has: `Show`, `Error` and `From` for its causes.
+    fn error(self) -> Str {
+        val message = fn(v: Case) => numbered(v.says("msg") ?? "\"{v.name}\"");
+        val code = fn(v: Case) => v.says("code") ?? "\"{snake_case(v.name)}\"";
+        val show = self.block("Show", "fn show(self) -> Str \{ {self.by_case(message)} \}");
+        val whole = self.block("Error", "fn code(self) -> Str \{ {self.by_case(code)} \}");
+        val with_cause = self.cases.filter(fn(v) => v.says("source").is_some());
+        val lends = if with_cause.is_empty() {
+            ""
+        } else {
+            "// `source` lends the field that the attribute names, which only the\n// compiler can write.\n"
+        };
+        mut out = "{show}{lends}{whole}";
+        // With another field, nothing says what that one is, with the same type in two variants,
+        // which one it is, and with a capability, where it comes from.
+        if self.keeps { return out; }
+        val alone = with_cause.filter(fn(v) => v.parts.len() == 1);
+        for v in alone {
+            val f = v.parts[0].copy();
+            if alone.count(fn(o) => o.parts[0].form == f.form) > 1 { continue; }
+            val value = f.with("x");
+            val made = if self.is_enum {
+                ".{v.name}({value})"
+            } else if f.name.is_none() {
+                "Self({value})"
+            } else {
+                "Self \{ {value} \}"
+            };
+            val body = "fn from(own x: {f.form}) -> Self \{ {made} \}";
+            out += self.block("From<{f.form}>", body);
+        }
+        out
+    }
+
+    /// A text for each variant, or for the struct, where the names of its fields are known.
+    fn by_case(self, text: fn(Case) -> Str) -> Str {
+        if self.is_enum { return self.arms(fn(_, v) => text(v)); }
+        val parts = self.cases[0].parts.copy();
+        val names = parts.map(fn(f) => f.bound.copy()).join(", ");
+        val body = text(self.cases[0]);
+        val pattern = match parts.first() {
+            none => return body,
+            some(f) if f.name.is_none() => "{self.name}({names})",
+            _ => "{self.name} \{ {names} \}",
+        };
+        "match self \{ {pattern} => {body}, \}"
+    }
+}
+
+/// `a && b`
+fn all_of(pairs: List<Str>) -> Str => if pairs.is_empty() { "true" } else { pairs.join(" && ") };
+
+/// The order of the first of these pairs that aren't equal.
+fn in_order(pairs: List<(Str, Str)>) -> Str {
+    mut out = "Ordering.Equal";
+    for (a, b) in pairs.reversed() {
+        out = "match {a}.cmp({b}) \{ .Equal => {out}, order => order, \}";
+    }
+    out
+}
+
+/// A message that names fields by their position, `{0}`, with the names of the pattern.
+fn numbered(message: Str) -> Str {
+    mut out: List<Char> = [];
+    mut last = ' ';
+    for c in message.chars() {
+        if last == '{' && c >= '0' && c <= '9' { out.push('_'); }
+        out.push(c);
+        last = c;
+    }
+    Str.from_chars(out)
+}

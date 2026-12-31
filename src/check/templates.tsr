@@ -1,15 +1,23 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/syntax.{Name, TextForm};
-import ~/types.{Program, Type};
+import ~/names.{Declared};
+import ~/package.{File};
+import ~/syntax.{Name, Node, TextForm};
+import ~/types.{Program, Type, WholeNumber};
 
 // Texts with a tag, such as `html"…"` (R1358). The type that the tag names says what the values
 // become and what the text gives.
 impl Checker {
-    /// `tag"…"`
-    fn template(mut self, p: Program, form: TextForm, tag: Name, at: Span, context: Context) -> Id<
-        Expr,
-    > {
+    /// `tag"…"`, which is this node.
+    fn template(
+        mut self,
+        p: Program,
+        n: Id<Node>,
+        form: TextForm,
+        tag: Name,
+        at: Span,
+        context: Context,
+    ) -> Id<Expr> {
         val named = self.format_of_tag(p, tag);
         mut values: List<(TextValue, Inserted)> = [];
         for v in form.values {
@@ -25,7 +33,8 @@ impl Checker {
         }
         val output = self.associated_type(p, of, "Output") ?? self.solver.types.known.wrong;
         val e = self.made(p, .Template(of, form.parts.copy(), values), output, at, context);
-        self.here.templates.push(e);
+        val formats = form.values.map(fn(v) => v.format.copy().map_or("", fn(f) => f.text));
+        self.here.templates.push((e, n, formats));
         e
     }
 
@@ -59,14 +68,16 @@ impl Checker {
     /// Finds out how the values of all templates become values of their formats. Their types are
     /// known now.
     fn insert_all(mut self, p: Program) -> () {
-        for e in self.here.templates.copy() {
+        for (e, n, formats) in self.here.templates.copy() {
             val (of, parts, values) = match self.here.exprs[e].kind {
                 .Template(of, parts, values) => (of, parts.copy(), values.map(fn(v) => v.0.copy())),
                 _ => continue,
             };
             val wanted = self.associated_type(p, of, "Value") ?? continue;
             val inserted = values.map(fn(v) => (v.copy(), self.inserted(p, v, wanted)));
-            self.here.exprs[e].kind = .Template(of, parts, inserted);
+            val file = p.packages.file_at(self.here.exprs[e].at);
+            val made = self.template_calls(p, of, wanted, parts, inserted, formats, e, (file, n));
+            self.here.exprs[e].kind = made ?? .Template(of, parts, inserted);
         }
     }
 
@@ -97,4 +108,113 @@ impl Checker {
         self.shows(p, v.value, v.format.is_debug(), at);
         .AsText
     }
+
+    /// What a text with a tag does: its plan is computed during compilation, and `build` gets it
+    /// with the values (R1359, R1362). `none` if something in it is wrong.
+    fn template_calls(
+        mut self,
+        p: Program,
+        of: Id<Type>,
+        wanted: Id<Type>,
+        parts: List<Str>,
+        values: List<(TextValue, Inserted)>,
+        formats: List<Str>,
+        e: Id<Expr>,
+        place: (Id<File>, Id<Node>),
+    ) -> Option<ExprKind> {
+        val at = self.here.exprs[e].at;
+        val (int, str) = (self.solver.types.known.int, self.type_known(p, .Str));
+        val list = try p.names.known.get(.List);
+        val slot_id = try library_item(p, "Slot");
+        val slot = self.solver.types.add(.Declared(slot_id, []));
+        val plan_type = try self.associated_type(p, of, "Plan");
+        mut text = "";
+        mut slots: List<Id<Expr>> = [];
+        for i, part in parts.enumerate() {
+            text += part;
+            val (v, _) = values.get(i) ?? break;
+            val ty = self.now(p, self.type_of(v.value));
+            val arguments = [
+                self.number_made(int, text.len(), at),
+                self.text_made(str, formats[i], at),
+            ];
+            slots.push(try self.library_call(p, "slot", [ty], arguments, slot, at));
+        }
+        val slots_type = self.solver.types.add(.Declared(list, [slot]));
+        val whole = [
+            self.text_made(str, text, at),
+            self.here.exprs.add(Expr { kind: .List(slots), ty: slots_type, at }),
+            self.number_made(int, place.0.index(), at),
+            self.number_made(int, place.1.index(), at),
+        ];
+        val planned = try self.library_call(p, "plan", [of], whole, plan_type, at);
+        val plan = self.here.exprs.add(Expr { kind: .Compiled(planned), ty: plan_type, at });
+        mut all: List<Id<Expr>> = [];
+        for (v, how) in values {
+            val ty = self.now(p, self.type_of(v.value));
+            val here = self.here.exprs[v.value].at;
+            all.push(
+                try match how {
+                    .Same => self.library_call(p, "same", [ty], [v.value], wanted, here),
+                    .Converted => {
+                        self.library_call(p, "converted", [wanted, ty], [v.value], wanted, here)
+                    }
+                    .AsText => {
+                        val shown = self.here.exprs.add(Expr {
+                            kind: .Text(["", ""], [v.copy()]),
+                            ty: str,
+                            at: here,
+                        });
+                        self.library_call(p, "from_text", [wanted], [shown], wanted, here)
+                    }
+                },
+            );
+        }
+        val list_type = self.solver.types.add(.Declared(list, [wanted]));
+        val given = self.here.exprs.add(Expr { kind: .List(all), ty: list_type, at });
+        val output = self.here.exprs[e].ty;
+        val built = try self.library_call(p, "build", [of], [plan, given], output, at);
+        match self.here.exprs[built].kind {
+            .Call(f, types, name, _, arguments) => {
+                some(.Call(f, types, name, none, arguments.copy()))
+            }
+            _ => none,
+        }
+    }
+
+    /// A number that nobody wrote.
+    fn number_made(mut self, int: Id<Type>, n: Int, at: Span) -> Id<Expr> {
+        val number = WholeNumber { negative: false, size: UInt128(n) };
+        self.here.exprs.add(Expr { kind: .Number(number), ty: int, at })
+    }
+
+    /// The same for a text.
+    fn text_made(mut self, str: Id<Type>, text: Str, at: Span) -> Id<Expr> {
+        self.here.exprs.add(Expr { kind: .Text([text.copy()], []), ty: str, at })
+    }
+
+    /// A call of a function of `std/template` with these type arguments.
+    fn library_call(
+        mut self,
+        p: Program,
+        name: Str,
+        types: List<Id<Type>>,
+        arguments: List<Id<Expr>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Id<Expr>> {
+        val f = match p.names.declared[try library_item(p, name)].item {
+            .Function(f) => f,
+            _ => return none,
+        };
+        val those = p.functions[f].generics.params.map(fn(q) => q.0).zip(types);
+        val kept = self.keep(TypeArguments.of(those));
+        val given = arguments.enumerate();
+        some(self.here.exprs.add(Expr { kind: .Call(f, kept, at, none, given), ty, at }))
+    }
+}
+
+/// A declaration of `std/template`.
+fn library_item(p: Program, name: Str) -> Option<Id<Declared>> {
+    p.names.in_module(try p.packages.module(p.packages.library, "template"), name)
 }

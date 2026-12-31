@@ -17,9 +17,6 @@ pub struct Implementations {
     derives: Set<(Id<Declared>, Id<Declared>)>,
     /// The attributes of each type with `@derive(Error)`.
     pub errors: Map<Id<Declared>, List<ErrorCase>>,
-    /// Whether the program has derives of its own. None runs yet, and one can implement a trait
-    /// for any type.
-    has_own_derives: Bool,
     /// What each trait of `Known` is.
     known: Map<Id<Declared>, Known>,
 }
@@ -34,9 +31,6 @@ pub struct Derived { pub trait_id: Id<Declared>, pub of: Id<Declared>, pub at: S
 
 /// The derives of the compiler (R1332).
 pub val DERIVES: List<Known> = [.Eq, .Ord, .Hash, .Show, .Debug, .Copy, .Plain, .Default, .Error];
-
-/// The derives of the standard library, which need no import (R1327).
-val LIBRARY_DERIVES: List<Str> = ["Arbitrary", "Cli", "Data", "Problem"];
 
 impl Implementations {
     /// The blocks that implement a trait.
@@ -72,9 +66,6 @@ fn index(p: Program) -> (Implementations, List<Diagnostic>) {
         blocks: [:],
         own_blocks: [:],
         broken: [],
-        has_own_derives: p.names.declared.ids().any(
-            fn(d) => p.names.declared[d].item is .Derive(_) && !p.names.is_library(p.packages, d),
-        ),
         derived: [],
         derives: Set.new(),
         errors: [:],
@@ -101,9 +92,14 @@ fn index(p: Program) -> (Implementations, List<Diagnostic>) {
     }
     mut problems: List<Diagnostic> = [];
     for d in p.names.declared.ids() {
-        if !(p.names.declared[d].item is .Struct(_) | .Enum(_)) { continue; }
+        val is_trait = p.names.declared[d].item is .Trait(_, _);
+        if !is_trait && !(p.names.declared[d].item is .Struct(_) | .Enum(_)) { continue; }
         for (name, at) in derives_of(p, d) {
             match derive_named(p, d, name, at) {
+                ok(some(_)) if is_trait => {
+                    val message = "`{name}` can't be derived for a trait";
+                    problems.push(Diagnostic.error("E0124", "R1326", at, message));
+                }
                 ok(some(trait_id)) => {
                     all.derived.push(Derived { trait_id, of: d, at });
                     if !all.derives.insert((trait_id, d)) {
@@ -144,19 +140,22 @@ fn derive_named(p: Program, d: Id<Declared>, name: Str, at: Span) -> Result<
     Diagnostic,
 > {
     val file = p.names.declared[d].file;
-    val derive_id = p.names.derive(p.packages, file, name);
-    if derive_id is some(other) && !p.names.is_library(p.packages, other) {
-        return err(Diagnostic.not_yet(at, "derives written in Tsootr"));
-    }
+    if p.names.derive(p.packages, file, name).is_some() { return ok(none); }
     // An own enum `Error` doesn't hide the derive `Error` (R1326).
     for known in DERIVES { if "{known:?}" == name { return ok(p.names.known.get(known)); } }
-    if !p.names.is_checked(p.packages, d) { return ok(none); }
-    if derive_id.is_some() || LIBRARY_DERIVES.contains(name) {
-        return err(Diagnostic.not_yet(at, "derives written in Tsootr"));
+    if p.names.find(p.packages, file, name).is_some() {
+        val message = "`{name}` isn't a derive";
+        return err(Diagnostic.error("E0124", "R1326", at, message).with_help(
+            "write the `impl` block, or a `derive {name}`",
+        ));
     }
-    val problem = Diagnostic.error("E0124", "R1326", at, "`{name}` isn't a derive");
+    val problem = Diagnostic.error("E0124", "R1326", at, "no derive `{name}` in scope");
+    mut all = p.names.visible(p.packages, file).filter(
+        fn(n) => p.names.derive(p.packages, file, n).is_some(),
+    );
+    all.extend(DERIVES.map(fn(k) => "{k:?}"));
     err(
-        match closest(name, DERIVES.map(fn(k) => "{k:?}")) {
+        match closest(name, all) {
             some(other) => problem.with_help("did you mean `{other}`?"),
             none => problem,
         },

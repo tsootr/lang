@@ -38,7 +38,7 @@
 
 import ~/base.{Along, Id, Span, Table};
 import ~/diag.{Diagnostic};
-import ~/package.{File, Module, Packages};
+import ~/package.{DERIVES_OF_LIBRARY, File, Module, Packages};
 import ~/syntax.{
     AliasItem,
     AssociatedItem,
@@ -109,7 +109,8 @@ pub enum DeclaredItem {
     Trait(TraitItem, List<Member>),
     Alias(AliasItem),
     Constant(ConstantItem),
-    Derive(DeriveItem),
+    /// Its body is a function that runs during compilation (R1325).
+    Derive(DeriveItem, Id<DeclaredFunction>),
 }
 
 /// A function, wherever it is declared.
@@ -152,6 +153,8 @@ pub enum Owner {
     Trait(Id<Declared>),
     Block(Id<Block>),
     Group(Id<Group>),
+    /// It is the body of a derive.
+    Derive(Id<Declared>),
     /// It is declared in the body of another function, or in a value. What it sees doesn't
     /// depend on that one (R0407).
     Inside,
@@ -164,6 +167,9 @@ pub enum Place {
     Block(Id<Block>),
     Function(Id<DeclaredFunction>),
     Test(Id<DeclaredTest>),
+    /// The values of the attributes on a type that its derives read, or the default values of those
+    /// that a derive declares.
+    Attributes(Id<Declared>),
 }
 
 /// An `impl` block.
@@ -199,6 +205,14 @@ impl Names {
     /// What a name means in a file, outside of functions. A declaration of the module
     /// and an import go before the prelude (R0138, R1220).
     pub fn find(self, p: Packages, file: Id<File>, name: Str) -> Option<Meaning> {
+        if p.files[file].made_from is some((home, of)) {
+            // R1331: the names of the derive go before those of the type.
+            if name == "__field_default" {
+                val m = try p.module(p.library, "prelude");
+                return self.in_module(m, name).map(fn(d) => .Item(d));
+            }
+            return self.find(p, home, name).or(self.find(p, of, name));
+        }
         val m = p.files[file].module;
         if self.visible_in(p, m, name, file) is some(d) { return some(.Item(d)); }
         match self.scopes[file][name] {
@@ -230,7 +244,7 @@ impl Names {
         for name in self.visible(p, file) {
             match self.find(p, file, name) {
                 some(.Item(d)) => found.push(d),
-                some(.Module(m)) if self.scopes[file].contains_key(name) => {
+                some(.Module(m)) if self.is_imported(p, file, name) => {
                     for d in self.modules[m].values() {
                         if is_visible(p, self.declared[d].visibility, m, file) { found.push(d); }
                     }
@@ -242,11 +256,25 @@ impl Names {
         found.filter(fn(d) => self.declared[d].item is .Trait(_, _) && seen.insert(d))
     }
 
+    /// Whether a file has the name from one of its imports.
+    fn is_imported(self, p: Packages, file: Id<File>, name: Str) -> Bool {
+        match p.files[file].made_from {
+            some((home, of)) => [home, of].any(fn(f) => self.scopes[f].contains_key(name)),
+            none => self.scopes[file].contains_key(name),
+        }
+    }
+
     /// The derive that a name means in `@derive` (R1326). It is imported with the name of the
     /// trait, if both are called the same.
     pub fn derive(self, p: Packages, file: Id<File>, name: Str) -> Option<Id<Declared>> {
         if self.derives[p.files[file].module].get(name) is some(d) { return some(d); }
-        match try self.find(p, file, name) {
+        val meaning = self.find(p, file, name)
+            ?? {
+                // R1327
+                val (_, path) = try DERIVES_OF_LIBRARY.find(fn(x) => x.0 == name);
+                return self.derives[try p.module(p.library, path)].get(name);
+            };
+        match meaning {
             .Item(d) => self.derives[self.module_of(p, d)].get(self.declared[d].name.text),
             .Module(_) | .NoModule(_) | .Wrong => none,
         }
@@ -318,6 +346,11 @@ impl Names {
 
     /// All names that mean something in a file, for "did you mean".
     pub fn visible(self, p: Packages, file: Id<File>) -> List<Str> {
+        if p.files[file].made_from is some((home, of)) {
+            mut both = self.visible(p, home);
+            for name in self.visible(p, of) { if !both.contains(name) { both.push(name); } }
+            return both;
+        }
         mut all = self.modules[p.files[file].module].keys().map(fn(n) => n.copy()).collect();
         all.extend(self.scopes[file].keys().map(fn(n) => n.copy()).collect());
         all.extend(self.prelude.keys().map(fn(n) => n.copy()).collect());
@@ -357,10 +390,11 @@ impl Names {
                 code
             }
             .Trait(_, members) => members.filter_map(code_of_member),
-            .Function(_) | .Enum(_) | .Alias(_) | .Derive(_) => [],
+            .Function(_) | .Enum(_) | .Alias(_) | .Derive(_, _) => [],
         }
         .Block(b) => self.blocks[b].members.filter_map(code_of_member),
         .Function(_) => [],
+        .Attributes(d) => self.attribute_code(d),
         .Test(t) => {
             mut code = [self.tests[t].item.body];
             if self.tests[t].item.cases is some(c) {
@@ -374,7 +408,7 @@ impl Names {
 
     /// The file of a declaration.
     pub fn file_of(self, place: Place) -> Id<File> => match place {
-        .Declared(d) => self.declared[d].file,
+        .Declared(d) | .Attributes(d) => self.declared[d].file,
         .Block(b) => self.blocks[b].file,
         .Function(f) => self.functions[f].file,
         .Test(t) => self.tests[t].file,
@@ -386,6 +420,7 @@ impl Names {
         all.extend(self.blocks.ids().map(fn(b) => Place.Block(b)));
         all.extend(self.tests.ids().map(fn(t) => Place.Test(t)));
         all.extend(self.declared.ids().map(fn(d) => Place.Declared(d)));
+        for d in self.declared.ids() { if self.has_attribute_code(d) { all.push(.Attributes(d)); } }
         all.filter(fn(place) => holds(self.file_of(place)))
     }
 
@@ -454,7 +489,7 @@ impl Names {
         .Enum(e) => e.generics.len(),
         .Alias(a) => a.generics.len(),
         .Trait(t, _) => t.generics.count(fn(g) => g.default.is_none()),
-        .Function(_) | .Constant(_) | .Derive(_) => 0,
+        .Function(_) | .Constant(_) | .Derive(_, _) => 0,
     };
 
     /// Whether the standard library declares it.
@@ -497,11 +532,11 @@ impl DeclaredItem {
         .Trait(_, _) => "trait",
         .Alias(_) => "type alias",
         .Constant(_) => "constant",
-        .Derive(_) => "derive",
+        .Derive(_, _) => "derive",
     };
 
     /// Whether its names are apart from the others (R1204).
-    fn is_derive(self) -> Bool => self is .Derive(_);
+    fn is_derive(self) -> Bool => self is .Derive(_, _);
 }
 
 /// The code of a member that isn't a function.
@@ -641,7 +676,32 @@ impl Collector {
             }
             .Alias(a) => (a.name.copy(), .Alias(a)),
             .Constant(c) => (c.name.copy(), .Constant(c)),
-            .Derive(x) => (x.name.copy(), .Derive(x)),
+            .Derive(x) => {
+                val code = DeclaredFunction {
+                    item: FunctionItem {
+                        name: x.name.copy(),
+                        compile_time: true,
+                        generics: [],
+                        params: x.params.copy(),
+                        result: x.result,
+                        errors: [],
+                        needs: [],
+                        needs_at: none,
+                        requirements: [],
+                        before: [],
+                        after: [],
+                        body: some(x.body),
+                        conditions: none,
+                    },
+                    file,
+                    owner: .Derive(self.declared.next()),
+                    visibility,
+                    attributes: [],
+                    at,
+                    in_test: false,
+                };
+                (x.name.copy(), .Derive(x, self.functions.add(code)))
+            }
             .Impl(i) => {
                 val id = self.blocks.next();
                 val members = self.members(file, .Block(id), i.members);

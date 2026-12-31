@@ -1,6 +1,7 @@
 import ~/base.{Id, round_up, Span};
 import ~/check.{Comparison};
 import ~/collect.{Collected, Instance};
+import ~/diag.{Diagnostic};
 import ~/types.{Type};
 
 // Runs LIR while the compiler runs. It does what the processor does with the machine code: the
@@ -371,8 +372,33 @@ impl Machine {
         val (q, result, on) = t.questions[number];
         val layout = t.layouts.of(all, result);
         val is_word = layout.scalar.is_some();
-        val asked = arguments.slice(if is_word { 0 } else { 1 }..arguments.len());
+        val has_place = !is_word && layout.size > 0;
+        val asked = arguments.slice(if has_place { 1 } else { 0 }..arguments.len());
+        if q == .WrongText {
+            val file = all.program.packages.files.id(asked[0]);
+            val n = all.program.packages.files[file].tree.node_numbered(asked[1]);
+            val at = all.program.packages.files[file].tree.place_in_text(n, asked[2]);
+            val message = text_at(self.memory, asked[3]);
+            t.wrong.push(Diagnostic.error("E1308", "R1359", at, message));
+            return self.stop(.Reported);
+        }
+        if q == .Attribute {
+            val part = self.part_of(&t, all, on, asked[0]);
+            val (_, found) = t.attribute(all, part, text_at(self.memory, asked[1]));
+            return match found {
+                ok(d) => self.give(&t, all, r, layout, arguments, d),
+                err(some(message)) => {
+                    self.stop(.Panic(message, self.lines_here(t.code, r), twice: false));
+                }
+                err(none) => self.stop(.Reported),
+            };
+        }
         val answer: Result<Told, Str> = match q {
+            .HasAttribute => {
+                val part = self.part_of(&t, all, on, asked[0]);
+                val (is_written, _) = t.attribute(all, part, text_at(self.memory, asked[1]));
+                ok(.Number(if is_written { 1 } else { 0 }))
+            }
             .Quote(n) => t.quoted(all, self.memory, n, asked).map(fn(c) => .Number(t.keep_code(c))),
             .Ident | .Pattern | .Default => {
                 t.made_code(all, self.memory, q, on, asked[0]).map(fn(c) => .Number(t.keep_code(c)))
@@ -396,6 +422,20 @@ impl Machine {
         mut taken = Taken { bytes: List.filled(0, layout.size), links: [] };
         t.tell(all, &taken, result, told, to: 0);
         val d = t.data_of(taken, layout.align);
+        self.give(&t, all, r, layout, arguments, d);
+    }
+
+    /// Ends a question with the value that lies in this data.
+    fn give(
+        mut self,
+        mut t: Translator,
+        all: Collected,
+        r: Ready,
+        layout: Layout,
+        arguments: List<Int>,
+        d: Id<Data>,
+    ) -> () {
+        val is_word = layout.scalar.is_some();
         val from = self.data_at(t, d);
         self.left -= layout.size;
         if !is_word { self.memory.copy_bytes(arguments[0], from, layout.size); }
@@ -576,8 +616,9 @@ impl Machine {
             val s = code.sites[n].copy();
             val at = SITES + 8 + 12 * n;
             val line = if s.line is some(line) {
-                val place = all.program.packages.sources.start(line.at);
-                val name = all.program.packages.sources[line.at.file].name.copy();
+                val written = all.program.packages.sources.origin(line.at);
+                val place = all.program.packages.sources.start(written);
+                val name = all.program.packages.sources[written.file].name.copy();
                 val text = "at {name}:{place.line}:{place.column} in `{line.name}`".to_bytes();
                 val here = self.next_line;
                 self.memory.set(

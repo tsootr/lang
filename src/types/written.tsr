@@ -91,6 +91,8 @@ pub struct Writer {
     open: List<Id<Declared>>,
     /// Those of them that lead back to themselves.
     endless: List<Id<Declared>>,
+    /// The types that derives have put into their code, as in `Program`.
+    inserted: Map<(Id<File>, Int, Int), Id<Type>>,
 }
 
 /// A length that the layout of a type gives: its size or its alignment, or for `offset_of` where a
@@ -112,7 +114,7 @@ impl Writer {
             names.declared,
             fn(_, d) => match d.item {
                 // A function has its own, which nobody writes at its name.
-                .Function(_) | .Constant(_) | .Derive(_) => [],
+                .Function(_) | .Constant(_) | .Derive(_, _) => [],
                 .Struct(s) => types.add_parameters(s.generics),
                 .Enum(e) => types.add_parameters(e.generics),
                 .Trait(t, _) => types.add_parameters(t.generics),
@@ -151,6 +153,7 @@ impl Writer {
             simple,
             open: [],
             endless: [],
+            inserted: [:],
         }
     }
 
@@ -176,8 +179,26 @@ impl Writer {
         for part in self.types.parts(t) { self.ask_inside(part, at); }
     }
 
+    /// Takes over the types that derives have inserted.
+    fn insert(mut self, names: Names, all: Inserted) -> () {
+        for (place, t) in all.places {
+            self.inserted[place] = self.types.take_from(names, all.types, t);
+        }
+    }
+
+    /// The type that a derive has inserted at a node.
+    fn inserted_at(mut self, p: Packages, names: Names, around: Scope, n: Id<Node>) -> Option<
+        Id<Type>,
+    > {
+        if self.inserted.is_empty() { return none; }
+        val at = p.files[around.file].tree.at(n);
+        val t = try self.inserted.get((around.file, at.start, at.end));
+        some(self.types.with_params(names, t, around.params))
+    }
+
     /// The type that is written at a node.
     pub fn type_at(mut self, p: Packages, names: Names, around: Scope, n: Id<Node>) -> Id<Type> {
+        if self.inserted_at(p, names, around, n) is some(t) { return t; }
         match p.files[around.file].tree.type_form(n) {
             .Named(path, arguments) => self.named(p, names, around, path, arguments, .Type),
             .Tuple(all) => {
@@ -230,7 +251,21 @@ impl Writer {
         for n in p.files[around.file].tree.types_inside(body) {
             found.push((n, self.type_at(p, names, around, n)));
         }
+        val inside = self.inserted
+            .keys()
+            .filter(fn(k) => k.0 == around.file)
+            .map(fn(k) => k)
+            .collect();
         for arguments in p.files[around.file].tree.arguments_inside(body) {
+            // The arguments of an inserted type belong to it.
+            val is_inserted = arguments.any(fn(a) {
+                val n = match a {
+                    .Form(m) | .Length(m) | .Associated(_, m) => m,
+                };
+                val at = p.files[around.file].tree.at(n);
+                inside.any(fn(k) => is_part(k, around.file, at))
+            });
+            if is_inserted { continue; }
             self.gives_nothing(p, around, arguments);
             for a in arguments {
                 match a {
@@ -283,6 +318,7 @@ impl Writer {
         Id<Type>,
         List<(Str, Id<Type>)>,
     ) {
+        if self.inserted_at(p, names, around, n) is some(t) { return (t, []); }
         val at = p.files[around.file].tree.at(n);
         match p.files[around.file].tree.type_form(n) {
             .Named(path, arguments) => {
@@ -502,7 +538,7 @@ impl Writer {
         val fits = match names.declared[d].item {
             .Struct(_) | .Enum(_) | .Alias(_) => wants == .Type,
             .Trait(_, _) => true,
-            .Function(_) | .Constant(_) | .Derive(_) => false,
+            .Function(_) | .Constant(_) | .Derive(_, _) => false,
         };
         if !fits {
             val name = Name { text: names.declared[d].name.text.copy(), at };

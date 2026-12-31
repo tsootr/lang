@@ -1,0 +1,285 @@
+//! Runs the derives that are written in Tsootr, and adds their code to the program.
+//!
+//! ```text
+//! @derive(Columns)            derive Columns(ty: Type) -> Impl => quote { impl Table for {ty} { … } };
+//! struct User { … }
+//!                        →    impl Table for User { … }, in a file of its own
+//! ```
+//!
+//! All stages run in two rounds. In the first one, only what the derives need is checked, and they
+//! run. No derive sees the code of another one there (R1332), so their order doesn't matter. Then
+//! their code belongs to the program like that of any file, and everything is checked.
+//!
+//! Such a file is in the module of the type. Its names are first those of the derive, and then
+//! those of the type (R1331): `names` looks in both files. A type that the derive has inserted
+//! keeps its meaning: `types.Inserted` has these. `Source.made` says where each piece of the text
+//! comes from, so that messages show the derive.
+
+import ~/base.{Id, MadeBy, Source, Span};
+import ~/check.{Bodies};
+import ~/collect.{Checked, REPORTED_ELSEWHERE};
+import ~/diag.{Diagnostic};
+import ~/lir.{DeriveUse, Piece, run_derives};
+import ~/lower.{Functions};
+import ~/names.{Declared, Names};
+import ~/package.{Packages};
+import ~/syntax.{GenericItem, NodeKind};
+import ~/traits.{check_traits};
+import ~/types.{declare_types, Inserted, Program, Types};
+
+/// What the derives of a program gave.
+pub struct Expanded {
+    pub packages: Packages,
+    /// Those of the program without this code.
+    pub names: Names,
+    /// Whether some code was added.
+    pub has_more: Bool,
+    pub inserted: Inserted,
+    pub problems: List<Diagnostic>,
+    /// Errors for derives that didn't run because something else is wrong. They count only if
+    /// nothing reports that.
+    pub unexplained: List<Diagnostic>,
+    /// The code of each derive, also if it can't be used.
+    pub made: List<(DeriveUse, Str)>,
+}
+
+/// Runs all derives of a program.
+pub fn expand(own packages: Packages, own names: Names) -> Expanded {
+    val uses = uses_of(packages, names);
+    if uses.is_empty() { return Expanded.nothing(packages, names); }
+    // Mistakes in the declarations are found again in the second round.
+    mut (program, _) = declare_types(packages, names);
+    val (implementations, _) = check_traits(&program);
+    val checked = Checked {
+        program,
+        bodies: Bodies.empty(implementations),
+        functions: Functions.new(),
+    };
+    val (all, done, problems) = run_derives(checked, uses);
+    val Program { packages: same, names: those, .. } = all.program;
+    mut out = Expanded.nothing(same, those);
+    // An error in the library is shown where its derive is used.
+    mut why = "code that it uses has an error";
+    for d in own problems {
+        if d.message == REPORTED_ELSEWHERE { continue; }
+        if out.packages.is_checked_at(d.at) {
+            out.problems.push(d);
+        } else {
+            val at = out.packages.sources.start(d.at);
+            why = "{out.packages.sources[d.at.file].name}:{at.line}:{at.column}: {d.message}";
+        }
+    }
+    for some_done in own done {
+        for (u, code) in own some_done.code {
+            match code {
+                ok(pieces) => out.add(u, pieces, some_done.types),
+                err(some(problem)) => {
+                    _ = out.inserted.incomplete.insert(u.on);
+                    if !out.problems.contains(problem) { out.problems.push(problem); }
+                }
+                err(none) => {
+                    _ = out.inserted.incomplete.insert(u.on);
+                    val message = "{describe(out.names, u)} couldn't run";
+                    out.unexplained.push(Diagnostic.error(
+                        "E1306",
+                        "R1325",
+                        u.at,
+                        message,
+                    ).with_help(why));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How messages name the use of a derive.
+fn describe(names: Names, u: DeriveUse) -> Str {
+    "the derive `{names.declared[u.derive_id].name.text}` for `{names.declared[u.on].name.text}`"
+}
+
+/// All uses of such derives. Those in the library count as well, because a program can need them.
+fn uses_of(p: Packages, names: Names) -> List<DeriveUse> {
+    mut found: List<DeriveUse> = [];
+    for d in names.declared.ids() {
+        if !(names.declared[d].item is .Struct(_) | .Enum(_) | .Trait(_, _)) { continue; }
+        val file = names.declared[d].file;
+        if !p.has_bodies(file) { continue; }
+        for a in names.declared[d].attributes {
+            if a.name.text != "derive" { continue; }
+            for x in a.arguments {
+                val at = p.files[file].tree.at(x.value);
+                val derive_id = names.derive(p, file, p.sources.text(at)) ?? continue;
+                if found.any(fn(u) => u.on == d && u.derive_id == derive_id) { continue; }
+                found.push(DeriveUse { on: d, derive_id, at });
+            }
+        }
+    }
+    found
+}
+
+impl Expanded {
+    /// The program as it is.
+    fn nothing(own packages: Packages, own names: Names) -> Expanded => Expanded {
+        packages,
+        names,
+        has_more: false,
+        inserted: Inserted.none_at_all(),
+        problems: [],
+        unexplained: [],
+        made: [],
+    };
+
+    /// Adds the code of a derive, if it is right (R1329).
+    fn add(mut self, u: DeriveUse, pieces: List<Piece>, types: Types) -> () {
+        val derive_name = self.names.declared[u.derive_id].name.text.copy();
+        val text = text_of(pieces);
+        val source = self.packages.sources.add(source_of(self.packages, self.names, u, pieces));
+        val (tree, wrong) = self.packages.parse_made(source);
+        // The derive is to blame for what is wrong with its code, so its use is the place.
+        mut problem: Option<Diagnostic> = none;
+        if wrong.first() is some(d) {
+            val message = "the derive `{derive_name}` returned code that doesn't parse: {d.message}";
+            problem = some(self.not_usable(u, d.at, message));
+        }
+        val parts = tree.children_of(tree.root()).filter(
+            fn(n) => tree.kind(n) == NodeKind.Declaration,
+        );
+        if problem.is_none() {
+            val other = parts.find(fn(n) => !(tree.declaration(n).item is .Impl(_)));
+            if other is some(n) {
+                val message = "the derive `{derive_name}` returned code that isn't an `impl` block";
+                problem = some(self.not_usable(u, tree.at(n), message));
+            }
+        }
+        if problem is some(d) {
+            _ = self.inserted.incomplete.insert(u.on);
+            self.problems.push(d);
+            self.made.push((u.copy(), text));
+            return;
+        }
+        // R1333: the parameters of the type.
+        val params = params_of(self.packages, self.names, u.on);
+        mut new = pieces.copy();
+        if !params.is_empty() {
+            for n in parts.reversed() {
+                val i = match tree.declaration(n).item {
+                    .Impl(i) => i,
+                    _ => continue,
+                };
+                if !i.generics.is_empty() { continue; }
+                val at = tree.at(n);
+                val word = tree.between(at.start, at.end).find(fn(t) => tree.text(t.at) == "impl")
+                    ?? continue;
+                val trait_name = i.of.map(fn(x) => tree.text(tree.at(x)));
+                val all = params.map(fn(q) => q.with_bound(trait_name)).join(", ");
+                new = with_text(new, word.at.end, "<{all}>", u.at);
+            }
+        }
+        val whole = text_of(new);
+        val real = source_of(self.packages, self.names, u, new);
+        val of = self.names.declared[u.on].file;
+        val file = self.packages.add_made(real, self.names.declared[u.derive_id].file, of);
+        mut start = 0;
+        for piece in new {
+            val end = start + piece.text.len();
+            if piece.ty is some(t) { self.inserted.add(self.names, file, start, end, types, t); }
+            start = end;
+        }
+        self.made.push((u.copy(), whole));
+        self.has_more = true;
+    }
+
+    /// The error for code that can't be used. `at` is a place in it.
+    fn not_usable(self, u: DeriveUse, at: Span, message: Str) -> Diagnostic {
+        val from = self.packages.sources.origin(at);
+        Diagnostic.error("E1306", "R1329", u.at, message).note(
+            from,
+            "in the code generated here",
+        ).with_help("`tsootr expand` prints the code")
+    }
+}
+
+/// The text of some code.
+fn text_of(pieces: List<Piece>) -> Str => pieces.map(fn(x) => x.text).join("");
+
+/// The code as a source file.
+fn source_of(p: Packages, names: Names, u: DeriveUse, pieces: List<Piece>) -> Source {
+    mut origins: List<(Int, Int, Span)> = [];
+    mut start = 0;
+    for x in pieces {
+        val end = start + x.text.len();
+        if end > start { origins.push((start, end, x.from ?? u.at)); }
+        start = end;
+    }
+    val made = MadeBy {
+        derive_name: names.declared[u.derive_id].name.text,
+        on: names.declared[u.on].name.text,
+        used: u.at,
+        by_library: names.is_library(p, u.derive_id),
+        origins,
+    };
+    Source.generated(text_of(pieces), made)
+}
+
+/// The code with a text at a byte of it.
+fn with_text(pieces: List<Piece>, at: Int, text: Str, from: Span) -> List<Piece> {
+    mut out: List<Piece> = [];
+    mut start = 0;
+    mut is_done = false;
+    for x in pieces {
+        val end = start + x.text.len();
+        if is_done || at > end {
+            out.push(x.copy());
+            start = end;
+            continue;
+        }
+        val cut = at - start;
+        out.push(x.part(0, cut));
+        out.push(Piece { text: text.copy(), from: some(from), ty: none });
+        out.push(x.part(cut, x.text.len()));
+        start = end;
+        is_done = true;
+    }
+    out
+}
+
+/// A type parameter as it is written.
+struct Written { text: Str, is_length: Bool, has_bounds: Bool }
+
+impl Written {
+    /// Its name alone.
+    fn name(self) -> Str {
+        val whole = self.text.strip_prefix("comptime ") ?? self.text;
+        whole.split_once(":").map_or(whole, fn(x) => x.0)
+    }
+
+    /// The parameter for an `impl` of a trait: it needs this trait as well. One with type arguments
+    /// says nothing about it.
+    fn with_bound(self, trait_name: Option<Str>) -> Str {
+        val name = trait_name.copy() ?? return self.text.copy();
+        if self.is_length || name.contains("<") { return self.text.copy(); }
+        if self.has_bounds { "{self.text} + {name}" } else { "{self.text}: {name}" }
+    }
+}
+
+/// The type parameters of a declaration.
+fn params_of(p: Packages, names: Names, d: Id<Declared>) -> List<Written> {
+    val file = names.declared[d].file;
+    val all: List<GenericItem> = match names.declared[d].item {
+        .Struct(s) => s.generics.copy(),
+        .Enum(e) => e.generics.copy(),
+        .Trait(t, _) => t.generics.copy(),
+        _ => [],
+    };
+    all.map(fn(g) {
+        val bounds = g.bounds.map(fn(n) => p.sources.text(p.files[file].tree.at(n))).join(" + ");
+        val word = if g.compile_time { "comptime " } else { "" };
+        val more = if bounds.is_empty() { "" } else { ": {bounds}" };
+        Written {
+            text: "{word}{g.name.text}{more}",
+            is_length: g.compile_time,
+            has_bounds: !bounds.is_empty(),
+        }
+    })
+}

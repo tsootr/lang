@@ -1,7 +1,7 @@
 import ~/base.{Id, Span};
 import ~/check.{Body, Expr, ExprKind, Pattern, Statement, TextValue, TypeArguments};
 import ~/names.{Block as BlockOfItems, DeclaredFunction, Known};
-import ~/sir.{Block, Borrower, Facts, LeftOut, Local, Op, Place, Single, Value};
+import ~/sir.{Block, Borrower, Facts, LeftOut, Literal, Local, Op, Place, Single, Value};
 import ~/syntax.{Convention};
 import ~/types.{Param, Program, Type};
 
@@ -124,6 +124,10 @@ impl Builder {
             }
             .Both(left, right) => try self.shortened(p, body, left, right, goes_on: true, e),
             .Either(left, right) => try self.shortened(p, body, left, right, goes_on: false, e),
+            .Call(f, types, _, none, arguments) if is_field_default(p, f) => {
+                val (of, n) = field_of_default(body, types, arguments);
+                self.make(.LeftOut(.Field(of, n)), ty, at, e)
+            }
             .Call(f, types, name, receiver, arguments) => {
                 if self.now.again is some(to) && to.function == f {
                     try self.jump_back(p, body, to, types, receiver, arguments, e);
@@ -210,16 +214,21 @@ impl Builder {
             .OrElse(left, right) => try self.or_else(p, body, left, right, e),
             .IfSome(of, value, wraps) => try self.if_some(p, body, of, value, wraps, e),
             .Compiled(value) => self.compiled(p, body, value, e),
-            .Embedded(_, _) => self.make(.Constant(.File(e)), ty, at, e),
+            .Embedded(path, as_text) => {
+                val content = p.packages.content_embedded(p.packages.file_at(at), path);
+                val content_as: Literal = if as_text {
+                    .Text(Str.from_utf8(content) catch { _ => panic("`check` has looked at it") })
+                } else {
+                    .Bytes(content)
+                };
+                self.make(.Literal(content_as), ty, at, e)
+            }
             .Type(t) => self.make(.Constant(.Type(t)), ty, at, e),
             .Quote(texts, places, values) => {
                 val v = try self.all_lent(p, body, values);
                 self.make(.Quote(texts.copy(), places.copy(), v), ty, at, e)
             }
-            .Template(_, _, values) => {
-                val v = try self.all_lent(p, body, values.map(fn(x) => x.0.value));
-                self.make(.Template(v), ty, at, e)
-            }
+            .Template(_, _, _) => panic("`check` has put calls there"),
             .Implementation(d) => self.make(.Provided(d), ty, at, e),
             .Provided(f, types) => self.make(.Function(.Provided(f, types)), ty, at, e),
             .Using(all, block) => try self.using(p, body, all, block),
@@ -1066,3 +1075,22 @@ fn is_place(e: ExprKind) -> Bool => match e {
 
 /// Whether a use of a value of this kind moves it.
 fn is_moved(facts: Arc<Facts>) -> Bool => facts.kind == .Moved;
+
+/// Whether a function gives the default value of a field: only the code of derives calls it.
+fn is_field_default(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    val file = p.names.functions[f].file;
+    p.names.functions[f].item.name.text == "__field_default"
+        && p.packages.modules[p.packages.files[file].module].package == p.packages.library
+}
+
+/// The type and the number of the field in `__field_default<T, V>(number)`.
+fn field_of_default(body: Body, types: Id<TypeArguments>, arguments: List<(Int, Id<Expr>)>) -> (
+    Id<Type>,
+    Int,
+) {
+    val of = body.arguments[types].all[0].1;
+    match body.exprs[arguments[0].1].kind {
+        .Number(n) => (of, Int(n.size)),
+        _ => panic("`Field.default` writes a number"),
+    }
+}

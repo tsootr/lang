@@ -1,0 +1,170 @@
+import ~/base.{Id, Span};
+import ~/check.{BodyOf};
+import ~/collect.{Checked, collect_all, Collected};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared, Names, PartOf as PartOfItem};
+import ~/traits.{Solver};
+import ~/types.{Type, Types};
+
+// Runs the derives that are written in Tsootr (R1325 to R1333). A derive is a function that gets a
+// type and gives code. The attributes on the type are values of their own, which it asks for.
+
+/// `@derive(Name)` on a type.
+@derive(Copy)
+pub struct DeriveUse {
+    pub on: Id<Declared>,
+    pub derive_id: Id<Declared>,
+    /// Where the type lists it.
+    pub at: Span,
+}
+
+/// What some derives gave.
+pub struct Derived {
+    /// The code, or why there is none. Without an error, the reason is reported elsewhere.
+    pub code: List<(DeriveUse, Result<List<Piece>, Option<Diagnostic>>)>,
+    /// The table with the types that are in the code.
+    pub types: Types,
+}
+
+/// Runs each of these derives. What the checks find in the code of the derives comes last.
+pub fn run_derives(own checked: Checked, uses: List<DeriveUse>) -> (
+    Checked,
+    List<Derived>,
+    List<Diagnostic>,
+) {
+    val (all, done, problems) = run_together(checked, uses);
+    if problems.is_empty() || uses.len() == 1 { return (all, [done], problems); }
+    // Something is wrong with one of them. The others can still run: each half on its own.
+    val middle = uses.len() / 2;
+    val (then, first, wrong) = run_derives(all, uses.slice(0..middle));
+    val (last, second, more) = run_derives(then, uses.slice(middle..uses.len()));
+    mut out = first;
+    out.extend(second);
+    mut found = wrong;
+    for problem in own more { if !found.contains(problem) { found.push(problem); } }
+    (last, out, found)
+}
+
+/// Runs derives whose code is collected at once.
+fn run_together(own checked: Checked, uses: List<DeriveUse>) -> (
+    Checked,
+    Derived,
+    List<Diagnostic>,
+) {
+    val roots = uses.flat_map(fn(u) => needed_for(checked.program.names, u));
+    mut those: List<BodyOf> = [];
+    for of in roots { if !those.contains(of) { those.push(of); } }
+    val (all, missing) = in_rounds(checked, fn(own now) => collect_all(now, those));
+    if !missing.is_empty() {
+        val types = all.program.types.copy();
+        val code: List<(DeriveUse, Result<List<Piece>, Option<Diagnostic>>)> = uses.map(
+            fn(u) => (u.copy(), err(none)),
+        );
+        return (all.checked(), Derived { code, types }, missing);
+    }
+    mut t = Translator.new(all);
+    mut code: List<(DeriveUse, Result<List<Piece>, Option<Diagnostic>>)> = [];
+    for u in uses { code.push((u.copy(), t.run_derive(all, u))); }
+    val types = t.asked.take().map_or(all.program.types.copy(), fn(s) => s.types.copy());
+    mut problems = t.wrong;
+    problems.extend(t.later);
+    (all.checked(), Derived { code, types }, problems)
+}
+
+/// The code that a use of a derive needs.
+fn needed_for(names: Names, u: DeriveUse) -> List<BodyOf> {
+    val declared = names.derive_item(u.derive_id).map_or([], fn(x) => x.attributes);
+    mut all: List<BodyOf> = [.Function(names.function_of_derive(u.derive_id))];
+    for i, a in declared.enumerate() {
+        if a.default.is_some() { all.push(.AttributeDefault(u.derive_id, i)); }
+        for k, (_, those) in names.parts_with_attributes(u.on).enumerate() {
+            if those.any(fn(x) => x.name.text == a.name.text) {
+                all.push(.Attribute(u.on, k, u.derive_id, i));
+            }
+        }
+    }
+    all
+}
+
+impl Translator {
+    /// The code that a derive gives for a type.
+    fn run_derive(mut self, all: Collected, u: DeriveUse) -> Result<
+        List<Piece>,
+        Option<Diagnostic>,
+    > {
+        val f = all.program.names.function_of_derive(u.derive_id);
+        val id = all.instances.ids().find(
+            fn(i) => all.instances[i].of is .Body(.Function(g)) && g == f,
+        )
+            ?? panic("the derive is a root");
+        val given = self.whole_type(all, u.on);
+        val home = all.program.names.declared[u.derive_id].name.copy();
+        val steps = all.program.packages.steps_at(home.at) ?? MOST_STEPS;
+        val what = "the derive `{home.text}` for `{all.program.names.declared[u.on].name.text}`";
+        mut m = Machine.new(steps);
+        self.derive_id = some(u.derive_id);
+        val before = self.failed.len();
+        val found = m.run(&self, all, id, [given.index()], with_runtime: true);
+        self.derive_id = none;
+        match found {
+            ok(number) => ok(self.codes[number].copy()),
+            err(why) => {
+                if why is .Reported | .NotYet || self.failed.len() > before { return err(none); }
+                err(some(why_not(why, what, u.at, steps)))
+            }
+        }
+    }
+
+    /// The type that a derive gets: a declaration with its own parameters as arguments.
+    fn whole_type(mut self, all: Collected, d: Id<Declared>) -> Id<Type> {
+        if self.asked.is_none() { self.asked = some(Solver.new(all.program)); }
+        mut s = self.asked.take() ?? panic("it was made just now");
+        mut those: List<Id<Type>> = [];
+        for q in all.program.params[d] { those.push(s.types.add(.Param(q))); }
+        val is_trait = all.program.items[d] is .Trait(_);
+        val t = s.types.add(if is_trait { .Trait(d, those) } else { .Declared(d, those) });
+        self.asked = some(s);
+        t
+    }
+
+    /// Whether an attribute of the derive that runs is written on a part, and its value: that, or
+    /// the default one. Without a value, there is a message, or the reason is reported elsewhere.
+    fn attribute(mut self, all: Collected, on: PartOf, name: Str) -> (
+        Bool,
+        Result<Id<Data>, Option<Str>>,
+    ) {
+        val derive_id = self.derive_id ?? panic("only a derive reads attributes");
+        val declared = all.program.names.derive_item(derive_id).map_or([], fn(x) => x.attributes);
+        val i = declared.position(fn(a) => a.name.text == name) ?? return (false, err(none));
+        if self.asked.is_none() { self.asked = some(Solver.new(all.program)); }
+        val s = self.asked.take() ?? panic("it was made just now");
+        val d = declared_in(s, on.t);
+        self.asked = some(s);
+        val reads = d.map_or(
+            false,
+            fn(x) => all.program.names.derives_on(all.program.packages, x).contains(derive_id),
+        );
+        val part = PartOfItem { variant: on.variant, field: on.field };
+        val written = if reads && d is some(x) {
+            all.program.names.parts_with_attributes(x).position(
+                fn(q) => q.0 == part && q.1.any(fn(a) => a.name.text == name),
+            )
+        } else {
+            none
+        };
+        val of: BodyOf = match (written, d) {
+            (some(k), some(x)) => .Attribute(x, k, derive_id, i),
+            _ if declared[i].default.is_some() => .AttributeDefault(derive_id, i),
+            // The missing attribute is reported.
+            _ if reads => return (false, err(none)),
+            _ => {
+                val shown = self.type_text(all, on.t);
+                val message = "`{shown}` doesn't use this derive, so it has no attribute `{name}`";
+                return (false, err(some(message)));
+            }
+        };
+        val id = all.computed_for(of) ?? return (written.is_some(), err(none));
+        val data = self.value_of(all, id);
+        (written.is_some(), if self.failed.contains(id) { err(none) } else { ok(data) })
+    }
+}
