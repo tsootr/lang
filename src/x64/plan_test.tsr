@@ -1,0 +1,203 @@
+import ~/base.{Id, Table};
+import ~/lir.{Address, Block, CallSite, End, Function, quiet_site, Step, Word};
+
+/// A function with these blocks, each with its parameters. `count` is that of the words.
+fn function(count: Int, own blocks: List<(List<Int>, List<Step>, End)>) -> Function {
+    mut words: Table<Word> = Table.new();
+    for _ in 0..count { _ = words.add(Word { kind: .Whole }); }
+    mut all: Table<Block> = Table.new();
+    for (params, steps, end) in blocks {
+        _ = all.add(Block {
+            params: params.map(fn(n) => words.id(n)),
+            steps: steps.copy(),
+            end: end.copy(),
+        });
+    }
+    Function {
+        name: "f",
+        slots: Table.new(),
+        words,
+        blocks: all,
+        is_checked: false,
+        is_small: false,
+        is_hidden: false,
+        unfixed: [],
+        named: [],
+        reports: [],
+        unknown: [],
+    }
+}
+
+/// So many names of words, and so many of blocks.
+fn names(words: Int, blocks: Int) -> (List<Id<Word>>, List<Id<Block>>) {
+    val f = function(words, List.from_fn(blocks, fn(_) => ([], [], .Nowhere)));
+    (f.words.ids(), f.blocks.ids())
+}
+
+/// A call of the code in a word.
+fn call(code: Id<Word>, to: Option<Id<Word>>, after: Option<Id<Block>>) -> Step => .Call(
+    to,
+    callee: .At(code),
+    arguments: [],
+    site: CallSite { after, ..quiet_site() },
+);
+
+test "a register is free after the last use of its word" {
+    val (w, _) = names(4, 1);
+    val f = function(
+        4,
+        [
+            (
+                [],
+                [
+                    .Arguments([w[0]]),
+                    .Compute(w[1], w[0], .Add, w[0]),
+                    .Compute(w[2], w[1], .Xor, w[1]),
+                    .Compute(w[3], w[2], .Or, w[2]),
+                ],
+                .Return(some(w[3])),
+            ),
+        ],
+    );
+    val p = plan(f);
+    // All four take the one in which the argument comes.
+    expect(
+        w.map(fn(x) => p.registers[x].map(fn(r) => POOL[r] == .Rdi)) == List.filled(some(true), 4),
+    );
+    expect(!w.any(fn(x) => p.is_stored[x]));
+}
+
+test "words that are needed at the same time have different registers" {
+    val (w, _) = names(5, 1);
+    val f = function(
+        5,
+        [
+            (
+                [],
+                [
+                    .Arguments([w[0], w[1]]),
+                    .Compute(w[2], w[0], .Add, w[1]),
+                    .Compute(w[3], w[2], .Add, w[0]),
+                    .Compute(w[4], w[3], .Add, w[1]),
+                ],
+                .Return(some(w[4])),
+            ),
+        ],
+    );
+    val p = plan(f);
+    val r = w.map(fn(x) => p.registers[x] ?? panic("each has one"));
+    expect(r[0] != r[1] && r[1] != r[2] && r[0] != r[2]);
+}
+
+test "no register survives a call" {
+    val (w, b) = names(5, 1);
+    val f = function(
+        5,
+        [
+            (
+                [],
+                [
+                    .Arguments([w[0], w[1]]),
+                    call(w[1], some(w[2]), none),
+                    .Compute(w[3], w[0], .Add, w[0]),
+                    .Compute(w[4], w[3], .Add, w[2]),
+                ],
+                .Return(some(w[4])),
+            ),
+        ],
+    );
+    val p = plan(f);
+    // The first one is loaded again. The second one is needed by the call only.
+    expect(p.is_stored[w[0]] && !p.is_stored[w[1]] && !p.is_stored[w[2]]);
+    expect(p.again.get((b[0], 1)).map(fn(all) => all.copy()) == some([w[0]]));
+}
+
+test "a word that is needed only after a call takes no register from another one" {
+    val (w, _) = names(6, 1);
+    // The second word is made while the first one is still needed.
+    val f = function(
+        6,
+        [
+            (
+                [],
+                [
+                    .Arguments([w[0]]),
+                    .Compute(w[1], w[0], .Add, w[0]),
+                    .Compute(w[2], w[0], .Add, w[1]),
+                    .Compute(w[3], w[0], .Add, w[2]),
+                    call(w[3], none, none),
+                    .Compute(w[4], w[1], .Add, w[1]),
+                    .Compute(w[5], w[4], .Add, w[1]),
+                ],
+                .Return(some(w[5])),
+            ),
+        ],
+    );
+    val p = plan(f);
+    expect(p.registers[w[1]].is_some() && p.is_stored[w[1]]);
+    expect(p.registers[w[1]] != p.registers[w[0]]);
+}
+
+test "a word is loaded again where a panic arrives" {
+    val (w, b) = names(3, 3);
+    val f = function(
+        3,
+        [
+            ([], [.Arguments([w[0], w[1]])], .Goto(b[1], [])),
+            // The loop makes the word worth a register.
+            (
+                [],
+                [
+                    .Compute(w[2], w[0], .Add, w[0]),
+                    .Store(to: Address { base: .Word(w[1]), offset: 0 }, from: w[2], width: .Eight),
+                    call(w[1], none, some(b[2])),
+                    .Store(to: Address { base: .Word(w[1]), offset: 0 }, from: w[0], width: .Eight),
+                    .Store(to: Address { base: .Word(w[1]), offset: 0 }, from: w[0], width: .Eight),
+                ],
+                .If(w[0], then: b[1], other: b[1]),
+            ),
+            ([], [], .Return(some(w[0]))),
+        ],
+    );
+    val p = plan(f);
+    expect(p.registers[w[0]].is_some() && p.is_stored[w[0]]);
+    expect(p.landing[b[2]] == [w[0]]);
+    expect(p.order == b);
+}
+
+test "a jump takes the answer of a comparison from the flags" {
+    val (w, b) = names(4, 3);
+    val steps: List<Step> = [
+        .Arguments([w[0]]),
+        .Number(w[1], 7),
+        .Compare(w[2], w[0], .Less, w[1], signed: true),
+        // A known number has no instruction.
+        .Number(w[3], 1),
+    ];
+    val ends: List<(List<Int>, List<Step>, End)> = [
+        ([], [], .Return(some(w[3]))),
+        ([], [], .Return(some(w[0]))),
+    ];
+    mut all = ends.copy();
+    all.insert(([], steps, .If(w[2], then: b[1], other: b[2])), at: 0);
+    val p = plan(function(4, all));
+    expect(p.flags.contains(w[2]) && p.registers[w[2]] == none);
+    expect(p.known.get(w[1]).map(fn(n) => n + 0) == some(7) && p.registers[w[1]] == none);
+}
+
+test "an answer that is needed again isn't only in the flags" {
+    val (w, b) = names(2, 3);
+    val f = function(
+        2,
+        [
+            (
+                [],
+                [.Arguments([w[0]]), .Compare(w[1], w[0], .Less, w[0], signed: true)],
+                .If(w[1], then: b[1], other: b[2]),
+            ),
+            ([], [], .Return(some(w[1]))),
+            ([], [], .Return(some(w[0]))),
+        ],
+    );
+    expect(!plan(f).flags.contains(w[1]));
+}

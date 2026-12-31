@@ -1,0 +1,383 @@
+import ~/base.{Along, Bits, Id, in_order, Run};
+import ~/lir.{Block, Function, Step, Word};
+
+// Which words have a register in a release build.
+//
+// A word has at most one register, and only where it is needed: from where it is made, or loaded
+// again, to where it is used last. The same register can belong to another word before and after.
+//
+// No register survives a call. So a word that is needed after one is also stored in its place in the
+// frame, once, when it is made. After the call, it is loaded again if it is used before the next
+// one. The same is done at the start of a block where a panic arrives, because it comes with other
+// registers.
+//
+// The words that save the most loads and stores choose first, and each loop around one counts ten
+// times.
+//
+// A known number has neither a register nor a place. It is a part of the instruction that uses it.
+
+/// The registers for whole numbers that words can have. `rax`, `rcx` and `rdx` are for the work
+/// within one step, and `rbx` is kept for C.
+val POOL: List<Register> = [.Rsi, .Rdi, .R8, .R9, .R10, .R11, .R12, .R13, .R14, .R15];
+/// How many registers for floats words can have. They begin after the two for the work within one
+/// step, and the last one is for moves in a circle.
+val FLOAT_POOL: Int = 13;
+
+/// Where the words of a function are.
+struct Plan {
+    /// The blocks in the order of the code. Those that only a panic needs come last.
+    order: List<Id<Block>>,
+    /// The known numbers.
+    known: Map<Id<Word>, Int>,
+    /// The words that only the jump right after them needs. The flags of the processor hold them.
+    flags: Set<Id<Word>>,
+    /// Whether something uses a word.
+    is_used: Along<Word, Bool>,
+    /// The position of the register in its pool.
+    registers: Along<Word, Option<Int>>,
+    /// Whether a word with a register is also stored when it is made.
+    is_stored: Along<Word, Bool>,
+    /// The words to load again after a step.
+    again: Map<(Id<Block>, Int), List<Id<Word>>>,
+    /// The words to load at the start of a block where a panic arrives.
+    landing: Along<Block, List<Id<Word>>>,
+    /// The words that are in their registers at the start of a block.
+    inside: Along<Block, List<Id<Word>>>,
+}
+
+/// Whether no register keeps its word during this step.
+fn crosses(s: Step) -> Bool => match s {
+    .Call(_, _, _, _) | .System(_, _) | .CompareWide(_, _, _) => true,
+    _ => false,
+};
+
+/// Where a word is made.
+@derive(Plain, Eq)
+struct Made {
+    block: Id<Block>,
+    /// The position of the step, or `none` for a parameter of the block.
+    step: Option<Int>,
+}
+
+/// Where a word has to be in a register.
+struct Way {
+    word: Id<Word>,
+    /// How many loads and stores it saves.
+    gain: Int,
+    /// The positions, two for each step: where it reads, and where it writes.
+    runs: List<Run>,
+    again: List<(Id<Block>, Int)>,
+    landing: List<Id<Block>>,
+    inside: List<Id<Block>>,
+}
+
+/// What is known about a function before a word has a register.
+struct Look {
+    /// The position of the start of each block. The step `n` is at `2 (n + 1)` after it.
+    starts: Along<Block, Int>,
+    /// The ways into each block: the block they come from, and how many of its steps have run.
+    from: Along<Block, List<(Id<Block>, Int)>>,
+    /// The steps of each block that no register survives.
+    crossings: Along<Block, List<Int>>,
+    /// How often a block runs, roughly.
+    weights: Along<Block, Int>,
+    /// Whether a panic arrives at a block.
+    lands: Along<Block, Bool>,
+    made: Along<Word, Option<Made>>,
+    uses: Along<Word, List<(Id<Block>, Int)>>,
+    /// The last word that was needed at the start of a block.
+    seen: Along<Block, Option<Id<Word>>>,
+    /// The work that is left. A huge function gets registers only for the words that matter most.
+    left: Int,
+}
+
+/// Chooses the registers.
+fn plan(f: Function) -> Plan {
+    val (order, usual) = laid_out(f);
+    mut l = look(f, order, usual);
+    val known = known_numbers(f, order);
+    val flags = only_flags(f, order, l, known);
+    mut p = Plan {
+        order: order.copy(),
+        known,
+        flags,
+        is_used: Along.new(f.words, fn(w, _) => !l.uses[w].is_empty()),
+        registers: Along.new(f.words, fn(_, _) => none),
+        is_stored: Along.new(f.words, fn(_, _) => false),
+        again: [:],
+        landing: Along.new(f.blocks, fn(_, _) => []),
+        inside: Along.new(f.blocks, fn(_, _) => []),
+    };
+    mut wanted: List<(Int, Int, Id<Word>)> = [];
+    for w in f.words.ids() {
+        if p.known.contains_key(w) || p.flags.contains(w) || l.made[w].is_none() { continue; }
+        val weight = l.uses[w].map(fn((b, _)) => l.weights[b]).sum();
+        if weight > 0 { wanted.push((-weight, w.index(), w)); }
+    }
+    wanted.sort_by_key(fn(x) => (x.0, x.1));
+    mut ways: List<Way> = [];
+    for (_, _, w) in wanted {
+        val way = l.way(w) ?? break;
+        if way.gain > 0 { ways.push(way); }
+    }
+    ways.sort_by_key(fn(w) => (-w.gain, w.word.index()));
+    val end = 2 * order.map(fn(b) => f.blocks[b].steps.len() + 2).sum();
+    mut taken = List.from_fn(POOL.len(), fn(_) => Bits.new(end));
+    mut taken_floats = List.from_fn(FLOAT_POOL, fn(_) => Bits.new(end));
+    // `Move` needs two registers of its own.
+    for b in order {
+        for n, s in f.blocks[b].steps.enumerate() {
+            if s is .Move(_, _, _) {
+                val at = l.starts[b] + 2 * n + 3;
+                for r in [0, 1] { taken[r].insert(at); }
+            }
+        }
+    }
+    val (asked, partners) = wishes(f, order);
+    for way in ways {
+        val w = way.word;
+        mut first = asked[w].copy();
+        for other in partners[w] { if p.registers[other] is some(r) { first.push(r); } }
+        val found = if f.words[w].kind == .Whole {
+            free_register(taken, first, way.runs)
+        } else {
+            free_register(taken_floats, first, way.runs)
+        };
+        val r = found ?? continue;
+        for run in way.runs {
+            if f.words[w].kind == .Whole {
+                taken[r].set(run, is_in: true);
+            } else {
+                taken_floats[r].set(run, is_in: true);
+            }
+        }
+        p.registers[w] = some(r);
+        p.is_stored[w] = !way.again.is_empty() || !way.landing.is_empty();
+        for at in way.again {
+            mut those = p.again.get(at).map_or([], fn(all) => all.copy());
+            those.push(w);
+            p.again[at] = those;
+        }
+        for b in way.landing { p.landing[b].push(w); }
+        for b in way.inside { p.inside[b].push(w); }
+    }
+    p
+}
+
+/// The first register that is free in all these places. Those in `first` save a move.
+fn free_register(taken: List<Bits>, first: List<Int>, runs: List<Run>) -> Option<Int> {
+    for r in first {
+        if r < taken.len() && !runs.any(fn(run) => taken[r].has_any(run)) { return some(r); }
+    }
+    (0..taken.len()).find(fn(r) => !runs.any(fn(run) => taken[r].has_any(run)))
+}
+
+/// The registers in which a word comes or has to go, and the words that it is copied to or from.
+fn wishes(f: Function, order: List<Id<Block>>) -> (
+    Along<Word, List<Int>>,
+    Along<Word, List<Id<Word>>>,
+) {
+    mut asked: Along<Word, List<Int>> = Along.new(f.words, fn(_, _) => []);
+    mut partners: Along<Word, List<Id<Word>>> = Along.new(f.words, fn(_, _) => []);
+    for b in order {
+        for s in f.blocks[b].steps {
+            match s {
+                .Arguments(those) | .Call(_, _, those, _) => {
+                    val (all, _) = passed(those.map(fn(w) => f.words[w].kind));
+                    for (w, to) in those.zip(all) {
+                        match to {
+                            .In(r) => {
+                                if POOL.position(fn(x) => x == r) is some(n) { asked[w].push(n); }
+                            }
+                            .InFloat(x) => { if x.0 >= 2 { asked[w].push(x.0 - 2); } }
+                            .OnStack(_) => {}
+                        }
+                    }
+                }
+                .Compute(to, left, _, _) | .Checked(to, _, left, _, _, _) => {
+                    partners[to].push(left);
+                    partners[left].push(to);
+                }
+                _ => {}
+            }
+        }
+        if f.blocks[b].end is .Goto(to, given) {
+            for (param, w) in f.blocks[to].params.zip(given) {
+                partners[param].push(w);
+                partners[w].push(param);
+            }
+        }
+    }
+    (asked, partners)
+}
+
+/// The whole numbers that are written in the program.
+fn known_numbers(f: Function, order: List<Id<Block>>) -> Map<Id<Word>, Int> {
+    mut known: Map<Id<Word>, Int> = [:];
+    for b in order {
+        for s in f.blocks[b].steps {
+            if s is .Number(w, n) && f.words[w].kind == .Whole { known[w] = n; }
+        }
+    }
+    known
+}
+
+/// The words that are made right before the only jump that needs them.
+fn only_flags(f: Function, order: List<Id<Block>>, l: Look, known: Map<Id<Word>, Int>) -> Set<
+    Id<Word>,
+> {
+    mut found: Set<Id<Word>> = Set.new();
+    for b in order {
+        val w = match f.blocks[b].end {
+            .If(w, _, _) => w,
+            _ => continue,
+        };
+        if l.uses[w].len() != 1 { continue; }
+        // A known number has no instruction.
+        val last = f.blocks[b].steps.reversed().find(
+            fn(s) => !s.makes().any(fn(x) => known.contains_key(x)),
+        );
+        val is_right_before = match last {
+            some(.Checked(_, failed, _, _, _, _)) => failed == w,
+            some(.Compare(to, left, c, _, _)) => {
+                // Two flags say whether floats are equal.
+                to == w && (f.words[left].kind == .Whole || c != .Equal && c != .NotEqual)
+            }
+            _ => false,
+        };
+        if is_right_before { _ = found.insert(w); }
+    }
+    found
+}
+
+/// The blocks that are reached, in the order of the code, and how many of them aren't only for a
+/// panic. Those come first.
+fn laid_out(f: Function) -> (List<Id<Block>>, Int) {
+    val first = f.blocks.ids()[0];
+    val all = in_order(f.blocks, first, fn(b) => f.blocks[b].leads_to());
+    mut is_rare: Along<Block, Bool> = Along.new(f.blocks, fn(_, _) => false);
+    mut placed: Along<Block, Bool> = Along.new(f.blocks, fn(_, _) => false);
+    // The usual blocks that go on with each one.
+    mut is_usual: Along<Block, Bool> = Along.new(f.blocks, fn(b, _) => b == first);
+    for b in all {
+        // A block that a loop leads back to was placed after the one before the loop.
+        is_rare[b] = !is_usual[b] || f.blocks[b].end is .Nowhere && b != first;
+        placed[b] = true;
+        if !is_rare[b] { for to in f.blocks[b].end.next() { is_usual[to] = true; } }
+    }
+    mut order = all.filter(fn(b) => !is_rare[b]);
+    val usual = order.len();
+    order.extend(all.filter(fn(b) => is_rare[b]));
+    (order, usual)
+}
+
+/// Goes through the function once.
+fn look(f: Function, order: List<Id<Block>>, usual: Int) -> Look {
+    mut l = Look {
+        starts: Along.new(f.blocks, fn(_, _) => 0),
+        from: Along.new(f.blocks, fn(_, _) => []),
+        crossings: Along.new(f.blocks, fn(_, _) => []),
+        weights: weights(f, order, usual),
+        lands: Along.new(f.blocks, fn(_, _) => false),
+        made: Along.new(f.words, fn(_, _) => none),
+        uses: Along.new(f.words, fn(_, _) => []),
+        seen: Along.new(f.blocks, fn(_, _) => none),
+        left: 10_000,
+    };
+    mut at = 0;
+    for b in order {
+        val count = f.blocks[b].steps.len();
+        l.starts[b] = at;
+        at += 2 * (count + 2);
+        l.left += 40 * (count + 1);
+        for w in f.blocks[b].params { l.made[w] = some(Made { block: b, step: none }); }
+        for n, s in f.blocks[b].steps.enumerate() {
+            for w in s.uses() { l.uses[w].push((b, n)); }
+            for w in s.makes() { l.made[w] = some(Made { block: b, step: some(n) }); }
+            if s.after() is some(to) {
+                l.lands[to] = true;
+                l.from[to].push((b, n));
+            }
+            if crosses(s) { l.crossings[b].push(n); }
+        }
+        for w in f.blocks[b].end.uses() { l.uses[w].push((b, count)); }
+        for to in f.blocks[b].end.next() { l.from[to].push((b, count)); }
+    }
+    l
+}
+
+/// How often each block runs, roughly: ten times more for each loop around it, and never if only a
+/// panic gets there.
+fn weights(f: Function, order: List<Id<Block>>, usual: Int) -> Along<Block, Int> {
+    mut at: Along<Block, Int> = Along.new(f.blocks, fn(_, _) => order.len());
+    for n, b in order.enumerate() { at[b] = n; }
+    // Where the last jump back to each block is.
+    mut ends: List<Int> = List.filled(-1, usual);
+    for n in 0..usual {
+        for to in f.blocks[order[n]].end.next() { if at[to] <= n { ends[at[to]] = n; } }
+    }
+    mut all: Along<Block, Int> = Along.new(f.blocks, fn(_, _) => 0);
+    mut open: List<Int> = [];
+    for n in 0..usual {
+        open.retain(fn(end) => end >= n);
+        if ends[n] >= 0 { open.push(ends[n]); }
+        all[order[n]] = 10.pow(open.len().min(6));
+    }
+    all
+}
+
+impl Look {
+    /// Goes back from each use to where the register gets the word. `none` if that takes too long.
+    fn way(mut self, w: Id<Word>) -> Option<Way> {
+        val made = try self.made[w];
+        mut way = Way { word: w, gain: 0, runs: [], again: [], landing: [], inside: [] };
+        mut work = self.uses[w].copy();
+        // Without a register, every use loads the word, and it is stored when it is made.
+        val making = self.making(made);
+        way.gain = making + work.map(fn((b, _)) => self.weights[b]).sum();
+        // From where to where it is in the register.
+        mut segments: Map<Int, Int> = [:];
+        while work.pop() is some((b, n)) {
+            self.left -= 1;
+            if self.left < 0 { return none; }
+            val start = self.starts[b];
+            val end = start + 2 * (n + 1) + 1;
+            val call = self.crossings[b].reversed().find(fn(c) => c < n);
+            val first = match (made.step, call) {
+                (some(d), _) if made.block == b && d < n && (call ?? -1) <= d => start + 2 * d + 3,
+                (_, some(c)) => {
+                    if !way.again.contains((b, c)) { way.again.push((b, c)); }
+                    start + 2 * c + 3
+                }
+                _ => {
+                    if self.seen[b] != some(w) {
+                        self.seen[b] = some(w);
+                        way.inside.push(b);
+                        if self.lands[b] {
+                            way.landing.push(b);
+                        } else if made != (Made { block: b, step: none }) {
+                            self.left -= self.from[b].len();
+                            work.extend(self.from[b].copy());
+                        }
+                    }
+                    start
+                }
+            };
+            segments[first] = (segments.get(first) ?? end).max(end);
+        }
+        // It is made in its register, also if it is only needed there after a call.
+        val at = self.starts[made.block] + made.step.map_or(0, fn(d) => 2 * d + 3);
+        segments[at] = (segments.get(at) ?? 0).max(at + 1);
+        for (first, end) in segments { way.runs.push(Run { first, end }); }
+        val loads = way.again.map(fn((b, _)) => self.weights[b]).sum();
+        way.gain -= loads + way.landing.map(fn(b) => self.weights[b]).sum();
+        if !way.again.is_empty() || !way.landing.is_empty() { way.gain -= making; }
+        some(way)
+    }
+
+    /// How often a word is made.
+    fn making(self, made: Made) -> Int => match made.step {
+        some(_) => self.weights[made.block],
+        none => self.from[made.block].map(fn((b, _)) => self.weights[b]).sum(),
+    };
+}

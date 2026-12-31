@@ -1,0 +1,950 @@
+import ~/base.{Along, Id, round_up};
+import ~/check.{Comparison};
+import ~/lir.{
+    Address,
+    Block,
+    Conversion,
+    End,
+    Function,
+    Kind,
+    Operation,
+    Slot,
+    Step,
+    UNASKED,
+    Width,
+    Word,
+};
+
+// The code of a function in a release build. `plan.tsr` says which words are in registers. All
+// others are in the frame, as in a debug build.
+//
+// Within a step, every operand is read before a result is written, because both can have the same
+// register.
+
+/// The register that a call goes to when the address is a word. No argument is there.
+val CALLEE: Register = .R11;
+/// Where a float waits while others move in a circle.
+val WAITING = FloatRegister(15);
+
+/// Where a word is.
+@derive(Plain, Eq)
+enum Spot {
+    In(Register),
+    InFloat(FloatRegister),
+    /// So far from `rbp`.
+    Frame(Int),
+    /// It is this number.
+    Known(Int),
+}
+
+/// Calls the limit from a loop: where that is, where the loop goes on, and the words that are in
+/// their registers there.
+struct AskAgain { full: Id<Label>, again: Id<Label>, inside: List<Id<Word>> }
+
+/// Writes one function.
+struct Fast {
+    a: Assembler,
+    kinds: Along<Word, Kind>,
+    params: Along<Block, List<Id<Word>>>,
+    plan: Plan,
+    /// Where each slot begins, counted from `rbp`.
+    slots: Along<Slot, Int>,
+    /// The place of each word in the frame, if it has one.
+    homes: Along<Word, Int>,
+    blocks: Along<Block, Id<Label>>,
+    /// The size of the frame.
+    size: Int,
+    /// What the flags say about a word that only the next jump needs.
+    flags: Option<Condition>,
+    /// The blocks where a panic arrives.
+    arrivals: Set<Id<Block>>,
+    /// Whether the frame is there already.
+    has_frame: Bool,
+}
+
+/// The machine code of one function in a release build. `has_tasks` is that of `compile`.
+pub fn compile_fast(f: Function, has_tasks: Bool) -> Piece {
+    val p = plan(f);
+    mut below = 0;
+    mut homes: Along<Word, Int> = Along.new(f.words, fn(_, _) => 0);
+    for w in f.words.ids() {
+        val is_elsewhere = p.registers[w].is_some() && !p.is_stored[w]
+            || p.known.contains_key(w)
+            || p.flags.contains(w);
+        if !p.is_used[w] || is_elsewhere { continue; }
+        below += 8;
+        homes[w] = -below;
+    }
+    val slots = Along.new(f.slots, fn(_, s) {
+        below = round_up(below + s.size, s.align);
+        -below
+    });
+    mut a = Assembler.new();
+    a.is_short = true;
+    val blocks = Along.new(f.blocks, fn(_, _) => a.label());
+    val size = round_up(below + most_on_stack(f) * 8, 16);
+    val asks = f.is_checked && !f.is_small && (size > UNASKED || calls(f));
+    val asks_in_loops = has_tasks && f.is_checked;
+    val is_hidden = f.is_hidden;
+    val arrivals = f.blocks
+        .ids()
+        .flat_map(fn(b) => f.blocks[b].steps.filter_map(fn(s) => s.after()))
+        .to_set();
+    mut c = Fast {
+        a,
+        kinds: Along.new(f.words, fn(_, w) => w.kind),
+        params: Along.new(f.blocks, fn(_, b) => b.params.copy()),
+        plan: p,
+        slots,
+        homes,
+        blocks,
+        size,
+        flags: none,
+        arrivals,
+        has_frame: false,
+    };
+    c.a.push(.Rbp);
+    c.a.move(to: .Rbp, from: .Rsp);
+    mut ways: List<AskAgain> = [];
+    if asks { ways.push(c.ask([])); }
+    c.has_frame = true;
+    if size > 0 { c.a.address(to: .Rsp, base: .Rsp, offset: -size); }
+    val order = c.plan.order.copy();
+    val loops = if asks_in_loops { loops_in(f, order) } else { Set.new() };
+    for n, b in order.enumerate() {
+        c.a.place(c.blocks[b]);
+        // The runtime comes here with the right `rbp` only.
+        if c.arrivals.contains(b) { c.a.address(to: .Rsp, base: .Rbp, offset: -size); }
+        c.load_again(c.plan.landing[b].copy());
+        if loops.contains(b) {
+            val inside = c.plan.inside[b].copy();
+            ways.push(c.ask(inside));
+        }
+        for i, s in f.blocks[b].steps.enumerate() {
+            c.step(s);
+            if c.plan.again.get((b, i)) is some(those) { c.load_again(those.copy()); }
+        }
+        c.end(f.blocks[b].end, order.get(n + 1));
+    }
+    for way in ways {
+        c.a.place(way.full);
+        // Another task can run now, so no register is safe.
+        for w in way.inside { if !c.plan.is_stored[w] { c.store(w); } }
+        c.a.call(.Limit);
+        c.load_again(way.inside);
+        c.a.jump(way.again);
+    }
+    Piece { is_hidden, ..c.a.finish() }
+}
+
+/// The blocks that a later one in the code or the block itself goes back to.
+fn loops_in(f: Function, order: List<Id<Block>>) -> Set<Id<Block>> {
+    mut seen: Set<Id<Block>> = Set.new();
+    mut found: Set<Id<Block>> = Set.new();
+    for b in order {
+        _ = seen.insert(b);
+        for to in f.blocks[b].end.next() { if seen.contains(to) { _ = found.insert(to); } }
+    }
+    found
+}
+
+impl Fast {
+    /// Compares the stack with its limit. The words in `inside` are in registers here.
+    fn ask(mut self, own inside: List<Id<Word>>) -> AskAgain {
+        val (full, again) = (self.a.label(), self.a.label());
+        self.a.place(again);
+        // Below the limit is room for a small frame. In a loop, the frame is there already.
+        if self.has_frame || self.size <= UNASKED {
+            self.a.compare_local(.Rsp, offset: 0);
+        } else {
+            self.a.address(to: .Rax, base: .Rsp, offset: -self.size);
+            self.a.compare_local(.Rax, offset: 0);
+        }
+        self.a.jump_if(.Below, full);
+        AskAgain { full, again, inside }
+    }
+
+    // ---- Where words are -----------------------------------------------------------
+
+    /// The kind of a word.
+    fn kind(self, w: Id<Word>) -> Kind => self.kinds[w];
+
+    /// Whether a word is a float of 64 bits.
+    fn is_wide_float(self, w: Id<Word>) -> Bool => self.kind(w) == .Float64;
+
+    /// Where a word is.
+    fn spot(self, w: Id<Word>) -> Spot {
+        if self.plan.registers[w] is some(r) {
+            return if self.kind(w) == .Whole {
+                .In(POOL[r])
+            } else {
+                .InFloat(FloatRegister(r + 2))
+            };
+        }
+        if self.plan.known.get(w) is some(n) { return .Known(n); }
+        .Frame(self.homes[w])
+    }
+
+    /// The number that a word is, if an instruction can have it.
+    fn part(self, w: Id<Word>) -> Option<Int> => match self.spot(w) {
+        .Known(n) if fits(n) => some(n),
+        _ => none,
+    };
+
+    /// Copies a whole word. Between two places in the frame, it uses `rcx`.
+    fn bring(mut self, to: Spot, from: Spot) -> () {
+        if to == from { return; }
+        match (to, from) {
+            (.In(r), .In(x)) => self.a.move(to: r, from: x),
+            (.In(r), .Frame(at)) => self.a.load(r, base: .Rbp, offset: at),
+            (.In(r), .Known(n)) => self.a.short_number(r, n),
+            (.In(r), .InFloat(x)) => self.a.float_to_bits(r, x, wide: true),
+            (.InFloat(r), .InFloat(x)) => self.a.move_float(r, x),
+            (.InFloat(r), .Frame(at)) => {
+                self.a.load_float(r, base: .Rbp, offset: at, wide: true);
+            }
+            (.InFloat(r), .In(x)) => self.a.bits_to_float(r, x),
+            (.Frame(at), .In(x)) => self.a.store(base: .Rbp, offset: at, from: x),
+            (.Frame(at), .InFloat(x)) => {
+                self.a.store_float(base: .Rbp, offset: at, from: x, wide: true);
+            }
+            (.Frame(at), .Known(n)) if fits(n) => {
+                self.a.store_known(base: .Rbp, offset: at, n, width: .Eight);
+            }
+            (.Frame(_), _) | (.InFloat(_), .Known(_)) => {
+                self.bring(.In(.Rcx), from);
+                self.bring(to, .In(.Rcx));
+            }
+            (.Known(_), _) => panic("a known number doesn't change"),
+        }
+    }
+
+    /// Copies words that move at the same time. Those in a circle use `rax` or a register for
+    /// floats that no word has.
+    fn copy_all(mut self, own moves: List<(Spot, Spot)>) -> () {
+        moves.retain(fn(m) => m.0 != m.1);
+        while !moves.is_empty() {
+            // Nobody needs what is there now.
+            val ready = moves.position(fn(m) => !moves.any(fn(other) => other.1 == m.0));
+            if ready is some(n) {
+                val (to, from) = moves.remove(n);
+                self.bring(to, from);
+                continue;
+            }
+            val from = moves[0].1;
+            val free: Spot = if from is .InFloat(_) { .InFloat(WAITING) } else { .In(.Rax) };
+            self.bring(free, from);
+            for n in 0..moves.len() { if moves[n].1 == from { moves[n].1 = free; } }
+        }
+    }
+
+    /// Copies a word into a register that belongs to no other word now.
+    fn into(mut self, r: Register, w: Id<Word>) -> () {
+        self.bring(.In(r), self.spot(w));
+    }
+
+    /// The register that has a word: its own one, or `through`.
+    fn whole(mut self, w: Id<Word>, through: Register) -> Register {
+        if self.spot(w) is .In(r) { return r; }
+        self.into(through, w);
+        through
+    }
+
+    /// The same for a float.
+    fn float(mut self, w: Id<Word>, through: FloatRegister) -> FloatRegister {
+        val spot = self.spot(w);
+        if spot is .InFloat(r) { return r; }
+        self.bring(.InFloat(through), spot);
+        through
+    }
+
+    /// The register in which a word is made: its own one, or `through`.
+    fn target(self, w: Id<Word>, through: Register) -> Register => match self.spot(w) {
+        .In(r) => r,
+        _ => through,
+    };
+
+    /// The same for a float.
+    fn float_target(self, w: Id<Word>) -> FloatRegister => match self.spot(w) {
+        .InFloat(r) => r,
+        _ => X0,
+    };
+
+    /// A word is made, and is here now.
+    fn made(mut self, w: Id<Word>, from: Spot) -> () {
+        if !self.plan.is_used[w] || self.plan.flags.contains(w) { return; }
+        self.bring(self.spot(w), from);
+        if self.plan.is_stored[w] { self.store(w); }
+    }
+
+    /// Stores a word with a register in its place.
+    fn store(mut self, w: Id<Word>) -> () {
+        self.bring(.Frame(self.homes[w]), self.spot(w));
+    }
+
+    /// Loads words into their registers.
+    fn load_again(mut self, those: List<Id<Word>>) -> () {
+        for w in those { self.bring(self.spot(w), .Frame(self.homes[w])); }
+    }
+
+    /// The register and the offset with which an address is reached. It uses `through` if the
+    /// address has no register.
+    fn reach(mut self, address: Address, through: Register) -> (Register, Int) {
+        val symbol: Symbol = match address.base {
+            .Slot(s) => return (.Rbp, self.slots[s] + address.offset),
+            .Word(w) => return (self.whole(w, through), address.offset),
+            .Data(d) => .Data(d),
+            .Code(id) => .Instance(id),
+            .Fixed(which) => .Fixed(which),
+            .Import(n) => .Import(n),
+            .Calls => .Sites,
+        };
+        self.a.address_of(through, symbol);
+        (through, address.offset)
+    }
+
+    /// Puts an address into a register.
+    fn address_into(mut self, r: Register, address: Address) -> () {
+        val (base, offset) = self.reach(address, r);
+        if offset != 0 {
+            self.a.address(to: r, base, offset);
+        } else if r != base {
+            self.a.move(to: r, from: base);
+        }
+    }
+
+    // ---- Steps -----------------------------------------------------------------------
+
+    /// The instructions of one step.
+    fn step(mut self, s: Step) -> () {
+        match s {
+            .Arguments(those) => self.receive(those),
+            .Number(to, value) => {
+                if self.kind(to) == .Whole { return; }
+                self.a.short_number(.Rax, value);
+                self.made(to, .In(.Rax));
+            }
+            .AddressOf(to, address) => {
+                val r = self.target(to, .Rax);
+                self.address_into(r, address);
+                self.made(to, .In(r));
+            }
+            .Load(to, from, width, signed) | .LoadNow(to, from, width, signed) => {
+                val (base, offset) = self.reach(from, .Rcx);
+                if self.kind(to) == .Whole {
+                    val r = self.target(to, .Rax);
+                    self.a.load_number(r, base, offset, width, signed);
+                    self.made(to, .In(r));
+                } else {
+                    val r = self.float_target(to);
+                    self.a.load_float(r, base, offset, wide: width == .Eight);
+                    self.made(to, .InFloat(r));
+                }
+            }
+            .Store(to, from, width) => {
+                val (base, offset) = self.reach(to, .Rcx);
+                if self.kind(from) != .Whole {
+                    val x = self.float(from, X0);
+                    self.a.store_float(base, offset, x, wide: width == .Eight);
+                } else if self.part(from) is some(n) {
+                    self.a.store_known(base, offset, n, width);
+                } else {
+                    val r = self.whole(from, .Rax);
+                    self.a.store_number(base, offset, r, width);
+                }
+            }
+            .Copy(to, from, size) => self.copy_memory(to, from, size),
+            .Move(to, from, count) => {
+                self.copy_all([
+                    (.In(.Rdi), self.spot(to)),
+                    (.In(.Rsi), self.spot(from)),
+                    (.In(.Rcx), self.spot(count)),
+                ]);
+                self.a.copy_bytes();
+            }
+            .Compute(to, left, operation, right) => {
+                if self.kind(to) != .Whole {
+                    return self.calculate_floats(to, left, operation, right);
+                }
+                match operation {
+                    .ShiftLeft | .ShiftRight(_) => self.shift(to, left, operation, right),
+                    .Divide(signed) => {
+                        self.quotient(to, left, right, signed, wants_rest: false);
+                    }
+                    .Remainder(signed) => {
+                        self.quotient(to, left, right, signed, wants_rest: true);
+                    }
+                    _ => {
+                        val r = self.calculate(to, left, operation, right, needs_flags: false);
+                        self.made(to, .In(r));
+                    }
+                }
+            }
+            .Checked(to, failed, left, operation, right, signed) => {
+                val r = if operation == .Multiply && !signed {
+                    val by = self.whole(right, .Rcx);
+                    self.into(.Rax, left);
+                    self.a.multiply_unsigned(by);
+                    Register.Rax
+                } else {
+                    self.calculate(to, left, operation, right, needs_flags: true)
+                };
+                self.flags = some(if signed { .Overflow } else { .Carry });
+                // Copying changes no flag.
+                self.made(to, .In(r));
+                self.keep_flags(failed);
+            }
+            .Compare(to, left, comparison, right, signed) => {
+                if self.kind(left) == .Whole {
+                    self.compare(left, comparison, right, signed);
+                    self.keep_flags(to);
+                } else {
+                    self.compare_two_floats(to, left, comparison, right);
+                }
+            }
+            .Extend(to, of, width, signed) => {
+                val r = self.target(to, .Rax);
+                match self.spot(of) {
+                    // The lowest bytes come first in memory.
+                    .Frame(at) => self.a.load_number(r, .Rbp, at, width, signed),
+                    _ => {
+                        val x = self.whole(of, .Rax);
+                        self.a.widen(to: r, from: x, width, signed);
+                    }
+                }
+                self.made(to, .In(r));
+            }
+            .Convert(to, of, how) => self.turn(to, of, how),
+            .Call(to, callee, arguments, site) => {
+                mut moves = self.for_call(arguments);
+                if callee is .At(w) { moves.push((.In(CALLEE), self.spot(w))); }
+                self.copy_all(moves);
+                val cleanup = site.after.map(fn(b) => self.blocks[b]);
+                match callee {
+                    .Instance(id) => self.a.call_from(.Instance(id), site, cleanup),
+                    .Fixed(which) => self.a.call_from(.Fixed(which), site, cleanup),
+                    .At(_) => self.a.call_at(CALLEE, site, cleanup),
+                }
+                if to is some(w) {
+                    val is_whole = self.kind(w) == .Whole;
+                    self.made(w, if is_whole { .In(.Rax) } else { .InFloat(X0) });
+                }
+            }
+            .Shared(to, at, how, width) => {
+                val base = self.whole(at, .Rdx);
+                match how {
+                    .Swap(w) => {
+                        self.into(.Rax, w);
+                        self.a.at_once([0x87], .Rax, base, width);
+                    }
+                    .Add(w) => {
+                        self.into(.Rax, w);
+                        self.a.at_once([0x0F, 0xC1], .Rax, base, width);
+                    }
+                    .CompareSwap(expected, new) => {
+                        val r = self.whole(new, .Rcx);
+                        self.into(.Rax, expected);
+                        self.a.at_once([0x0F, 0xB1], r, base, width);
+                    }
+                }
+                self.made(to, .In(.Rax));
+            }
+            .CompareWide(at, found, new) => {
+                // The instruction needs four registers, so two addresses wait on the stack.
+                for address in [at, found] {
+                    self.address_into(.Rax, address);
+                    self.a.push(.Rax);
+                }
+                val (base, offset) = self.reach(new, .Rcx);
+                self.a.load(.Rbx, base, offset);
+                self.a.load(.Rcx, base, offset + 8);
+                self.a.pop(.R8);
+                self.a.pop(.R9);
+                self.a.load(.Rax, base: .R8, offset: 0);
+                self.a.load(.Rdx, base: .R8, offset: 8);
+                self.a.compare_swap_wide(.R9, 0);
+                self.a.store(base: .R8, offset: 0, from: .Rax);
+                self.a.store(base: .R8, offset: 8, from: .Rdx);
+            }
+            .Fence => self.a.fence(),
+            .Frame(to) => self.made(to, .In(.Rbp)),
+            .Local(to, offset) => {
+                val r = self.target(to, .Rax);
+                // The second word there is its own address.
+                self.a.load_local(r, offset: 8);
+                self.a.address(to: r, base: r, offset);
+                self.made(to, .In(r));
+            }
+            .Land(frame, to) => {
+                self.into(.Rax, to);
+                self.into(.Rbp, frame);
+                self.a.jump_at(.Rax);
+            }
+            .System(to, arguments) => {
+                // The number goes to `rax`, which the moves can need.
+                mut moves: List<(Spot, Spot)> = [];
+                for (r, w) in SYSTEM.zip(arguments) {
+                    moves.push((.In(if r == .Rax { CALLEE } else { r }), self.spot(w)));
+                }
+                self.copy_all(moves);
+                self.a.move(to: .Rax, from: CALLEE);
+                self.a.system_call();
+                self.made(to, .In(.Rax));
+            }
+        }
+    }
+
+    /// Makes the word that says whether the condition in the flags holds, or leaves it there for
+    /// the next jump.
+    fn keep_flags(mut self, w: Id<Word>) -> () {
+        if self.plan.flags.contains(w) { return; }
+        val holds = self.flags.take() ?? panic("the flags are set");
+        if !self.plan.is_used[w] { return; }
+        self.a.set(.Rax, holds);
+        self.made(w, .In(.Rax));
+    }
+
+    // ---- Whole numbers ---------------------------------------------------------------
+
+    /// Computes with two whole numbers, and gives the register with the result. With
+    /// `needs_flags`, the flags say whether it has too many bits.
+    fn calculate(
+        mut self,
+        to: Id<Word>,
+        left: Id<Word>,
+        operation: Operation,
+        right: Id<Word>,
+        needs_flags: Bool,
+    ) -> Register {
+        val own_one = self.target(to, .Rax);
+        val swaps = operation != .Subtract
+            && (self.part(left).is_some() || self.spot(right) == .In(own_one))
+            && self.spot(left) != .In(own_one);
+        val (x, y) = if swaps { (right, left) } else { (left, right) };
+        // The other side must not be overwritten before it is read.
+        val r = if self.spot(y) == .In(own_one) && self.spot(x) != .In(own_one) {
+            Register.Rax
+        } else {
+            own_one
+        };
+        if self.part(y) is some(n) {
+            if operation == .Multiply {
+                val from = self.whole(x, .Rax);
+                self.a.multiply_number(r, from, n);
+                return r;
+            }
+            if operation == .Add && !needs_flags && self.spot(x) is .In(from) && from != r {
+                self.a.address(to: r, base: from, offset: n);
+                return r;
+            }
+            self.into(r, x);
+            self.a.with_number(
+                match operation {
+                    .Add => .Add,
+                    .Subtract => .Subtract,
+                    .And => .And,
+                    .Or => .Or,
+                    .Xor => .Xor,
+                    _ => panic("another method does this"),
+                },
+                r,
+                n,
+            );
+            return r;
+        }
+        self.into(r, x);
+        val other = self.whole(y, .Rcx);
+        match operation {
+            .Add => self.a.add(r, other),
+            .Subtract => self.a.subtract(r, other),
+            .Multiply => self.a.multiply(r, other),
+            .And => self.a.and(r, other),
+            .Or => self.a.or(r, other),
+            .Xor => self.a.xor(r, other),
+            _ => panic("another method does this"),
+        }
+        r
+    }
+
+    /// Moves the bits of a word.
+    fn shift(mut self, to: Id<Word>, left: Id<Word>, operation: Operation, right: Id<Word>) -> () {
+        val r = self.target(to, .Rax);
+        if self.spot(right) is .Known(n) {
+            self.into(r, left);
+            // The processor looks at six bits only.
+            match operation {
+                .ShiftRight(signed) => self.a.shift_right_by(r, n & 63, signed),
+                _ => self.a.shift_left_by(r, n & 63),
+            }
+        } else {
+            self.into(.Rcx, right);
+            self.into(r, left);
+            match operation {
+                .ShiftRight(signed) => self.a.shift_right(r, signed),
+                _ => self.a.shift_left(r),
+            }
+        }
+        self.made(to, .In(r));
+    }
+
+    /// Divides, and keeps the quotient or the remainder.
+    fn quotient(
+        mut self,
+        to: Id<Word>,
+        left: Id<Word>,
+        right: Id<Word>,
+        signed: Bool,
+        wants_rest: Bool,
+    ) -> () {
+        if self.spot(right) is .Known(by) && by != 0 {
+            self.divide_by(left, by, signed);
+            if !wants_rest { return self.made(to, .In(.Rax)); }
+            // `x - q * by`, with `x` still in `rcx`
+            if fits(by) {
+                self.a.multiply_number(.Rax, .Rax, by);
+            } else {
+                self.a.number(.Rdx, by);
+                self.a.multiply(.Rax, .Rdx);
+            }
+            self.a.subtract(.Rcx, .Rax);
+            return self.made(to, .In(.Rcx));
+        }
+        val by = self.whole(right, .Rcx);
+        self.into(.Rax, left);
+        if signed {
+            self.a.divide(by);
+        } else {
+            self.a.short_number(.Rdx, 0);
+            self.a.divide_unsigned(by);
+        }
+        self.made(to, .In(if wants_rest { .Rdx } else { .Rax }));
+    }
+
+    /// Divides a word by a known number: the quotient is in `rax`, and the word in `rcx`.
+    fn divide_by(mut self, left: Id<Word>, by: Int, signed: Bool) -> () {
+        val bits = by.truncate<UInt>();
+        val size = if signed && by < 0 { UInt(0).wrapping_sub(bits) } else { bits };
+        self.into(.Rcx, left);
+        match if signed { signed_quotient(size) } else { unsigned_quotient(size) } {
+            .Shift(n) => {
+                self.a.move(to: .Rax, from: .Rcx);
+                if n > 0 {
+                    if signed {
+                        // Rounds towards 0.
+                        self.a.shift_right_by(.Rax, 63, signed: true);
+                        self.a.shift_right_by(.Rax, 64 - n, signed: false);
+                        self.a.add(.Rax, .Rcx);
+                    }
+                    self.a.shift_right_by(.Rax, n, signed);
+                }
+            }
+            .High(times, shift) => {
+                self.a.short_number(.Rax, times.truncate<Int>());
+                if signed {
+                    self.a.multiply_wide(.Rcx);
+                    self.one_more_below_zero(shift);
+                } else {
+                    self.a.multiply_unsigned(.Rcx);
+                    self.a.move(to: .Rax, from: .Rdx);
+                    if shift > 0 { self.a.shift_right_by(.Rax, shift, signed: false); }
+                }
+            }
+            .More(times, shift) => {
+                self.a.short_number(.Rax, times.truncate<Int>());
+                if signed {
+                    self.a.multiply_wide(.Rcx);
+                    self.a.add(.Rdx, .Rcx);
+                    self.one_more_below_zero(shift);
+                } else {
+                    self.a.multiply_unsigned(.Rcx);
+                    self.a.move(to: .Rax, from: .Rcx);
+                    self.a.subtract(.Rax, .Rdx);
+                    self.a.shift_right_by(.Rax, 1, signed: false);
+                    self.a.add(.Rax, .Rdx);
+                    if shift > 0 { self.a.shift_right_by(.Rax, shift, signed: false); }
+                }
+            }
+        }
+        if signed && by < 0 { self.a.negate(.Rax); }
+    }
+
+    /// Shifts the upper half of a product into `rax`. For a word below 0, the quotient is one more.
+    fn one_more_below_zero(mut self, shift: Int) -> () {
+        if shift > 0 { self.a.shift_right_by(.Rdx, shift, signed: true); }
+        self.a.move(to: .Rax, from: .Rcx);
+        self.a.shift_right_by(.Rax, 63, signed: false);
+        self.a.add(.Rax, .Rdx);
+    }
+
+    /// Compares two whole numbers, and leaves the answer in the flags.
+    fn compare(
+        mut self,
+        left: Id<Word>,
+        comparison: Comparison,
+        right: Id<Word>,
+        signed: Bool,
+    ) -> () {
+        val swaps = self.part(left).is_some() && self.part(right).is_none();
+        val (x, y) = if swaps { (right, left) } else { (left, right) };
+        val asked: Comparison = if swaps { turned(comparison) } else { comparison };
+        val r = self.whole(x, .Rax);
+        if self.part(y) is some(n) {
+            if n == 0 { self.a.compare_zero(r); } else { self.a.with_number(.Compare, r, n); }
+        } else {
+            val other = self.whole(y, .Rcx);
+            self.a.compare(r, other);
+        }
+        self.flags = some(condition(asked, signed));
+    }
+
+    // ---- Floats ----------------------------------------------------------------------
+
+    /// Computes with two floats.
+    fn calculate_floats(
+        mut self,
+        to: Id<Word>,
+        left: Id<Word>,
+        operation: Operation,
+        right: Id<Word>,
+    ) -> () {
+        val x = self.float(left, X0);
+        val y = self.float(right, X1);
+        val goal = self.float_target(to);
+        val r = if goal == y && goal != x { X0 } else { goal };
+        if r != x { self.a.move_float(r, x); }
+        val opcode = match operation {
+            .Add => 0x58,
+            .Multiply => 0x59,
+            .Subtract => 0x5C,
+            .Divide(_) => 0x5E,
+            _ => panic("floats don't have this operation"),
+        };
+        self.a.floats(opcode, r, y, self.is_wide_float(to));
+        self.made(to, .InFloat(r));
+    }
+
+    /// Compares two floats. One with a `NaN` holds only for `!=`.
+    fn compare_two_floats(
+        mut self,
+        to: Id<Word>,
+        left: Id<Word>,
+        comparison: Comparison,
+        right: Id<Word>,
+    ) -> () {
+        // The processor says "below" for a `NaN` too, but "above" only for numbers.
+        val (first, second, holds): (Id<Word>, Id<Word>, Condition) = match comparison {
+            .Less => (right, left, .Above),
+            .LessEqual => (right, left, .AboveEqual),
+            .Greater => (left, right, .Above),
+            .GreaterEqual => (left, right, .AboveEqual),
+            .Equal => (left, right, .Equal),
+            .NotEqual => (left, right, .NotEqual),
+        };
+        val x = self.float(first, X0);
+        val y = self.float(second, X1);
+        self.a.compare_floats(x, y, self.is_wide_float(left));
+        if comparison != .Equal && comparison != .NotEqual {
+            self.flags = some(holds);
+            return self.keep_flags(to);
+        }
+        self.a.set(.Rax, holds);
+        // `set` has changed no flag.
+        self.a.set(.Rcx, if comparison == .Equal { .Ordered } else { .Unordered });
+        if comparison == .Equal { self.a.and(.Rax, .Rcx); } else { self.a.or(.Rax, .Rcx); }
+        self.made(to, .In(.Rax));
+    }
+
+    /// Makes a word of another kind.
+    fn turn(mut self, to: Id<Word>, of: Id<Word>, how: Conversion) -> () {
+        match how {
+            .Bits => {
+                if self.kind(of) == .Whole {
+                    val r = self.whole(of, .Rax);
+                    return self.made(to, .In(r));
+                }
+                val x = self.float(of, X0);
+                if self.kind(to) != .Whole { return self.made(to, .InFloat(x)); }
+                val r = self.target(to, .Rax);
+                self.a.float_to_bits(r, x, self.is_wide_float(of));
+                self.made(to, .In(r));
+            }
+            .Root => {
+                val x = self.float(of, X0);
+                val r = self.float_target(to);
+                self.a.floats(0x51, r, x, wide: true);
+                self.made(to, .InFloat(r));
+            }
+            // Which instruction it is depends on the size before.
+            .Resize => {
+                val x = self.float(of, X0);
+                val r = self.float_target(to);
+                self.a.floats(0x5A, r, x, self.is_wide_float(of));
+                self.made(to, .InFloat(r));
+            }
+            .ToFloat(signed) => {
+                if signed {
+                    val x = self.whole(of, .Rax);
+                    self.a.to_float(X0, x);
+                } else {
+                    self.into(.Rax, of);
+                    large_to_float(&self.a);
+                }
+                self.made(to, .InFloat(X0));
+            }
+            .ToWhole => {
+                val x = self.float(of, X0);
+                val r = self.target(to, .Rax);
+                self.a.to_whole(r, x);
+                self.made(to, .In(r));
+            }
+        }
+    }
+
+    // ---- Memory ------------------------------------------------------------------------
+
+    /// Copies memory of a known size, as many bytes at a time as there are.
+    fn copy_memory(mut self, to: Address, from: Address, size: Int) -> () {
+        val (to_base, to_offset) = self.reach(to, .Rdx);
+        val (from_base, from_offset) = self.reach(from, .Rcx);
+        mut done = 0;
+        while done < size {
+            val left = size - done;
+            if left >= 16 {
+                self.a.sixteen(X0, from_base, from_offset + done, is_load: true);
+                self.a.sixteen(X0, to_base, to_offset + done, is_load: false);
+                done += 16;
+                continue;
+            }
+            val width: Width = if left >= 8 {
+                .Eight
+            } else if left >= 4 {
+                .Four
+            } else if left >= 2 {
+                .Two
+            } else {
+                .One
+            };
+            self.a.load_number(.Rax, from_base, from_offset + done, width, signed: false);
+            self.a.store_number(to_base, to_offset + done, .Rax, width);
+            done += width.size();
+        }
+    }
+
+    // ---- Calls and jumps -----------------------------------------------------------------
+
+    /// Takes the arguments of this function from where the caller has put them.
+    fn receive(mut self, those: List<Id<Word>>) -> () {
+        val (all, _) = passed(those.map(fn(w) => self.kind(w)));
+        mut moves: List<(Spot, Spot)> = [];
+        for (w, from) in those.zip(all) {
+            if !self.plan.is_used[w] { continue; }
+            val here: Spot = match from {
+                .In(r) => .In(r),
+                .InFloat(x) => .InFloat(x),
+                .OnStack(n) => .Frame(16 + 8 * n),
+            };
+            moves.push((self.spot(w), here));
+        }
+        // `rcx` can have an argument, and moves within the frame use it.
+        val (within, others) = (
+            moves.filter(fn(m) => m.0 is .Frame(_) && m.1 is .Frame(_)),
+            moves.filter(fn(m) => !(m.0 is .Frame(_) && m.1 is .Frame(_))),
+        );
+        self.copy_all(others);
+        self.copy_all(within);
+        for w in those { if self.plan.is_stored[w] { self.store(w); } }
+    }
+
+    /// The moves that put arguments where another function expects them. Those on the stack are
+    /// there already.
+    fn for_call(mut self, arguments: List<Id<Word>>) -> List<(Spot, Spot)> {
+        val (all, _) = passed(arguments.map(fn(w) => self.kind(w)));
+        mut moves: List<(Spot, Spot)> = [];
+        for (w, to) in arguments.zip(all) {
+            match to {
+                .In(r) => moves.push((.In(r), self.spot(w))),
+                .InFloat(x) => moves.push((.InFloat(x), self.spot(w))),
+                .OnStack(n) => {
+                    if self.kind(w) == .Whole {
+                        val r = self.whole(w, .Rax);
+                        self.a.store(base: .Rsp, offset: 8 * n, from: r);
+                    } else {
+                        val x = self.float(w, X0);
+                        self.a.store_float(base: .Rsp, offset: 8 * n, from: x, wide: true);
+                    }
+                }
+            }
+        }
+        moves
+    }
+
+    /// Goes to a block, unless it comes next.
+    fn go(mut self, to: Id<Block>, next: Option<Id<Block>>) -> () {
+        if some(to) != next { self.a.jump(self.blocks[to]); }
+    }
+
+    /// The jumps at the end of a block, or the way out of the function.
+    fn end(mut self, e: End, next: Option<Id<Block>>) -> () {
+        match e {
+            .Goto(b, given) => {
+                mut moves: List<(Spot, Spot)> = [];
+                val params = self.params[b].copy();
+                for (param, w) in params.zip(given) {
+                    if self.plan.is_used[param] { moves.push((self.spot(param), self.spot(w))); }
+                }
+                self.copy_all(moves);
+                for w in params { if self.plan.is_stored[w] { self.store(w); } }
+                self.go(b, next);
+            }
+            .If(w, then, other) => {
+                if self.spot(w) is .Known(n) && !self.plan.flags.contains(w) {
+                    return self.go(if n != 0 { then } else { other }, next);
+                }
+                val holds: Condition = self.flags.take()
+                    ?? {
+                        val r = self.whole(w, .Rax);
+                        self.a.compare_zero(r);
+                        .NotEqual
+                    };
+                if some(then) == next {
+                    self.a.jump_if(holds.opposite(), self.blocks[other]);
+                } else {
+                    self.a.jump_if(holds, self.blocks[then]);
+                    self.go(other, next);
+                }
+            }
+            .Switch(w, cases, other) => {
+                val r = self.whole(w, .Rax);
+                for (n, b) in cases {
+                    if fits(n) {
+                        self.a.with_number(.Compare, r, n);
+                    } else {
+                        self.a.number(.Rcx, n);
+                        self.a.compare(r, .Rcx);
+                    }
+                    self.a.jump_if(.Equal, self.blocks[b]);
+                }
+                self.go(other, next);
+            }
+            .Return(result) => {
+                if result is some(w) {
+                    val is_whole = self.kind(w) == .Whole;
+                    self.bring(if is_whole { .In(.Rax) } else { .InFloat(X0) }, self.spot(w));
+                }
+                self.a.leave();
+            }
+            // Nothing runs here.
+            .Nowhere => {}
+            .Lend(_, _) | .Missing => panic("`lir` checks that every block has an end"),
+        }
+    }
+}
+
+/// The comparison with its sides swapped.
+fn turned(c: Comparison) -> Comparison => match c {
+    .Equal | .NotEqual => c,
+    .Less => .Greater,
+    .LessEqual => .GreaterEqual,
+    .Greater => .Less,
+    .GreaterEqual => .LessEqual,
+};

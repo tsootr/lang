@@ -3,7 +3,7 @@ import ~/lir.{CallSite, Width};
 
 /// The registers for whole numbers that the compiler uses.
 @derive(Plain, Eq)
-enum Register { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R12 }
+enum Register { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
 
 /// One of the registers for floats, by its number.
 @derive(Plain, Eq)
@@ -14,6 +14,7 @@ struct FloatRegister(Int);
 enum Condition {
     /// The result has too many bits for a number with a sign.
     Overflow,
+    NoOverflow,
     /// The same without a sign.
     Carry,
     Equal,
@@ -31,6 +32,45 @@ enum Condition {
     Unordered,
     Ordered,
 }
+
+impl Condition {
+    /// The one that holds when this one doesn't.
+    fn opposite(self) -> Condition => match self {
+        .Overflow => .NoOverflow,
+        .NoOverflow => .Overflow,
+        .Carry | .Below => .AboveEqual,
+        .AboveEqual => .Below,
+        .Equal => .NotEqual,
+        .NotEqual => .Equal,
+        .Less => .GreaterEqual,
+        .GreaterEqual => .Less,
+        .LessEqual => .Greater,
+        .Greater => .LessEqual,
+        .BelowEqual => .Above,
+        .Above => .BelowEqual,
+        .Unordered => .Ordered,
+        .Ordered => .Unordered,
+    };
+}
+
+/// What `with_number` can compute.
+@derive(Plain, Eq)
+enum WithNumber { Add, Or, And, Subtract, Xor, Compare }
+
+impl WithNumber {
+    /// The number in the encoding.
+    fn number(self) -> Int => match self {
+        .Add => 0,
+        .Or => 1,
+        .And => 4,
+        .Subtract => 5,
+        .Xor => 6,
+        .Compare => 7,
+    };
+}
+
+/// Whether a number can be a part of an instruction: it has at most 32 bits with its sign.
+fn fits(n: Int) -> Bool => n >= -(1 << 31) && n < 1 << 31;
 
 /// A place in the code of a piece that a jump can lead to.
 struct Label {
@@ -50,6 +90,8 @@ struct Assembler {
     jumps: List<(Int, Id<Label>)>,
     links: List<Link>,
     sites: List<(Int, CallSite, Option<Id<Label>>)>,
+    /// Whether an offset takes as few bytes as it can, as in a release build.
+    is_short: Bool,
 }
 
 impl Assembler {
@@ -60,6 +102,7 @@ impl Assembler {
         jumps: [],
         links: [],
         sites: [],
+        is_short: false,
     };
 
     /// The finished piece. Every label was placed.
@@ -114,11 +157,20 @@ impl Assembler {
 
     /// The end of an instruction with memory: the number of the register, and the address.
     fn place_in(mut self, reg: Int, base: Register, offset: Int) -> () {
-        self.bytes([0x80 | reg % 8 * 8 | base.number() % 8]);
+        // Without an offset, `rbp` and `r13` stand for something else.
+        val size = if !self.is_short || offset < -128 || offset > 127 {
+            0x80
+        } else if offset == 0 && base.number() % 8 != 5 {
+            0
+        } else {
+            0x40
+        };
+        self.bytes([size | reg % 8 * 8 | base.number() % 8]);
         // `rsp` and `r12` need one more byte here, which says that no other
         // register is added.
         if base.number() % 8 == 4 { self.bytes([0x24]); }
-        self.four(offset);
+        if size == 0x80 { self.four(offset); }
+        if size == 0x40 { self.bytes([offset & 0xFF]); }
     }
 
     // ---- Moving ------------------------------------------------------------------
@@ -289,29 +341,112 @@ impl Assembler {
         }
     }
 
+    // ---- Computing with a number in the instruction ---------------------------------
+
+    /// Computes a register with a number of at most 32 bits.
+    fn with_number(mut self, what: WithNumber, r: Register, n: Int) -> () {
+        val is_small = n >= -128 && n <= 127;
+        self.registers([if is_small { 0x83 } else { 0x81 }], what.number(), r);
+        if is_small { self.bytes([n & 0xFF]); } else { self.four(n); }
+    }
+
+    /// `to = from * n`, with signs, for a number of at most 32 bits.
+    fn multiply_number(mut self, to: Register, from: Register, n: Int) -> () {
+        val is_small = n >= -128 && n <= 127;
+        self.registers([if is_small { 0x6B } else { 0x69 }], to.number(), from);
+        if is_small { self.bytes([n & 0xFF]); } else { self.four(n); }
+    }
+
+    /// Moves the bits of a register to the left, by a number below 64.
+    fn shift_left_by(mut self, r: Register, n: Int) -> () {
+        self.registers([0xC1], reg: 4, rm: r);
+        self.bytes([n]);
+    }
+
+    /// The same to the right.
+    fn shift_right_by(mut self, r: Register, n: Int, signed: Bool) -> () {
+        self.registers([0xC1], reg: if signed { 7 } else { 5 }, rm: r);
+        self.bytes([n]);
+    }
+
+    /// Multiplies `rax` by `by`, with signs. The upper half of the result is in `rdx`.
+    fn multiply_wide(mut self, by: Register) -> () {
+        self.registers([0xF7], reg: 5, rm: by);
+    }
+
+    /// Compares a register with 0.
+    fn compare_zero(mut self, r: Register) -> () {
+        self.registers([0x85], r.number(), r);
+    }
+
+    /// `to` = `n`, in as few bytes as it can. It changes no flag.
+    fn short_number(mut self, to: Register, n: Int) -> () {
+        if n >= 0 && n < 1 << 32 {
+            self.bytes([0x40 | to.number() / 8, 0xB8 + to.number() % 8]);
+            self.code.put_u32_le(UInt32(n));
+        } else if fits(n) {
+            self.registers([0xC7], reg: 0, rm: to);
+            self.four(n);
+        } else {
+            self.number(to, n);
+        }
+    }
+
+    /// Stores the lowest bytes of a number that `fits`.
+    fn store_known(mut self, base: Register, offset: Int, n: Int, width: Width) -> () {
+        if width == .Two { self.bytes([0x66]); }
+        val wide = if width == .Eight { 0x48 } else { 0x40 };
+        self.bytes([wide | base.number() / 8, if width == .One { 0xC6 } else { 0xC7 }]);
+        self.place_in(0, base, offset);
+        match width {
+            .One => self.bytes([n & 0xFF]),
+            .Two => self.bytes([n & 0xFF, n >> 8 & 0xFF]),
+            .Four | .Eight => self.four(n),
+        }
+    }
+
+    /// `to` = the number that the lowest bytes of `from` are.
+    fn widen(mut self, to: Register, from: Register, width: Width, signed: Bool) -> () {
+        match (width, signed) {
+            (.One, false) => self.registers([0x0F, 0xB6], to.number(), from),
+            (.One, true) => self.registers([0x0F, 0xBE], to.number(), from),
+            (.Two, false) => self.registers([0x0F, 0xB7], to.number(), from),
+            (.Two, true) => self.registers([0x0F, 0xBF], to.number(), from),
+            (.Four, true) => self.registers([0x63], to.number(), from),
+            (.Four, false) => {
+                self.bytes([0x40 | from.number() / 8 * 4 | to.number() / 8, 0x89]);
+                self.bytes([0xC0 | from.number() % 8 * 8 | to.number() % 8]);
+            }
+            (.Eight, _) => self.move(to, from),
+        }
+    }
+
     // ---- Floats ------------------------------------------------------------------
 
     /// An instruction for two float registers. `wide` is for 64 bits.
     fn floats(mut self, opcode: Int, to: FloatRegister, from: FloatRegister, wide: Bool) -> () {
-        self.bytes([if wide { 0xF2 } else { 0xF3 }, 0x0F, opcode, 0xC0 | to.0 * 8 | from.0]);
+        self.bytes([if wide { 0xF2 } else { 0xF3 }]);
+        self.float_registers(opcode, to.0, from.0);
     }
 
     /// Loads a float.
     fn load_float(mut self, to: FloatRegister, base: Register, offset: Int, wide: Bool) -> () {
-        self.bytes([if wide { 0xF2 } else { 0xF3 }, 0x40 | base.number() / 8, 0x0F, 0x10]);
+        self.bytes([if wide { 0xF2 } else { 0xF3 }]);
+        self.bytes([0x40 | to.0 / 8 * 4 | base.number() / 8, 0x0F, 0x10]);
         self.place_in(to.0, base, offset);
     }
 
     /// Stores a float.
     fn store_float(mut self, base: Register, offset: Int, from: FloatRegister, wide: Bool) -> () {
-        self.bytes([if wide { 0xF2 } else { 0xF3 }, 0x40 | base.number() / 8, 0x0F, 0x11]);
+        self.bytes([if wide { 0xF2 } else { 0xF3 }]);
+        self.bytes([0x40 | from.0 / 8 * 4 | base.number() / 8, 0x0F, 0x11]);
         self.place_in(from.0, base, offset);
     }
 
     /// Compares two floats. The conditions for numbers without a sign say how they are.
     fn compare_floats(mut self, left: FloatRegister, right: FloatRegister, wide: Bool) -> () {
         if wide { self.bytes([0x66]); }
-        self.bytes([0x0F, 0x2E, 0xC0 | left.0 * 8 | right.0]);
+        self.float_registers(0x2E, left.0, right.0);
     }
 
     /// The nearest `Float` of a number with a sign.
@@ -322,8 +457,39 @@ impl Assembler {
 
     /// The whole number without the fraction of a `Float`.
     fn to_whole(mut self, to: Register, from: FloatRegister) -> () {
-        self.bytes([0xF2, 0x48 | to.number() / 8 * 4, 0x0F, 0x2C]);
-        self.bytes([0xC0 | to.number() % 8 * 8 | from.0]);
+        self.bytes([0xF2, 0x48 | to.number() / 8 * 4 | from.0 / 8, 0x0F, 0x2C]);
+        self.bytes([0xC0 | to.number() % 8 * 8 | from.0 % 8]);
+    }
+
+    /// The end of an instruction for two float registers. Only the last eight need a byte more.
+    fn float_registers(mut self, opcode: Int, reg: Int, rm: Int) -> () {
+        if reg >= 8 || rm >= 8 { self.bytes([0x40 | reg / 8 * 4 | rm / 8]); }
+        self.bytes([0x0F, opcode, 0xC0 | reg % 8 * 8 | rm % 8]);
+    }
+
+    /// Copies a float register.
+    fn move_float(mut self, to: FloatRegister, from: FloatRegister) -> () {
+        self.float_registers(0x28, to.0, from.0);
+    }
+
+    /// Puts the bits of a register into a float register.
+    fn bits_to_float(mut self, to: FloatRegister, from: Register) -> () {
+        self.bytes([0x66]);
+        self.registers([0x0F, 0x6E], to.0, from);
+    }
+
+    /// The bits of a float. For one of 32 bits, the rest of the register is 0.
+    fn float_to_bits(mut self, to: Register, from: FloatRegister, wide: Bool) -> () {
+        val size = if wide { 0x48 } else { 0x40 };
+        self.bytes([0x66, size | from.0 / 8 * 4 | to.number() / 8, 0x0F, 0x7E]);
+        self.bytes([0xC0 | from.0 % 8 * 8 | to.number() % 8]);
+    }
+
+    /// Loads 16 bytes into a float register, or stores them.
+    fn sixteen(mut self, r: FloatRegister, base: Register, offset: Int, is_load: Bool) -> () {
+        val opcode = if is_load { 0x10 } else { 0x11 };
+        self.bytes([0x40 | r.0 / 8 * 4 | base.number() / 8, 0x0F, opcode]);
+        self.place_in(r.0, base, offset);
     }
 
     // ---- Memory that threads share -----------------------------------------------
@@ -484,7 +650,11 @@ impl Register {
         .R8 => 8,
         .R9 => 9,
         .R10 => 10,
+        .R11 => 11,
         .R12 => 12,
+        .R13 => 13,
+        .R14 => 14,
+        .R15 => 15,
     };
 }
 
@@ -492,6 +662,7 @@ impl Condition {
     /// The number in the encoding.
     fn number(self) -> Int => match self {
         .Overflow => 0x0,
+        .NoOverflow => 0x1,
         .Carry | .Below => 0x2,
         .AboveEqual => 0x3,
         .BelowEqual => 0x6,
