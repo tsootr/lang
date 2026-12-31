@@ -133,7 +133,7 @@ What stands after `--` is for the program, whose exit status it gives.
 
 ### R2924 `tsootr run` and a built program do the same
 
-`run` uses the interpreter, which is slower, except for system code and calls of C.
+In `lang`, `run` builds the program and starts it. `bootstrap` uses its interpreter, which is slower, except for system code and calls of C.
 
 ### R2925 `--contracts` chooses the contracts that are checked
 
