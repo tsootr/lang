@@ -1,0 +1,312 @@
+import std/fs;
+import std/fs.{Fs, FsError};
+
+/// What a block is checked for.
+@derive(Copy, Eq, Debug)
+pub enum BlockKind {
+    /// `tsootr`: it is compiled and run.
+    Run,
+    /// `tsootr no_run`: it is only compiled.
+    NoRun,
+    /// `tsootr compile_fail E0301`: it has one of these errors.
+    CompileFail(List<Str>),
+    /// `tsootr fragment`: it is a part of some code.
+    Fragment,
+    /// `rust file=path`: it is a part of a file of the project of its page.
+    ProjectFile(Str),
+    /// Another language.
+    Other,
+}
+
+/// A block of code on a page.
+@derive(Copy)
+pub struct CodeBlock {
+    /// The line of its first fence.
+    pub line: Int,
+    pub kind: BlockKind,
+    /// The code. Lines that a page hides have lost their `# `.
+    pub source: Str,
+    /// What it writes, if it says so.
+    pub output: Option<List<Str>>,
+    /// What is wrong with the block itself.
+    pub problems: List<Str>,
+}
+
+/// A page of documentation, or the comments of a source file.
+@derive(Copy)
+pub struct Page {
+    pub path: Path,
+    /// Whether it is a source file.
+    pub is_source: Bool,
+    /// The package that it is about: `<!-- project: path -->`.
+    pub project: Option<Path>,
+    /// Declarations for its blocks: `fixtures/<page>.tsr` beside it.
+    pub fixture: Option<Path>,
+    pub blocks: List<CodeBlock>,
+}
+
+impl BlockKind {
+    pub fn is_compiled(self) -> Bool => match self {
+        .Run | .NoRun | .CompileFail(_) => true,
+        _ => false,
+    };
+}
+
+impl CodeBlock {
+    /// Whether it is a whole program.
+    pub fn is_program(self) -> Bool => self.source.contains("fn main(");
+
+    /// Whether the other blocks of its page see its declarations.
+    pub fn is_shared(self) -> Bool => match self.kind {
+        .Run | .NoRun => !self.is_program(),
+        _ => false,
+    };
+}
+
+/// The pages among these files and directories, in the order of their paths.
+pub fn read_pages(paths: List<Path>) -> List<Page> fails Error with Fs {
+    mut files: List<Path> = [];
+    for p in paths { if Fs.is_dir(p) { try files_in(p, &files); } else { files.push(p.copy()); } }
+    mut pages: List<Page> = [];
+    files = files.sorted();
+    files.dedup();
+    for path in own files {
+        match path.extension() {
+            some("md") => {
+                val (blocks, project) = blocks_of(numbered(try fs.read_to_str(path)));
+                val folder = path.parent() ?? Path.new(".");
+                val fixture = folder / "fixtures" / "{path.stem()}.tsr";
+                pages.push(Page {
+                    path,
+                    is_source: false,
+                    project: project.map(fn(p) => Path.new(p)),
+                    fixture: if fs.exists(fixture) { some(fixture) } else { none },
+                    blocks,
+                });
+            }
+            some("tsr") => {
+                val blocks = blocks_of_comments(try fs.read_to_str(path));
+                if blocks.is_empty() { continue; }
+                val page = Page { path, is_source: true, project: none, fixture: none, blocks };
+                pages.push(page);
+            }
+            _ => {}
+        }
+    }
+    pages
+}
+
+/// Adds the files of a directory and of those in it.
+fn files_in(folder: Path, mut to: List<Path>) -> () fails FsError with Fs {
+    for entry in try fs.read_dir(folder) {
+        val name = entry.path.file_name() ?? "";
+        if name == "node_modules" || name == "target" || name.starts_with(".") { continue; }
+        if entry.kind == .Dir {
+            try files_in(entry.path, &to);
+        } else {
+            to.push(entry.path.copy());
+        }
+    }
+}
+
+/// The lines of a text with their numbers.
+fn numbered(text: Str) -> List<(Int, Str)> => text.lines().enumerate().map(
+    fn((i, l)) => (i + 1, l),
+);
+
+/// The blocks in the `///` comments of a source file. Lines that follow each other are one text.
+fn blocks_of_comments(text: Str) -> List<CodeBlock> {
+    mut all: List<CodeBlock> = [];
+    mut together: List<(Int, Str)> = [];
+    for (n, line) in numbered("{text}\n") {
+        match line.trim_start().strip_prefix("///") {
+            some(rest) if !rest.starts_with("/") => {
+                together.push((n, rest.strip_prefix(" ") ?? rest));
+            }
+            _ => {
+                all.extend(blocks_of(together).0);
+                together = [];
+            }
+        }
+    }
+    all.extend(blocks_of(together).0);
+    all
+}
+
+/// The blocks among these lines of Markdown, and the project that a comment names.
+fn blocks_of(lines: List<(Int, Str)>) -> (List<CodeBlock>, Option<Str>) {
+    mut (blocks, project): (List<CodeBlock>, Option<Str>) = ([], none);
+    mut i = 0;
+    while i < lines.len() {
+        val (number, line) = lines[i];
+        i += 1;
+        val text = line.trim_start();
+        val indent = line.len() - text.len();
+        val ticks = fence(text);
+        if ticks < 3 {
+            if text.strip_prefix("<!-- project:") is some(rest)
+                && rest.trim_end().strip_suffix("-->") is some(p) {
+                project = some(p.trim());
+            }
+            continue;
+        }
+        mut (inside, closed): (List<Str>, Bool) = ([], false);
+        while i < lines.len() && !closed {
+            val l = lines[i].1.copy();
+            i += 1;
+            if fence(l.trim()) >= ticks && fence(l.trim()) == l.trim().len() {
+                closed = true;
+            } else {
+                // The indentation of the fence doesn't belong to the code.
+                val spaces = l.len() - l.trim_start().len();
+                inside.push(l.slice(spaces.min(indent)..l.len()));
+            }
+        }
+        mut b = block(number, text.skip(ticks).trim(), inside);
+        if !closed { b.problems.push("code block is never closed"); }
+        blocks.push(b);
+    }
+    (blocks, project)
+}
+
+/// How many backticks a text begins with.
+fn fence(text: Str) -> Int => text.chars().take_while(fn(c) => c == '`').count();
+
+/// A block from the words after its fence, and its lines.
+fn block(line: Int, info: Str, inside: List<Str>) -> CodeBlock {
+    val words = info.split_whitespace();
+    val is_ours = words.first() == some("tsootr");
+    val rest = words.slice(1.min(words.len())..words.len());
+    mut problems: List<Str> = [];
+    val file = rest.filter_map(fn(w) => w.strip_prefix("file=")).first();
+    val kind: BlockKind = match (file, rest.first()) {
+        (some(path), _) => {
+            if path.is_empty() { problems.push("`file=` without a path"); }
+            .ProjectFile(path)
+        }
+        _ if !is_ours => .Other,
+        (none, none) => .Run,
+        (none, some("no_run")) => .NoRun,
+        (none, some("fragment")) => .Fragment,
+        (none, some("compile_fail")) => {
+            if rest.len() == 1 { problems.push("`compile_fail` without an error code"); }
+            .CompileFail(rest.slice(1..rest.len()))
+        }
+        (none, some(other)) => {
+            problems.push("unknown `tsootr` block marker `{other}`");
+            .Other
+        }
+    };
+    if (kind == .NoRun || kind == .Fragment) && rest.len() > 1 {
+        problems.push("unexpected words after `{rest[0]}`");
+    }
+    val shown = inside.map(fn(l) {
+        if !is_ours || !kind.is_compiled() { return "{l}\n"; }
+        if l == "#" { "\n" } else { "{l.strip_prefix("# ") ?? l}\n" }
+    });
+    val output = if is_ours { output_of(inside, &problems) } else { none };
+    CodeBlock { line, kind, source: shown.join(""), output, problems }
+}
+
+/// What a block writes: the text behind `// Output:`, or the comments below it.
+fn output_of(lines: List<Str>, mut problems: List<Str>) -> Option<List<Str>> {
+    val start = try lines.position(fn(l) => l.trim_start().starts_with("// Output:"));
+    val first = lines[start].trim_start().skip("// Output:".len()).trim();
+    mut (out, end): (List<Str>, Int) = ([], start + 1);
+    if !first.is_empty() {
+        out.push(first);
+    } else {
+        while end < lines.len() {
+            val l = lines[end].trim_start();
+            if l == "//" {
+                out.push("");
+            } else if l.strip_prefix("// ") is some(text) {
+                out.push(text.trim_end());
+            } else {
+                break;
+            }
+            end += 1;
+        }
+    }
+    if lines.slice(end..lines.len()).any(fn(l) => !l.is_blank()) {
+        problems.push("`// Output:` must come after the last statement of the block");
+    }
+    some(out)
+}
+
+/// Whether the lines of a block are in a file, one after the other. A line `// …` stands for lines
+/// that are left out. The result says what is missing.
+fn missing_in(block: Str, file: Str) -> Option<Str> {
+    val lines = file.lines().map(fn(l) => l.trim_end());
+    mut parts: List<List<Str>> = [[]];
+    for l in block.lines() {
+        if l.trim() == "// …" {
+            parts.push([]);
+        } else {
+            mut last = parts.pop() ?? [];
+            last.push(l.trim_end());
+            parts.push(last);
+        }
+    }
+    mut from = 0;
+    for part in parts {
+        if part.is_empty() { continue; }
+        val last = lines.len() - part.len();
+        val at = (from..last + 1).find(fn(i) => lines.slice(i..i + part.len()) == part);
+        match at {
+            some(i) => from = i + part.len(),
+            none => {
+                return some(
+                    "the part starting with `{part[0].trim()}` doesn't appear (consecutively, in order) in the file",
+                );
+            }
+        }
+    }
+    none
+}
+
+impl Page {
+    /// What is wrong without a look at the code: the line of a block, and why.
+    pub fn problems(self, root: Path) -> List<(Int, Str)> with Fs {
+        mut out: List<(Int, Str)> = [];
+        if self.project is some(p) && !fs.exists(root / p.to_str() / "tsootr.toml") {
+            out.push((1, "project `{p}` has no tsootr.toml"));
+        }
+        for b in self.blocks {
+            for p in b.problems { out.push((b.line, p.copy())); }
+            match b.kind {
+                .CompileFail(codes) => {
+                    for c in codes {
+                        if is_code(c) { continue; }
+                        out.push((b.line, "`{c}` is not listed in docs/reference/diagnostics.md"));
+                    }
+                }
+                .ProjectFile(file) => {
+                    val project = self.project.copy()
+                        ?? {
+                            val why = "`file=` block on a page without `<!-- project: … -->`";
+                            out.push((b.line, why));
+                            continue;
+                        };
+                    val shown = project / file;
+                    val text = fs.read_to_str(root / shown.to_str()) catch {
+                        _ => {
+                            out.push((b.line, "{shown}: the file doesn't exist"));
+                            continue;
+                        }
+                    };
+                    if missing_in(b.source, text) is some(why) {
+                        out.push((b.line, "{shown}: {why}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Whether a text looks like the code of an error: `E0301`.
+fn is_code(text: Str) -> Bool => text.len() == 5
+    && text.starts_with("E")
+    && text.skip(1).chars().all(fn(c) => c >= '0' && c <= '9');

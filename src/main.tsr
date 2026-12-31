@@ -111,13 +111,25 @@
 
 import std/fs;
 import std/fs.{Fs, Path};
+import std/json;
 import std/os;
 import std/os.{Command, Env, Process, Programs};
 
 import ~/base.{Id, Source, Sources};
 import ~/check.{Bodies, check_bodies};
-import ~/collect.{Checked, Collected, Contracts};
+import ~/collect.{Checked, Collected, Contracts, Started};
 import ~/diag.{all_placed, Diagnostic, has_errors};
+import ~/docs.{
+    check_in_parts,
+    check_pages,
+    Compiler,
+    line_of_page,
+    PageResult,
+    read_library,
+    read_pages,
+    summary_of_blocks,
+    Surroundings,
+};
 import ~/expand.{expand, Expanded, shown};
 import ~/fmt.{format_files};
 import ~/link.{link};
@@ -146,6 +158,7 @@ val USAGE: Str = """
     usage: tsootr <command> [path]
            tsootr run [path] [-- arguments]
            tsootr test [filter]
+           tsootr test --docs [paths]
            tsootr fmt [--check] [paths]
 
     The path is a package, a workspace, or a file outside of packages. Without one, it
@@ -169,6 +182,7 @@ val USAGE: Str = """
       --bin <name>    build only this program (R2907)
       --contracts=<mode>
                       which contracts are checked: all, pub or none (R1737)
+      --docs          `test`: run the examples of the documentation instead (R2926)
       --json          `test`: write the report as JSON, a line for each test
       --integration   `test`: also run the tests with `@integration`
       --update-snapshots
@@ -452,17 +466,120 @@ fn format_command(args: List<Str>) -> () fails Error with Env, Fs, Process, Stdi
     if !done.problems.is_empty() || check && !done.changed.is_empty() { os.exit(1); }
 }
 
+/// The stages, for `~/docs`.
+struct Stages;
+
+impl Compiler for Stages {
+    fn check(
+        self,
+        own packages: Packages,
+        own mistakes: List<Diagnostic>,
+        is_ignored: fn(Diagnostic) -> Bool,
+    ) -> (Program, Option<(Bodies, Functions)>, List<Diagnostic>) {
+        val (program, checked, problems, _) = check(packages, mistakes, on_ci: false, is_ignored);
+        (program, checked, problems)
+    }
+
+    fn build(self, own checked: Checked, those: List<Started>, contracts: Contracts) -> Result<
+        (Program, Bytes),
+        Str,
+    > {
+        val (all, missing) = collect_tests_of(checked, those, contracts);
+        if missing.first() is some(d) { return err(d.render(all.program.packages.sources)); }
+        val (lir, waiting) = translate(all);
+        if waiting.first() is some(d) { return err(d.render(all.program.packages.sources)); }
+        val file = build(all, lir);
+        ok((all.program, file))
+    }
+}
+
+/// `tsootr test --docs [paths]` (R2926). Whether every block passed.
+fn docs_command(
+    paths: List<Str>,
+    as_json: Bool,
+    contracts: Contracts,
+    library: Path,
+    part: Option<(Int, Int)>,
+) -> Bool
+    fails Error
+    with  Clock, Env, Fs, Process, Programs, Stdio
+{
+    val names = if paths.is_empty() {
+        ["docs", "examples"].filter(fn(p) => Fs.is_dir(Path.new(p)))
+    } else {
+        paths.copy()
+    };
+    if names.is_empty() { stop("error: there is no directory `docs` or `examples` here"); }
+    for name in names {
+        val p = Path.new(name);
+        if !fs.exists(p) { stop("error: cannot read `{name}`: not found"); }
+        val is_page = p.extension() == some("md") || p.extension() == some("tsr");
+        if !Fs.is_dir(p) && !is_page { stop("error: `{name}` isn't a `.md` or `.tsr` file"); }
+    }
+    val now = (Time.now() - Time.from_unix(0)).as_nanos();
+    val scratch = Path.new(env.var("TMPDIR") ?? "/tmp")
+        / "tsootr-docs-{now}{part.map_or("", fn(q) => "-{q.0}")}";
+    try fs.create_dir_all(scratch);
+    defer fs.remove_all(scratch) catch { _ => {} };
+    val around = Surroundings {
+        root: Path.new("."),
+        library: try read_library(library),
+        library_at: library.copy(),
+        contracts,
+        scratch: scratch.copy(),
+    };
+    val start = Instant.now();
+    val pages = try read_pages(names.map(fn(n) => Path.new(n)));
+    if part is some((first, of)) {
+        _ = check_pages(Stages, around, pages, first, of, fn(r) => println(json.encode(r)));
+        return true;
+    }
+    val show = fn(r: PageResult) -> () {
+        if as_json {
+            for b in r.blocks { println(b.to_json()); }
+        } else if line_of_page(r.blocks) is some(line) {
+            println(line);
+        }
+    };
+    val all = if pages.len() < 2 {
+        check_pages(Stages, around, pages, first: 0, of: 1, show)
+    } else {
+        mut written = ["test", "--docs", "--contracts", contracts.name()];
+        written.extend(names);
+        try check_in_parts(written, pages.len(), show)
+    };
+    if !as_json {
+        for b in all { if b.details() is some(text) { println("\n{text}"); } }
+        println(
+            if all.is_empty() {
+                "no blocks to check"
+            } else {
+                "\n{summary_of_blocks(all, start.elapsed())}"
+            },
+        );
+    }
+    all.all(fn(b) => b.failures.is_empty())
+}
+
 /// `tsootr test [filter]` (R2446): builds one program with all tests of the package, and runs it for
 /// each of them.
 fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process, Programs, Stdio {
     val on_ci = env.var("CI").is_some();
     val now = (Time.now() - Time.from_unix(0)).as_nanos();
-    val Arguments { options, as_json, contracts } = match read_arguments(args, on_ci, now) {
+    val Arguments { options, as_json, contracts, pages, part } = match read_arguments(
+        args,
+        on_ci,
+        now,
+    ) {
         ok(read) => read,
         err(e) => stop("error: {e}"),
     };
     val library = env.var("TSOOTR_STD")
         ?? stop("error: set `TSOOTR_STD` to the directory of the standard library");
+    if pages is some(paths) {
+        val passed = try docs_command(paths, as_json, contracts, Path.new(library), part);
+        os.exit(if passed { 0 } else { 1 });
+    }
     val here = env.cwd();
     val (packages, mistakes) = load(Path.new("."), here, Path.new(library), .Run) catch e {
         stop("error: {e}")
@@ -486,7 +603,7 @@ fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process,
     val passed = if tests.is_empty() {
         runner.run_all(program, [], as_json)
     } else {
-        val those = tests.map(fn(t) => t.id);
+        val those = tests.map(fn(t) => Started.Test(t.id));
         val (found, missing) = collect_tests_of(
             Checked { program, bodies, functions },
             those,
@@ -510,12 +627,14 @@ fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process,
 /// A stage needs a program without errors from the stage before. Only the names
 /// and types of a program are collected to the end, so that one wrong name
 /// doesn't hide the errors in all bodies.
-fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) -> (
-    Program,
-    Option<(Bodies, Functions)>,
-    List<Diagnostic>,
-    List<(DeriveUse, Str)>,
-) {
+///
+/// Errors for which `is_ignored` holds are none. A page of documentation has such ones.
+fn check(
+    own packages: Packages,
+    own mistakes: List<Diagnostic>,
+    on_ci: Bool,
+    is_ignored: fn(Diagnostic) -> Bool = fn(_) => false,
+) -> (Program, Option<(Bodies, Functions)>, List<Diagnostic>, List<(DeriveUse, Str)>) {
     val (first_names, first_wrong) = collect_names(packages);
     val expanded = expand(packages, first_names);
     val Expanded {
@@ -535,9 +654,17 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
     };
     mut before = mistakes;
     before.extend(wrong_names);
+    before.retain(fn(d) => !is_ignored(d));
     for d in own of_derives { if !before.contains(d) { before.push(d); } }
     if !has_errors(before) { before.extend(unexplained); }
-    mut (program, checked, problems) = check_code(all_code, names, before, [], inserted);
+    mut (program, checked, problems) = check_code(
+        all_code,
+        names,
+        before,
+        [],
+        inserted,
+        is_ignored,
+    );
     // Whether the types are right can depend on values that are computed during compilation. Then
     // everything is checked again with these values, until no other one is needed.
     loop {
@@ -546,7 +673,7 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
         guessed.extend(program.types.waiting_constants());
         if guessed.is_empty() {
             problems.extend(check_lints(program, bodies, on_ci));
-            problems.extend(imports_without_use(program, bodies));
+            problems.extend(imports_without_use(program, bodies).filter(fn(d) => !is_ignored(d)));
             val (all, wrong) = compute_all(Checked { program, bodies, functions });
             problems.extend(wrong);
             return (all.program, some((all.bodies, all.functions)), problems, made);
@@ -559,7 +686,7 @@ fn check(own packages: Packages, own mistakes: List<Diagnostic>, on_ci: Bool) ->
         }
         known.extend(values);
         val Program { packages: same, names: those, .. } = all.program;
-        val (new, again, found) = check_code(same, those, before, known, inserted);
+        val (new, again, found) = check_code(same, those, before, known, inserted, is_ignored);
         program = new;
         checked = again;
         problems = found;
@@ -573,6 +700,7 @@ fn check_code(
     before: List<Diagnostic>,
     values: List<(Type, Value)>,
     inserted: Inserted,
+    is_ignored: fn(Diagnostic) -> Bool,
 ) -> (Program, Option<(Bodies, Functions)>, List<Diagnostic>) {
     mut (program, declared) = declare_types_with(packages, names, values, inserted);
     val (implementations, wrong_blocks) = check_traits(&program);
@@ -583,7 +711,7 @@ fn check_code(
     problems.extend(wrong_blocks);
     problems.retain(fn(d) => program.packages.is_checked_at(d.at));
     problems.extend(typed);
-    problems.extend(check_rules(program, bodies));
+    problems.extend(check_rules(program, bodies).filter(fn(d) => !is_ignored(d)));
     if has_errors(problems) { return (program, none, problems); }
     val (steps, all_types) = lower_bodies(program, bodies, bodies.all.ids());
     program.types = all_types;

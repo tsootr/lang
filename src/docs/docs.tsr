@@ -1,0 +1,807 @@
+//! `tsootr test --docs`: compiles and runs the examples of the documentation (R2926).
+//!
+//! 1. `pages.tsr` finds the blocks of a page.
+//! 2. `files.tsr` makes files of them, whose lines are those of the page.
+//! 3. The files of a page are a package in memory. A whole program, and an example with an error,
+//!    get a package of their own, with the declarations of the page.
+//! 4. The blocks of a package that run are one program, like the tests of a package
+//!    (`~/testing`). Each runs in a process of its own.
+//!
+//! A run is the same every time: the clock begins with the year 2026, random numbers have a fixed
+//! seed, and there are neither files nor variables.
+
+import std/fs;
+import std/fs.{Fs};
+import std/io;
+import std/json;
+import std/os.{Command, Env, Programs};
+import std/os/env;
+import std/testing.{MemFs};
+
+import ~/base.{Id, Position, Source, Sources};
+import ~/check.{Bodies};
+import ~/collect.{Checked, Contracts, Started};
+import ~/diag.{Diagnostic, has_errors};
+import ~/lower.{Functions};
+import ~/package.{load, Packages};
+import ~/testing.{
+    compared,
+    hanging,
+    in_millis,
+    millis,
+    Options,
+    Process,
+    Region,
+    Runner,
+    Running,
+    tests_of,
+};
+import ~/types.{Program};
+
+/// The stages of the compiler, which `main` puts together.
+pub trait Compiler {
+    /// Finds all errors of a program, except those for which `is_ignored` holds.
+    fn check(
+        self,
+        own packages: Packages,
+        own mistakes: List<Diagnostic>,
+        is_ignored: fn(Diagnostic) -> Bool,
+    ) -> (Program, Option<(Bodies, Functions)>, List<Diagnostic>);
+
+    /// The executable that can start these functions and tests. An error is a text.
+    fn build(self, own checked: Checked, those: List<Started>, contracts: Contracts) -> Result<
+        (Program, Bytes),
+        Str,
+    >;
+}
+
+/// What happened to a page.
+@derive(Copy, Data)
+pub struct PageResult { pub number: Int, pub blocks: List<BlockResult> }
+
+/// What happened to a block, or to something else on a page.
+@derive(Copy, Data)
+pub struct BlockResult {
+    pub path: Str,
+    pub line: Int,
+    /// How long it took, in nanoseconds.
+    pub time: Int,
+    /// Why it fails. Each reason can have several lines.
+    pub failures: List<Str>,
+}
+
+/// How long a block may run.
+val LIMIT: Duration = 20s;
+
+/// How many processes check pages at the same time.
+val AT_ONCE: Int = 8;
+
+/// The package of a page.
+val PAGE_PACKAGE: Str = """
+    [package]
+    name = "myapp"
+    version = "0.1.0"
+    edition = "2026"
+    """;
+
+/// What all pages share.
+@derive(Copy)
+pub struct Surroundings {
+    /// The directory that the paths are relative to.
+    pub root: Path,
+    /// The files of the standard library, below `/std`.
+    pub library: Map<Str, Str>,
+    pub library_at: Path,
+    pub contracts: Contracts,
+    /// For the executables. It is removed at the end.
+    pub scratch: Path,
+}
+
+/// The files of the library, as a page's package reads them.
+pub fn read_library(at: Path) -> Map<Str, Str> fails Error with Fs {
+    mut out: Map<Str, Str> = [:];
+    for e in try fs.walk(at) {
+        if e.path.extension() != some("tsr") { continue; }
+        val inside = e.path.relative_to(at) ?? continue;
+        out["/std/{inside}"] = try fs.read_to_str(e.path);
+    }
+    out
+}
+
+/// Checks every `of`th page from the one with the number `first` on. `show` gets the number of each
+/// page, and what happened to it.
+pub fn check_pages<C: Compiler>(
+    c: C,
+    s: Surroundings,
+    pages: List<Page>,
+    first: Int,
+    of: Int,
+    show: fn(PageResult) -> (),
+) -> List<BlockResult>
+    with Clock, Env, Fs, Programs
+{
+    mut all: List<BlockResult> = [];
+    mut i = first;
+    while i < pages.len() {
+        val r = PageResult { number: i, blocks: PageCheck.new(s, pages[i], i).run(c) };
+        show(r);
+        all.extend(r.blocks);
+        i += of;
+    }
+    all
+}
+
+/// Checks the pages at the same time, in other processes: a task has too little stack for the
+/// stages of the compiler. Each process is this program with these arguments and a `--part`, for
+/// which it writes a line with a `PageResult` for each page. `show` gets what happened to each page,
+/// in their order.
+pub fn check_in_parts(arguments: List<Str>, count: Int, show: fn(PageResult) -> ()) -> List<
+    BlockResult,
+>
+    fails Error
+    with  Programs
+{
+    val parts = AT_ONCE.min(count);
+    val (tx, rx) = channel<Result<PageResult, Str>>(count);
+    scope {
+        for n in 0..parts {
+            spawn {
+                val found = part_of_pages(arguments, "{n}/{parts}", tx) catch { e => some("{e}") };
+                if found is some(why) { tx.send(err(why)) catch { _ => {} }; }
+            };
+        }
+        mut all: List<BlockResult> = [];
+        mut waiting: Map<Int, PageResult> = [:];
+        for next in 0..count {
+            while !waiting.contains_key(next) {
+                match rx.recv() ?? panic("each page has a result") {
+                    ok(r) => waiting[r.number] = r,
+                    err(why) => fail NoPlace(why),
+                }
+            }
+            if waiting.remove(next) is some(r) {
+                show(r);
+                all.extend(r.blocks);
+            }
+        }
+        all
+    }
+}
+
+/// Runs one of the processes. The result says why it didn't check all of its pages.
+fn part_of_pages(arguments: List<Str>, part: Str, tx: Sender<Result<PageResult, Str>>) -> Option<
+    Str,
+>
+    fails Error
+    with  Programs
+{
+    // Linux names the file of the running program so.
+    mut all = arguments.copy();
+    all.extend(["--part", part]);
+    mut child = try Command.new("/proc/self/exe").args(all).spawn();
+    child.stdin.close();
+    mut (output, errors) = (child.stdout, child.stderr);
+    child.stdout = io.empty();
+    child.stderr = io.empty();
+    val said = scope {
+        val said = spawn { errors.read_all() catch { _ => b"" } };
+        while (output.read_line() catch { _ => none }) is some(line) {
+            val r: PageResult = json.decode(line) catch { _ => break };
+            tx.send(ok(r)) catch { _ => break };
+        }
+        said.join()
+    };
+    val code = child.wait();
+    if code == 0 {
+        none
+    } else {
+        some("a part of the pages ended with code {code}\n{Str.from_utf8_lossy(said)}")
+    }
+}
+
+/// A page that is checked.
+struct PageCheck {
+    s: Surroundings,
+    page: Page,
+    number: Int,
+    /// The name of the page in messages.
+    shown: Str,
+    /// The directory of its module below `src`, with a `/` at the end if it isn't that itself.
+    module: Str,
+    /// Its `tsootr.toml`.
+    manifest: Str,
+}
+
+impl PageCheck {
+    fn new(s: Surroundings, page: Page, number: Int) -> PageCheck => PageCheck {
+        s: s.copy(),
+        page: page.copy(),
+        number,
+        shown: page.path.to_str(),
+        module: "",
+        manifest: PAGE_PACKAGE,
+    };
+
+    /// What happened to each block that is checked, and to the rest of the page.
+    fn run<C: Compiler>(mut self, c: C) -> List<BlockResult> with Clock, Env, Fs, Programs {
+        mut problems = self.page.problems(self.s.root);
+        val blocks = self.page.blocks.filter(fn(b) => b.kind != .Other && b.kind != .Fragment);
+        mut out = blocks.map(fn(b) => self.result(b.line));
+        for i, b in blocks.enumerate() {
+            for (line, why) in problems { if line == b.line { out[i].failures.push(why.copy()); } }
+        }
+        problems.retain(fn(q) => !blocks.any(fn(b) => b.line == q.0));
+        if blocks.any(fn(b) => b.kind.is_compiled()) {
+            val others = self.other_files() catch e {
+                out[0].failures.push("{e}");
+                return out;
+            };
+            self.compiled(c, blocks, others, &out);
+        }
+        for (line, why) in problems {
+            mut r = self.result(line);
+            r.failures.push(why.copy());
+            out.push(r);
+        }
+        if self.page.project is some(p) && !problems.any(fn(q) => q.0 == 1) {
+            val start = Instant.now();
+            mut r = self.result(1);
+            r.failures = self.project(c, self.s.root / p.to_str()) catch { e => ["{e}"] };
+            r.time = start.elapsed().as_nanos();
+            out.push(r);
+        }
+        out.sort_by_key(fn(r) => (r.path != self.shown, r.line));
+        out
+    }
+
+    fn result(self, line: Int) -> BlockResult => BlockResult {
+        path: self.shown.copy(),
+        line,
+        time: 0,
+        failures: [],
+    };
+
+    /// The files of the page's package that aren't blocks. For the comments of a source file, they
+    /// are its whole package.
+    fn other_files(mut self) -> List<PageFile> fails Error with Fs {
+        val plain = fn(name: Str, text: Str, shown: Str) => PageFile {
+            name: name.copy(),
+            text: text.copy(),
+            of_block: none,
+            moved: [],
+            shown: shown.copy(),
+        };
+        // A module needs a file.
+        val empty = plain("page.tsr", "", self.shown);
+        if self.page.is_source {
+            mut folder = self.page.path.parent();
+            while folder is some(f) && !fs.exists(f / "tsootr.toml") { folder = f.parent(); }
+            val root = folder ?? Path.new("");
+            val inside = self.page.path.relative_to(root / "src");
+            if fs.exists(root / "tsootr.toml") && inside is some(file) {
+                self.manifest = try fs.read_to_str(root / "tsootr.toml");
+                val at = file.parent().map_or("", fn(d) => d.to_str());
+                self.module = if at.is_empty() { "" } else { "{at}/" };
+                mut all: List<PageFile> = [];
+                for e in try fs.walk(root / "src") {
+                    if e.path.extension() != some("tsr") { continue; }
+                    val name = e.path.relative_to(root / "src") ?? continue;
+                    val text = try fs.read_to_str(e.path);
+                    all.push(plain(name.to_str(), text, e.path.to_str()));
+                }
+                return all;
+            }
+            return [empty, plain("fixture.tsr", try fs.read_to_str(self.page.path), self.shown)];
+        }
+        match self.page.fixture {
+            some(f) => [empty, plain("fixture.tsr", try fs.read_to_str(f), f.to_str())],
+            none => [empty],
+        }
+    }
+
+    /// Compiles the blocks, and runs them.
+    fn compiled<C: Compiler>(
+        self,
+        c: C,
+        blocks: List<CodeBlock>,
+        others: List<PageFile>,
+        mut out: List<BlockResult>,
+    ) -> ()
+        with Clock, Env, Fs, Programs
+    {
+        mut unreadable: List<Int> = [];
+        for i, b in blocks.enumerate() {
+            if !b.kind.is_compiled() { continue; }
+            val wrong = syntax_errors(b.line, b.source, self.shown);
+            if wrong.is_empty() { continue; }
+            match b.kind {
+                .CompileFail(codes) => {
+                    if !wrong.any(fn(w) => codes.contains(w.0)) {
+                        out[i].failures.push(other_errors(codes, wrong.map(fn(w) => w.0.copy())));
+                    }
+                }
+                _ => for (_, text) in wrong { out[i].failures.push(text.trim_end()); }
+            }
+            unreadable.push(b.line);
+        }
+        val with_code = blocks.filter(fn(b) => b.is_shared() && !unreadable.contains(b.line)).map(
+            fn(b) => (b.line, b.source.copy()),
+        );
+        val shared = files_of_page(with_code, others.copy(), self.module, self.shown);
+        val has_setup = others.any(fn(f) => f.text.contains("fn setup("));
+        val start = Instant.now();
+        val together = blocks.filter(fn(b) => b.is_shared() && !unreadable.contains(b.line));
+        val results = self.package(c, shared, shared.files, together, has_setup);
+        for f in results.others { out.push(f.copy()); }
+        val each = start.elapsed().as_nanos() / together.len().max(1);
+        for i, b in blocks.enumerate() {
+            if unreadable.contains(b.line) { continue; }
+            if !b.kind.is_compiled() || !out[i].failures.is_empty() { continue; }
+            if b.is_shared() {
+                out[i].failures = results.failures.get(b.line).map_or([], fn(f) => f.copy());
+                out[i].time = each;
+                continue;
+            }
+            val begin = Instant.now();
+            out[i].failures = self.alone(c, shared, b, has_setup);
+            out[i].time = begin.elapsed().as_nanos();
+        }
+    }
+
+    /// Why a block fails that is a module of its own.
+    fn alone<C: Compiler>(self, c: C, shared: Shared, b: CodeBlock, has_setup: Bool) -> List<Str>
+        with Clock, Env, Fs, Programs
+    {
+        mut files = without_clashes(shared.files, b.source);
+        val codes = match b.kind {
+            .CompileFail(codes) => {
+                // The page is the module that the block imports.
+                val used = b.source
+                    .lines()
+                    .filter_map(fn(l) => l.strip_prefix("import ~/"))
+                    .first();
+                if used is some(path) && self.module.is_empty() {
+                    val end = path.chars().take_while(fn(x) => x != '.' && x != ';' && x != ' ');
+                    val module = Str.from_chars(end.collect());
+                    files = files.map(fn(f) => PageFile { name: "{module}/{f.name}", ..f.copy() });
+                }
+                codes.copy()
+            }
+            _ => {
+                files.extend(shared.files_alone(b.line, b.source, self.module, self.shown));
+                val found = self.package(c, shared, files, [b.copy()], has_setup);
+                return found.failures.get(b.line).map_or([], fn(f) => f.copy());
+            }
+        };
+        files.extend(shared.files_alone(b.line, b.source, self.module, self.shown));
+        val (wrong, _) = self.check_once(c, files) catch e { return ["{e}"] };
+        val found = wrong.filter(fn(w) => w.0.of_block == some(b.line)).map(
+            fn(w) => w.1.code.copy(),
+        );
+        if found.any(fn(f) => codes.contains(f)) { return []; }
+        [other_errors(codes, found)]
+    }
+
+    /// Checks a package once. The result has the errors with the files that they are in, and the
+    /// program if there is none.
+    fn check_once<C: Compiler>(self, c: C, files: List<PageFile>) -> (
+        List<(PageFile, Diagnostic, Str)>,
+        Option<Checked>,
+    )
+        fails Error
+    {
+        mut all = self.s.library.copy();
+        all["/page/tsootr.toml"] = self.manifest.copy();
+        for f in files { all["/page/src/{f.name}"] = f.text.copy(); }
+        mut (packages, mistakes) = using Fs = MemFs.with_files(all) {
+            try load(Path.new("."), Path.new("/page"), Path.new("/std"), .Run)
+        };
+        val of_file: Map<Str, PageFile> = Map.of(files.map(fn(f) => ("src/{f.name}", f.copy())));
+        mut known: Map<Id<Source>, PageFile> = [:];
+        for id in packages.sources.ids() {
+            val f = of_file.get(packages.sources[id].name) ?? continue;
+            known[id] = f.copy();
+        }
+        for (id, f) in known { packages.sources.rename(id, f.shown); }
+        if !packages.readable { return (try errors_in(packages.sources, mistakes, known), none); }
+        // A `val` of a block that became one of the module keeps its name.
+        mut moved: List<(Id<Source>, Int)> = [];
+        for (id, f) in known {
+            for name in f.moved {
+                if f.text.find("val {name}") is some(at) { moved.push((id, at + "val ".len())); }
+            }
+        }
+        // A page can import more than its examples use.
+        val is_ignored = fn(d: Diagnostic) => d.code == "E1208"
+            || d.code == "E0126" && moved.contains((d.at.file, d.at.start));
+        val (program, found, problems) = c.check(packages, mistakes, is_ignored);
+        val wrong = try errors_in(program.packages.sources, problems, known);
+        if !wrong.is_empty() { return (wrong, none); }
+        val (bodies, functions) = found
+            ?? {
+                // Only the imports of other blocks are wrong here.
+                val texts = problems.filter(fn(d) => has_errors([d.copy()])).map(
+                    fn(d) => d.render(program.packages.sources),
+                );
+                fail NoPlace(texts.join("\n"));
+            };
+        ([], some(Checked { program, bodies, functions }))
+    }
+
+    /// Checks a package and runs these blocks of it. A file with errors is left out, so that the
+    /// other blocks can run.
+    fn package<C: Compiler>(
+        self,
+        c: C,
+        shared: Shared,
+        files: List<PageFile>,
+        blocks: List<CodeBlock>,
+        has_setup: Bool,
+    ) -> PackageResult
+        with Clock, Env, Fs, Programs
+    {
+        mut out = PackageResult { failures: [:], others: [] };
+        mut (kept, left_out): (List<PageFile>, List<PageFile>) = (files.copy(), []);
+        val running = blocks.filter(fn(b) => b.kind == .Run);
+        loop {
+            mut all = kept.copy();
+            all.push(self.starts(
+                kept,
+                running.filter(fn(b) => !left_out.any(fn(f) => f.of_block == some(b.line))),
+                has_setup,
+            ));
+            val (wrong, checked) = self.check_once(c, all) catch e {
+                for b in blocks { out.add(b.line, "{e}"); }
+                return out;
+            };
+            if checked is some(program) {
+                self.run_all(
+                    c,
+                    program,
+                    running.filter(fn(b) => !out.failures.contains_key(b.line)),
+                    &out,
+                );
+                return out;
+            }
+            mut new_wrong: List<PageFile> = [];
+            for (f, _, text) in wrong {
+                if !new_wrong.any(fn(o) => o.name == f.name) { new_wrong.push(f.copy()); }
+                val line = f.of_block
+                    ?? {
+                        self.add_other(&out, f, text);
+                        continue;
+                    };
+                val own_text = kept.filter(fn(k) => k.of_block == some(line)).map(
+                    fn(k) => k.text.copy(),
+                ).join("\n");
+                if !left_out.is_empty() && shared.uses(own_text, left_out) {
+                    if !out.failures.contains_key(line) { out.add(line, elsewhere(text)); }
+                } else {
+                    out.add(line, text);
+                }
+            }
+            // Both files of a block go.
+            val gone = kept.filter(
+                fn(k) => new_wrong.any(
+                    fn(w) => w.name == k.name || w.of_block.is_some() && w.of_block == k.of_block,
+                ),
+            );
+            if gone.is_empty() {
+                for b in blocks {
+                    if !out.failures.contains_key(b.line) { out.add(b.line, elsewhere("")); }
+                }
+                return out;
+            }
+            left_out.extend(gone.copy());
+            kept.retain(fn(k) => !gone.any(fn(g) => g.name == k.name));
+        }
+    }
+
+    /// Adds an error in a file that is no block.
+    fn add_other(self, mut to: PackageResult, f: PageFile, text: Str) -> () {
+        for i in 0..to.others.len() {
+            if to.others[i].path == f.shown {
+                to.others[i].failures.push(text.copy());
+                return;
+            }
+        }
+        val line = text.split(":").filter_map(
+            fn(x) => some(x.parse<Int>() catch { _ => return none }),
+        ).first();
+        to.others.push(BlockResult {
+            path: f.shown.copy(),
+            line: line ?? 1,
+            time: 0,
+            failures: [text.copy()],
+        });
+    }
+
+    /// A file with a function for each block that runs. It gives the block what every run has.
+    fn starts(self, files: List<PageFile>, blocks: List<CodeBlock>, has_setup: Bool) -> PageFile {
+        mut text = """
+            import std/fs.\{Fs as Fs__\};
+            import std/os.\{Env as Env__, Rand as Rand__\};
+            import std/testing.\{MapEnv as MapEnv__, MemFs as MemFs__, SeededRand as SeededRand__\};
+
+            """;
+        val setup = if has_setup { "try setup(); " } else { "" };
+        for b in blocks {
+            val run = if b.is_program() {
+                call_of_main(b.source)
+            } else if files.any(fn(f) => f.name == "{self.module}block_{b.line}_run.tsr") {
+                "try {statements_name(b.line)}();"
+            } else {
+                continue;
+            };
+            text.push_str("""
+                fn {start_name(b.line)}() -> () fails Error with Std \{
+                    using Env__ = MapEnv__.new() \{ using Fs__ = MemFs__.new() \{ using Rand__ = SeededRand__.new(0) \{
+                        {setup}{run}
+                    \} \} \}
+                \}
+
+                """);
+        }
+        PageFile {
+            name: "{self.module}starts__.tsr",
+            text,
+            of_block: none,
+            moved: [],
+            shown: "starts",
+        }
+    }
+
+    /// Runs the statements and the tests of these blocks.
+    fn run_all<C: Compiler>(
+        self,
+        c: C,
+        own checked: Checked,
+        blocks: List<CodeBlock>,
+        mut out: PackageResult,
+    ) -> ()
+        with Clock, Env, Fs, Programs
+    {
+        val options = Options { on_ci: false };
+        val (tests, _) = tests_of(
+            checked.program,
+            fn(t) => checked.bodies.has_made_up_inputs(t),
+            options,
+        );
+        mut those: List<Started> = [];
+        mut parts: List<(CodeBlock, Option<Int>, List<(Int, Int)>)> = [];
+        for b in blocks {
+            val name = start_name(b.line);
+            val start = checked.program.names.functions.ids().find(
+                fn(f) => checked.program.names.functions[f].item.name.text == name,
+            );
+            val first = start.map(fn(_) => those.len());
+            if start is some(f) { those.push(.Function(f)); }
+            mut own_tests: List<(Int, Int)> = [];
+            for i, t in tests.enumerate() {
+                val at = checked.program.packages.sources.start(t.at);
+                val is_here = checked.program.packages.sources[t.at.file].name == self.shown
+                    && at.line > b.line
+                    && at.line <= b.line + b.source.lines().len();
+                if !is_here { continue; }
+                own_tests.push((i, those.len()));
+                those.push(.Test(t.id));
+            }
+            parts.push((b.copy(), first, own_tests));
+        }
+        if those.is_empty() { return; }
+        val (program, bytes) = match c.build(checked, those, self.s.contracts) {
+            ok(built) => built,
+            err(text) => {
+                for b in blocks { out.add(b.line, text); }
+                return;
+            }
+        };
+        val file = self.s.scratch / "page-{self.number}";
+        write_program(file, bytes) catch e {
+            for b in blocks { out.add(b.line, "{e}"); }
+            return;
+        };
+        val here = env.cwd();
+        mut runner = Runner.new(
+            file.copy(),
+            here.copy(),
+            Path.new("."),
+            options,
+        ).without_snapshots();
+        for (b, first, own_tests) in parts {
+            if first is some(n) {
+                if self.run_block(file, here, b, n) is some(why) { out.add(b.line, why); }
+            }
+            for (i, n) in own_tests {
+                for o in runner.run(program, tests[i], n) {
+                    if o.status == .Failed {
+                        out.add(b.line, o.details(program.packages.sources).trim_end());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs the statements of a block, or its `main`. The result says why it fails.
+    fn run_block(self, program: Path, here: Path, b: CodeBlock, number: Int) -> Option<Str>
+        with Clock, Env, Programs
+    {
+        val process = Process {
+            program: program.copy(),
+            number,
+            directory: here.copy(),
+            limit: some(LIMIT),
+        };
+        val place = Position { line: b.line, column: 1 };
+        val region = Region { file: self.shown.copy(), first: place, last: place };
+        mut now = Running.new(region, none, none);
+        val (ending, wrote) = process.run(&now, fn(_) => none);
+        val last = match ending {
+            .Done => "",
+            .Error(text) if text.starts_with("the process ended") => return some(text),
+            .Error(text) if text.contains("`@timeout`") => {
+                return some("error: it ran longer than {LIMIT}");
+            }
+            .Error(text) => text,
+            .Panic(message, trace) => "panic: {message}\n{trace_of_block(trace, b.line)}",
+        };
+        val shown = "{wrote}{last}".lines().map(fn(l) => l.trim_end());
+        match b.output {
+            some(expected) if expected == shown => none,
+            some(expected) => {
+                some("the output isn't the one shown\n{compared(expected, shown).join("\n")}")
+            }
+            none if !last.is_empty() => some(last.trim_end()),
+            none if !shown.is_empty() => {
+                some("it prints, but has no `// Output:`:\n  {shown.join("\n  ")}")
+            }
+            none => none,
+        }
+    }
+
+    /// Runs the tests of the package that the page is about. The result has those that fail.
+    fn project<C: Compiler>(self, c: C, folder: Path) -> List<Str>
+        fails Error
+        with  Clock, Env, Fs, Programs
+    {
+        val here = env.cwd();
+        val (packages, mistakes) = try load(folder, here, self.s.library_at, .Run);
+        if !packages.readable { return mistakes.map(fn(d) => d.render(packages.sources)); }
+        val (program, checked, problems) = c.check(packages, mistakes, fn(_) => false);
+        val errors = problems.filter(fn(d) => has_errors([d.copy()]));
+        if !errors.is_empty() { return errors.map(fn(d) => d.render(program.packages.sources)); }
+        val (bodies, functions) = checked ?? return ["it has errors"];
+        val options = Options { on_ci: true };
+        val (tests, _) = tests_of(program, fn(t) => bodies.has_made_up_inputs(t), options);
+        if tests.is_empty() { return []; }
+        val those = tests.map(fn(t) => Started.Test(t.id));
+        val whole = Checked { program, bodies, functions };
+        val (all, bytes) = match c.build(whole, those, self.s.contracts) {
+            ok(built) => built,
+            err(text) => return [text],
+        };
+        val file = self.s.scratch / "project-{self.number}";
+        try write_program(file, bytes);
+        mut runner = Runner.new(file, here / folder.to_str(), here, options);
+        mut failed: List<Str> = [];
+        for i, t in tests.enumerate() {
+            for o in runner.run(all, t, i) {
+                if o.status == .Failed { failed.push(o.details(all.packages.sources).trim_end()); }
+            }
+        }
+        failed
+    }
+}
+
+/// The errors of a package with the files that they are in, which `known` has, and their texts.
+fn errors_in(
+    sources: Sources,
+    problems: List<Diagnostic>,
+    known: Map<Id<Source>, PageFile>,
+) -> List<(PageFile, Diagnostic, Str)>
+    fails NoPlace
+{
+    mut wrong: List<(PageFile, Diagnostic, Str)> = [];
+    for d in problems {
+        if !has_errors([d.copy()]) { continue; }
+        val at = sources.origin(d.at);
+        val text = d.render(sources);
+        val f = known.get(at.file) ?? fail NoPlace(text);
+        // The first line has the imports of other blocks.
+        if f.of_block.is_some() && sources.start(at).line == 1 { continue; }
+        wrong.push((f.copy(), d.copy(), text));
+    }
+    wrong
+}
+
+/// An error that belongs to no block, such as one in a file that no page has.
+@derive(Error, Debug)
+@{ msg: "{0}" }
+struct NoPlace(Str);
+
+/// What happened to the blocks of a package.
+struct PackageResult {
+    /// Why blocks fail, by their lines.
+    failures: Map<Int, List<Str>>,
+    /// Files with errors that are no blocks.
+    others: List<BlockResult>,
+}
+
+impl PackageResult {
+    fn add(mut self, line: Int, why: Str) -> () {
+        mut all = self.failures.remove(line) ?? [];
+        all.push(why.trim_end());
+        self.failures[line] = all;
+    }
+}
+
+/// Why a block fails that should have one of these errors.
+fn other_errors(codes: List<Str>, found: List<Str>) -> Str {
+    val all = found.to_set().to_list().sorted();
+    val what = if all.is_empty() { "it compiles" } else { "it fails with {all.join(", ")}" };
+    "expected {codes.join(" or ")}, but {what}"
+}
+
+/// Why a block fails that has no error itself.
+fn elsewhere(text: Str) -> Str {
+    val first = text.lines().first().map_or("", fn(l) => "\n  {l}");
+    "error: it uses code of this page that has errors{first}"
+}
+
+/// The function that runs the block at a line.
+fn start_name(line: Int) -> Str => "start_{line}";
+
+/// The trace of a panic without the function around a block.
+fn trace_of_block(trace: Str, line: Int) -> Str {
+    val around = "in `{start_name(line)}`";
+    trace
+        .lines()
+        .filter(fn(l) => !l.contains(around))
+        .map(fn(l) => "  {l.replace("`{statements_name(line)}", "`\{statements\}")}\n")
+        .join("")
+}
+
+fn write_program(file: Path, bytes: Bytes) -> () fails Error with Fs {
+    if fs.exists(file) { try fs.remove(file); }
+    try fs.write(file, bytes);
+    try fs.set_executable(file, true);
+}
+
+impl BlockResult {
+    /// Why it fails. `none` for one that doesn't.
+    pub fn details(self) -> Option<Str> {
+        if self.failures.is_empty() { return none; }
+        val each = self.failures.map(fn(f) => "\n  {hanging(f, "  ")}").join("");
+        some("── {self.path}:{self.line}{each}")
+    }
+
+    /// It as one line of JSON (R2927).
+    pub fn to_json(self) -> Str {
+        val status = if self.failures.is_empty() { "passed" } else { "failed" };
+        val time = "{in_millis(1ns * self.time):.3}";
+        "\{\"file\":{json.encode(self.path)},\"line\":{self.line},\"status\":\"{status}\",\"time_ms\":{time},\"failures\":{json.encode(self.failures)}\}"
+    }
+}
+
+/// The line about a page. `none` if nothing on it is checked.
+pub fn line_of_page(all: List<BlockResult>) -> Option<Str> {
+    val first = try all.first();
+    val failed = all.count(fn(b) => !b.failures.is_empty());
+    val blocks = "{all.len()} block{if all.len() == 1 { "" } else { "s" }}";
+    some(
+        if failed == 0 {
+            "  ✓ {first.path}  {blocks}"
+        } else {
+            "  ✗ {first.path}  {failed} of {blocks} failed"
+        },
+    )
+}
+
+/// `12 blocks passed, 1 failed (0.3 ms)`
+pub fn summary_of_blocks(all: List<BlockResult>, time: Duration) -> Str {
+    val failed = all.count(fn(b) => !b.failures.is_empty());
+    val passed = all.len() - failed;
+    val blocks = "{passed} block{if passed == 1 { "" } else { "s" }} passed";
+    val more = if failed > 0 { ", {failed} failed" } else { "" };
+    "{blocks}{more} ({millis(time)})"
+}

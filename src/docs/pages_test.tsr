@@ -1,0 +1,84 @@
+import std/testing.{MemFs};
+
+/// The blocks of a page.
+fn blocks(text: Str) -> List<CodeBlock> => blocks_of(numbered(text)).0;
+
+test "R2926: the kinds of blocks" for (info, kind) in [
+    ("tsootr", BlockKind.Run),
+    ("tsootr no_run", BlockKind.NoRun),
+    ("tsootr fragment", BlockKind.Fragment),
+    ("tsootr compile_fail E0301 E0302", BlockKind.CompileFail(["E0301", "E0302"])),
+    ("rust file=src/a.tsr", BlockKind.ProjectFile("src/a.tsr")),
+    ("sh", BlockKind.Other),
+    ("", BlockKind.Other),
+] {
+    val all = blocks("text\n```{info}\n1\n```\nmore\n");
+    expect(all.len() == 1 && all[0].line == 2);
+    expect(all[0].kind == kind);
+    expect(all[0].problems.is_empty());
+}
+
+test "what is wrong with a block" for (text, wrong) in [
+    ("```tsootr\n1", "code block is never closed"),
+    ("```tsootr compile_fail\n1\n```", "`compile_fail` without an error code"),
+    ("```tsootr often\n1\n```", "unknown `tsootr` block marker `often`"),
+    ("```tsootr no_run E0301\n1\n```", "unexpected words after `no_run`"),
+    (
+        "```tsootr\n// Output: a\nf();\n```",
+        "`// Output:` must come after the last statement of the block",
+    ),
+] {
+    expect(blocks(text)[0].problems == [wrong]);
+}
+
+test "hidden lines, indentation and output" {
+    val all = blocks(
+        "  ```tsootr\n  # val x = 1;\n  #\n    f();\n  // Output:\n  // a\n  //\n  // b\n  ```",
+    );
+    expect(all[0].source == "val x = 1;\n\n  f();\n// Output:\n// a\n//\n// b\n");
+    expect(all[0].output == some(["a", "", "b"]));
+    expect(blocks("```tsootr\nf(); \n// Output: a b\n```")[0].output == some(["a b"]));
+    expect(blocks("```tsootr\nf();\n```")[0].output == none);
+}
+
+test "a longer fence contains a shorter one" {
+    val all = blocks("````tsootr\n```\n````\n```sh\n```");
+    expect(all.map(fn(b) => b.line) == [1, 4]);
+    expect(all[0].source == "```\n");
+}
+
+test "the comments of a source file" {
+    val all = blocks_of_comments(
+        "/// Text\n/// ```tsootr\n/// f();\n/// ```\nfn f() -> () \{\}\n//// ```\n",
+    );
+    expect(all.len() == 1 && all[0].line == 2);
+    expect(all[0].source == "f();\n");
+}
+
+test "a part of a file" {
+    val file = "a\nb  \nc\nd\n";
+    expect(missing_in("a\nb\n", file) == none);
+    expect(missing_in("a\n// …\nd\n", file) == none);
+    val order = "the part starting with `a` doesn't appear (consecutively, in order) in the file";
+    expect(missing_in("d\n// …\na\n", file) == some(order));
+    expect(missing_in("a\nc\n", file) == some(order));
+}
+
+test "the pages of a directory, with a project and a fixture" {
+    using Fs = MemFs.with_files([
+        "/d/b.md": "<!-- project: demo -->\n```rust file=src/x.tsr\nfn x\n```\n",
+        "/d/a.md": "no code",
+        "/d/fixtures/a.tsr": "",
+        "/d/target/c.md": "",
+        "/d/e.tsr": "fn f() -> () \{\}\n",
+        "/demo/tsootr.toml": "",
+        "/demo/src/x.tsr": "fn y\n",
+    ]) {
+        val pages = try read_pages([Path.new("/d"), Path.new("/d/a.md")]);
+        expect(pages.map(fn(p) => p.path.to_str()) == ["/d/a.md", "/d/b.md"]);
+        expect(pages[0].fixture == some(Path.new("/d/fixtures/a.tsr")));
+        val missing = "doesn't appear (consecutively, in order) in the file";
+        val wrong = "demo/src/x.tsr: the part starting with `fn x` {missing}";
+        expect(pages[1].problems(Path.new("/")) == [(2, wrong)]);
+    }
+}

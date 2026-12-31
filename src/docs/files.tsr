@@ -1,0 +1,328 @@
+import std/fs;
+import std/fs.{Fs};
+
+import ~/base.{Source, Sources, Span};
+import ~/diag.{has_errors};
+import ~/syntax.{parse_example, Tree};
+
+// A block mixes imports, declarations and statements. It becomes two files with the same lines, so
+// every place stays where it is on the page:
+//
+//     block_4.tsr                       block_4.run.tsr
+//     import std/fs;                    import std/fs; pub fn statements_4() … {
+//     fn f() -> Int => 1;
+//                                       println("{f()}");
+//                                       }
+//
+// What isn't in a file is spaces there. The first line, where a page has the fence, is for the
+// imports of the whole page: each one is visible in all of its blocks.
+
+/// A file of a package that is made from a page.
+@derive(Copy)
+pub struct PageFile {
+    /// Its path below `src`.
+    pub name: Str,
+    pub text: Str,
+    /// The line of the block that it is from.
+    pub of_block: Option<Int>,
+    /// Every `val` in it that was a statement of its block.
+    pub moved: List<Str>,
+    /// The file that errors name.
+    pub shown: Str,
+}
+
+/// An import that binds one name.
+@derive(Copy)
+struct Bound { name: Str, text: Str }
+
+/// The code of a page before it becomes files.
+struct Code {
+    tree: Tree,
+    text: Str,
+    line: Int,
+    parts: List<Part>,
+    /// The names of the statements that have become declarations.
+    moved: List<Str>,
+}
+
+/// A piece of a block.
+struct Part {
+    at: Span,
+    kind: PartKind,
+    /// The name that it declares.
+    name: Option<Str>,
+    /// The words in it, and the names among them that it uses from outside.
+    words: Set<Str>,
+    uses: Set<Str>,
+}
+
+/// A `Value` is a `val` with one name.
+@derive(Eq, Copy)
+enum PartKind { Import, Declaration, Statement, Value }
+
+/// What a page has for all of its blocks.
+pub struct Shared {
+    imports: List<Bound>,
+    /// The names that it declares.
+    declared: Set<Str>,
+    pub files: List<PageFile>,
+}
+
+/// The files of the blocks of a page that see each other, after those in `others`. `module` is the
+/// directory of all of them, and `shown` the name of the page.
+pub fn files_of_page(
+    blocks: List<(Int, Str)>,
+    own others: List<PageFile>,
+    module: Str,
+    shown: Str,
+) -> Shared {
+    mut all: List<Code> = blocks.map(fn((line, text)) => read_code(line, text));
+    items_among_values(&all);
+    mut (imports, declared): (List<Bound>, Set<Str>) = ([], Set.new());
+    for c in all { find_names(c, &imports, &declared); }
+    for f in others {
+        val here = f.name.strip_prefix(module) ?? continue;
+        if !here.contains("/") { find_names(read_code(0, f.text), &imports, &declared); }
+    }
+    mut out = Shared { imports, declared, files: others };
+    for c in all { out.files.extend(out.files_of(c, module, shown)); }
+    out
+}
+
+impl Shared {
+    /// The files of a block with a module of its own.
+    pub fn files_alone(self, line: Int, text: Str, module: Str, shown: Str) -> List<PageFile> {
+        mut all = [read_code(line, text)];
+        items_among_values(&all);
+        self.files_of(all[0], module, shown)
+    }
+
+    /// The two files of a block.
+    fn files_of(self, c: Code, module: Str, shown: Str) -> List<PageFile> {
+        mut bound: List<Bound> = [];
+        mut declared: Set<Str> = Set.new();
+        find_names(c, &bound, &declared);
+        val words = c.parts.flat_map(fn(q) => q.words.to_list()).to_set();
+        mut first = "";
+        for i in self.imports {
+            val is_known = bound.any(fn(o) => o.name == i.name)
+                || declared.contains(i.name)
+                || self.declared.contains(i.name);
+            // The methods of a trait are called without its name.
+            if !is_known && (words.contains(i.name) || begins_large(i.name)) {
+                first.push_str(i.text);
+            }
+        }
+        // Without its line end, which the text of the first line has.
+        val empty_lines = "\n".repeat(c.line);
+        // Imports stand before the declarations of a file, but in a block they can be anywhere.
+        val starts = c.parts.filter_map(
+            fn(q) => if q.kind == .Declaration { some(q.at.start) } else { none },
+        );
+        val is_mixed = c.parts.any(
+            fn(q) => q.kind == .Import && starts.any(fn(s) => s < q.at.start),
+        );
+        val own_imports = bound.map(fn(o) => o.text.copy()).join("");
+        val items = only(c, fn(k) => k == .Declaration || k == .Import && !is_mixed);
+        val moved = if is_mixed { own_imports.copy() } else { "" };
+        val body = only(c, fn(k) => k == .Statement);
+        val file = PageFile {
+            name: "{module}block_{c.line}.tsr",
+            text: "{first}{moved}{empty_lines}{items}",
+            of_block: some(c.line),
+            moved: c.moved.copy(),
+            shown: shown.copy(),
+        };
+        if !c.parts.any(fn(q) => q.kind.is_statement()) { return [file]; }
+        val head = "{first}{own_imports}pub fn {statements_name(c.line)}() -> () fails Error with Std \{";
+        // The value of the last expression isn't used.
+        val end = if c.tree.example().value.is_some() { ";" } else { "" };
+        [
+            file.copy(),
+            PageFile {
+                name: "{module}block_{c.line}_run.tsr",
+                text: "{head}{empty_lines}{body.trim_end()}{end}\n\}\n",
+                ..file,
+            },
+        ]
+    }
+
+    /// Whether a block, or a file, uses something that is declared in these files.
+    pub fn uses(self, text: Str, declared_in: List<PageFile>) -> Bool {
+        mut names: Set<Str> = Set.new();
+        mut unused: List<Bound> = [];
+        for f in declared_in { find_names(read_code(0, f.text), &unused, &names); }
+        read_code(0, text).parts.any(fn(q) => q.words.iter().any(fn(w) => names.contains(w)))
+    }
+}
+
+/// The function with the statements of the block at a line.
+pub fn statements_name(line: Int) -> Str => "statements_{line}";
+
+impl PartKind {
+    /// Whether it runs with the statements. The value of an item has become a declaration.
+    fn is_statement(self) -> Bool => self == .Statement || self == .Value;
+}
+
+fn begins_large(name: Str) -> Bool => name.chars().next().map_or(false, fn(c) => c.is_uppercase());
+
+/// The syntax errors of the block at a line: their codes and texts.
+pub fn syntax_errors(line: Int, text: Str, shown: Str) -> List<(Str, Str)> {
+    mut sources = Sources.new();
+    val file = sources.add(Source.new(shown, "{"\n".repeat(line)}{text}"));
+    val (_, problems) = parse_example(sources, file);
+    problems.filter(fn(d) => has_errors([d.copy()])).map(
+        fn(d) => (d.code.copy(), d.render(sources)),
+    )
+}
+
+fn read_code(line: Int, text: Str) -> Code {
+    mut sources = Sources.new();
+    val file = sources.add(Source.new("a block", text));
+    val (tree, _) = parse_example(sources, file);
+    mut parts: List<Part> = [];
+    for i in tree.imports() {
+        parts.push(Part { at: i.at, kind: .Import, name: none, words: Set.new(), uses: Set.new() });
+    }
+    val b = tree.example();
+    mut nodes = b.statements;
+    if b.value is some(v) { nodes.push(v); }
+    for i, n in nodes.enumerate() {
+        val is_last_value = b.value.is_some() && i == nodes.len() - 1;
+        mut (kind, name): (PartKind, Option<Str>) = (.Statement, none);
+        if !is_last_value {
+            match tree.statement(n) {
+                .Declaration(d) => {
+                    kind = .Declaration;
+                    name = d.item.name().map(fn(x) => x.text);
+                }
+                .Let(pattern, false, _, some(_)) if tree.pattern(pattern) is .Name(x) => {
+                    kind = .Value;
+                    name = some(x.text.copy());
+                }
+                _ => {}
+            }
+        }
+        val (words, uses) = (tree.words_in(n), tree.free_names(n));
+        parts.push(Part { at: tree.at(n), kind, name, words, uses });
+    }
+    Code { tree, text: text.copy(), line, parts, moved: [] }
+}
+
+/// A `val` at the top of a block is a declaration when a declaration uses its name, or the value of
+/// another such `val`. The names that a declaration declares itself don't count.
+fn items_among_values(mut all: List<Code>) -> () {
+    loop {
+        mut used: Set<Str> = Set.new();
+        for c in all {
+            for q in c.parts { if q.kind == .Declaration { used.extend(q.uses.copy()); } }
+        }
+        mut has_changed = false;
+        for i in 0..all.len() {
+            for j in 0..all[i].parts.len() {
+                val name = all[i].parts[j].name.copy() ?? continue;
+                if all[i].parts[j].kind == .Value && used.contains(name) {
+                    all[i].parts[j].kind = .Declaration;
+                    all[i].moved.push(name);
+                    has_changed = true;
+                }
+            }
+        }
+        if !has_changed { return; }
+    }
+}
+
+/// Adds the imports of a block, each name with an import of its own, and the names that it
+/// declares.
+fn find_names(c: Code, mut imports: List<Bound>, mut declared: Set<Str>) -> () {
+    for i in c.tree.imports() {
+        val path = c.tree.text(i.path_at);
+        val one = match i.names {
+            some(all) => all.map(fn((name, other)) {
+                val text = match other {
+                    some(o) => "import {path}.\{{name.text} as {o.text}\}; ",
+                    none => "import {path}.\{{name.text}\}; ",
+                };
+                Bound { name: other.copy().map_or(name.text.copy(), fn(o) => o.text.copy()), text }
+            }),
+            none => {
+                val last = i.path.last().map_or("", fn(n) => n.text.copy());
+                val name = i.alias.copy().map_or(last, fn(a) => a.text.copy());
+                [Bound { name, text: "{c.text.slice(i.at.start..i.at.end)} " }]
+            }
+        };
+        for b in own one { if !imports.any(fn(o) => o.name == b.name) { imports.push(b); } }
+    }
+    for q in c.parts {
+        if q.kind != .Declaration { continue; }
+        if q.name is some(name) { _ = declared.insert(name); }
+    }
+}
+
+/// The text of a block with only these parts of it. Everything else is spaces.
+fn only(c: Code, wanted: fn(PartKind) -> Bool) -> Str {
+    mut out = StrBuilder.new();
+    mut next = 0;
+    for i in (0..c.parts.len()).to_list().sorted_by_key(fn(i) => c.parts[i].at.start) {
+        val (at, kind) = (c.parts[i].at, c.parts[i].kind.copy());
+        val is_there = if wanted(.Statement) { kind.is_statement() } else { wanted(kind) };
+        // Its documentation stands before it.
+        val before = c.text.slice(next..at.start);
+        out.write(if is_there && kind == .Declaration { before } else { as_spaces(before) });
+        val text = c.text.slice(at.start..at.end);
+        out.write(if is_there { text } else { as_spaces(text) });
+        next = at.end;
+    }
+    out.write(as_spaces(c.text.slice(next..c.text.len())));
+    out.finish()
+}
+
+/// A text of spaces with the same lines and columns.
+fn as_spaces(text: Str) -> Str => Str.from_chars(text.chars().map(
+    fn(c) => if c == '\n' { '\n' } else { ' ' },
+).collect());
+
+/// The names of the types, functions and traits that a text declares.
+fn declared_in(text: Str) -> Set<Str> {
+    mut out: Set<Str> = Set.new();
+    for line in text.lines() {
+        val words = line.split_whitespace();
+        for i in 1..words.len() {
+            if !["struct", "enum", "fn", "trait", "type"].contains(words[i - 1]) { continue; }
+            val letters = words[i].chars().take_while(fn(c) => c.is_alphanumeric() || c == '_');
+            val name = Str.from_chars(letters.collect());
+            if !name.is_empty() { _ = out.insert(name); }
+        }
+    }
+    out
+}
+
+/// The files without those that declare a name which a block declares, too: the block is a module of
+/// its own, whose declarations take the place of those of the page. `others` are the first files,
+/// which the page needs.
+pub fn without_clashes(files: List<PageFile>, source: Str) -> List<PageFile> {
+    val own_names = declared_in(source);
+    val clashing = files.filter(
+        fn(f) => f.of_block.is_some()
+            && declared_in(f.text).iter().any(fn(n) => own_names.contains(n)),
+    ).map(fn(f) => f.of_block);
+    files.filter(fn(f) => !(f.of_block.is_some() && clashing.contains(f.of_block)))
+}
+
+/// How a program begins, whose `main` can take arguments and can fail.
+pub fn call_of_main(source: Str) -> Str {
+    val c = read_code(0, source);
+    val found = c.tree.example().statements.filter_map(fn(n) {
+        match c.tree.statement(n) {
+            .Declaration(d) => match d.item {
+                .Function(f) if f.name.text == "main" => {
+                    some((f.params.is_empty(), f.errors.is_empty()))
+                }
+                _ => none,
+            }
+            _ => none,
+        }
+    });
+    val (no_params, no_errors) = found.first() ?? (true, true);
+    "{if no_errors { "" } else { "try " }}main({if no_params { "" } else { "[]" }});"
+}
