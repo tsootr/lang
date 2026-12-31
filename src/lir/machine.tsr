@@ -1,6 +1,7 @@
 import ~/base.{Id, round_up, Span};
 import ~/check.{Comparison};
 import ~/collect.{Collected, Instance};
+import ~/types.{Type};
 
 // Runs LIR while the compiler runs. It does what the processor does with the machine code: the
 // frames of the functions lie in memory, one points to the next, and a call leaves the address
@@ -352,8 +353,58 @@ impl Machine {
                 self.frame = arguments[1];
                 self.leave(&t, all, value: 0);
             }
+            .Fixed(.Ask(q, result, on)) => self.answer(&t, all, r, q, result, on, arguments),
             // Only one thread runs. What would watch it isn't needed.
             .Fixed(_) => self.go_on(&t, all, r.starts[self.block] + 1 + self.next, value: 1),
+        }
+    }
+
+    /// Answers a question about a type.
+    fn answer(
+        mut self,
+        mut t: Translator,
+        all: Collected,
+        r: Ready,
+        q: Question,
+        result: Id<Type>,
+        on: Id<Type>,
+        arguments: List<Int>,
+    ) -> () {
+        val layout = t.layouts.of(all, result);
+        val is_word = layout.scalar.is_some();
+        val asked = arguments.slice(if is_word { 0 } else { 1 }..arguments.len());
+        val part = self.part_of(&t, all, on, asked[0]);
+        val told = match t.told(all, q, part, asked.get(1) ?? 0) {
+            ok(told) => told,
+            err(message) => {
+                val lines = self.lines_here(t.code, r);
+                return self.stop(.Panic(message, lines, twice: false));
+            }
+        };
+        mut taken = Taken { bytes: List.filled(0, layout.size), links: [] };
+        t.tell(all, &taken, result, told, to: 0);
+        val d = t.data_of(taken, layout.align);
+        val from = self.data_at(t, d);
+        self.left -= layout.size;
+        if !is_word { self.memory.copy_bytes(arguments[0], from, layout.size); }
+        val value = if is_word { self.memory.get(from, layout.size) } else { 0 };
+        self.go_on(&t, all, r.starts[self.block] + 1 + self.next, value);
+    }
+
+    /// The part of a declaration that a `Type`, or the `Field` or `Variant` at an address, is.
+    fn part_of(self, mut t: Translator, all: Collected, on: Id<Type>, x: Int) -> PartOf {
+        val layout = t.layouts.of(all, on);
+        val words = layout.fields.map(fn(offset) => self.memory.word(x + offset));
+        match layout.fields.len() {
+            0 => PartOf { t: t.type_at(all, x), variant: none, field: none },
+            // `Variant`: its name, its fields, the enum and its position.
+            4 => PartOf { t: t.type_at(all, words[2]), variant: some(words[3]), field: none },
+            // `Field`: the type, the position of the variant or -1, and its own.
+            _ => PartOf {
+                t: t.type_at(all, words[4]),
+                variant: if words[5] < 0 { none } else { some(words[5]) },
+                field: some(words[6]),
+            },
         }
     }
 
@@ -443,16 +494,21 @@ impl Machine {
     /// A panic begins, whose message is the text at an address.
     fn note_panic(mut self, t: Translator, all: Collected, message: Int) -> () {
         val text = self.memory.bytes(self.memory.word(message), self.memory.word(message + 8));
-        // The function that calls the runtime is the first one.
-        mut lines = self.lines(t.code, self.frame);
         val r = self.now.copy() ?? panic("a function runs");
+        val lines = self.lines_here(t.code, r);
+        self.panics.push((Str.from_utf8_lossy(text), lines));
+    }
+
+    /// The functions that run now. The one whose step calls something is the first.
+    fn lines_here(self, code: CodeTable, r: Ready) -> List<Line> {
+        mut lines = self.lines(code, self.frame);
         match r.f.blocks[r.f.blocks.id(self.block)].steps[self.next] {
             .Call(_, _, _, CallSite { at: some(place), .. }) if !r.f.is_hidden => {
                 lines.insert(Line { at: place, name: r.f.name.copy() }, at: 0);
             }
             _ => {}
         }
-        self.panics.push((Str.from_utf8_lossy(text), lines));
+        lines
     }
 
     // ---- Words and memory --------------------------------------------------------

@@ -1,0 +1,324 @@
+import ~/base.{Id, Span};
+import ~/collect.{Collected};
+import ~/names.{Declared};
+import ~/sir;
+import ~/syntax.{Visibility};
+import ~/traits.{Answer, Implementations, Solver};
+import ~/types.{Parameter, Program, Type};
+
+// Types as values (R1316 to R1324). Such a value is the number of the type. It exists only during
+// compilation, so a question about it is a call that the machine answers itself: it writes the
+// answer as data and copies it to where the result belongs.
+
+/// What code can ask about a type, a field or a variant. The names are those of the methods.
+@derive(Plain, Eq, Hash, Debug)
+pub enum Question {
+    Name,
+    Args,
+    Package,
+    Kind,
+    Fields,
+    Variants,
+    Implements,
+    Attributes,
+    Shown,
+    Doc,
+}
+
+/// The questions by the names of the methods.
+val QUESTIONS: Map<Str, Question> = [
+    "name": .Name,
+    "args": .Args,
+    "package": .Package,
+    "kind": .Kind,
+    "fields": .Fields,
+    "variants": .Variants,
+    "implements": .Implements,
+    "attributes": .Attributes,
+    "shown": .Shown,
+    "doc": .Doc,
+];
+
+/// The variants of `TypeKind`, in the order of the library.
+enum TypeKind { Struct, Enum, Trait, Primitive, Tuple, Array, Function }
+
+/// An answer, before it lies in memory.
+@derive(Copy)
+enum Told {
+    Text(Str),
+    /// A number, a type or a `Bool`.
+    Number(Int),
+    Items(List<Told>),
+    /// The fields of a struct, in the order in which they are written.
+    Fields(List<Told>),
+    /// A variant without fields.
+    Variant(Int),
+}
+
+/// A part of a declaration: the whole, a field, a variant, or a field of a variant.
+struct PartOf { t: Id<Type>, variant: Option<Int>, field: Option<Int> }
+
+impl Translator {
+    /// The type with this number.
+    fn type_at(mut self, all: Collected, n: Int) -> Id<Type> {
+        if self.asked.is_none() { self.asked = some(Solver.new(all.program)); }
+        val s = self.asked.take() ?? panic("it was made just now");
+        val t = s.types.id(n);
+        self.asked = some(s);
+        t
+    }
+
+    /// The answer to a question about a part, or why there is none. `other` is the second argument.
+    fn told(mut self, all: Collected, q: Question, on: PartOf, other: Int) -> Result<Told, Str> {
+        if self.asked.is_none() { self.asked = some(Solver.new(all.program)); }
+        mut s = self.asked.take() ?? panic("it was made just now");
+        val answer = match q {
+            .Doc => ok(Told.Text(documentation(all.program, s, on))),
+            _ => about(all.program, all.bodies.implementations, &s, q, on.t, other),
+        };
+        self.asked = some(s);
+        answer
+    }
+
+    /// The call of a method that the compiler implements for types. `none` if it isn't one.
+    fn about_type(
+        mut self,
+        all: Collected,
+        name: Str,
+        on: Id<Type>,
+        values: List<Id<sir.Value>>,
+        ty: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        if !is_part(all, on) { return none; }
+        match (name, values.map(fn(v) => self.held(v))) {
+            ("copy", [one]) => return some(one),
+            ("same", [.Word(a), .Word(b)]) => {
+                return some(.Word(self.compare(a, .Equal, b, signed: false)));
+            }
+            _ => {}
+        }
+        val q = try QUESTIONS.get(name);
+        val arguments = values.filter_map(fn(v) => self.argument(v));
+        some(self.call(all, .Fixed(.Ask(q, ty, on)), arguments, ty, at))
+    }
+
+    /// Writes an answer as a value of this type.
+    fn tell(mut self, all: Collected, mut taken: Taken, t: Id<Type>, told: Told, to: Int) -> () {
+        val layout = self.layouts.of(all, t);
+        match told {
+            .Text(s) => {
+                if !s.is_empty() { taken.links.push((to, .Data(self.text(s.to_bytes())))); }
+                taken.number(to + 8, s.len(), size: 8);
+            }
+            .Number(n) => taken.number(to, n, layout.size),
+            .Variant(n) => taken.number(to, n, layout.tag.size()),
+            .Fields(parts) => {
+                val facts = all.facts_of(t);
+                for i, part in parts.enumerate() {
+                    self.tell(all, &taken, facts.fields[i], part, to + layout.fields[i]);
+                }
+            }
+            .Items(items) => {
+                taken.number(to + 8, items.len(), size: 8);
+                if items.is_empty() { return; }
+                val item = all.facts_of(t).inside ?? panic("a list has items");
+                val one = self.layouts.of(all, item);
+                mut inside = Taken { bytes: List.filled(0, items.len() * one.size), links: [] };
+                for i, x in items.enumerate() { self.tell(all, &inside, item, x, i * one.size); }
+                taken.links.push((to, .Data(self.data_of(inside, one.align))));
+            }
+        }
+    }
+}
+
+impl Taken {
+    /// Writes the lowest bytes of a number.
+    fn number(mut self, to: Int, n: Int, size: Int) -> () {
+        for i in 0..size { self.bytes[to + i] = Byte(n >> i * 8 & 255); }
+    }
+}
+
+/// What a type tells.
+fn about(
+    p: Program,
+    all: Implementations,
+    mut s: Solver,
+    q: Question,
+    t: Id<Type>,
+    other: Int,
+) -> Result<Told, Str> {
+    val d = declared_in(s, t);
+    ok(
+        match q {
+            .Name => .Text(d.map_or(
+                s.types.show(p.names, t),
+                fn(x) => p.names.declared[x].name.text,
+            )),
+            .Shown => .Text(s.types.show(p.names, t)),
+            .Args => .Items(arguments(s, t).map(fn(a) => Told.Number(a.index()))),
+            .Package => .Text(package_of(p, d)),
+            .Kind => .Variant(kind_of(p, s, t)),
+            .Attributes => {
+                val names = d.map_or(
+                    [],
+                    fn(x) => p.names.declared[x].attributes.map(
+                        fn(a) => Told.Text(a.name.text.copy()),
+                    ),
+                );
+                .Items(names)
+            }
+            .Fields => .Items(fields_of(p, &s, t, none)),
+            .Variants => {
+                val names = match p.items[d ?? return ok(.Items([]))] {
+                    .Enum(_, variants) => variants.map(fn(v) => v.name.text.copy()),
+                    _ => [],
+                };
+                mut found: List<Told> = [];
+                for i, name in names.enumerate() {
+                    found.push(
+                        .Fields([
+                            .Text(name.copy()),
+                            .Items(fields_of(p, &s, t, some(i))),
+                            .Number(t.index()),
+                            .Number(i),
+                        ]),
+                    );
+                }
+                .Items(found)
+            }
+            .Implements => {
+                val bound = s.types.id(other);
+                if !(s.types[bound] is .Trait(_, _)) {
+                    return err("`{s.types.show(p.names, bound)}` isn't a trait");
+                }
+                val whole = s.full(p, bound, t);
+                val has = s.implements(p, all, t, whole) == Answer.Yes;
+                .Number(if has { 1 } else { 0 })
+            }
+            .Doc => panic("a part of a type is needed for it"),
+        },
+    )
+}
+
+/// The declaration of a type or a trait.
+fn declared_in(s: Solver, t: Id<Type>) -> Option<Id<Declared>> => match s.types[t] {
+    .Declared(d, _) | .Trait(d, _) => some(d),
+    _ => none,
+};
+
+/// The type arguments.
+fn arguments(s: Solver, t: Id<Type>) -> List<Id<Type>> => match s.types[t] {
+    .Declared(_, those) | .Trait(_, those) => those.copy(),
+    _ => [],
+};
+
+/// The name of the package that declares it. A single file is the package `main`.
+fn package_of(p: Program, d: Option<Id<Declared>>) -> Str {
+    val id = p.packages.package_of(p.names.declared[d ?? return "std"].file);
+    if id == p.packages.library { return "std"; }
+    p.packages.packages[id].manifest.package.map_or("main", fn(x) => x.0.copy())
+}
+
+/// The number of its `TypeKind`.
+fn kind_of(p: Program, s: Solver, t: Id<Type>) -> Int {
+    val kind: TypeKind = match s.types[t] {
+        .Tuple(parts) if !parts.is_empty() => .Tuple,
+        .Array(_, _) => .Array,
+        .Declared(d, _) => match p.names.declared[d].item {
+            .Enum(_) => .Enum,
+            _ => .Struct,
+        }
+        .Trait(_, _) | .Any(_) => .Trait,
+        .Function(_) => .Function,
+        .Errors(_) => .Enum,
+        _ => .Primitive,
+    };
+    match kind {
+        .Struct => 0,
+        .Enum => 1,
+        .Trait => 2,
+        .Primitive => 3,
+        .Tuple => 4,
+        .Array => 5,
+        .Function => 6,
+    }
+}
+
+/// Each field of a struct, or of a variant, as a `Field`.
+fn fields_of(p: Program, mut s: Solver, t: Id<Type>, variant: Option<Int>) -> List<Told> {
+    val d = declared_in(s, t) ?? return [];
+    // The fields of a variant are as visible as the enum.
+    val is_open = p.names.declared[d].visibility == Visibility.Everyone;
+    val (generics, all): (
+        List<Id<Parameter>>,
+        List<(Option<Str>, Id<Type>, Bool, Bool)>,
+    ) = match p.items[d] {
+        .Struct(g, fields) => (
+            g.params.map(fn(q) => q.0),
+            fields.map(
+                fn(f) => (
+                    some(f.name.text.copy()),
+                    f.ty,
+                    f.visibility == Visibility.Everyone,
+                    f.has_default,
+                ),
+            ),
+        ),
+        .Enum(g, variants) => (
+            g.params.map(fn(q) => q.0),
+            variants[variant ?? return []].fields.map(
+                fn(f) => (f.0.copy().map(fn(n) => n.text), f.1, is_open, false),
+            ),
+        ),
+        _ => return [],
+    };
+    val those = generics.zip(arguments(s, t));
+    mut found: List<Told> = [];
+    for i, (name, ty, is_pub, has_default) in all.enumerate() {
+        val here = s.put(p, ty, those, t);
+        found.push(
+            .Fields([
+                .Text(name.copy() ?? "{i}"),
+                .Number(here.index()),
+                .Number(if is_pub { 1 } else { 0 }),
+                .Number(if has_default { 1 } else { 0 }),
+                .Number(t.index()),
+                .Number(variant ?? -1),
+                .Number(i),
+            ]),
+        );
+    }
+    found
+}
+
+/// The text of the documentation of a part (R1324).
+fn documentation(p: Program, s: Solver, on: PartOf) -> Str {
+    val d = declared_in(s, on.t) ?? return "";
+    val file = p.names.declared[d].file;
+    val start = match p.names.declared[d].item {
+        .Struct(x) if on.field is some(i) => x.fields[i].at.start,
+        .Enum(x) if on.variant is some(v) => match on.field {
+            some(i) => {
+                val form = p[file].at(x.variants[v].fields[i].form);
+                x.variants[v].fields[i].name.copy().map_or(form, fn(n) => n.at).start
+            }
+            none => {
+                val name = x.variants[v].name.at;
+                x.variants[v].attributes.first().map_or(name, fn(a) => a.at).start
+            }
+        }
+        _ => p.names.declared[d].at.start,
+    };
+    p[file].documentation_before(start).join("\n")
+}
+
+/// Whether a type is one of those that stand for a part of a declaration.
+fn is_part(all: Collected, t: Id<Type>) -> Bool => match all.program.types[t] {
+    .Declared(d, _) => {
+        val name = all.program.names.declared[d].name.text;
+        all.program.names.is_library(all.program.packages, d)
+            && ["Type", "Field", "Variant"].contains(name)
+    }
+    _ => false,
+};
