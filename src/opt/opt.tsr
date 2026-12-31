@@ -15,29 +15,51 @@
 //! of the compiler.
 //!
 
-import ~/collect.{Collected};
+import ~/base.{Id};
+import ~/collect.{Collected, Instance};
 import ~/lir.{find_small, Function, is_right, Lowered};
 
 /// The same program, only faster. `without` leaves one pass out, to see what it does.
+///
+/// This happens on all processors. A function waits only for those that it calls, because it can
+/// get copies of them. The result doesn't depend on which one is ready first.
 pub fn optimised(all: Collected, own program: Lowered, without: Option<Pass>) -> Lowered {
     mut p = program;
     mut calls = Copying.new(all);
     val once = called_once(all, p);
-    for n in innermost_first(p) {
-        val id = p.functions[n].0;
-        for pass in PASSES {
-            if some(pass) == without { continue; }
-            _ = pass.change(&p.functions[n].1, &calls);
-            check(all, p.functions[n].1);
+    val steps = in_steps(p, innermost_first(p));
+    mut waiting: List<Option<(Id<Instance>, Function)>> = [];
+    for f in own p.functions { waiting.push(some(f)); }
+    for step in steps {
+        mut now: List<Work> = [];
+        for (position, n) in step {
+            val (id, f) = waiting[n].take() ?? panic("each function has one step");
+            now.push(Work { n, id, f, copies: calls.begin(position) });
         }
-        p.functions[n].1.renumber_words();
-        calls.note(id, p.functions[n].1, once.contains(id));
+        parallel for mut w in now {
+            for pass in PASSES {
+                if some(pass) == without { continue; }
+                _ = pass.change(&w.f, &w.copies, calls);
+                check(all, w.f);
+            }
+            w.f.renumber_words();
+        }
+        for mut w in own now {
+            calls.take_in(&w.f, w.copies);
+            calls.note(w.id, w.f, w.copies.position, once.contains(w.id));
+            waiting[w.n] = some((w.id, w.f));
+        }
     }
+    p.functions = [];
+    for f in own waiting { p.functions.push(f ?? panic("each function has one step")); }
     p.inlined = calls.inlined;
     leave_out_uncalled(all, &p);
     find_small(&p.functions);
     p
 }
+
+/// A function that a task changes.
+struct Work { n: Int, id: Id<Instance>, f: Function, copies: Copies }
 
 /// The ideas that make a function faster.
 @derive(Plain, Eq, Debug)
@@ -85,8 +107,8 @@ impl Pass {
 
     /// Changes the function, and says whether something is different now. `calls` has the functions
     /// that were changed before.
-    fn change(self, mut f: Function, mut calls: Copying) -> Bool => match self {
-        .Calls => calls.change(&f),
+    fn change(self, mut f: Function, mut copies: Copies, calls: Copying) -> Bool => match self {
+        .Calls => copies.change(&f, calls),
         .Blocks => join_blocks(&f),
         .Addresses => known_addresses(&f),
         .Parts => split_into_parts(&f),

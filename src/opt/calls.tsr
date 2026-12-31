@@ -30,6 +30,8 @@ val LARGE: Int = 5000;
 /// A function that can be copied.
 @derive(Copy)
 struct Small {
+    /// Its position in the order in which the functions are changed.
+    position: Int,
     params: List<Id<Word>>,
     slots: List<(Int, Int)>,
     kinds: List<Kind>,
@@ -62,8 +64,24 @@ struct Copying {
     /// The functions that count the frames around them.
     counting: List<Id<Instance>>,
     inlined: List<Inlined>,
-    /// The entry for one of a copied function, by its number and that of the call.
-    known: Map<(Id<Instance>, Int, Option<Span>, Int), Int>,
+    /// The entry for one of a copied function.
+    known: Map<Origin, Int>,
+}
+
+/// Where an entry of `inlined` comes from: the function that was copied, the number that the call
+/// had there, the place of the call that was replaced, and the number of that one.
+type Origin = (Id<Instance>, Int, Option<Span>, Int);
+
+/// The copies that one function gets. Several functions get theirs at the same time, so the new
+/// entries for `Copying.inlined` stay here until `take_in`.
+struct Copies {
+    /// The position of the function. It gets copies only of those before it, even if a later one is
+    /// ready already.
+    position: Int,
+    /// How many entries `Copying.inlined` has. The first one here gets the number after it.
+    before: Int,
+    new: List<(Origin, Inlined)>,
+    known: Map<Origin, Int>,
 }
 
 impl Copying {
@@ -78,9 +96,45 @@ impl Copying {
         known: [:],
     };
 
+    /// For the function with this position, which will be changed next.
+    fn begin(self, position: Int) -> Copies => Copies {
+        position,
+        before: self.inlined.len(),
+        new: [],
+        known: [:],
+    };
+
+    /// Takes in the entries for a function that was changed, and gives its calls their numbers.
+    fn take_in(mut self, mut f: Function, copies: Copies) -> () {
+        if copies.new.is_empty() { return; }
+        mut numbers: List<Int> = [];
+        val before = copies.before;
+        for (origin, entry) in copies.new {
+            if self.known.get(origin) is some(n) {
+                numbers.push(n);
+                continue;
+            }
+            self.inlined.push(Inlined { outer: numbered(entry.outer, before, numbers), ..entry });
+            numbers.push(self.inlined.len());
+            self.known[origin] = self.inlined.len();
+        }
+        for b in f.blocks.ids() {
+            for n in 0..f.blocks[b].steps.len() {
+                val new = match f.blocks[b].steps[n] {
+                    .Call(to, callee, arguments, site) if site.inside > before => {
+                        val inside = numbered(site.inside, before, numbers);
+                        Step.Call(to, callee, arguments.copy(), CallSite { inside, ..site })
+                    }
+                    _ => continue,
+                };
+                f.blocks[b].steps[n] = new;
+            }
+        }
+    }
+
     /// Notes a function that was changed, if it can be copied. `is_once` says that only one call
     /// leads to it.
-    fn note(mut self, id: Id<Instance>, f: Function, is_once: Bool) -> () {
+    fn note(mut self, id: Id<Instance>, f: Function, position: Int, is_once: Bool) -> () {
         val rare = rare_blocks(f);
         mut (steps, rare_steps, blocks, cleans) = (0, 0, 0, false);
         for b in f.blocks.ids() {
@@ -105,6 +159,7 @@ impl Copying {
             if s is .Arguments(those) { params = those.copy(); }
         }
         self.small[id] = Small {
+            position,
             params,
             slots: f.slots.ids().map(fn(s) => (f.slots[s].size, f.slots[s].align)),
             kinds: f.words.ids().map(fn(w) => f.words[w].kind),
@@ -128,9 +183,11 @@ impl Copying {
         }
         _ => false,
     };
+}
 
+impl Copies {
     /// Replaces the calls in a function that can be.
-    fn change(mut self, mut f: Function) -> Bool {
+    fn change(mut self, mut f: Function, calls: Copying) -> Bool {
         val asks_frame = f.blocks.ids().any(
             fn(b) => f.blocks[b].steps.any(fn(s) => s is .Frame(_)),
         );
@@ -146,13 +203,14 @@ impl Copying {
                     .Call(_, .Instance(id), _, site) if !site.catches && !site.guarded => id,
                     _ => continue,
                 };
-                if self.small.get(id) is some(from) {
-                    if !fits(f.is_checked, asks_frame, from) || size > LARGE { continue; }
+                if calls.small.get(id) is some(from) {
+                    if from.position >= self.position || size > LARGE { continue; }
+                    if !fits(f.is_checked, asks_frame, from) { continue; }
                     size += from.steps;
                 } else {
                     continue;
                 }
-                self.put(&f, b, n, id);
+                self.put(&f, calls, b, n, id);
                 has_changed = true;
             }
         }
@@ -161,7 +219,14 @@ impl Copying {
     }
 
     /// Puts a copy of a function in the place of the step `n`, which calls it.
-    fn put(mut self, mut f: Function, b: Id<Block>, n: Int, id: Id<Instance>) -> () {
+    fn put(
+        mut self,
+        mut f: Function,
+        calls: Copying,
+        b: Id<Block>,
+        n: Int,
+        id: Id<Instance>,
+    ) -> () {
         val old = f.blocks[b].copy();
         val (result, given, call) = match old.steps[n] {
             .Call(w, _, those, site) => (w, those.copy(), site),
@@ -172,7 +237,7 @@ impl Copying {
             steps: old.steps.slice(n + 1..old.steps.len()),
             end: old.end.copy(),
         });
-        val from = self.small.get(id).map(fn(s) => s.copy()) ?? panic("the function was noted");
+        val from = calls.small.get(id).map(fn(s) => s.copy()) ?? panic("the function was noted");
         val count = from.blocks.len();
         val new_blocks = (0..count).to_list().map(fn(i) => f.blocks.next_after(i));
         mut words: List<Id<Word>> = [];
@@ -180,7 +245,7 @@ impl Copying {
         for (param, w) in from.params.zip(given) { words[param.index()] = w; }
         mut slots: List<Id<Slot>> = [];
         for (size, align) in from.slots { slots.push(f.slots.add(Slot { size, align })); }
-        val go_on = self.go_on;
+        val go_on = calls.go_on;
         mut copies: List<Block> = [];
         for x in from.blocks.ids() {
             mut steps: List<Step> = [];
@@ -237,7 +302,7 @@ impl Copying {
                             some(own_one) => some(new_blocks[own_one.index()]),
                             none => call.after,
                         };
-                        val inside = self.inside(id, site.inside, call);
+                        val inside = self.inside(calls, id, site.inside, call);
                         steps.push(
                             .Call(
                                 to,
@@ -260,21 +325,29 @@ impl Copying {
     }
 
     /// The number for a call in a copy of `function`. There, it had the number `old`.
-    fn inside(mut self, function: Id<Instance>, old: Int, call: CallSite) -> Int {
-        val key = (function, old, call.at, call.inside);
-        if self.known.get(key) is some(n) { return n; }
+    fn inside(mut self, calls: Copying, function: Id<Instance>, old: Int, call: CallSite) -> Int {
+        val origin = (function, old, call.at, call.inside);
+        if self.known.get(origin) is some(n) { return n; }
         val new = if old == 0 {
             Inlined { function, at: call.at, outer: call.inside }
         } else {
-            val before = self.inlined[old - 1];
-            Inlined { outer: self.inside(function, before.outer, call), ..before }
+            val before = calls.inlined[old - 1];
+            Inlined { outer: self.inside(calls, function, before.outer, call), ..before }
         };
-        self.inlined.push(new);
-        val n = self.inlined.len();
-        self.known[key] = n;
+        self.new.push((origin, new));
+        val n = self.before + self.new.len();
+        self.known[origin] = n;
         n
     }
 }
+
+/// The number of an entry in `Copying.inlined`. It had the number `n` in `Copies`, whose new entries
+/// come after `before` others and got these numbers.
+fn numbered(n: Int, before: Int, new: List<Int>) -> Int => if n > before {
+    new[n - before - 1]
+} else {
+    n
+};
 
 /// Whether a copy does the same in a caller. `asks_frame` says that the caller asks for its own
 /// frame, as one with a scope does.
@@ -334,6 +407,26 @@ pub fn innermost_first(p: Lowered) -> List<Int> {
         }
     }
     order
+}
+
+/// The same positions in steps. The functions of a step can be changed at the same time: each comes
+/// after all that it calls and that are before it in `order`. Of the others, it gets no copy.
+/// Each comes with its position there.
+pub fn in_steps(p: Lowered, order: List<Int>) -> List<List<(Int, Int)>> {
+    val at = positions(p);
+    mut step_of: List<Option<Int>> = List.filled(none, p.functions.len());
+    mut steps: List<List<(Int, Int)>> = [];
+    for position, n in order.enumerate() {
+        mut step = 0;
+        for id in calls_of(p.functions[n].1) {
+            val to = at.get(id) ?? continue;
+            if step_of[to] is some(before) { step = step.max(before + 1); }
+        }
+        step_of[n] = some(step);
+        while steps.len() <= step { steps.push([]); }
+        steps[step].push((position, n));
+    }
+    steps
 }
 
 /// Where each function is.

@@ -21,7 +21,9 @@ pub fn split_into_parts(mut f: Function) -> Bool {
     mut s = Splitting.new(f);
     if s.parts.ids().all(fn(slot) => s.parts[slot].is_none()) { return false; }
     s.spread();
-    while s.gap() is some((slot, at, width)) {
+    mut first = 0;
+    while s.gap(first) is some((n, slot, at, width)) {
+        first = n;
         s.add(slot, Part { at, width, kind: .Whole, is_stored: false, is_loaded: false });
         s.spread();
     }
@@ -54,6 +56,11 @@ struct Splitting {
     /// The parts of a slot, in their order. `none` for one that isn't split.
     parts: Along<Slot, Option<List<Part>>>,
     copies: List<Copied>,
+    /// How often the parts of a slot have changed.
+    changes: Along<Slot, Int>,
+    /// For each copy, the changes of both slots when its parts were given on last. A copy whose
+    /// slots are still the same has nothing new to give.
+    given: List<(Int, Int)>,
 }
 
 impl Splitting {
@@ -65,6 +72,8 @@ impl Splitting {
                 fn(_, slot) => if slot.size > 0 && slot.size <= MOST { some([]) } else { none },
             ),
             copies: [],
+            changes: Along.new(f.slots, fn(_, _) => 0),
+            given: [],
         };
         for b in f.blocks.ids() {
             for step in f.blocks[b].steps {
@@ -82,6 +91,7 @@ impl Splitting {
                 }
             }
         }
+        s.given = List.filled((-1, -1), s.copies.len());
         s
     }
 
@@ -100,38 +110,70 @@ impl Splitting {
     /// The parts in these bytes. `none` if they cut one into pieces.
     fn within(self, slot: Id<Slot>, at: Int, size: Int) -> Option<List<Part>> {
         val end = at + size;
-        val all = try self.parts[slot].copy();
-        val found = all.filter(fn(p) => p.end() > at && p.at < end);
-        if found.all(fn(p) => p.at >= at && p.end() <= end) { some(found) } else { none }
+        mut found: List<Part> = [];
+        match self.parts[slot] {
+            some(all) => {
+                for p in all {
+                    if p.end() <= at || p.at >= end { continue; }
+                    if p.at < at || p.end() > end { return none; }
+                    found.push(p);
+                }
+            }
+            none => return none,
+        }
+        some(found)
     }
+
+    /// Gives a slot other parts, or none if it isn't split any more.
+    fn set(mut self, slot: Id<Slot>, own parts: Option<List<Part>>) -> () {
+        self.parts[slot] = parts;
+        self.changes[slot] += 1;
+    }
+
+    /// How often the slot of an address has changed. Other memory never does.
+    fn changes_at(self, a: Address) -> Int => match a.base {
+        .Slot(slot) => self.changes[slot],
+        _ => 0,
+    };
 
     /// Adds a part, and says whether something is new. The slot isn't split if another part is in the
     /// way.
     fn add(mut self, slot: Id<Slot>, new: Part) -> Bool {
+        mut is_in_the_way = false;
+        mut same: Option<(Int, Part)> = none;
+        match self.parts[slot] {
+            some(all) => {
+                for n in 0..all.len() {
+                    val p = all[n];
+                    if p.at == new.at && p.width == new.width && p.kind == new.kind {
+                        same = some((n, p));
+                    }
+                    if p.at < new.end() && p.end() > new.at { is_in_the_way = true; }
+                }
+            }
+            none => return false,
+        }
+        if same is some((_, old)) {
+            if (old.is_stored || !new.is_stored) && (old.is_loaded || !new.is_loaded) {
+                return false;
+            }
+        }
+        if same.is_none() && is_in_the_way {
+            self.set(slot, none);
+            return true;
+        }
         mut all = self.parts[slot].copy() ?? return false;
-        val found = self.within(slot, new.at, new.width.size()) ?? [];
-        val same = all.position(
-            fn(p) => p.at == new.at && p.width == new.width && p.kind == new.kind,
-        );
-        if same is some(n) {
-            val old = all[n];
-            val both = Part {
+        if same is some((n, old)) {
+            all[n] = Part {
                 is_stored: old.is_stored || new.is_stored,
                 is_loaded: old.is_loaded || new.is_loaded,
                 ..new,
             };
-            if both == old { return false; }
-            all[n] = both;
-            self.parts[slot] = some(all);
-            return true;
+        } else {
+            all.push(new);
+            all.sort_by_key(fn(p) => p.at);
         }
-        if !found.is_empty() || all.any(fn(p) => p.at < new.end() && p.end() > new.at) {
-            self.parts[slot] = none;
-            return true;
-        }
-        all.push(new);
-        all.sort_by_key(fn(p) => p.at);
-        self.parts[slot] = some(all);
+        self.set(slot, some(all));
         true
     }
 
@@ -142,6 +184,9 @@ impl Splitting {
             goes_on = false;
             for n in 0..self.copies.len() {
                 val c = self.copies[n].copy();
+                val now = (self.changes_at(c.from), self.changes_at(c.to));
+                if self.given[n] == now { continue; }
+                self.given[n] = now;
                 if self.spread_to(c.from, c.to, c.size, forward: true) { goes_on = true; }
                 if self.spread_to(c.to, c.from, c.size, forward: false) { goes_on = true; }
             }
@@ -154,7 +199,7 @@ impl Splitting {
         val (slot, at) = self.place(a) ?? return false;
         val found = self.within(slot, at, size)
             ?? {
-                self.parts[slot] = none;
+                self.set(slot, none);
                 return true;
             };
         mut is_new = false;
@@ -179,9 +224,12 @@ impl Splitting {
         is_new
     }
 
-    /// The first bytes that a copy names, but no part, with the largest width that fits there.
-    fn gap(self) -> Option<(Id<Slot>, Int, Width)> {
-        for c in self.copies {
+    /// The first bytes that a copy names, but no part, with the largest width that fits there. It
+    /// looks from the copy `first` on, and says which one it found: those before have no gaps, and
+    /// parts are never taken away.
+    fn gap(self, first: Int) -> Option<(Int, Id<Slot>, Int, Width)> {
+        for n in first..self.copies.len() {
+            val c = self.copies[n].copy();
             for a in [c.to, c.from] {
                 val (slot, start) = self.place(a) ?? continue;
                 val parts = self.parts[slot].copy() ?? continue;
@@ -196,7 +244,7 @@ impl Splitting {
                     for edge in self.edges(slot) { if edge > at && edge < end { end = edge; } }
                     for width in [Width.Eight, .Four, .Two, .One] {
                         if at % width.size() == 0 && at + width.size() <= end {
-                            return some((slot, at, width));
+                            return some((n, slot, at, width));
                         }
                     }
                 }

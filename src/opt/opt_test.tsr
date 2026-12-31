@@ -1,6 +1,6 @@
 import ~/base.{Id, Table};
 import ~/collect.{collected_of};
-import ~/lir.{Address, Block, CallSite, End, Function, quiet_site, Slot, Step, Word};
+import ~/lir.{Address, Block, CallSite, End, Function, quiet_site, Slot, Step, translate, Word};
 
 /// A function while a test writes it.
 struct Written { f: Function }
@@ -54,8 +54,9 @@ impl Written {
     fn after(mut self, pass: Pass) -> Str {
         val all = collected_of("fn main() -> () \{ \}");
         check(all, self.f);
-        mut calls = Copying.new(all);
-        _ = pass.change(&self.f, &calls);
+        val calls = Copying.new(all);
+        mut copies = calls.begin(0);
+        _ = pass.change(&self.f, &copies, calls);
         check(all, self.f);
         val lines = self.f.show(all).lines().filter(fn(l) => !l.starts_with("    slot"));
         lines.slice(1..lines.len()).map(fn(l) => l.trim()).join("\n")
@@ -383,7 +384,7 @@ fn is_copied(steps: List<Step>, is_once: Bool) -> Bool {
     val b = t.blocks(1);
     t.write(b[0], steps.copy(), .Return(none));
     mut calls = Copying.new(all);
-    calls.note(all.entry, t.f, is_once);
+    calls.note(all.entry, t.f, position: 0, is_once: is_once);
     calls.small.contains_key(all.entry)
 }
 
@@ -417,6 +418,7 @@ test "a large function is copied only if nothing else calls it" {
 
 /// A small function that does nothing.
 fn small(has_loop: Bool, cleans: Bool, is_checked: Bool) -> Small => Small {
+    position: 0,
     params: [],
     slots: [],
     kinds: [],
@@ -691,4 +693,32 @@ test "a block stays if another one needs its words" {
         return w2
         block 3:
         return w0""");
+}
+
+test "a function is changed after those that it calls" {
+    val all = collected_of("""
+        fn inner(n: Int) -> Int => n;
+        fn middle(n: Int) -> Int => inner(n);
+        fn ping(n: Int) -> Int => if n == 0 \{ 0 \} else \{ pong(n) \};
+        fn pong(n: Int) -> Int => ping(inner(n));
+        fn main() -> () \{ _ = middle(1); _ = ping(2); \}
+        """);
+    val (p, _) = translate(all);
+    val order = innermost_first(p);
+    val steps = in_steps(p, order);
+    mut found: Map<Str, (Int, Int)> = [:];
+    for step, those in steps.enumerate() {
+        for (position, n) in those {
+            expect(order[position] == n);
+            found[p.functions[n].1.name.copy()] = (step, position);
+        }
+    }
+    expect(found.len() == p.functions.len());
+    val at = fn(name: Str) => found.get(name) ?? panic("the program has `{name}`");
+    expect(at("inner").0 == 0);
+    expect(at("middle").0 == 1);
+    // Of two that call each other, the later one waits for the earlier one.
+    val (ping, pong) = (at("ping"), at("pong"));
+    expect((ping.0 < pong.0) == (ping.1 < pong.1) && ping.0 != pong.0);
+    expect(at("main").0 > ping.0.max(at("middle").0));
 }
