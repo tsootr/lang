@@ -1,0 +1,394 @@
+import ~/base.{Along, Bits, Id, in_order, Run};
+import ~/lir.{Address, Block, CallSite, Function, Kind, Slot, Step, Width, Word};
+
+/// Turns variables in memory into words.
+///
+/// Applies to a slot that is only loaded and stored, always with the same offset, width and kind.
+/// Each load becomes the word that was stored last. Where ways with different words meet, and the
+/// variable is loaded later, the block gets a parameter.
+///
+/// Not to a slot whose address something knows, or that is copied as a whole.
+///
+/// A call with a panic leads to another block in the middle of its own one. That block sees the
+/// words from the moment of the call, because a call can't change such a slot.
+///
+/// No program notices it: nobody else can look into these slots.
+pub fn slots_to_words(mut f: Function) -> Bool {
+    val simple = simple_slots(f);
+    val first = f.blocks.ids()[0];
+    // Nothing can give the first block a parameter.
+    if simple.is_empty() || f.blocks.ids().any(fn(b) => f.blocks[b].leads_to().contains(first)) {
+        return false;
+    }
+    mut numbers: Along<Slot, Option<Int>> = Along.new(f.slots, fn(_, _) => none);
+    for n, (s, _) in simple.enumerate() { numbers[s] = some(n); }
+    val events = Along.new(f.blocks, fn(_, b) => events_of(b, numbers));
+    val order = in_order(f.blocks, first, fn(b) => f.blocks[b].leads_to());
+    val later = loaded_later(f, order, events, simple.len());
+    val starts = at_starts(f, order, events, later, simple.len());
+    mut c = Changing {
+        params: Along.new(f.blocks, fn(_, _) => []),
+        ways: [],
+        is_now: [:],
+        nothing: [],
+    };
+    for b in order {
+        for s, held in starts[b].enumerate() {
+            if held == .Met(b) { c.params[b].push((s, f.words.add(Word { kind: simple[s].1 }))); }
+        }
+    }
+    for b in order { c.follow(&f, b, starts[b], numbers, simple); }
+    c.leave_out_equal();
+    c.connect(&f, order, numbers);
+    for (s, _) in simple { f.slots[s] = Slot { size: 0, align: 1 }; }
+    true
+}
+
+/// What a slot holds at some point.
+@derive(Plain, Eq, Debug)
+enum Held {
+    /// No way that leads there is known yet, or nothing loads it later.
+    Unknown,
+    /// Nothing was stored.
+    Nothing,
+    Word(Id<Word>),
+    /// The parameter for it of this block, where different words meet.
+    Met(Id<Block>),
+}
+
+/// What a step does with the simple slots, which have numbers of their own.
+@derive(Plain)
+enum Event {
+    Loaded(Int),
+    Stored(Int, Id<Word>),
+    /// A panic can lead to this block.
+    Left(Id<Block>),
+}
+
+/// How a slot is loaded and stored.
+@derive(Plain, Eq)
+struct Access { offset: Int, width: Width, kind: Kind }
+
+/// What is known about the uses of a slot.
+@derive(Plain, Eq)
+enum Use { Never, Always(Access), Otherwise }
+
+/// The simple slots, each with the kind of its words.
+fn simple_slots(f: Function) -> List<(Id<Slot>, Kind)> {
+    mut found: Along<Slot, Use> = Along.new(f.slots, fn(_, _) => .Never);
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            val (a, new): (Address, Use) = match s {
+                .Load(w, a, width, _) | .Store(a, w, width) => {
+                    (a, .Always(Access { offset: a.offset, width, kind: f.words[w].kind }))
+                }
+                _ => {
+                    for a in s.addresses() {
+                        if a.base is .Slot(slot) { found[slot] = .Otherwise; }
+                    }
+                    continue;
+                }
+            };
+            if a.base is .Slot(slot) {
+                val old = found[slot];
+                found[slot] = if old == .Never || old == new { new } else { .Otherwise };
+            }
+        }
+    }
+    f.slots.ids().filter_map(
+        fn(s) => match found[s] {
+            .Always(how) => some((s, how.kind)),
+            .Never | .Otherwise => none,
+        },
+    )
+}
+
+/// The number of the simple slot at an address.
+fn number_of(a: Address, numbers: Along<Slot, Option<Int>>) -> Option<Int> => match a.base {
+    .Slot(s) => numbers[s],
+    _ => none,
+};
+
+/// What the steps of a block do with the simple slots.
+fn events_of(b: Block, numbers: Along<Slot, Option<Int>>) -> List<Event> => b.steps.filter_map(
+    fn(s) => match s {
+        .Load(_, from, _, _) => some(.Loaded(try number_of(from, numbers))),
+        .Store(to, from, _) => some(.Stored(try number_of(to, numbers), from)),
+        _ => s.after().map(fn(to) => Event.Left(to)),
+    },
+);
+
+/// The slots that are loaded after the start of each block, before something is stored there.
+fn loaded_later(
+    f: Function,
+    order: List<Id<Block>>,
+    events: Along<Block, List<Event>>,
+    count: Int,
+) -> Along<Block, Bits> {
+    mut later = Along.new(f.blocks, fn(_, _) => Bits.new(count));
+    mut goes_on = true;
+    while goes_on {
+        goes_on = false;
+        for b in order.reversed() {
+            mut now = Bits.new(count);
+            for to in f.blocks[b].end.next() { _ = now.add(later[to]); }
+            for e in events[b].reversed() {
+                match e {
+                    .Loaded(s) => now.insert(s),
+                    .Stored(s, _) => now.set(Run { first: s, end: s + 1 }, is_in: false),
+                    .Left(to) => _ = now.add(later[to]),
+                }
+            }
+            if now != later[b] {
+                later[b] = now;
+                goes_on = true;
+            }
+        }
+    }
+    later
+}
+
+/// What each slot holds at the start of each block. Where two ways disagree, this is a parameter,
+/// and stays one.
+fn at_starts(
+    f: Function,
+    order: List<Id<Block>>,
+    events: Along<Block, List<Event>>,
+    later: Along<Block, Bits>,
+    count: Int,
+) -> Along<Block, List<Held>> {
+    mut starts: Along<Block, List<Held>> = Along.new(
+        f.blocks,
+        fn(_, _) => List.filled(.Unknown, count),
+    );
+    val first = f.blocks.ids()[0];
+    for s in 0..count { if later[first].contains(s) { starts[first][s] = .Nothing; } }
+    // Each block has a turn, also one that nothing new leads to: it can store something.
+    mut waits: Along<Block, Bool> = Along.new(f.blocks, fn(_, _) => true);
+    mut goes_on = true;
+    while goes_on {
+        goes_on = false;
+        for b in order {
+            if !waits[b] { continue; }
+            waits[b] = false;
+            mut now = starts[b].copy();
+            mut ways: List<(Id<Block>, List<Held>)> = [];
+            for e in events[b] {
+                match e {
+                    .Loaded(_) => {}
+                    .Stored(s, w) => now[s] = .Word(w),
+                    .Left(to) => ways.push((to, now.copy())),
+                }
+            }
+            for to in f.blocks[b].end.next() { ways.push((to, now.copy())); }
+            for (to, held) in ways {
+                for s in 0..count {
+                    val (old, new) = (starts[to][s], held[s]);
+                    if !later[to].contains(s) || old == new || new == .Unknown { continue; }
+                    val next: Held = if old == .Unknown { new } else { .Met(to) };
+                    if old != next {
+                        starts[to][s] = next;
+                        waits[to] = true;
+                        goes_on = true;
+                    }
+                }
+            }
+        }
+    }
+    starts
+}
+
+/// A way from one block to another.
+struct Way {
+    from: Id<Block>,
+    /// The position of the call, or `none` for the end of the block.
+    step: Option<Int>,
+    to: Id<Block>,
+    /// The values for the new parameters of `to`.
+    given: List<Id<Word>>,
+}
+
+/// The function while it changes.
+struct Changing {
+    /// The new parameters, each with the number of its slot.
+    params: Along<Block, List<(Int, Id<Word>)>>,
+    ways: List<Way>,
+    /// What stands for a word that goes away.
+    is_now: Map<Id<Word>, Id<Word>>,
+    /// For each kind, the word that stands for memory where nothing was stored.
+    nothing: List<(Kind, Id<Word>)>,
+}
+
+impl Changing {
+    /// What a word is in the end.
+    fn last(self, w: Id<Word>) -> Id<Word> {
+        mut now = w;
+        while self.is_now.get(now) is some(next) { now = next; }
+        now
+    }
+
+    /// The word, or one of this kind for memory without a value.
+    fn known(mut self, mut f: Function, w: Option<Id<Word>>, kind: Kind) -> Id<Word> {
+        if w is some(x) { return x; }
+        if self.nothing.find(fn(z) => z.0 == kind) is some((_, z)) { return z; }
+        val zero = f.words.add(Word { kind });
+        self.nothing.push((kind, zero));
+        zero
+    }
+
+    /// Goes through a block, and notes what its loads and the ways from it get.
+    fn follow(
+        mut self,
+        mut f: Function,
+        b: Id<Block>,
+        start: List<Held>,
+        numbers: Along<Slot, Option<Int>>,
+        simple: List<(Id<Slot>, Kind)>,
+    ) -> () {
+        mut now: List<Option<Id<Word>>> = [];
+        for s, held in start.enumerate() {
+            now.push(
+                match held {
+                    .Unknown | .Nothing => none,
+                    .Word(w) => some(w),
+                    .Met(at) => self.params[at].find(fn(p) => p.0 == s).map(fn(p) => p.1),
+                },
+            );
+        }
+        val steps = f.blocks[b].steps.copy();
+        for n, step in steps.enumerate() {
+            match step {
+                .Load(w, from, width, signed) if number_of(from, numbers) is some(s) => {
+                    val held = self.known(&f, now[s], simple[s].1);
+                    if width == .Eight || simple[s].1 != .Whole {
+                        self.is_now[w] = held;
+                    } else {
+                        // Only so many bytes went through the memory.
+                        f.blocks[b].steps[n] = .Extend(to: w, of: held, width, signed);
+                    }
+                }
+                .Store(to, from, _) if number_of(to, numbers) is some(s) => now[s] = some(from),
+                _ => if step.after() is some(to) { self.go(&f, b, some(n), to, now, simple); }
+            }
+        }
+        mut seen: List<Id<Block>> = [];
+        for to in f.blocks[b].end.next() {
+            // Two ways to the same block are one.
+            if seen.contains(to) { continue; }
+            seen.push(to);
+            self.go(&f, b, none, to, now, simple);
+        }
+    }
+
+    /// Notes the values that a way brings.
+    fn go(
+        mut self,
+        mut f: Function,
+        from: Id<Block>,
+        step: Option<Int>,
+        to: Id<Block>,
+        now: List<Option<Id<Word>>>,
+        simple: List<(Id<Slot>, Kind)>,
+    ) -> () {
+        if self.params[to].is_empty() { return; }
+        val slots = self.params[to].map(fn(p) => p.0);
+        mut given: List<Id<Word>> = [];
+        for s in slots { given.push(self.known(&f, now[s], simple[s].1)); }
+        self.ways.push(Way { from, step, to, given });
+    }
+
+    /// Leaves out the parameters that get the same word on every way, or themselves.
+    fn leave_out_equal(mut self) -> () {
+        val blocks = self.params.ids();
+        mut leading: Along<Block, List<Int>> = self.params.copy().map(fn(_, _) => []);
+        for n in 0..self.ways.len() { leading[self.ways[n].to].push(n); }
+        mut goes_on = true;
+        while goes_on {
+            goes_on = false;
+            for b in blocks {
+                mut n = 0;
+                while n < self.params[b].len() {
+                    val param = self.params[b][n].1;
+                    val given = leading[b].map(fn(w) => self.last(self.ways[w].given[n])).filter(
+                        fn(w) => w != param,
+                    );
+                    if given.first() is some(only) && given.all(fn(w) => w == only) {
+                        self.is_now[param] = only;
+                        _ = self.params[b].remove(n);
+                        for w in leading[b] { _ = self.ways[w].given.remove(n); }
+                        goes_on = true;
+                    } else {
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes everything into the function. Only a `Goto` can give a block values: on another way,
+    /// a block of its own does it.
+    fn connect(
+        mut self,
+        mut f: Function,
+        order: List<Id<Block>>,
+        numbers: Along<Slot, Option<Int>>,
+    ) -> () {
+        val first = order[0];
+        // Ways with the same values share a block.
+        mut between: Map<(Id<Block>, List<Id<Word>>), Id<Block>> = [:];
+        for way in self.ways {
+            if self.params[way.to].is_empty() { continue; }
+            val given = way.given.map(fn(w) => self.last(w));
+            val end = f.blocks[way.from].end.copy();
+            if way.step.is_none() && end is .Goto(to, old) {
+                mut all = old.copy();
+                all.extend(given);
+                f.blocks[way.from].end = .Goto(to, all);
+                continue;
+            }
+            val through = match between.get((way.to, given.copy())) {
+                some(known) => known,
+                none => {
+                    val new = f.blocks.add(Block {
+                        params: [],
+                        steps: [],
+                        end: .Goto(way.to, given.copy()),
+                    });
+                    between[(way.to, given)] = new;
+                    new
+                }
+            };
+            match way.step {
+                some(n) => {
+                    if f.blocks[way.from].steps[n].copy() is .Call(to, callee, arguments, site) {
+                        val led = CallSite { after: some(through), ..site };
+                        f.blocks[way.from].steps[n] = .Call(to, callee, arguments, site: led);
+                    }
+                }
+                none => {
+                    val target = way.to;
+                    val led = end.with_blocks(fn(b) => if b == target { through } else { b });
+                    f.blocks[way.from].end = led;
+                }
+            }
+        }
+        for b in f.blocks.ids() {
+            mut params = f.blocks[b].params.copy();
+            if b.index() < self.params.len() { params.extend(self.params[b].map(fn(p) => p.1)); }
+            mut steps: List<Step> = [];
+            for s in f.blocks[b].steps {
+                match s {
+                    .Load(_, a, _, _) | .Store(a, _, _) if number_of(a, numbers).is_some() => {}
+                    _ => steps.push(s.with_words(fn(w) => self.last(w))),
+                }
+                // The arguments are the first step of the function.
+                if b == first && s is .Arguments(_) { steps.extend(self.zeros()); }
+            }
+            val end = f.blocks[b].end.with_words(fn(w) => self.last(w));
+            f.blocks[b] = Block { params, steps, end };
+        }
+    }
+
+    /// The steps that make the words for memory without a value.
+    fn zeros(self) -> List<Step> => self.nothing.map(fn((_, w)) => Step.Number(to: w, value: 0));
+}

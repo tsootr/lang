@@ -153,7 +153,13 @@ pub enum Kind { Whole, Float32, Float64 }
 
 /// Steps that run one after the other, without a way in or out between them.
 @derive(Copy)
-pub struct Block { pub steps: List<Step>, pub end: End }
+pub struct Block {
+    /// The words that each `Goto` to the block gives a value. Only the optimiser makes them. A block
+    /// has none if something else leads to it, or if it is the first one.
+    pub params: List<Id<Word>>,
+    pub steps: List<Step>,
+    pub end: End,
+}
 
 /// What a function does.
 @derive(Copy)
@@ -166,6 +172,9 @@ pub enum Step {
     AddressOf(to: Id<Word>, address: Address),
     /// A small number is one with a sign or without.
     Load(to: Id<Word>, from: Address, width: Width, signed: Bool),
+    /// The same at this moment: another thread or a device can change the memory. So it stays, even
+    /// if nothing uses the word.
+    LoadNow(to: Id<Word>, from: Address, width: Width, signed: Bool),
     Store(to: Address, from: Id<Word>, width: Width),
     /// The two places are the same, or have nothing in common.
     Copy(to: Address, from: Address, size: Int),
@@ -305,7 +314,8 @@ pub enum Fixed {
 /// Where a block leads.
 @derive(Copy)
 pub enum End {
-    Goto(Id<Block>),
+    /// With a value for each parameter of the block.
+    Goto(Id<Block>, List<Id<Word>>),
     /// Goes to `then` unless the word is 0.
     If(Id<Word>, then: Id<Block>, other: Id<Block>),
     /// Goes to the block of the number that the word is.
@@ -394,8 +404,8 @@ impl Block {
 
 impl Step {
     /// The places in memory that it names.
-    fn addresses(self) -> List<Address> => match self {
-        .AddressOf(_, a) | .Load(_, a, _, _) | .Store(a, _, _) => [a],
+    pub fn addresses(self) -> List<Address> => match self {
+        .AddressOf(_, a) | .Load(_, a, _, _) | .LoadNow(_, a, _, _) | .Store(a, _, _) => [a],
         .Copy(a, b, _) => [a, b],
         .CompareWide(a, b, c) => [a, b, c],
         _ => [],
@@ -433,6 +443,7 @@ impl Step {
         .Number(to, _)
             | .AddressOf(to, _)
             | .Load(to, _, _, _)
+            | .LoadNow(to, _, _, _)
             | .Compute(to, _, _, _)
             | .Compare(to, _, _, _, _)
             | .Extend(to, _, _, _)
@@ -454,7 +465,9 @@ impl Step {
     pub fn uses(self) -> List<Id<Word>> => match self {
         .Arguments(_) | .Number(_, _) | .Fence | .Frame(_) | .Local(_, _) => [],
         .Land(frame, to) => [frame, to],
-        .AddressOf(_, address) | .Load(_, address, _, _) => address.uses(),
+        .AddressOf(_, address) | .Load(_, address, _, _) | .LoadNow(_, address, _, _) => {
+            address.uses()
+        }
         .Store(to, from, _) => {
             mut all = to.uses();
             all.push(from);
@@ -490,12 +503,13 @@ impl End {
         .If(w, _, _) | .Switch(w, _, _) => [w],
         .Return(w) => w.map_or([], fn(one) => [one]),
         .Lend(w, _) => [w],
-        .Goto(_) | .Nowhere | .Missing => [],
+        .Goto(_, given) => given.copy(),
+        .Nowhere | .Missing => [],
     };
 
     /// The blocks that can come next.
     pub fn next(self) -> List<Id<Block>> => match self {
-        .Goto(b) | .Lend(_, b) => [b],
+        .Goto(b, _) | .Lend(_, b) => [b],
         .If(_, then, other) => [then, other],
         .Switch(_, cases, other) => {
             mut all = cases.map(fn(c) => c.1);
@@ -539,8 +553,9 @@ pub val UNASKED: Int = 4096;
 
 /// Finds the functions that are small with all that they call. Those of the runtime don't count:
 /// they have their own room.
-fn find_small(mut functions: List<(Id<Instance>, Function)>) -> () {
+pub fn find_small(mut functions: List<(Id<Instance>, Function)>) -> () {
     mut rooms: Map<Id<Instance>, Int> = [:];
+    for n in 0..functions.len() { functions[n].1.is_small = false; }
     for (id, f) in functions { if !f.is_checked { rooms[id] = 0; } }
     mut waiting = (0..functions.len())
         .to_list()

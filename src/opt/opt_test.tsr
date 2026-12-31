@@ -1,0 +1,327 @@
+import ~/base.{Id, Table};
+import ~/collect.{collected_of};
+import ~/lir.{Address, Block, CallSite, End, Function, quiet_site, Slot, Step, Word};
+
+/// A function while a test writes it.
+struct Written { f: Function }
+
+impl Written {
+    /// Without blocks.
+    fn new() -> Written => Written {
+        f: Function {
+            name: "f",
+            slots: Table.new(),
+            words: Table.new(),
+            blocks: Table.new(),
+            is_checked: false,
+            is_small: false,
+            is_hidden: false,
+            unfixed: [],
+            named: [],
+            reports: [],
+            unknown: [],
+        },
+    };
+
+    /// So many new words for whole numbers.
+    fn words(mut self, count: Int) -> List<Id<Word>> {
+        mut all: List<Id<Word>> = [];
+        for _ in 0..count { all.push(self.f.words.add(Word { kind: .Whole })); }
+        all
+    }
+
+    /// The address of a new slot.
+    fn slot(mut self, size: Int) -> Address {
+        Address { base: .Slot(self.f.slots.add(Slot { size, align: 8 })), offset: 0 }
+    }
+
+    /// So many blocks, which `write` fills.
+    fn blocks(mut self, count: Int) -> List<Id<Block>> {
+        mut all: List<Id<Block>> = [];
+        for _ in 0..count {
+            all.push(self.f.blocks.add(Block { params: [], steps: [], end: .Nowhere }));
+        }
+        all
+    }
+
+    /// Fills a block.
+    fn write(mut self, b: Id<Block>, own steps: List<Step>, own end: End) -> () {
+        self.f.blocks[b] = Block { params: [], steps, end };
+    }
+
+    /// The blocks after a pass, without the line of the slots. The function has to be right before
+    /// and afterwards.
+    fn after(mut self, pass: Pass) -> Str {
+        val all = collected_of("fn main() -> () \{ \}");
+        check(all, self.f);
+        _ = pass.change(&self.f);
+        check(all, self.f);
+        val lines = self.f.show(all).lines().filter(fn(l) => !l.starts_with("    slot"));
+        lines.slice(1..lines.len()).map(fn(l) => l.trim()).join("\n")
+    }
+}
+
+/// A call of some code, whose panic leads to `after`.
+fn call(code: Id<Word>, after: Option<Id<Block>>) -> Step => .Call(
+    to: none,
+    callee: .At(code),
+    arguments: [],
+    site: CallSite { after, ..quiet_site() },
+);
+
+test "a variable of a loop becomes a parameter of its block" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(6), t.slot(8), t.blocks(3));
+    t.write(b[0], [.Arguments([w[0]]), .Number(w[1], 0), .Store(s, w[1], .Eight)], .Goto(b[1], []));
+    t.write(
+        b[1],
+        [
+            .Load(w[2], s, .Eight, signed: false),
+            .Compute(w[3], w[2], .Add, w[0]),
+            .Store(s, w[3], .Eight),
+            .Compare(w[4], w[3], .Less, w[0], signed: true),
+        ],
+        .If(w[4], then: b[1], other: b[2]),
+    );
+    t.write(b[2], [.Load(w[5], s, .Eight, signed: false)], .Return(some(w[5])));
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0 = the arguments
+        w1 = 0
+        goto block 1(w1)
+        block 1(w6):
+        w3 = w6 + w0
+        w4 = w3 < w0
+        if w4 block 3 else block 2
+        block 2:
+        return w3
+        block 3:
+        goto block 1(w3)""");
+}
+
+test "a panic sees what a slot held at the call" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(4), t.slot(8), t.blocks(2));
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0], w[1]]),
+            .Store(s, w[0], .Eight),
+            call(w[0], some(b[1])),
+            .Store(s, w[1], .Eight),
+            call(w[0], some(b[1])),
+            .Number(w[2], 7),
+            .Store(s, w[2], .Eight),
+        ],
+        .Return(none),
+    );
+    t.write(b[1], [.Load(w[3], s, .Eight, signed: false)], .Return(some(w[3])));
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0, w1 = the arguments
+        [w0](), or block 2 after a panic
+        [w0](), or block 3 after a panic
+        w2 = 7
+        return
+        block 1(w4):
+        return w4
+        block 2:
+        goto block 1(w0)
+        block 3:
+        goto block 1(w1)""");
+}
+
+test "a block gets a value that only a panic in it needs" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(3), t.slot(8), t.blocks(4));
+    t.write(
+        b[0],
+        [.Arguments([w[0], w[1]]), .Store(s, w[0], .Eight)],
+        .If(w[0], then: b[1], other: b[2]),
+    );
+    t.write(b[1], [.Store(s, w[1], .Eight)], .Goto(b[2], []));
+    t.write(b[2], [call(w[0], some(b[3]))], .Return(none));
+    t.write(b[3], [.Load(w[2], s, .Eight, signed: false)], .Return(some(w[2])));
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0, w1 = the arguments
+        if w0 block 1 else block 4
+        block 1:
+        goto block 2(w1)
+        block 2(w3):
+        [w0](), or block 3 after a panic
+        return
+        block 3:
+        return w3
+        block 4:
+        goto block 2(w0)""");
+}
+
+test "a load of fewer bytes cuts the word" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(2), t.slot(8), t.blocks(1));
+    t.write(
+        b[0],
+        [.Arguments([w[0]]), .Store(s, w[0], .One), .Load(w[1], s, .One, signed: true)],
+        .Return(some(w[1])),
+    );
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0 = the arguments
+        w1 = 8 bits with a sign w0
+        return w1""");
+}
+
+test "a slot that nothing filled is 0" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(1), t.slot(8), t.blocks(1));
+    t.write(b[0], [.Arguments([]), .Load(w[0], s, .Eight, signed: false)], .Return(some(w[0])));
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        no arguments
+        w1 = 0
+        return w1""");
+}
+
+test "a slot stays in memory" for (name, steps) in [
+    (
+        "two widths",
+        fn(s: Address, w: List<Id<Word>>) -> List<Step> {
+            [.Store(s, w[0], .Eight), .Load(w[1], s, .Four, signed: false)]
+        },
+    ),
+    (
+        "two places",
+        fn(s: Address, w: List<Id<Word>>) -> List<Step> {
+            [.Store(s, w[0], .Four), .Load(w[1], s.plus(4), .Four, signed: false)]
+        },
+    ),
+    (
+        "its address",
+        fn(s: Address, w: List<Id<Word>>) -> List<Step> {
+            [.Store(s, w[0], .Eight), .AddressOf(w[1], s)]
+        },
+    ),
+    (
+        "a load that happens now",
+        fn(s: Address, w: List<Id<Word>>) -> List<Step> {
+            [.Store(s, w[0], .Eight), .LoadNow(w[1], s, .Eight, signed: false)]
+        },
+    ),
+] {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(2), t.slot(8), t.blocks(1));
+    mut all: List<Step> = [.Arguments([w[0]])];
+    all.extend(steps(s, w));
+    t.write(b[0], all, .Return(some(w[1])));
+    expect((name, slots_to_words(&t.f)) == (name, false));
+}
+
+test "a copy becomes loads and stores of the parts" {
+    mut t = Written.new();
+    val (w, a, c, b) = (t.words(3), t.slot(24), t.slot(24), t.blocks(1));
+    // Nothing stores the third part, and nothing loads the second one.
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0], w[1]]),
+            .Store(a, w[0], .Eight),
+            .Store(a.plus(8), w[1], .Four),
+            .Copy(to: c, from: a, size: 24),
+            .Load(w[2], c, .Eight, signed: false),
+        ],
+        .Return(some(w[2])),
+    );
+    val shown = t.after(.Parts);
+    expect(shown.lines().filter(fn(l) => l.contains("= 64 bits [")).len() == 2);
+    expect(!shown.contains("bytes"));
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0, w1 = the arguments
+        return w0""");
+}
+
+test "a copy of memory that others know has all its parts" {
+    mut t = Written.new();
+    val (w, s, b) = (t.words(3), t.slot(16), t.blocks(1));
+    val there = Address { base: .Word(w[0]), offset: 0 };
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0]]),
+            .Copy(to: s, from: there, size: 16),
+            .Load(w[1], s.plus(8), .Eight, signed: false),
+            .Copy(to: there.plus(16), from: s, size: 16),
+        ],
+        .Return(some(w[1])),
+    );
+    _ = t.after(.Parts);
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0 = the arguments
+        w3 = 64 bits [w0]
+        w4 = 64 bits [w0 + 8]
+        64 bits [w0 + 16] = w3
+        64 bits [w0 + 24] = w4
+        return w4""");
+}
+
+test "a slot isn't split where a piece of a part is copied" {
+    mut t = Written.new();
+    val (w, a, c, b) = (t.words(2), t.slot(16), t.slot(16), t.blocks(1));
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0]]),
+            .Store(a, w[0], .Eight),
+            .Store(a.plus(8), w[0], .Eight),
+            .Copy(to: c, from: a.plus(4), size: 8),
+            .Load(w[1], c, .Eight, signed: false),
+        ],
+        .Return(some(w[1])),
+    );
+    // Only the target of the copy is split.
+    _ = t.after(.Parts);
+    expect(t.after(.SlotsToWords) == """
+        block 0:
+        w0 = the arguments
+        64 bits [slot 0] = w0
+        64 bits [slot 0 + 8] = w0
+        w2 = 64 bits [slot 0 + 4]
+        return w2""");
+}
+
+test "only steps without an effect go away" {
+    mut t = Written.new();
+    val (w, b) = (t.words(12), t.blocks(1));
+    val there = Address { base: .Word(w[0]), offset: 0 };
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0], w[1]]),
+            .Number(w[2], 1),
+            .Compute(w[3], w[1], .Add, w[2]),
+            .Load(w[4], there, .Eight, signed: false),
+            .LoadNow(w[5], there, .Eight, signed: false),
+            .Compute(w[6], w[1], .Divide(signed: true), w[0]),
+            // One of the two words is needed.
+            .Checked(w[7], w[8], w[1], .Add, w[0], signed: true),
+            .Checked(w[9], w[10], w[1], .Subtract, w[0], signed: true),
+            .System(w[11], [w[0]]),
+        ],
+        .Return(some(w[8])),
+    );
+    expect(t.after(.Unused) == """
+        block 0:
+        w0, w1 = the arguments
+        w5 = 64 bits [w0] now
+        w6 = w1 / w0
+        w7, w8 = w1 + w0
+        w11 = system(w0)
+        return w8""");
+}
+
+test "each pass is known by its name" {
+    for p in PASSES { expect(Pass.named(p.name()) == some(p)); }
+    expect(Pass.named("nothing") == none);
+}
