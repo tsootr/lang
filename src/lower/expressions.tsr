@@ -42,13 +42,9 @@ impl Builder {
         if self.asserted(p, body, e) is some(done) { return done; }
         val outside = self.now.in_use.len();
         val v = match body.exprs[e].kind {
-            .Arithmetic(left, operator, right) => {
+            .Arithmetic(left, _, right) | .Compare(left, _, right) => {
                 val (l, r) = try self.sides(p, body, left, right);
-                self.make(.Arithmetic(l, operator, r), ty, body.exprs[right].at, e)
-            }
-            .Compare(left, comparison, right) => {
-                val (l, r) = try self.sides(p, body, left, right);
-                self.make(.Compare(l, comparison, r), ty, at, e)
+                self.operated(body, l, r, right, e)
             }
             .Both(left, right) => try self.shortened(p, body, left, right, goes_on: true, e),
             .Either(left, right) => try self.shortened(p, body, left, right, goes_on: false, e),
@@ -56,8 +52,7 @@ impl Builder {
                 try self.condition(p, body, condition, then, other, into: some(ty), e)
             }
             .Call(f, types, _, none, arguments) if is_field_default(p, f) => {
-                val (of, n) = field_of_default(body, types, arguments);
-                self.make(.LeftOut(.Field(of, n)), ty, at, e)
+                self.default_of_field(body, types, arguments, e)
             }
             .Call(f, types, name, receiver, arguments) => {
                 try self.call(p, body, f, types, name, receiver, arguments, e)
@@ -65,6 +60,35 @@ impl Builder {
             _ => try self.by_form(p, body, e),
         };
         some(self.without_temporaries(p, body, v, outside, e))
+    }
+
+    /// An operator between these two values, of which the right one is that of `right`.
+    fn operated(
+        mut self,
+        body: Body,
+        l: Id<Value>,
+        r: Id<Value>,
+        right: Id<Expr>,
+        e: Id<Expr>,
+    ) -> Id<Value> {
+        val (at, ty) = (body.exprs[e].at, body.exprs[e].ty);
+        match body.exprs[e].kind {
+            .Arithmetic(_, o, _) => self.make(.Arithmetic(l, o, r), ty, body.exprs[right].at, e),
+            .Compare(_, c, _) => self.make(.Compare(l, c, r), ty, at, e),
+            _ => panic("`value` calls it for these two"),
+        }
+    }
+
+    /// `__field_default<T, V>(number)`
+    fn default_of_field(
+        mut self,
+        body: Body,
+        types: Id<TypeArguments>,
+        arguments: List<(Int, Id<Expr>)>,
+        e: Id<Expr>,
+    ) -> Id<Value> {
+        val (of, n) = field_of_default(body, types, arguments);
+        self.make(.LeftOut(.Field(of, n)), body.exprs[e].ty, body.exprs[e].at, e)
     }
 
     /// Ends the temporary locals that came into use since there were `outside`, and gives the value
@@ -644,9 +668,6 @@ impl Builder {
 
     /// Computes operands, from left to right (R0203). They wait until all are there.
     fn waiting(mut self, p: Program, body: Body, all: List<Operand>) -> Option<List<Held>> {
-        val changed = all.filter(fn(o) => o.2 == .Change).filter_map(
-            fn(o) => body.root_variable(o.1),
-        );
         mut found: List<Held> = [];
         for (position, e, how) in all {
             if how == .Own {
@@ -654,21 +675,33 @@ impl Builder {
                 continue;
             }
             val before = self.now.in_use.len();
-            mut w = try self.lent(p, body, e, how);
-            // R0310: what a `subscript` lends of a variable that the call changes is copied here,
-            // so that the borrow ends before the call.
-            val is_changed = body.root_variable(e).map_or(false, fn(l) => changed.contains(l));
-            val borrows = self.locals_since(before).any(
-                fn(l) => self.now.locals[l].stands_for.is_some(),
+            val w = try self.lent(p, body, e, how);
+            val is_changed = how == .Borrow && changes_what_is_lent(body, all, e);
+            found.push(
+                (position, e, if is_changed { self.settled(p, body, e, w, before) } else { w }),
             );
-            if how == .Borrow && is_changed && borrows {
-                val length = self.now.in_use.len();
-                w = self.copied(p, body, e, w);
-                self.close_since(before, length, body.exprs[e].at, e);
-            }
-            found.push((position, e, w));
         }
         some(found)
+    }
+
+    /// R0310: what a `subscript` lends of a variable that the call changes is copied before it, so
+    /// that the borrow ends before the call. `before` is how many locals were in use before `w`.
+    fn settled(
+        mut self,
+        p: Program,
+        body: Body,
+        e: Id<Expr>,
+        own w: Waiting,
+        before: Int,
+    ) -> Waiting {
+        val borrows = self.locals_since(before).any(
+            fn(l) => self.now.locals[l].stands_for.is_some(),
+        );
+        if !borrows { return w; }
+        val length = self.now.in_use.len();
+        val copied = self.copied(p, body, e, w);
+        self.close_since(before, length, body.exprs[e].at, e);
+        copied
     }
 
     /// A copy of an operand that is lent, if its type is copied implicitly.
@@ -770,17 +803,33 @@ impl Builder {
         arguments: List<(Int, Id<Expr>)>,
         e: Id<Expr>,
     ) -> Option<List<Held>> {
-        mut all: List<Operand> = [];
-        if p.functions[f].receiver is some(how) && receiver is some(r) { all.push((0, r, how)); }
-        val first = all.len();
+        val given = operands(p, f, receiver, arguments);
+        mut waiting = try self.waiting(p, body, given);
+        if arguments.len() < p.functions[f].params.len() {
+            val first = given.len() - arguments.len();
+            self.add_left_out(p, body, f, types, arguments, first, e, &waiting);
+        }
+        some(waiting)
+    }
+
+    /// Adds the default values of the parameters for which there is no argument. `first` is the
+    /// position of the first parameter.
+    fn add_left_out(
+        mut self,
+        p: Program,
+        body: Body,
+        f: Id<DeclaredFunction>,
+        types: Id<TypeArguments>,
+        arguments: List<(Int, Id<Expr>)>,
+        first: Int,
+        e: Id<Expr>,
+        mut waiting: List<Held>,
+    ) -> () {
         val params = p.functions[f].params.copy();
-        for (i, a) in arguments { all.push((first + i, a, params[i].convention)); }
-        mut waiting = try self.waiting(p, body, all);
         for i in missing(params, arguments) {
             val of = LeftOut.Parameter(f, i, types);
             waiting.push(self.left_out_param(p, body, of, params[i], first + i, types, e));
         }
-        some(waiting)
     }
 
     /// The default value of a parameter, as the argument with this position.
@@ -1149,6 +1198,27 @@ impl Builder {
         self.open(try join, length);
         some(self.make(.Use(Place.whole(result)), bool, at, e))
     }
+}
+
+/// Whether one of the operands changes the variable to which the place `e` belongs.
+fn changes_what_is_lent(body: Body, all: List<Operand>, e: Id<Expr>) -> Bool {
+    if !all.any(fn(o) => o.2 == .Change) { return false; }
+    val lent = body.root_variable(e) ?? return false;
+    all.any(fn(o) => o.2 == .Change && body.root_variable(o.1) == some(lent))
+}
+
+/// The receiver and the arguments of a call, each with the way it is passed.
+fn operands(
+    p: Program,
+    f: Id<DeclaredFunction>,
+    receiver: Option<Id<Expr>>,
+    arguments: List<(Int, Id<Expr>)>,
+) -> List<Operand> {
+    mut all: List<Operand> = [];
+    if p.functions[f].receiver is some(how) && receiver is some(r) { all.push((0, r, how)); }
+    val first = all.len();
+    for (i, a) in arguments { all.push((first + i, a, p.functions[f].params[i].convention)); }
+    all
 }
 
 /// The parameters for which there is no argument.
