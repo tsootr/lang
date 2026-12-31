@@ -224,7 +224,7 @@ It exists from the end of its declaration to the end of the enclosing block. So 
 
 ### R0136 A visible name of the function can't be declared again
 
-A name that is visible from an enclosing block of the same function can't be declared a second time, by any declaration, parameter, loop or pattern.
+A name that is visible from an enclosing block of the same function can't be declared a second time, by any declaration, parameter, loop or pattern. A name that starts with `_` can.
 
 - Error: E0123
 - Why: a name means one thing in a place, and `val x = …` can't be mistaken for an assignment.
