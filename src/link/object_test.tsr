@@ -1,0 +1,172 @@
+import ~/base.{Source, Sources, Span};
+import ~/x64.{Piece, Site, Symbol, Traced};
+
+/// A function without a source, which begins at this byte of the file.
+fn function_at(name: Str, start: Int, is_first: Bool) -> Named => Named {
+    name: name.copy(),
+    start,
+    size: 4,
+    traced: untraced(),
+    is_first,
+};
+
+/// What a debugger knows about a function without a source.
+fn untraced() -> Traced => Traced {
+    declared: none,
+    places: [],
+    variables: [],
+    alive: [[]],
+    body: 0,
+    leaves: [],
+};
+
+/// The number in so many bytes from `at` on.
+fn number_in(file: Bytes, at: Int, size: Int) -> Int {
+    mut n = 0;
+    for i in 0..size { n |= Int(file[at + i]) << 8 * i; }
+    n
+}
+
+/// The text from `at` up to the next 0.
+fn text_in(file: Bytes, at: Int) -> Str {
+    mut end = at;
+    while file[end] != 0 { end += 1; }
+    Str.from_utf8_lossy(file.slice(at..end))
+}
+
+/// The names of the sections, in order, and where each one is and how long.
+fn sections_of(file: Bytes) -> List<(Str, Int, Int)> {
+    val (table, count) = (number_in(file, at: 40, size: 8), number_in(file, at: 60, size: 2));
+    val names = number_in(file, table + 64 * (count - 1) + 24, size: 8);
+    (0..count).map(fn(n) => {
+        val at = table + 64 * n;
+        (
+            text_in(file, names + number_in(file, at, size: 4)),
+            number_in(file, at + 24, size: 8),
+            number_in(file, at + 32, size: 8),
+        )
+    }).to_list()
+}
+
+/// What a list says about each place: the place, the kind, the symbol, and the number to add.
+fn entries_of(file: Bytes, name: Str) -> List<(Int, Int, Int, Int)> {
+    val (_, start, size) = sections_of(file).find(fn(s) => s.0 == name) ?? return [];
+    (0..size / 24).map(fn(n) => {
+        val at = start + 24 * n;
+        (
+            number_in(file, at, size: 8),
+            number_in(file, at + 8, size: 4),
+            number_in(file, at + 12, size: 4),
+            number_in(file, at + 16, size: 8),
+        )
+    }).to_list()
+}
+
+/// A file with 64 bytes of code, 64 of constants, and memory from byte 4096 on.
+fn whole_file(own debug: List<Debug>, uses: List<Use>) -> Bytes {
+    mut out = BytesBuilder.new();
+    out.write(header_of_object());
+    for _ in 0..128 { out.write_byte(0); }
+    val parts = Parts { code: 64, constants: 128, size: 192, changing: 4096, last: 4120 };
+    val named = [
+        function_at("_start", start: 64, is_first: true),
+        function_at("main", start: 80, is_first: false),
+    ];
+    object(out, named, debug, ["abs", "sin"], parts, uses)
+}
+
+test "an object file says what each place needs" {
+    val file = whole_file(
+        [],
+        [
+            Use { at: 70, to: .Distance(130) },
+            Use { at: 80, to: .Distance(4104) },
+            Use { at: 90, to: .Import(1) },
+            Use { at: 136, to: .Whole(80) },
+            Use { at: 144, to: .Short(66, MARK) },
+        ],
+    );
+    // The symbols are the three parts, `main`, `_start`, `abs` and `sin`.
+    expect(entries_of(file, ".rela.text") == [(6, 2, 2, -2), (16, 2, 3, 4), (26, 9, 7, -4)]);
+    expect(entries_of(file, ".rela.rodata") == [(8, 1, 1, 16), (16, 10, 1, 2 + MARK)]);
+}
+
+test "a list without entries isn't written" {
+    val names = sections_of(whole_file([], [])).map(fn(s) => s.0.copy());
+    expect(!names.any(fn(n) => n.starts_with(".rela")));
+}
+
+test "debugger data refers to its other sections" {
+    mut info = Debug.new(".debug_info");
+    info.position(".debug_line", 0);
+    info.address(80);
+    mut line = Debug.new(".debug_line");
+    mut part = Debug.new("");
+    part.address(68);
+    // The length of the part is before it.
+    line.sized(part);
+    val file = whole_file([info, line], []);
+    expect(entries_of(file, ".rela.debug_info") == [(4, 1, 1, 16), (0, 10, 5, 0)]);
+    expect(entries_of(file, ".rela.debug_line") == [(4, 1, 1, 4)]);
+}
+
+test "only the start and the functions of C have a meaning for other files" {
+    val file = whole_file([], []);
+    val all = sections_of(file);
+    val (_, start, size) = all.find(fn(s) => s.0 == ".symtab") ?? panic("there are symbols");
+    val texts = all.find(fn(s) => s.0 == ".strtab").map_or(0, fn(s) => s.1);
+    mut seen: List<(Str, Bool, Int, Int)> = [];
+    for n in 4..size / 24 {
+        val at = start + 24 * n;
+        seen.push(
+            (
+                text_in(file, texts + number_in(file, at, size: 4)),
+                file[at + 4] >= 16,
+                number_in(file, at + 6, size: 2),
+                number_in(file, at + 8, size: 8),
+            ),
+        );
+    }
+    expect(
+        seen
+            == [
+                ("main", false, 1, 16),
+                ("_start", true, 1, 0),
+                ("abs", true, 0, 0),
+                ("sin", true, 0, 0),
+            ],
+    );
+}
+
+test "the addresses in the table of sites keep their marks" {
+    mut sources = Sources.new();
+    val file = sources.add(Source.new("a.tsr", "x"));
+    val site = Site {
+        after: 8,
+        source: some(Span { file, start: 0, end: 1 }),
+        cleanup: some(20),
+        catches: true,
+        guarded: true,
+        inside: 0,
+    };
+    val piece = Piece {
+        bytes: b"",
+        links: [],
+        sites: [site.copy(), Site { after: 12, source: none, cleanup: none, ..site }],
+        is_hidden: false,
+        traced: untraced(),
+    };
+    val (table, short) = sites(
+        [(.Start, piece)],
+        [Symbol.Start: 100],
+        start: 200,
+        sources,
+        inlined: [],
+        name_of: fn(_) => "f",
+    );
+    // The number of entries comes first, and the line behind both entries.
+    expect(short == [(8, 108, 0), (12, 120, MARK), (16, 232, MARK), (20, 112, 0)]);
+    // Nothing to clean up, and no line: only the marks.
+    expect(number_in(table, at: 24, size: 4) == 0x80000000);
+    expect(number_in(table, at: 28, size: 4) == 0x80000000);
+}

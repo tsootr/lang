@@ -1,5 +1,5 @@
-import ~/base.{Id, Table};
-import ~/lir.{CallSite, Width};
+import ~/base.{Id, Span, Table};
+import ~/lir.{Block, CallSite, Function, Here, Slot, Variable, Width, Word};
 
 /// The registers for whole numbers that the compiler uses.
 @derive(Plain, Eq)
@@ -94,6 +94,7 @@ struct Assembler {
     is_short: Bool,
     /// Whether only one thread runs. Then each instruction is done at once anyway.
     is_alone: Bool,
+    traced: Traced,
 }
 
 impl Assembler {
@@ -106,6 +107,14 @@ impl Assembler {
         sites: [],
         is_short: false,
         is_alone: false,
+        traced: Traced {
+            declared: none,
+            places: [],
+            variables: [],
+            alive: [],
+            body: 0,
+            leaves: [],
+        },
     };
 
     /// The finished piece. Every label was placed.
@@ -129,7 +138,31 @@ impl Assembler {
             links: self.links,
             sites,
             is_hidden: false,
+            traced: self.traced,
         }
+    }
+
+    /// The code from here on comes from this place.
+    fn come_from(mut self, at: Option<Span>, alive: Int) -> () {
+        val offset = self.code.len();
+        if self.traced.places.last() is some(p) && p.offset == offset {
+            _ = self.traced.places.pop();
+        }
+        if self.traced.places.last() is some(p) && p.at == at && p.alive == alive { return; }
+        self.traced.places.push(From { offset, at, alive });
+    }
+
+    /// Notes what a debugger shows of a function. `home` says where a slot and a word are in the
+    /// frame, if they are there.
+    fn trace(
+        mut self,
+        f: Function,
+        slot: fn(Id<Slot>) -> Option<Int>,
+        word: fn(Id<Word>) -> Option<Int>,
+    ) -> () {
+        self.traced.declared = f.declared;
+        self.traced.alive = f.alive.copy();
+        self.traced.variables = f.variables.map(fn(v) => (v.copy(), found(v, slot, word)));
     }
 
     // ---- Bytes -------------------------------------------------------------------
@@ -257,12 +290,15 @@ impl Assembler {
 
     /// Puts a register on the stack.
     fn push(mut self, r: Register) -> () {
-        self.bytes([0x40 | r.number() / 8, 0x50 + r.number() % 8]);
+        // A debugger knows the start of a function by these bytes, without a needless prefix.
+        if r.number() >= 8 { self.bytes([0x41]); }
+        self.bytes([0x50 + r.number() % 8]);
     }
 
     /// Takes the top of the stack into a register.
     fn pop(mut self, r: Register) -> () {
-        self.bytes([0x40 | r.number() / 8, 0x58 + r.number() % 8]);
+        if r.number() >= 8 { self.bytes([0x41]); }
+        self.bytes([0x58 + r.number() % 8]);
     }
 
     // ---- Computing ---------------------------------------------------------------
@@ -633,6 +669,7 @@ impl Assembler {
 
     /// Gives the frame back, and returns.
     fn leave(mut self) -> () {
+        self.traced.leaves.push(self.code.len());
         self.bytes([0xC9, 0xC3]);
     }
 
@@ -699,4 +736,50 @@ pub fn with_distances(code: Bytes, all: List<(Int, Int)>) -> Bytes {
     }
     out.write(code.slice(done..code.len()));
     out.finish()
+}
+
+/// Goes through the places of a block while its steps become code.
+struct Following { places: List<Here>, next: Int }
+
+impl Following {
+    /// At the start of a block. What comes before its first step belongs to that one. A block that
+    /// only leads to another one comes from no place, and belongs to what is before it.
+    fn new(b: Block, mut a: Assembler) -> Following {
+        if b.places.first() is some(h) { a.come_from(h.at, h.alive); }
+        Following { places: b.places.copy(), next: 0 }
+    }
+
+    /// Before this step. The number behind the last one is the end of the block.
+    fn before(mut self, step: Int, mut a: Assembler) -> () {
+        while self.places.get(self.next) is some(h) && h.step <= step {
+            a.come_from(h.at, h.alive);
+            self.next += 1;
+        }
+    }
+}
+
+/// How to find a variable in the frame.
+fn found(
+    v: Variable,
+    slot: fn(Id<Slot>) -> Option<Int>,
+    word: fn(Id<Word>) -> Option<Int>,
+) -> Option<List<Found>> {
+    mut out: List<Found> = [];
+    val way = try v.way.copy();
+    for step in way {
+        match step {
+            .Slot(s) => out.push(.Frame(try slot(s))),
+            .Word(w) => out.extend([.Frame(try word(w)), .Load]),
+            .Add(n) => match out.last() {
+                some(.Frame(at)) => {
+                    _ = out.pop();
+                    out.push(.Frame(at + n));
+                }
+                _ if n == 0 => {}
+                _ => out.push(.Add(n)),
+            }
+            .Load => out.push(.Load),
+        }
+    }
+    some(out)
 }

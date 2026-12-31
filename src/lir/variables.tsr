@@ -1,0 +1,170 @@
+import ~/base.{Along, Bits, Id, Run, Span};
+import ~/sir;
+import ~/types.{Type};
+
+// What a debugger knows about the variables of a function: where each one is, and in which part of
+// the code it has a value.
+
+/// A variable that a debugger shows.
+@derive(Copy)
+pub struct Variable {
+    pub name: Str,
+    /// Where it is declared.
+    pub at: Span,
+    pub ty: Id<Type>,
+    pub is_param: Bool,
+    /// How to get to its address. `none` if it isn't in memory.
+    pub way: Option<List<Find>>,
+}
+
+/// A step on the way to an address.
+@derive(Plain, Eq, Debug)
+pub enum Find {
+    /// The address of a slot.
+    Slot(Id<Slot>),
+    /// The address that a word is.
+    Word(Id<Word>),
+    /// So many bytes later.
+    Add(Int),
+    /// The address that lies there.
+    Load,
+}
+
+/// Which variables have a value, block by block.
+struct Alive {
+    /// The locals that a debugger shows, in the order of `Function.variables`.
+    shown: List<Id<sir.Local>>,
+    numbers: Along<sir.Local, Option<Int>>,
+    /// The names that stand for a part of each local.
+    names: Along<sir.Local, List<Id<sir.Local>>>,
+    /// The ones that have a value at the start of each block, whatever way led there.
+    starts: Along<sir.Block, Option<Bits>>,
+    now: Bits,
+    /// The sets that were asked for, and their numbers. The first one is empty.
+    sets: List<List<Int>>,
+    known: Map<List<Int>, Int>,
+}
+
+impl Alive {
+    /// For a function whose source a debugger doesn't show.
+    fn nothing(f: sir.Function) -> Alive => Alive {
+        shown: [],
+        numbers: Along.new(f.locals, fn(_, _) => none),
+        names: Along.new(f.locals, fn(_, _) => []),
+        starts: Along.new(f.blocks, fn(_, _) => none),
+        now: Bits.new(0),
+        sets: [[]],
+        known: [[]: 0],
+    };
+
+    fn new(f: sir.Function) -> Alive {
+        mut a = Alive.nothing(f);
+        for l in f.locals.ids() {
+            if f.locals[l].stands_for is some(place) { a.names[place.local].push(l); }
+            if f.locals[l].variable.is_none() { continue; }
+            val n = a.shown.len();
+            a.numbers[l] = some(n);
+            a.shown.push(l);
+        }
+        if a.shown.is_empty() { return a; }
+        mut params = Bits.new(a.shown.len());
+        for l in f.params { if a.numbers[l] is some(n) { params.insert(n); } }
+        val first = f.blocks.ids()[0];
+        a.starts[first] = some(params);
+        mut waiting = [first];
+        while waiting.pop() is some(b) {
+            a.now = a.starts[b].copy() ?? continue;
+            for s in f.blocks[b].steps {
+                val before = a.now.copy();
+                a.after(f, s);
+                // A panic can come before the step has done anything, or later.
+                if s.after is .Block(to) && a.reaches(to, before.both(a.now)) { waiting.push(to); }
+            }
+            val at_end = a.now.copy();
+            for to in f.blocks[b].end.next() { if a.reaches(to, at_end) { waiting.push(to); } }
+        }
+        a
+    }
+
+    /// The start of `to` can be reached with these. Says whether that changes what is known.
+    fn reaches(mut self, to: Id<sir.Block>, those: Bits) -> Bool {
+        val both = match self.starts[to] {
+            some(old) => old.both(those),
+            none => those.copy(),
+        };
+        if self.starts[to] is some(old) && old == both { return false; }
+        self.starts[to] = some(both);
+        true
+    }
+
+    /// Goes to the start of a block.
+    fn begin(mut self, b: Id<sir.Block>) -> () {
+        self.now = self.starts[b].copy() ?? Bits.new(self.shown.len());
+    }
+
+    /// What a step does to the variables that have a value.
+    fn after(mut self, f: sir.Function, s: sir.Step) -> () {
+        match s.kind {
+            .Open(l, _) => { if self.numbers[l] is some(n) { self.now.insert(n); } }
+            .Store(place, _) if place.parts.is_empty() => {
+                if self.numbers[place.local] is some(n) { self.now.insert(n); }
+            }
+            .End(l) | .Close(l) => self.loses(l),
+            .Drop(place, _) | .Let(_, .Move(place)) if place.parts.is_empty() => {
+                self.loses(place.local);
+            }
+            _ => {}
+        }
+    }
+
+    /// It has none any more, and neither have the names for parts of it.
+    fn loses(mut self, l: Id<sir.Local>) -> () {
+        if self.numbers[l] is some(n) { self.now.set(Run { first: n, end: n + 1 }, false); }
+        for name in self.names[l].copy() { self.loses(name); }
+    }
+
+    /// The number of the set of those that have a value now.
+    fn number(mut self) -> Int {
+        if self.shown.is_empty() { return 0; }
+        val set = (0..self.shown.len()).filter(fn(n) => self.now.contains(n)).to_list();
+        if self.known.get(set) is some(n) { return n; }
+        val n = self.sets.len();
+        self.known[set.copy()] = n;
+        self.sets.push(set);
+        n
+    }
+}
+
+impl Translator {
+    /// The variables of the function that was just translated.
+    fn variables(self, f: sir.Function) -> List<Variable> => self.now.alive.shown.map(
+        fn(l) => Variable {
+            name: f.locals[l].name.copy(),
+            at: f.locals[l].at ?? panic("a variable is declared somewhere"),
+            ty: f.locals[l].ty,
+            is_param: f.params.contains(l) && !(f.locals[l].owner is .Captured(_)),
+            way: self.way_to(l),
+        },
+    );
+
+    /// How a debugger finds a local, now that every one has its place.
+    fn way_to(self, l: Id<sir.Local>) -> Option<List<Find>> {
+        if self.now.movable.get(l) is some(m) {
+            mut way = try way_of(m.state.plus(8));
+            way.push(.Load);
+            return some(way);
+        }
+        match self.now.homes[l] {
+            .At(a) => way_of(a),
+            .Behind(slot) => some([.Slot(slot), .Load]),
+            .Nowhere => none,
+        }
+    }
+}
+
+/// The way to an address. One in the data of the program isn't that of a variable.
+fn way_of(a: Address) -> Option<List<Find>> => match a.base {
+    .Slot(s) => some([.Slot(s), .Add(a.offset)]),
+    .Word(w) => some([.Word(w), .Add(a.offset)]),
+    _ => none,
+};

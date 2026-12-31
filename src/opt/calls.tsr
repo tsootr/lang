@@ -1,15 +1,18 @@
 import ~/base.{Along, Id, Span, Table};
 import ~/collect.{Collected, Helper, Instance};
 import ~/lir.{
+    add_place,
     Address,
     Block,
     CallSite,
     End,
     Function,
+    Here,
     Inlined,
     Kind,
     Lowered,
     rare_blocks,
+    Rewritten,
     Slot,
     Step,
     Word,
@@ -41,6 +44,8 @@ struct Small {
     /// Whether it destroys something after a panic.
     cleans: Bool,
     is_checked: Bool,
+    /// Whether a debugger shows its source.
+    is_shown: Bool,
 }
 
 /// Puts small functions into their callers.
@@ -168,6 +173,7 @@ impl Copying {
             has_loop: has_loop(f),
             cleans,
             is_checked: f.is_checked,
+            is_shown: f.declared.is_some(),
         };
     }
 
@@ -235,6 +241,7 @@ impl Copies {
         val rest = f.blocks.add(Block {
             params: result.map_or([], fn(w) => [w]),
             steps: old.steps.slice(n + 1..old.steps.len()),
+            places: old.places_from(n + 1),
             end: old.end.copy(),
         });
         val from = calls.small.get(id).map(fn(s) => s.copy()) ?? panic("the function was noted");
@@ -248,7 +255,7 @@ impl Copies {
         val go_on = calls.go_on;
         mut copies: List<Block> = [];
         for x in from.blocks.ids() {
-            mut steps: List<Step> = [];
+            mut new = Rewritten.new(from.blocks[x]);
             // An arm of a `match` that never runs can return nothing where the caller wants a word.
             mut missing: Option<Id<Word>> = none;
             mut end = match from.blocks[x].end {
@@ -267,7 +274,8 @@ impl Copies {
                     fn(to) => new_blocks[to.index()],
                 ),
             };
-            for s in from.blocks[x].steps {
+            for i, s in from.blocks[x].steps.enumerate() {
+                new.stands_for(i);
                 if s is .Arguments(_) { continue; }
                 // The runtime would only come back to the block of the caller, in the same frame.
                 if s is .Call(_, .Instance(callee), _, _) && some(callee) == go_on {
@@ -276,7 +284,7 @@ impl Copies {
                         break;
                     }
                 }
-                steps.push(s.with_words(fn(w) => words[w.index()]).with_addresses(
+                new.steps.push(s.with_words(fn(w) => words[w.index()]).with_addresses(
                     fn(a) => match a.base {
                         .Slot(slot) => Address {
                             base: .Slot(slots[slot.index()]),
@@ -286,14 +294,22 @@ impl Copies {
                     },
                 ));
             }
-            if missing is some(w) { steps.push(.Number(to: w, value: 0)); }
-            copies.push(Block {
-                params: from.blocks[x].params.map(fn(w) => words[w.index()]),
-                steps,
-                end,
-            });
+            if missing is some(w) { new.steps.push(.Number(to: w, value: 0)); }
+            copies.push(new.block(from.blocks[x].params.map(fn(w) => words[w.index()]), end));
         }
+        // A debugger steps over a function without a source, as if it were still called. The same
+        // holds for what prepares any function.
+        val here = old.places_before(n + 1).last().and_then(fn(h) => h.at);
         for c in copies {
+            mut places: List<Here> = [];
+            if from.is_shown {
+                for h in c.places {
+                    val at = if h.at.is_some() { h.at } else { here };
+                    add_place(&places, Here { step: h.step, at, alive: 0 });
+                }
+            } else {
+                places.push(Here { step: 0, at: here, alive: 0 });
+            }
             mut steps: List<Step> = [];
             for s in c.steps {
                 match s {
@@ -315,11 +331,12 @@ impl Copies {
                     _ => steps.push(s.copy()),
                 }
             }
-            _ = f.blocks.add(Block { params: c.params.copy(), steps, end: c.end.copy() });
+            _ = f.blocks.add(Block { steps, places, ..c.copy() });
         }
         f.blocks[b] = Block {
             params: old.params.copy(),
             steps: old.steps.slice(0..n),
+            places: old.places_before(n),
             end: .Goto(new_blocks[0], []),
         };
     }

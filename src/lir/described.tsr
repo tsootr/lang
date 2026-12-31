@@ -1,0 +1,218 @@
+import ~/base.{Id};
+import ~/collect.{Collected};
+import ~/types.{Simple, Type};
+
+// The types of the variables, as a debugger needs them: with the names from the source, and with
+// the place of each part.
+
+/// A type for a debugger. The numbers are positions in `Described.all`.
+@derive(Copy)
+pub struct Description { pub name: Str, pub size: Int, pub shape: Shape }
+
+/// What a value of the type looks like.
+@derive(Copy)
+pub enum Shape {
+    Signed,
+    Unsigned,
+    Bool,
+    Char,
+    Float,
+    /// The address of a value, whose type is known or not.
+    Address(Option<Int>),
+    /// The address of code.
+    Code,
+    Struct(List<Member>),
+    /// So many bytes for the number of the variant, and each variant with its fields.
+    Enum(Int, List<(Str, List<Member>)>),
+    /// So many elements of a type.
+    Array(Int, Int),
+}
+
+/// A part of a value, and where it begins.
+@derive(Copy)
+pub struct Member { pub name: Str, pub at: Int, pub ty: Int }
+
+/// The types of all variables, each described once.
+pub struct Described {
+    pub all: List<Description>,
+    known: Map<Id<Type>, Int>,
+    addresses: Map<Option<Int>, Int>,
+    code: Option<Int>,
+    byte_of_text: Option<Int>,
+    layouts: Layouts,
+}
+
+impl Described {
+    /// No type is described yet.
+    pub fn new() -> Described => Described {
+        all: [],
+        known: [:],
+        addresses: [:],
+        code: none,
+        byte_of_text: none,
+        layouts: Layouts { known: [:] },
+    };
+
+    /// The number of a type that `add` got.
+    pub fn number(self, t: Id<Type>) -> Option<Int> => self.known.get(t);
+
+    /// Describes a type. The result is its number, or `none` if nothing can be shown of it.
+    pub fn add(mut self, all: Collected, t: Id<Type>) -> Option<Int> {
+        if self.known.get(t) is some(n) { return some(n); }
+        match all.program.types[t] {
+            .Never => return none,
+            .Declared(d, arguments) => match all.program.names.known_as(d) {
+                some(.OwnItems) => return none,
+                // It is the value itself.
+                some(.Result) if all.program.types[arguments[1]] == .Never => {
+                    val n = try self.add(all, arguments[0]);
+                    self.known[t] = n;
+                    return some(n);
+                }
+                _ => {}
+            }
+            .Simple(_) | .Any(_) | .Function(_) | .Array(_, _) => {}
+            _ => if all.facts_if_used(t).is_none() { return none; }
+        }
+        if all.program.types[t] is .Declared(_, _) && all.facts_if_used(t).is_none() {
+            return none;
+        }
+        // A value can have the address of another one with the same type.
+        val n = self.all.len();
+        val name = all.program.show(t);
+        self.known[t] = n;
+        self.all.push(Description { name, size: 0, shape: .Struct([]) });
+        val shape = self.shape(all, t);
+        val size = self.layouts.of(all, t).size;
+        self.all[n].size = size;
+        self.all[n].shape = shape;
+        some(n)
+    }
+
+    fn shape(mut self, all: Collected, t: Id<Type>) -> Shape {
+        match all.program.types[t] {
+            .Simple(s) => return shape_of(s),
+            .Array(item, n) => {
+                val one = self.add(all, item) ?? return .Struct([]);
+                return .Array(one, length_of(all, n));
+            }
+            .Any(_) => return .Struct([self.address("value", at: 0), self.address("table", at: 8)]),
+            .Function(_) => return .Struct([
+                Member { name: "code", at: 0, ty: self.code_address() },
+                self.address("captured", at: 8),
+            ]),
+            .Declared(d, arguments) => match all.program.names.known_as(d) {
+                some(.Str) | some(.Bytes) => {
+                    val byte = self.byte();
+                    return .Struct([
+                        self.address_of("at", at: 0, to: some(byte)),
+                        self.count(all, "len", at: 8),
+                        self.address("owner", at: 16),
+                    ]);
+                }
+                some(.List) => {
+                    val item = self.add(all, arguments[0]);
+                    return .Struct([
+                        self.address_of("at", at: 0, to: item),
+                        self.count(all, "len", at: 8),
+                        self.count(all, "room", at: 16),
+                    ]);
+                }
+                some(.Box) | some(.Rc) | some(.Arc) | some(.Weak) | some(.Cell) => {
+                    val inside = self.add(all, arguments[0]);
+                    return .Struct([self.address_of("value", at: 0, to: inside)]);
+                }
+                some(.Task) | some(.Spawner) => return .Struct([self.address("at", at: 0)]),
+                _ => {}
+            }
+            _ => {}
+        }
+        val facts = all.facts_of(t);
+        val layout = self.layouts.of(all, t);
+        if facts.variants.is_empty() {
+            mut members: List<Member> = [];
+            for i, ty in facts.fields.enumerate() {
+                val one = self.add(all, ty) ?? continue;
+                val name = field_name(all, t, i);
+                members.push(Member { name, at: layout.fields[i], ty: one });
+            }
+            return .Struct(members);
+        }
+        mut variants: List<(Str, List<Member>)> = [];
+        for v, types in facts.variants.enumerate() {
+            mut members: List<Member> = [];
+            for i, ty in types.enumerate() {
+                val one = self.add(all, ty) ?? continue;
+                members.push(Member { name: "_{i}", at: layout.variants[v][i], ty: one });
+            }
+            variants.push((variant_name(all, t, v), members));
+        }
+        .Enum(layout.tag.size(), variants)
+    }
+
+    /// A part that is an address.
+    fn address(mut self, name: Str, at: Int) -> Member => self.address_of(name, at, to: none);
+
+    /// The same for one of a value with this type.
+    fn address_of(mut self, name: Str, at: Int, to: Option<Int>) -> Member {
+        val ty = self.addresses.get(to) ?? self.all.len();
+        if ty == self.all.len() {
+            self.addresses[to] = ty;
+            self.all.push(Description { name: "", size: 8, shape: .Address(to) });
+        }
+        Member { name: name.copy(), at, ty }
+    }
+
+    fn code_address(mut self) -> Int {
+        if self.code is some(n) { return n; }
+        self.code = some(self.all.len());
+        self.all.push(Description { name: "", size: 8, shape: .Code });
+        self.all.len() - 1
+    }
+
+    /// What a text consists of.
+    fn byte(mut self) -> Int {
+        if self.byte_of_text is some(n) { return n; }
+        self.byte_of_text = some(self.all.len());
+        self.all.push(Description { name: "UInt8", size: 1, shape: .Unsigned });
+        self.all.len() - 1
+    }
+
+    /// A part that is an `Int`.
+    fn count(mut self, all: Collected, name: Str, at: Int) -> Member {
+        val ty = self.add(all, all.program.types.known.int) ?? panic("`Int` can be shown");
+        Member { name: name.copy(), at, ty }
+    }
+}
+
+/// The name of a field. The parts of a tuple have numbers.
+fn field_name(all: Collected, t: Id<Type>, i: Int) -> Str {
+    if all.program.types[t] is .Declared(d, _) && all.program.items[d] is .Struct(_, fields) {
+        if fields.get(i) is some(f)
+            && !f.name.text.is_empty()
+            && !f.name.text.chars().any(fn(c) => c >= '0' && c <= '9') {
+            return f.name.text.copy();
+        }
+    }
+    "_{i}"
+}
+
+fn variant_name(all: Collected, t: Id<Type>, v: Int) -> Str {
+    match all.program.types[t] {
+        .Declared(d, _) if all.program.items[d] is .Enum(_, variants) => {
+            variants[v].name.text.copy()
+        }
+        .Errors(types) => all.program.show(types[v]),
+        _ => "_{v}",
+    }
+}
+
+/// What a word of this type looks like.
+fn shape_of(s: Simple) -> Shape => match s {
+    .Int8 | .Int16 | .Int32 | .Int | .Int128 | .Duration => .Signed,
+    .Bool => .Bool,
+    .Char => .Char,
+    .Float16 | .BFloat16 | .Float32 | .Float => .Float,
+    // No debugger knows floats of 8 bits: these are their bits.
+    .F8E4M3 | .F8E5M2 | .UInt8 | .UInt16 | .UInt32 | .UInt | .UInt128 => .Unsigned,
+};

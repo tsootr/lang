@@ -1,6 +1,18 @@
-import ~/base.{Id, Table};
+import ~/base.{Id, Source, Sources, Span, Table};
 import ~/collect.{collected_of};
-import ~/lir.{Address, Block, CallSite, End, Function, quiet_site, Slot, Step, translate, Word};
+import ~/lir.{
+    Address,
+    Block,
+    CallSite,
+    End,
+    Function,
+    Here,
+    quiet_site,
+    Slot,
+    Step,
+    translate,
+    Word,
+};
 
 /// A function while a test writes it.
 struct Written { f: Function }
@@ -10,6 +22,9 @@ impl Written {
     fn new() -> Written => Written {
         f: Function {
             name: "f",
+            declared: none,
+            variables: [],
+            alive: [[]],
             slots: Table.new(),
             words: Table.new(),
             blocks: Table.new(),
@@ -39,14 +54,14 @@ impl Written {
     fn blocks(mut self, count: Int) -> List<Id<Block>> {
         mut all: List<Id<Block>> = [];
         for _ in 0..count {
-            all.push(self.f.blocks.add(Block { params: [], steps: [], end: .Nowhere }));
+            all.push(self.f.blocks.add(Block { params: [], steps: [], places: [], end: .Nowhere }));
         }
         all
     }
 
     /// Fills a block.
     fn write(mut self, b: Id<Block>, own steps: List<Step>, own end: End) -> () {
-        self.f.blocks[b] = Block { params: [], steps, end };
+        self.f.blocks[b] = Block { params: [], steps, places: [], end };
     }
 
     /// The blocks after a pass, without the line of the slots. The function has to be right before
@@ -335,6 +350,7 @@ test "a block that only one jump leads to is put at its end" {
     t.f.blocks[b[1]] = Block {
         params: [w[1]],
         steps: [.Compute(w[2], w[1], .Add, w[1])],
+        places: [],
         end: .If(w[2], then: b[2], other: b[3]),
     };
     // Two ways lead to the last one.
@@ -427,6 +443,7 @@ fn small(has_loop: Bool, cleans: Bool, is_checked: Bool) -> Small => Small {
     has_loop,
     cleans,
     is_checked,
+    is_shown: true,
 };
 
 test "a caller gets only copies that do the same there" {
@@ -614,6 +631,7 @@ test "a loop needs no check for what its condition says" {
     t.f.blocks[b[1]] = Block {
         params: [w[2]],
         steps: [.Compare(w[3], w[2], .Less, w[0], signed: true)],
+        places: [],
         end: .If(w[3], then: b[2], other: b[5]),
     };
     t.write(
@@ -657,7 +675,12 @@ test "a jump goes on where the block after it leads" {
     t.write(b[0], [.Arguments([w[0], w[1]])], .If(w[0], then: b[1], other: b[2]));
     t.write(b[1], [.Number(w[2], 1)], .Goto(b[3], [w[2]]));
     t.write(b[2], [], .Goto(b[3], [w[1]]));
-    t.f.blocks[b[3]] = Block { params: [w[3]], steps: [], end: .If(w[3], then: b[4], other: b[5]) };
+    t.f.blocks[b[3]] = Block {
+        params: [w[3]],
+        steps: [],
+        places: [],
+        end: .If(w[3], then: b[4], other: b[5]),
+    };
     t.write(b[4], [], .Return(some(w[0])));
     t.write(b[5], [], .Return(some(w[1])));
     expect(t.after(.Jumps) == """
@@ -679,7 +702,12 @@ test "a block stays if another one needs its words" {
     mut t = Written.new();
     val (w, b) = (t.words(4), t.blocks(4));
     t.write(b[0], [.Arguments([w[0]]), .Number(w[1], 1)], .Goto(b[1], [w[1]]));
-    t.f.blocks[b[1]] = Block { params: [w[2]], steps: [], end: .If(w[2], then: b[2], other: b[3]) };
+    t.f.blocks[b[1]] = Block {
+        params: [w[2]],
+        steps: [],
+        places: [],
+        end: .If(w[2], then: b[2], other: b[3]),
+    };
     t.write(b[2], [], .Return(some(w[2])));
     t.write(b[3], [], .Return(some(w[0])));
     expect(t.after(.Jumps) == """
@@ -721,4 +749,90 @@ test "a function is changed after those that it calls" {
     val (ping, pong) = (at("ping"), at("pong"));
     expect((ping.0 < pong.0) == (ping.1 < pong.1) && ping.0 != pong.0);
     expect(at("main").0 > ping.0.max(at("middle").0));
+}
+
+/// The place at this byte of a file that nobody reads.
+fn at_byte(n: Int) -> Option<Span> {
+    some(Span { file: Sources.new().add(Source.new("a.tsr", "")), start: n, end: n })
+}
+
+/// Which steps begin a new place, and the byte of that place.
+fn bytes_of(b: Block) -> List<(Int, Int)> {
+    b.places.map(fn(h) => (h.step, h.at.map(fn(s) => s.start) ?? -1))
+}
+
+test "steps keep their places when others go away" {
+    mut w = Written.new();
+    val words = w.words(4);
+    val b = w.blocks(1)[0];
+    w.write(
+        b,
+        [
+            .Number(to: words[0], value: 1),
+            .Number(to: words[1], value: 2),
+            .Number(to: words[2], value: 3),
+            .Compute(words[3], words[0], .Add, words[2]),
+        ],
+        .Return(some(words[3])),
+    );
+    w.f.blocks[b].places = List.from_fn(
+        5,
+        fn(n) => Here { step: n, at: at_byte(10 * n), alive: 0 },
+    );
+    _ = w.after(.Unused);
+    expect(bytes_of(w.f.blocks[b]) == [(0, 0), (1, 20), (2, 30), (3, 40)]);
+}
+
+test "blocks that become one keep the places of both" {
+    mut w = Written.new();
+    val words = w.words(2);
+    val b = w.blocks(2);
+    w.write(b[0], [.Number(to: words[0], value: 1)], .Goto(b[1], []));
+    w.write(b[1], [.Number(to: words[1], value: 2)], .Return(some(words[1])));
+    w.f.blocks[b[0]].places = [Here { step: 0, at: at_byte(10), alive: 0 }];
+    w.f.blocks[b[1]].places = [
+        Here { step: 0, at: at_byte(20), alive: 0 },
+        Here { step: 1, at: at_byte(30), alive: 0 },
+    ];
+    _ = w.after(.Blocks);
+    expect(bytes_of(w.f.blocks[b[0]]) == [(0, 10), (1, 20), (2, 30)]);
+}
+
+test "a copied function keeps its places only if its source is shown" for (declared, expected) in [
+    (at_byte(0), [(0, 50), (1, 7)]),
+    (none, [(0, 50)]),
+] {
+    val all = collected_of("fn main() -> () \{ \}");
+    val id = all.entry;
+    mut inner = Written.new();
+    val v = inner.words(1)[0];
+    val x = inner.blocks(1)[0];
+    inner.write(x, [.Arguments([]), .Number(to: v, value: 1), .Fence], .Return(none));
+    inner.f.declared = declared;
+    // Its first number only prepares it.
+    inner.f.blocks[x].places = [
+        Here { step: 0, at: none, alive: 0 },
+        Here { step: 2, at: at_byte(7), alive: 0 },
+    ];
+    mut outer = Written.new();
+    val b = outer.blocks(1)[0];
+    outer.write(
+        b,
+        [.Fence, .Call(to: none, callee: .Instance(id), arguments: [], site: quiet_site())],
+        .Return(none),
+    );
+    outer.f.blocks[b].places = [
+        Here { step: 0, at: at_byte(40), alive: 0 },
+        Here { step: 1, at: at_byte(50), alive: 0 },
+        Here { step: 2, at: at_byte(60), alive: 0 },
+    ];
+    mut calls = Copying.new(all);
+    calls.note(id, inner.f, position: 0, is_once: true);
+    mut copies = calls.begin(1);
+    val has_changed = copies.change(&outer.f, calls);
+    expect(has_changed);
+    val blocks = outer.f.blocks.ids();
+    expect(bytes_of(outer.f.blocks[blocks[0]]) == [(0, 40)]);
+    expect(bytes_of(outer.f.blocks[blocks[1]]) == expected);
+    expect(bytes_of(outer.f.blocks[blocks[2]]) == [(0, 60)]);
 }

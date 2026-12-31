@@ -1,0 +1,159 @@
+// An object file, which a linker such as `ld` turns into a program. It has the same code and data
+// as a program, and a list of the places that need an address.
+
+/// A place that needs an address, by its byte in the file.
+struct Use { at: Int, to: Place }
+
+/// What belongs there. Each number is a byte of the file, or of the memory behind it.
+enum Place {
+    /// Eight bytes with an address.
+    Whole(Int),
+    /// Four bytes with an address, to which a number is added.
+    Short(Int, Int),
+    /// Four bytes with the distance from their end.
+    Distance(Int),
+    /// Four bytes with the distance to where the linker puts the address of this function of C.
+    Import(Int),
+}
+
+/// Where the parts of the file begin.
+struct Parts {
+    code: Int,
+    constants: Int,
+    /// The end of the constants.
+    size: Int,
+    /// The memory that the program can change, and its end. The file doesn't have it.
+    changing: Int,
+    last: Int,
+}
+
+/// The numbers of the sections with these parts. Their symbols have the same numbers.
+val CODE: Int = 1;
+val CONSTANTS: Int = 2;
+val ZEROS: Int = 3;
+/// The number of the first section for a debugger. The one before says how the stack is used.
+val FIRST_DEBUG: Int = 5;
+
+/// What an entry of a list says about its place.
+val WHOLE: Int = 1;
+val DISTANCE: Int = 2;
+val TABLE: Int = 9;
+val SHORT: Int = 10;
+
+impl Parts {
+    /// The section of a byte, and its place there.
+    fn find(self, at: Int) -> (Int, Int) {
+        if at >= self.changing {
+            (ZEROS, at - self.changing)
+        } else if at >= self.constants {
+            (CONSTANTS, at - self.constants)
+        } else {
+            (CODE, at - self.code)
+        }
+    }
+}
+
+/// An entry: the place in its section, what it says, the symbol, and what is added to it.
+@derive(Plain)
+struct Needed { at: Int, kind: Int, symbol: Int, more: Int }
+
+/// The header of the file, without the place of the sections.
+fn header_of_object() -> Bytes {
+    mut h = BytesBuilder.new();
+    h.write(ELF);
+    h.put_u16_le(1);   // a file for a linker
+    h.put_u16_le(62);  // x86-64
+    h.put_u32_le(1);   // version
+    for _ in 0..3 { h.put_i64_le(0); }
+    h.put_u32_le(0);  // flags
+    h.put_i16_le(Int16(HEADER));
+    for _ in 0..5 { h.put_u16_le(0); }
+    h.finish()
+}
+
+/// The whole file. `file` has its header, the code and the constants.
+fn object(
+    own file: BytesBuilder,
+    named: List<Named>,
+    own debug: List<Debug>,
+    functions: List<Str>,
+    parts: Parts,
+    uses: List<Use>,
+) -> Bytes {
+    mut out = file;
+    val end = out.len();
+    mut sections = [
+        Section { kind: 0, align: 0, ..plain_section("", offset: 0, size: 0) },
+        Section {
+            flags: 6,
+            align: 16,
+            ..plain_section(".text", parts.code, parts.constants - parts.code),
+        },
+        Section {
+            flags: 2,
+            align: ALIGN,
+            ..plain_section(".rodata", parts.constants, parts.size - parts.constants),
+        },
+        Section {
+            kind: 8,
+            flags: 3,
+            align: PAGE,
+            ..plain_section(".bss", end, parts.last - parts.changing),
+        },
+        // The stack can't be executed.
+        plain_section(".note.GNU-stack", end, size: 0),
+    ];
+    val names = debug.map(fn(d) => d.name.copy());
+    // The symbols of the functions of C come last.
+    val imports = 1 + ZEROS + debug.len() + named.len();
+    mut lists: List<(Int, List<Needed>)> = [(CODE, []), (CONSTANTS, [])];
+    for u in uses {
+        val (section, at) = parts.find(u.at);
+        val (kind, (symbol, n), more) = match u.to {
+            .Whole(to) => (WHOLE, parts.find(to), 0),
+            .Short(to, more) => (SHORT, parts.find(to), more),
+            .Distance(to) => (DISTANCE, parts.find(to), -4),
+            .Import(n) => (TABLE, (imports + n, 0), -4),
+        };
+        lists[section - 1].1.push(Needed { at, kind, symbol, more: n + more });
+    }
+    for n in 0..debug.len() {
+        mut entries: List<Needed> = [];
+        for (at, to) in debug[n].addresses {
+            val (symbol, more) = parts.find(to);
+            entries.push(Needed { at, kind: WHOLE, symbol, more });
+        }
+        for (at, name, more) in debug[n].positions {
+            val to = names.position(fn(x) => x == name) ?? panic("there is a section `{name}`");
+            entries.push(Needed { at, kind: SHORT, symbol: 1 + ZEROS + to, more });
+        }
+        lists.push((FIRST_DEBUG + n, entries));
+    }
+    write_debug(&out, &sections, debug);
+    // The table of symbols comes behind the lists that refer to it.
+    val used = lists.filter(fn(l) => !l.1.is_empty());
+    val table = sections.len() + used.len();
+    for (section, entries) in used {
+        fill_up(&out, 8);
+        val start = out.len();
+        for e in entries {
+            out.put_i64_le(e.at);
+            out.put_i64_le(e.symbol << 32 | e.kind);
+            out.put_i64_le(e.more);
+        }
+        sections.push(Section {
+            kind: 4,
+            // Its information is the number of a section.
+            flags: 0x40,
+            link: table,
+            info: section,
+            align: 8,
+            entry: 24,
+            ..plain_section(".rela{sections[section].name}", start, out.len() - start),
+        });
+    }
+    mut starts = [CODE, CONSTANTS, ZEROS];
+    for n in 0..names.len() { starts.push(FIRST_DEBUG + n); }
+    write_symbols(&out, &sections, named, add: -parts.code, starts, missing: functions);
+    finished(out, sections)
+}

@@ -1,0 +1,465 @@
+import ~/base.{Sources};
+import ~/lir.{Described, Description, Member, Variable};
+import ~/x64.{Found};
+
+// The entries of the program for a debugger: its functions with their variables, and the types of
+// those.
+
+/// The kinds of entries.
+@derive(Plain, Eq)
+enum Kind {
+    /// The program.
+    Unit,
+    Function,
+    /// A function that isn't in the source.
+    Hidden,
+    Scalar,
+    Address,
+    AnyAddress,
+    Code,
+    CodeType,
+    Struct,
+    /// A struct without fields.
+    Empty,
+    Field,
+    /// The names of the variants of an enum, and one of them.
+    Names,
+    Name,
+    /// The variants with their fields, the number that says which one it is, and one of them.
+    Variants,
+    Tag,
+    Variant,
+    Array,
+    Length,
+    Param,
+    Variable,
+    /// A part of a function, for variables with the same name.
+    Block,
+}
+
+// Attributes, each with the form of its value.
+val NAME = (0x03, 0x08);
+val SIZE = (0x0B, 0x0F);
+val START = (0x11, 0x01);
+val LENGTH = (0x12, 0x07);
+val FILE = (0x3A, 0x0F);
+val LINE = (0x3B, 0x0F);
+/// Where the entry of the type is.
+val TYPE = (0x49, 0x13);
+val OFFSET = (0x38, 0x0F);
+
+/// Each kind: what it is for DWARF, whether others are inside it, and its attributes.
+val KINDS: List<(Kind, Int, Bool, List<(Int, Int)>)> = [
+    // The compiler, the language, the main file, the directory, the lines, and the code.
+    (
+        .Unit,
+        0x11,
+        true,
+        [(0x25, 0x08), (0x13, 0x05), NAME, (0x1B, 0x08), (0x10, 0x17), START, LENGTH],
+    ),
+    // The last one says where its frame is.
+    (.Function, 0x2E, true, [NAME, FILE, LINE, START, LENGTH, (0x40, 0x18)]),
+    // The last one says that it isn't in the source.
+    (.Hidden, 0x2E, false, [NAME, START, LENGTH, (0x34, 0x19)]),
+    (.Scalar, 0x24, false, [NAME, (0x3E, 0x0B), SIZE]),
+    (.Address, 0x0F, false, [SIZE, TYPE]),
+    (.AnyAddress, 0x0F, false, [SIZE]),
+    (.Code, 0x0F, false, [SIZE, TYPE]),
+    (.CodeType, 0x15, false, []),
+    (.Struct, 0x13, true, [NAME, SIZE]),
+    (.Empty, 0x13, false, [NAME, SIZE]),
+    (.Field, 0x0D, false, [NAME, TYPE, OFFSET]),
+    (.Names, 0x04, true, [NAME, SIZE]),
+    (.Name, 0x28, false, [NAME, (0x1C, 0x0F)]),
+    // The entry of the number of the variant.
+    (.Variants, 0x33, true, [(0x15, 0x13)]),
+    (.Tag, 0x0D, false, [NAME, TYPE, OFFSET]),
+    (.Variant, 0x19, true, [(0x16, 0x0F)]),
+    (.Array, 0x01, true, [TYPE]),
+    (.Length, 0x21, false, [(0x37, 0x0F)]),
+    // The last one says where it is, for each part of the code.
+    (.Param, 0x05, false, [NAME, FILE, LINE, TYPE, (0x02, 0x17)]),
+    (.Variable, 0x34, false, [NAME, FILE, LINE, TYPE, (0x02, 0x17)]),
+    // The parts of the code that belong to it.
+    (.Block, 0x0B, true, [(0x55, 0x17)]),
+];
+
+/// The number of a kind in the sections.
+fn number_of_kind(k: Kind) -> Int {
+    1 + (KINDS.position(fn(x) => x.0 == k) ?? panic("the table has every kind"))
+}
+
+/// What each kind of entry has.
+fn abbreviations() -> Debug {
+    mut out = Debug.new(".debug_abbrev");
+    for (kind, tag, has_inside, attributes) in KINDS {
+        out.number(number_of_kind(kind));
+        out.number(tag);
+        out.byte(if has_inside { 1 } else { 0 });
+        for (attribute, form) in attributes {
+            out.number(attribute);
+            out.number(form);
+        }
+        out.two(0);
+    }
+    out.byte(0);
+    out
+}
+
+/// The sections while they are written.
+struct Entries {
+    /// Where the code begins in the file. The lists count from there.
+    start: Int,
+    info: Debug,
+    /// Where the entry of each type is.
+    types: List<Int>,
+    /// Where such a place belongs, and the number of the type.
+    uses: List<(Int, Int)>,
+    /// For each variable, where it is in which part of the code.
+    places: Debug,
+    /// The parts of the code that belong to a block.
+    ranges: Debug,
+}
+
+/// The entries of the program and its functions, and the lists that they need.
+fn entries(
+    functions: List<Named>,
+    mut lines: Lines,
+    sources: Sources,
+    types: Described,
+    code: (Int, Int),
+) -> List<Debug> {
+    mut e = Entries {
+        start: code.0,
+        info: Debug.new(""),
+        types: [],
+        uses: [],
+        places: list_of_lists(),
+        ranges: list_of_lists(),
+    };
+    e.info.two(5);
+    e.info.byte(1);                       // a program
+    e.info.byte(8);                       // the bytes of an address
+    e.info.position(".debug_abbrev", 0);  // where its kinds are
+    e.open(.Unit);
+    e.info.text("tsootr");
+    // C, the nearest language that debuggers know.
+    e.info.two(0x1D);
+    val main = functions.find(fn(f) => f.name == "main").and_then(fn(f) => f.traced.declared);
+    if main is some(at) { _ = lines.of(sources, at); }
+    e.info.text(lines.names.first() ?? "");
+    // Not where the package is on this computer: the same source gives the same program
+    // everywhere.
+    e.info.text("");
+    e.info.position(".debug_line", 0);
+    e.info.address(code.0);
+    e.info.out.put_i64_le(code.1);
+    e.describe(types);
+    for f in functions { e.function(f, &lines, sources, types); }
+    e.close();
+    mut info = Debug.new(".debug_info");
+    info.sized(e.filled());
+    mut places = Debug.new(".debug_loclists");
+    places.sized(e.places);
+    mut ranges = Debug.new(".debug_rnglists");
+    ranges.sized(e.ranges);
+    [info, places, ranges]
+}
+
+/// The beginning of a section with lists. There is no table of them.
+fn list_of_lists() -> Debug {
+    mut out = Debug.new("");
+    out.two(5);
+    out.byte(8);  // the bytes of an address
+    out.byte(0);
+    out.four(0);
+    out
+}
+
+/// How many bytes come before the content of a section: its length.
+val BEFORE: Int = 4;
+
+impl Entries {
+    fn open(mut self, k: Kind) -> () => self.info.number(number_of_kind(k));
+
+    /// The end of what is inside an entry.
+    fn close(mut self) -> () => self.info.byte(0);
+
+    /// Where the next entry begins in the section.
+    fn here(self) -> Int => BEFORE + self.info.out.len();
+
+    /// The place for that of the entry of a type, which can still follow.
+    fn ty(mut self, number: Int) -> () {
+        self.uses.push((self.info.out.len(), number));
+        self.info.four(0);
+    }
+
+    /// The bytes with the places of all types.
+    fn filled(mut self) -> Debug {
+        val all = self.info.out.take();
+        // The places keep their size, so everything else stays where it is.
+        mut out = Debug {
+            addresses: self.info.addresses.copy(),
+            positions: self.info.positions.copy(),
+            ..Debug.new(""),
+        };
+        mut done = 0;
+        for (at, number) in self.uses {
+            out.out.write(all.slice(done..at));
+            out.four(self.types[number]);
+            done = at + 4;
+        }
+        out.out.write(all.slice(done..all.len()));
+        out
+    }
+
+    // ---- Types ---------------------------------------------------------------------
+
+    fn describe(mut self, types: Described) -> () {
+        val code_type = self.here();
+        self.open(.CodeType);
+        for d in types.all {
+            self.types.push(self.here());
+            match d.shape {
+                .Signed => self.scalar(d, 5),
+                .Unsigned => self.scalar(d, 7),
+                .Bool => self.scalar(d, 2),
+                .Char => self.scalar(d, 0x10),
+                .Float => self.scalar(d, 4),
+                .Address(none) => {
+                    self.open(.AnyAddress);
+                    self.info.number(d.size);
+                }
+                .Address(some(to)) => {
+                    self.open(.Address);
+                    self.info.number(d.size);
+                    self.ty(to);
+                }
+                .Code => {
+                    self.open(.Code);
+                    self.info.number(d.size);
+                    self.info.four(code_type);
+                }
+                .Struct(members) => self.product(d.name, d.size, members),
+                .Enum(tag, variants) => self.variants(d, tag, variants),
+                .Array(item, count) => {
+                    self.open(.Array);
+                    self.ty(item);
+                    self.open(.Length);
+                    self.info.number(count);
+                    self.close();
+                }
+            }
+        }
+    }
+
+    fn scalar(mut self, d: Description, encoding: Int) -> () {
+        self.open(.Scalar);
+        self.info.text(d.name);
+        self.info.byte(encoding);
+        self.info.number(d.size);
+    }
+
+    fn product(mut self, name: Str, size: Int, members: List<Member>) -> () {
+        self.open(if members.is_empty() { .Empty } else { .Struct });
+        self.info.text(name);
+        self.info.number(size);
+        for m in members {
+            self.open(.Field);
+            self.info.text(m.name);
+            self.ty(m.ty);
+            self.info.number(m.at);
+        }
+        if !members.is_empty() { self.close(); }
+    }
+
+    /// An enum whose number of the variant has `tag` bytes.
+    fn variants(mut self, d: Description, tag: Int, all: List<(Str, List<Member>)>) -> () {
+        // The names of the variants are all there is to an enum without fields.
+        val names = self.here();
+        self.open(.Names);
+        self.info.text(d.name);
+        self.info.number(tag);
+        for n, (name, _) in all.enumerate() {
+            self.open(.Name);
+            self.info.text(name);
+            self.info.number(n);
+        }
+        self.close();
+        if all.all(fn(v) => v.1.is_empty()) { return; }
+        // Each variant is a struct of its own.
+        mut structs: List<Int> = [];
+        for (name, members) in all {
+            structs.push(self.here());
+            self.product(name, d.size, members);
+        }
+        // The type itself begins here.
+        _ = self.types.pop();
+        self.types.push(self.here());
+        self.open(.Struct);
+        self.info.text(d.name);
+        self.info.number(d.size);
+        self.open(.Variants);
+        self.info.four(self.here() + 4);
+        self.open(.Tag);
+        self.info.text("tag");
+        self.info.four(names);
+        self.info.number(0);
+        for n, (name, _) in all.enumerate() {
+            self.open(.Variant);
+            self.info.number(n);
+            self.open(.Field);
+            self.info.text(name);
+            self.info.four(structs[n]);
+            self.info.number(0);
+            self.close();
+        }
+        self.close();
+        self.close();
+    }
+
+    // ---- Functions -----------------------------------------------------------------
+
+    fn function(mut self, f: Named, mut lines: Lines, sources: Sources, types: Described) -> () {
+        if f.traced.declared.is_none() {
+            self.open(.Hidden);
+            self.info.text(f.name);
+            self.info.address(f.start);
+            self.info.out.put_i64_le(f.size);
+        }
+        val at = f.traced.declared ?? return;
+        val (file, line) = lines.of(sources, at);
+        self.open(.Function);
+        self.info.text(f.name);
+        self.info.number(file);
+        self.info.number(line);
+        self.info.address(f.start);
+        self.info.out.put_i64_le(f.size);
+        // Its frame is where `rbp` points.
+        self.info.number(1);
+        self.info.byte(0x56);
+        self.variables(f, &lines, sources, types);
+        self.close();
+    }
+
+    /// The variables of a function. Two with the same name never have a value at the same time. A
+    /// debugger looks for a name from the inside out, so these are in blocks of their own, one for
+    /// each set of them.
+    fn variables(mut self, f: Named, mut lines: Lines, sources: Sources, types: Described) -> () {
+        val all = f.traced.variables.copy();
+        if all.is_empty() { return; }
+        mut counts: Map<Str, Int> = [:];
+        for (v, _) in all { counts[v.name.copy()] = (counts.get(v.name) ?? 0) + 1; }
+        val twice = all.map(fn((v, _)) => !v.is_param && (counts.get(v.name) ?? 0) > 1);
+        mut ranges: List<List<(Int, Int)>> = List.from_fn(all.len(), fn(_) => []);
+        mut sets: List<(List<Int>, List<(Int, Int)>)> = [];
+        mut known: Map<List<Int>, Int> = [:];
+        for i, p in f.traced.places.enumerate() {
+            if p.at.is_none() { continue; }
+            val end = f.traced.places.get(i + 1).map(fn(next) => next.offset) ?? f.size;
+            val begin = f.start - self.start;
+            val part = (begin + p.offset, begin + end);
+            val alive = f.traced.alive[p.alive].copy();
+            for v in alive { extend(&ranges[v], part); }
+            val set = alive.filter(fn(v) => twice[v]);
+            if set.is_empty() { continue; }
+            val n = known.get(set) ?? sets.len();
+            if n == sets.len() {
+                known[set.copy()] = n;
+                sets.push((set, []));
+            }
+            extend(&sets[n].1, part);
+        }
+        mut lists: List<Int> = [];
+        for i, (_, way) in all.enumerate() { lists.push(self.places_of(ranges[i], way)); }
+        for i, (v, _) in all.enumerate() {
+            if !twice[i] { self.variable(v, lists[i], &lines, sources, types); }
+        }
+        for (set, parts) in sets {
+            val at = BEFORE + self.ranges.out.len();
+            for (from, to) in parts {
+                self.ranges.byte(4);
+                self.ranges.number(from);
+                self.ranges.number(to);
+            }
+            self.ranges.byte(0);
+            self.open(.Block);
+            self.info.position(".debug_rnglists", at);
+            for i in set { self.variable(all[i].0, lists[i], &lines, sources, types); }
+            self.close();
+        }
+    }
+
+    /// A variable, with the list that says where it is.
+    fn variable(
+        mut self,
+        v: Variable,
+        list: Int,
+        mut lines: Lines,
+        sources: Sources,
+        types: Described,
+    ) -> () {
+        val ty = types.number(v.ty) ?? return;
+        val (file, line) = lines.of(sources, v.at);
+        self.open(if v.is_param { .Param } else { .Variable });
+        self.info.text(v.name);
+        self.info.number(file);
+        self.info.number(line);
+        self.ty(ty);
+        self.info.position(".debug_loclists", list);
+    }
+
+    /// Writes where a variable is, for each part of the code where it has a value.
+    /// The result is where this list begins. It can be empty: a variable without a value is still
+    /// shown.
+    fn places_of(mut self, parts: List<(Int, Int)>, way: Option<List<Found>>) -> Int {
+        val at = BEFORE + self.places.out.len();
+        if way is some(steps) {
+            val bytes = expression(steps).out.finish();
+            for (from, to) in parts {
+                self.places.byte(4);
+                self.places.number(from);
+                self.places.number(to);
+                self.places.number(bytes.len());
+                self.places.out.write(bytes);
+            }
+        }
+        self.places.byte(0);
+        at
+    }
+}
+
+/// Adds a part that begins at or after the end of the last one.
+fn extend(mut all: List<(Int, Int)>, part: (Int, Int)) -> () {
+    if part.0 == part.1 { return; }
+    if all.last() is some(before) && before.1 == part.0 {
+        _ = all.pop();
+        all.push((before.0, part.1));
+        return;
+    }
+    all.push(part);
+}
+
+/// The way to a variable, for the machine with a stack that the format describes.
+fn expression(way: List<Found>) -> Debug {
+    mut out = Debug.new("");
+    for step in way {
+        match step {
+            .Frame(n) => {
+                out.byte(0x91);
+                out.signed(n);
+            }
+            .Load => out.byte(6),
+            .Add(n) if n >= 0 => {
+                out.byte(0x23);
+                out.number(n);
+            }
+            .Add(n) => {
+                out.byte(0x11);
+                out.signed(n);
+                out.byte(0x22);
+            }
+        }
+    }
+    out
+}

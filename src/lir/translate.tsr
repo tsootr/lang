@@ -95,6 +95,11 @@ struct Now {
     after: AfterPanic,
     /// The same for the parts of a step that a panic leaves in another way.
     after_now: Option<Id<Block>>,
+    /// Where the steps that are added come from.
+    comes_from: Option<Span>,
+    /// Which variables have a value there, and the number of this set.
+    alive: Alive,
+    alive_there: Int,
     /// Whether a panic in the next call ends there.
     catches: Bool,
     /// The number of the clause that the step belongs to.
@@ -109,6 +114,8 @@ struct Now {
     guards: Map<(Id<Block>, Option<Id<Block>>), Id<Block>>,
     /// Whether a stack trace shows the function.
     is_shown: Bool,
+    /// What `Function.declared` becomes.
+    declared: Option<Span>,
     /// What `Function.unfixed` becomes.
     unfixed: List<(Id<Block>, Str, Span)>,
     /// What `Function.named` and `Function.reports` become.
@@ -145,7 +152,7 @@ impl Now {
     /// A function without steps.
     fn new(f: sir.Function) -> Now {
         mut blocks: Table<Block> = Table.new();
-        val current = blocks.add(Block { params: [], steps: [], end: .Missing });
+        val current = blocks.add(Block { params: [], steps: [], places: [], end: .Missing });
         Now {
             slots: Table.new(),
             words: Table.new(),
@@ -157,6 +164,9 @@ impl Now {
             waiting: [],
             after: .Nothing,
             after_now: none,
+            comes_from: none,
+            alive: Alive.nothing(f),
+            alive_there: 0,
             catches: false,
             clause: none,
             in_clauses: [:],
@@ -164,6 +174,7 @@ impl Now {
             is_drop: false,
             guards: [:],
             is_shown: true,
+            declared: none,
             unfixed: [],
             named: [],
             reports: [],
@@ -220,10 +231,14 @@ impl Translator {
     {
         val module = all.library_module(id);
         val of = all.instances[id].of;
-        self.now = Now.new(all.copies[if of is .Rest(first) { first } else { id }].function);
+        val from = if of is .Rest(first) { first } else { id };
+        self.now = Now.new(all.copies[from].function);
         // A stack trace shows only what the program itself has written. The report of a contract
         // can name a call in a clause of the library.
         val is_hidden = all.around(id).is_clauses();
+        if all.is_written(id) && !is_stepped_over(module) {
+            self.now.declared = all.copies[from].function.at;
+        }
         self.now.is_shown = is_hidden || module.is_none() && all.is_written(id);
         _ = match of {
             .Captured(c) => self.end_of_captured(all, id, c, somewhere_in(all)),
@@ -243,8 +258,12 @@ impl Translator {
                 none => self.body(all, id, all.copies[id]),
             }
         };
+        val variables = self.variables(all.copies[from].function);
         val made = Function {
             name: all.copies[id].function.name.copy(),
+            declared: self.now.declared,
+            variables,
+            alive: self.now.alive.sets.copy(),
             slots: self.now.slots.take(),
             words: self.now.words.take(),
             blocks: self.now.blocks.take(),
@@ -292,6 +311,7 @@ impl Translator {
         }
         val first = self.start_of(code.function.blocks.ids()[0]);
         self.finish(.Goto(first, []));
+        if self.now.declared.is_some() { self.now.alive = Alive.new(code.function); }
         // A block that destroys nothing in this instance isn't needed. So only those are translated
         // to which something leads.
         mut next = 0;
@@ -299,18 +319,21 @@ impl Translator {
             val b = self.now.waiting[next];
             next += 1;
             self.now.current = self.start_of(b);
+            self.now.alive.begin(b);
             val cut = match code.function.blocks[b].end {
                 .OrStopped(_, stopped) => some((last_that_waits(code.function, b), stopped)),
                 _ => none,
             };
             for i, s in code.function.blocks[b].steps.enumerate() {
                 self.now.after = s.after;
+                self.come_from(some(not_in_closure(code.function, s.at)));
                 self.now.stopped = match cut {
                     some((n, stopped)) if n == i => some(self.start_of(stopped)),
                     _ => none,
                 };
                 if code.report is some(r) { self.now.clause = r.clause_of(s); }
                 try self.step(all, code, s);
+                self.now.alive.after(code.function, s);
             }
             self.now.after = .Nothing;
             self.now.stopped = none;
@@ -347,6 +370,7 @@ impl Translator {
     fn new_block(mut self) -> Id<Block> => self.now.blocks.add(Block {
         params: [],
         steps: [],
+        places: [],
         end: .Missing,
     });
 
@@ -393,8 +417,19 @@ impl Translator {
         some(b)
     }
 
+    /// Notes for the next step of the current block, or for its end, where it comes from.
+    fn mark(mut self) -> () {
+        val b = self.now.current;
+        val step = self.now.blocks[b].steps.len();
+        add_place(
+            &self.now.blocks[b].places,
+            Here { step, at: self.now.comes_from, alive: self.now.alive_there },
+        );
+    }
+
     /// Adds a step to the current block.
     fn push(mut self, own s: Step) -> () {
+        self.mark();
         if s is .Call(to, callee, arguments, site) {
             val gets_it = match callee {
                 .Instance(id) => self.with_context.contains(id),
@@ -412,8 +447,16 @@ impl Translator {
         self.now.blocks[self.now.current].steps.push(s);
     }
 
+    /// The steps that are added from now on come from there.
+    fn come_from(mut self, at: Option<Span>) -> () {
+        self.now.comes_from = at;
+        self.now.alive_there = self.now.alive.number();
+    }
+
     /// Ends the current block.
     fn finish(mut self, own end: End) -> () {
+        // A mere jump belongs to what is before it. A debugger would stop once more for it.
+        if !(end is .Goto(_, _)) { self.mark(); }
         self.now.blocks[self.now.current].end = end;
     }
 
@@ -1173,4 +1216,23 @@ fn number_of(l: Literal) -> Option<Int> => match l {
     .Char(c) => some(c.to_int()),
     .Duration(n) => some(n),
     .Unit | .Fraction(_) | .Bytes(_) | .Text(_) => none,
+};
+
+/// Where a step comes from, for a debugger. What a function does for its closure has the place in
+/// that one where it is needed, but the function doesn't run there.
+fn not_in_closure(f: sir.Function, at: Span) -> Span {
+    for c in f.closures {
+        if c.at is some(whole) && whole.contains(at) && whole != at { return whole.before(); }
+    }
+    at
+}
+
+/// Whether a debugger steps over the functions of a module of the library. No program calls them
+/// itself.
+fn is_stepped_over(module: Option<Str>) -> Bool => match module {
+    some(path) => path == "runtime"
+        || path == "sys"
+        || path.starts_with("runtime/")
+        || path.starts_with("sys/"),
+    none => false,
 };

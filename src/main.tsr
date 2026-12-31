@@ -133,7 +133,7 @@ import ~/docs.{
 };
 import ~/expand.{expand, Expanded, shown};
 import ~/fmt.{format_files};
-import ~/link.{link};
+import ~/link.{Emit, link};
 import ~/lir.{
     check_no_alloc,
     collect_program,
@@ -141,6 +141,7 @@ import ~/lir.{
     compute_all,
     compute_guessed,
     DeriveUse,
+    Described,
     Lowered,
     refused_starts,
     translate,
@@ -188,6 +189,8 @@ val USAGE: Str = """
       --contracts=<mode>
                       which contracts are checked: all, pub or none (R1737)
       --release       `build`, `dump lir`: a faster program that checks no contract (R2912)
+      --strip         `build`: leave out what only a debugger needs (R2909)
+      --emit=obj      `build`: write an object file for another linker (R2908)
       --without=<pass>
                       with `--release`: leave out this pass of the optimiser, for working on
                       the compiler
@@ -216,6 +219,10 @@ struct Request {
     contracts: Contracts,
     /// Whether the optimiser runs.
     is_release: Bool,
+    /// Whether the program has nothing for debuggers.
+    is_stripped: Bool,
+    /// The kind of file that `build` writes.
+    emit: Emit,
     /// A pass of the optimiser that doesn't run.
     without: Option<Pass>,
     /// What stands after `--`, for the program that `run` starts.
@@ -304,16 +311,27 @@ fn main(args: List<Str>) -> () fails Error {
             mut known = Checked { program, bodies, functions };
             for (name, main) in mains {
                 val (all, lir) = lowered(known, main, request);
+                val is_object = request.emit == .Object;
+                val file = folder / (if is_object { "{name}.o" } else { name.copy() });
                 // The old one may be running, and then it can't be written.
-                if fs.exists(folder / name) { try fs.remove(folder / name); }
-                try fs.write(folder / name, build(all, lir, is_release: request.is_release));
+                if fs.exists(file) { try fs.remove(file); }
+                try fs.write(
+                    file,
+                    build(
+                        all,
+                        lir,
+                        is_release: request.is_release,
+                        for_debugger: !request.is_stripped,
+                        emit: request.emit,
+                    ),
+                );
                 known = all.checked();
-                try fs.set_executable(folder / name, true);
+                if !is_object { try fs.set_executable(file, true); }
                 if request.command == "run" {
-                    val started = Command.new((folder / name).to_str()).args(request.given);
+                    val started = Command.new(file.to_str()).args(request.given);
                     os.exit(started.status() catch e { stop("error: cannot run `{name}`: {e}") });
                 }
-                println("built {folder / name}");
+                println("built {file}");
             }
         }
     }
@@ -344,6 +362,8 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
         with_library: false,
         contracts: .All,
         is_release: false,
+        is_stripped: false,
+        emit: .Program,
         without: none,
         given: [],
     };
@@ -361,6 +381,15 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
             }
             "--std" => request.with_library = true,
             "--release" => request.is_release = true,
+            "--strip" => request.is_stripped = true,
+            "--emit" => {
+                request.emit = match try args.get(next + 1) {
+                    "exe" => .Program,
+                    "obj" => .Object,
+                    other => stop("error: `--emit` is `exe` or `obj`, not `{other}`"),
+                };
+                next += 1;
+            }
             "--without" => {
                 val name = try args.get(next + 1);
                 request.without = some(
@@ -393,6 +422,8 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
     if words.len() < count || words.len() > count + 1 { return none; }
     request.command = words.slice(0..count).join(" ");
     if request.without.is_some() && !request.is_release { return none; }
+    val is_special = request.is_stripped || request.emit == .Object;
+    if is_special && request.command != "build" { return none; }
     if request.is_release {
         if !["build", "dump lir"].contains(request.command) { return none; }
         if has_mode {
@@ -524,7 +555,7 @@ impl Compiler for Stages {
         if missing.first() is some(d) { return err(d.render(all.program.packages.sources)); }
         val (lir, waiting) = translate(all);
         if waiting.first() is some(d) { return err(d.render(all.program.packages.sources)); }
-        val file = build(all, lir, is_release: false);
+        val file = build(all, lir, is_release: false, for_debugger: true, emit: .Program);
         val refused = refused_starts(all, lir, those);
         ok((all.program, file, refused))
     }
@@ -649,7 +680,7 @@ fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process,
         val (all, lir) = translated(found, missing, as_json);
         try fs.create_dir_all(directory / "target/debug");
         if fs.exists(file) { try fs.remove(file); }
-        try fs.write(file, build(all, lir, is_release: false));
+        try fs.write(file, build(all, lir, is_release: false, for_debugger: true, emit: .Program));
         try fs.set_executable(file, true);
         runner.refused = refused_starts(all, lir, those);
         runner.run_all(all.program, tests, as_json)
@@ -799,7 +830,7 @@ fn translated(own all: Collected, missing: List<Diagnostic>, as_json: Bool) -> (
 }
 
 /// The executable of a program without errors. It has only what `main` uses.
-fn build(all: Collected, lir: Lowered, is_release: Bool) -> Bytes {
+fn build(all: Collected, lir: Lowered, is_release: Bool, for_debugger: Bool, emit: Emit) -> Bytes {
     val start = all.helpers.get(.StartProgram) ?? panic("every program has it");
     val at_limit = all.helpers.get(.AtLimit) ?? panic("every program has it");
     mut pieces: List<(Symbol, Piece)> = [
@@ -827,15 +858,29 @@ fn build(all: Collected, lir: Lowered, is_release: Bool) -> Bytes {
         n += 1;
     }
     for which in lir.fixed() { pieces.push((.Fixed(which), fixed(which))); }
+    val types = if for_debugger {
+        mut types = Described.new();
+        for (_, f) in lir.functions { for v in f.variables { _ = types.add(all, v.ty); } }
+        some(types)
+    } else {
+        none
+    };
     link(
         pieces,
         lir.data,
-        (lir.imports.copy(), lir.libraries.copy()),
+        (lir.imports.copy(), lir.libraries.copy(), lir.names),
         all.program.packages.sources,
         lir.inlined,
         fn(symbol) => match symbol {
             .Instance(id) => all.name(id),
             _ => "the runtime",
         },
+        fn(symbol) => match symbol {
+            .Instance(id) if all.library_module(id).is_some() => "std/{all.name(id)}",
+            .Instance(id) => all.name(id),
+            _ => "",
+        },
+        types,
+        emit,
     )
 }

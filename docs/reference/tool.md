@@ -32,7 +32,7 @@ One program is the compiler, the build system, the formatter and the test runner
 | `--target <t>` | `build`, `audit --caps` | the system of the program (R2910) |
 | `--emit=exe\|obj` | `build` | a program or an object file (R2908) |
 | `--strip` | `build` | leaves out what a debugger needs (R2909) |
-| `--sys-check`, `--no-sys-check` | `run`, `test` | checks each address of system code (R1916) |
+| `--sys-check`, `--no-sys-check` | `run`, `test` | checks each address of system code (R1961) |
 | `--format json` | `check`, `audit` | one JSON object for each line (R2921) |
 | `--json` | `test` | the same for tests (R2927) |
 | `--integration` | `test` | runs `@integration` tests, too (R2437) |

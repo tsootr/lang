@@ -1,0 +1,351 @@
+import ~/base.{Id, Source, Sources, Span};
+import ~/lir.{Described};
+import ~/x64.{Traced};
+
+// What a debugger needs to know, in the format DWARF 5: which code belongs to which line, the
+// functions, and how to find the caller of a function at each instruction. Nothing of it is loaded
+// when the program runs.
+
+/// A function in the finished program.
+@derive(Copy)
+struct Named {
+    name: Str,
+    /// Where it begins in the file, and how many bytes it has.
+    start: Int,
+    size: Int,
+    traced: Traced,
+    /// Whether the program starts there.
+    is_first: Bool,
+}
+
+/// A section for debuggers.
+struct Debug {
+    name: Str,
+    out: BytesBuilder,
+    /// Where the bytes have an address, and of which byte of the file: eight bytes each.
+    addresses: List<(Int, Int)>,
+    /// Where they have a position in the section of this name, and which one: four bytes each.
+    /// Another linker puts the sections of several files together.
+    positions: List<(Int, Str, Int)>,
+}
+
+impl Debug {
+    /// A section without bytes.
+    fn new(name: Str) -> Debug => Debug {
+        name: name.copy(),
+        out: BytesBuilder.new(),
+        addresses: [],
+        positions: [],
+    };
+
+    fn byte(mut self, n: Int) -> () => self.out.write_byte(Byte(n));
+
+    fn two(mut self, n: Int) -> () => self.out.put_u16_le(UInt16(n));
+
+    fn four(mut self, n: Int) -> () => self.out.put_u32_le(UInt32(n));
+
+    /// These bytes.
+    fn all(mut self, bytes: List<Int>) -> () {
+        for b in bytes { self.byte(b); }
+    }
+
+    /// A number without a sign, in as few groups of seven bits as it needs.
+    fn number(mut self, n: Int) -> () {
+        mut rest = n;
+        while rest >= 128 {
+            self.byte(rest & 127 | 128);
+            rest >>= 7;
+        }
+        self.byte(rest);
+    }
+
+    /// The same for one with a sign.
+    fn signed(mut self, n: Int) -> () {
+        mut rest = n;
+        while rest < -64 || rest >= 64 {
+            self.byte(rest & 127 | 128);
+            rest >>= 7;
+        }
+        self.byte(rest & 127);
+    }
+
+    /// A text with a 0 at its end.
+    fn text(mut self, s: Str) -> () {
+        self.out.write(s.to_bytes());
+        self.byte(0);
+    }
+
+    /// The address of a byte of the file.
+    fn address(mut self, at: Int) -> () {
+        self.addresses.push((self.out.len(), at));
+        self.out.put_i64_le(BASE + at);
+    }
+
+    /// A position in another section.
+    fn position(mut self, section: Str, n: Int) -> () {
+        self.positions.push((self.out.len(), section.copy(), n));
+        self.four(n);
+    }
+
+    /// The bytes of another part.
+    fn add(mut self, own part: Debug) -> () {
+        val start = self.out.len();
+        for (at, to) in part.addresses { self.addresses.push((start + at, to)); }
+        for (at, section, n) in part.positions {
+            self.positions.push((start + at, section.copy(), n));
+        }
+        self.out.write(part.out.finish());
+    }
+
+    /// A part that begins with its length.
+    fn sized(mut self, own part: Debug) -> () {
+        self.four(part.out.len());
+        self.add(part);
+    }
+}
+
+/// The files and lines of the places in the source.
+struct Lines {
+    /// The number of each file, in the order of `names`.
+    files: Map<Id<Source>, Int>,
+    names: List<Str>,
+    known: Map<Span, (Int, Int)>,
+}
+
+impl Lines {
+    /// The number of the file, and the line. Code that a derive gave has the line where it is
+    /// written, or that of the use for a derive of the library.
+    fn of(mut self, sources: Sources, at: Span) -> (Int, Int) {
+        if self.known.get(at) is some(known) { return known; }
+        val written = match sources[at.file].made {
+            some(m) if m.by_library => m.used,
+            _ => sources.origin(at),
+        };
+        val file = self.files.get(written.file) ?? self.names.len();
+        if file == self.names.len() {
+            self.files[written.file] = file;
+            self.names.push(sources[written.file].name.copy());
+        }
+        // What belongs to a whole block is what happens when it ends.
+        val text = sources.text(written);
+        val is_block = text.starts_with("\{") && text.ends_with("\}");
+        val place = if is_block { written.end - 1 } else { written.start };
+        val line = sources[written.file].position(place).line;
+        self.known[at] = (file, line);
+        (file, line)
+    }
+}
+
+/// All sections for a debugger. The code of the program has `size` bytes from `start` on.
+fn debug_sections(
+    functions: List<Named>,
+    sources: Sources,
+    types: Described,
+    start: Int,
+    size: Int,
+) -> List<Debug> {
+    mut lines = Lines { files: [:], names: [], known: [:] };
+    mut all = [abbreviations()];
+    all.extend(entries(functions, &lines, sources, types, (start, size)));
+    all.push(line_table(functions, &lines, sources));
+    all.push(frames(functions));
+    all.push(script());
+    all
+}
+
+/// What `gdb` runs when it opens the program, if the user allows that. It shows texts, lists and
+/// enums as Tsootr writes them.
+fn script() -> Debug {
+    mut out = Debug.new(".debug_gdb_scripts");
+    // A script in Python, with its name in the first line.
+    out.byte(4);
+    out.text("tsootr\n{SHOW}");
+    out
+}
+
+/// The text of the script.
+val SHOW: Str = comptime.embed_file("src/link/show.py");
+
+// ---- Lines ----------------------------------------------------------------------------
+
+/// One byte can go on by so many lines: from `LINE_BASE` on, `LINE_RANGE` numbers.
+val LINE_BASE: Int = -5;
+val LINE_RANGE: Int = 14;
+/// The first byte that does.
+val OPCODE_BASE: Int = 13;
+
+/// From this byte of the file on, the code has this line.
+@derive(Copy)
+struct Row {
+    at: Int,
+    file: Int,
+    line: Int,
+    /// The parameters of the function are in their places.
+    is_body: Bool,
+}
+
+/// The rows of a function. One without a source has none.
+fn rows(f: Named, mut lines: Lines, sources: Sources) -> List<Row> {
+    mut out: List<Row> = [];
+    val whole = lines.of(sources, f.traced.declared ?? return out);
+    // What only prepares the function comes from no place.
+    val begins = f.traced.places.find(fn(p) => p.at.is_some()).map(fn(p) => p.offset) ?? 0;
+    val body = f.traced.body.max(begins);
+    mut is_in_body = false;
+    // Everything before the body belongs to the declaration.
+    out.push(Row { at: f.start, file: whole.0, line: whole.1, is_body: false });
+    val before = f.traced.places.filter(fn(p) => p.offset <= body).last();
+    mut places: List<(Int, Option<Span>)> = [];
+    if before is some(p) { places.push((body, p.at)); }
+    for p in f.traced.places { if p.offset > body { places.push((p.offset, p.at)); } }
+    for (at, place) in places {
+        val (file, line) = match place {
+            some(there) => lines.of(sources, there),
+            none => (whole.0, 0),
+        };
+        val is_body = !is_in_body;
+        is_in_body = true;
+        if !is_body && out.last().map(fn(r) => (r.file, r.line)) == some((file, line)) { continue; }
+        out.push(Row { at: f.start + at, file, line, is_body });
+    }
+    out
+}
+
+/// Which code belongs to which line, as a small program for the debugger.
+fn line_table(functions: List<Named>, mut lines: Lines, sources: Sources) -> Debug {
+    mut program = Debug.new("");
+    for f in functions {
+        val all = rows(f, &lines, sources);
+        if all.is_empty() { continue; }
+        // Goes to an address, with an operation that has its length first.
+        program.all([0, 9, 2]);
+        program.address(f.start);
+        mut (at, file, line) = (f.start, 1, 1);
+        for r in all {
+            if r.file != file {
+                program.byte(4);
+                program.number(r.file);
+                file = r.file;
+            }
+            if r.is_body { program.byte(10); }
+            val (by, step) = (r.line - line, r.at - at);
+            val both = by - LINE_BASE + LINE_RANGE * step + OPCODE_BASE;
+            if by >= LINE_BASE && by < LINE_BASE + LINE_RANGE && both < 256 {
+                program.byte(both);
+            } else {
+                program.byte(3);
+                program.signed(by);
+                program.byte(2);
+                program.number(step);
+                program.byte(1);
+            }
+            at = r.at;
+            line = r.line;
+        }
+        program.byte(2);
+        program.number(f.start + f.size - at);
+        program.all([0, 1, 1]);
+    }
+
+    mut header = Debug.new("");
+    header.byte(1);  // the smallest step in the code
+    header.byte(1);
+    header.byte(1);  // each row is a place to stop
+    header.byte(LINE_BASE & 0xFF);
+    header.byte(LINE_RANGE);
+    header.byte(OPCODE_BASE);
+    // How many operands each of the common operations has.
+    header.all([0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]);
+    // Directories: only a path, and there is one.
+    header.all([1, 1, 0x08, 1]);
+    header.text("");
+    // Files: a path, and the number of the directory.
+    header.all([2, 1, 0x08, 2, 0x0B]);
+    header.number(lines.names.len());
+    for name in lines.names {
+        header.text(name);
+        header.byte(0);
+    }
+    mut unit = Debug.new("");
+    unit.two(5);
+    unit.byte(8);  // the bytes of an address
+    unit.byte(0);
+    unit.sized(header);
+    unit.add(program);
+    mut out = Debug.new(".debug_line");
+    out.sized(unit);
+    out
+}
+
+// ---- Callers --------------------------------------------------------------------------
+
+/// The functions at the start of a stack: of the program, of the thread of a worker, of the one
+/// that watches them, of one that waits for the system, and of a task.
+val FIRST: List<Str> = [
+    "_start",
+    "std/runtime.first_rest",
+    "std/runtime.watch",
+    "std/runtime.help",
+    "std/runtime.run_task",
+];
+
+/// How to find the caller of each function. Registers have the numbers of DWARF: 6 is `rbp`, 7 is
+/// `rsp`, and 16 the address after the call.
+fn frames(functions: List<Named>) -> Debug {
+    mut out = Debug.new(".debug_frame");
+    mut common = Debug.new("");
+    common.four(0xFFFFFFFF);  // what all functions have in common
+    common.byte(4);
+    common.text("");
+    common.byte(8);
+    common.byte(0);
+    common.number(1);
+    common.signed(-8);
+    common.number(16);
+    // The caller's `rsp` is 8 above, and the address is below that.
+    common.all([0x0C, 7, 8, 0x80 | 16, 1]);
+    out.sized(padded(common));
+    for f in functions {
+        mut one = Debug.new("");
+        one.position(".debug_frame", 0);
+        one.address(f.start);
+        one.out.put_i64_le(f.size);
+        // Nothing called it.
+        if FIRST.contains(f.name) { one.all([0x07, 16]); }
+        if !f.is_first {
+            // After `push rbp`, and after `mov rbp, rsp`.
+            one.all([0x41, 0x0E, 16, 0x80 | 6, 2, 0x43, 0x0D, 6]);
+            mut at = 4;
+            for l in f.traced.leaves {
+                // After `leave`, until the next instruction after `ret`.
+                go_on(&one, l + 1 - at);
+                one.all([0x0A, 0x0C, 7, 8, 0xC0 | 6]);
+                go_on(&one, 1);
+                one.byte(0x0B);
+                at = l + 2;
+            }
+        }
+        out.sized(padded(one));
+    }
+    out
+}
+
+/// What follows holds so many bytes later.
+fn go_on(mut out: Debug, by: Int) -> () {
+    if by < 64 {
+        out.byte(0x40 | by);
+    } else if by < 0x10000 {
+        out.byte(3);
+        out.two(by);
+    } else {
+        out.byte(4);
+        out.four(by);
+    }
+}
+
+/// Fills up with operations that do nothing. With its length, it has a multiple of 8 bytes then.
+fn padded(own part: Debug) -> Debug {
+    mut out = part;
+    while (out.out.len() + 4) % 8 != 0 { out.byte(0); }
+    out
+}

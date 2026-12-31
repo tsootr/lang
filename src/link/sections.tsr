@@ -1,0 +1,140 @@
+import ~/base.{round_up};
+
+// The sections of an ELF file. The system doesn't look at them: they tell debuggers and other
+// tools what the parts of the file are.
+
+/// A part of the file.
+@derive(Copy)
+struct Section {
+    name: Str,
+    /// 1 is bytes that only the program knows, 2 the table of symbols, and 3 texts.
+    kind: UInt32,
+    /// 2 if it is loaded, and 4 more if it is code.
+    flags: Int,
+    /// Where it is in memory, if it is loaded.
+    at: Int,
+    offset: Int,
+    size: Int,
+    /// The number of the section that it refers to.
+    link: Int,
+    info: Int,
+    align: Int,
+    /// The size of an entry, if it has some.
+    entry: Int,
+}
+
+/// Bytes that aren't loaded.
+fn plain_section(name: Str, offset: Int, size: Int) -> Section => Section {
+    name: name.copy(),
+    kind: 1,
+    flags: 0,
+    at: 0,
+    offset,
+    size,
+    link: 0,
+    info: 0,
+    align: 1,
+    entry: 0,
+};
+
+/// Fills up with zeros to a multiple of so many bytes.
+fn fill_up(mut out: BytesBuilder, size: Int) -> () {
+    for _ in out.len()..round_up(out.len(), size) { out.write_byte(0); }
+}
+
+/// Writes the sections for a debugger.
+fn write_debug(mut out: BytesBuilder, mut sections: List<Section>, own debug: List<Debug>) -> () {
+    for d in own debug {
+        fill_up(&out, 8);
+        sections.push(plain_section(d.name, out.len(), d.out.len()));
+        out.write(d.out.finish());
+    }
+}
+
+/// Writes the table of symbols: one for the start of each section in `starts`, then each
+/// function with its name. The code is section 1, and `add` is added to the places in it. Only the
+/// first function has a meaning for other files, and such a symbol comes last, before the names of
+/// the functions that other files have.
+fn write_symbols(
+    mut out: BytesBuilder,
+    mut sections: List<Section>,
+    functions: List<Named>,
+    add: Int,
+    starts: List<Int>,
+    missing: List<Str>,
+) -> () {
+    fill_up(&out, 8);
+    val start = out.len();
+    mut names = BytesBuilder.new();
+    names.write_byte(0);
+    for _ in 0..3 { out.put_i64_le(0); }
+    for section in starts {
+        // A section has no name here.
+        out.put_u32_le(0);
+        out.put_u16_le(3);
+        out.put_u16_le(UInt16(section));
+        out.put_i64_le(0);
+        out.put_i64_le(0);
+    }
+    for is_global in [false, true] {
+        for f in functions {
+            if f.is_first != is_global { continue; }
+            out.put_u32_le(UInt32(names.len()));
+            names.write(f.name.to_bytes());
+            names.write_byte(0);
+            out.write_byte(if is_global { 0x12 } else { 0x02 });
+            out.write_byte(0);
+            out.put_u16_le(1);
+            out.put_i64_le(add + f.start);
+            out.put_i64_le(f.size);
+        }
+    }
+    for name in missing {
+        out.put_u32_le(UInt32(names.len()));
+        names.write(name.to_bytes());
+        names.write_byte(0);
+        // It is global, and in no section.
+        out.put_u32_le(0x10);
+        out.put_i64_le(0);
+        out.put_i64_le(0);
+    }
+    val texts = out.len();
+    out.write(names.finish());
+    sections.push(Section {
+        kind: 2,
+        link: sections.len() + 1,
+        // The first global one.
+        info: 1 + starts.len() + functions.filter(fn(f) => !f.is_first).len(),
+        align: 8,
+        entry: 24,
+        ..plain_section(".symtab", start, texts - start),
+    });
+    sections.push(Section { kind: 3, ..plain_section(".strtab", texts, out.len() - texts) });
+}
+
+/// Writes the names and the table of the sections. The result says where the table is, and how many
+/// sections it has. The names are the last one.
+fn write_table(mut out: BytesBuilder, own sections: List<Section>) -> (Int, Int) {
+    mut all = sections;
+    val start = out.len();
+    mut names: List<Int> = [];
+    val size = all.map(fn(s) => s.name.len() + 1).sum() + ".shstrtab".len() + 1;
+    all.push(Section { kind: 3, ..plain_section(".shstrtab", start, size) });
+    for s in all {
+        names.push(out.len() - start);
+        out.write(s.name.to_bytes());
+        out.write_byte(0);
+    }
+    fill_up(&out, 8);
+    val table = out.len();
+    for (s, name) in all.zip(names) {
+        out.put_u32_le(UInt32(name));
+        out.put_u32_le(s.kind);
+        for n in [s.flags, s.at, s.offset, s.size] { out.put_i64_le(n); }
+        out.put_u32_le(UInt32(s.link));
+        out.put_u32_le(UInt32(s.info));
+        out.put_i64_le(s.align);
+        out.put_i64_le(s.entry);
+    }
+    (table, all.len())
+}
