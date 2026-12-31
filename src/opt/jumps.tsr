@@ -1,0 +1,115 @@
+import ~/base.{Along, Id};
+import ~/lir.{Block, End, Function, Word};
+
+/// More steps than a condition has.
+val MOST_STEPS_LEFT_OUT: Int = 6;
+/// How many blocks one jump leaves out at most. Some go round in a circle.
+val MOST_LEFT_OUT: Int = 8;
+
+/// Lets a jump go directly to where it leads in the end.
+///
+/// Applies to a `Goto` to a block that only computes something for its own jump. `a || b` gives its
+/// answer to such a block, and the way there often knows the answer already.
+///
+/// Not if another block needs a word that is made there, nor for a panic that arrives there.
+///
+/// No program notices it, because the steps that are left out change nothing but their words.
+pub fn shorter_jumps(mut f: Function) -> Bool {
+    val can_go = left_out(f);
+    if !f.blocks.ids().any(fn(b) => can_go[b]) { return false; }
+    mut known: Map<Id<Word>, Int> = [:];
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps { if s is .Number(w, n) { known[w] = n; } }
+    }
+    mut has_changed = false;
+    for b in f.blocks.ids() {
+        for _ in 0..MOST_LEFT_OUT {
+            val (to, given) = match f.blocks[b].end.copy() {
+                .Goto(next, words) => (next, words),
+                _ => break,
+            };
+            if to == b || !can_go[to] { break; }
+            val end = beyond(f, to, given, known) ?? break;
+            f.blocks[b].end = end;
+            has_changed = true;
+        }
+    }
+    if has_changed { f.leave_out_unreached(); }
+    has_changed
+}
+
+/// The blocks that a jump can leave out: they only compute, and nothing else needs their words.
+fn left_out(f: Function) -> Along<Block, Bool> {
+    val first = f.blocks.ids()[0];
+    mut can_go = Along.new(
+        f.blocks,
+        fn(b, block) => b != first
+            && block.steps.len() <= MOST_STEPS_LEFT_OUT
+            && block.steps.all(
+                fn(s) => match s {
+                    .Compute(_, _, .Divide(_) | .Remainder(_), _) => false,
+                    .Number(_, _)
+                        | .Compare(_, _, _, _, _)
+                        | .Compute(_, _, _, _)
+                        | .Extend(_, _, _, _) => true,
+                    _ => false,
+                },
+            )
+            && (block.end is .Goto(_, _) || block.end is .If(_, _, _)),
+    );
+    mut home: Map<Id<Word>, Id<Block>> = [:];
+    for b in f.blocks.ids() {
+        if !can_go[b] { continue; }
+        for w in f.blocks[b].params { home[w] = b; }
+        for s in f.blocks[b].steps { for w in s.makes() { home[w] = b; } }
+    }
+    for b in f.blocks.ids() {
+        mut uses = f.blocks[b].end.uses();
+        for s in f.blocks[b].steps { uses.extend(s.uses()); }
+        for w in uses { if home.get(w) is some(h) && h != b { can_go[h] = false; } }
+    }
+    can_go
+}
+
+/// Where a `Goto` with these words really goes, if the block `to` can be left out.
+fn beyond(f: Function, to: Id<Block>, given: List<Id<Word>>, known: Map<Id<Word>, Int>) -> Option<
+    End,
+> {
+    // What the words of the block are on this way: the word before it, if there is one, and the
+    // number, if it is known.
+    mut now: Map<Id<Word>, (Option<Id<Word>>, Option<Int>)> = [:];
+    for (param, w) in f.blocks[to].params.zip(given) { now[param] = (some(w), known.get(w)); }
+    for s in f.blocks[to].steps {
+        val number = match s {
+            .Number(_, n) => some(n),
+            _ => answer(f, s, fn(w) => now.get(w).map_or(known.get(w), fn(x) => x.1)).map(
+                fn(a) => a.1,
+            ),
+        };
+        for w in s.makes() { now[w] = (none, number); }
+    }
+    match f.blocks[to].end {
+        .Goto(next, words) => {
+            mut those: List<Id<Word>> = [];
+            for w in words { those.push(on_way(now, known, w).0 ?? return none); }
+            some(.Goto(next, those))
+        }
+        .If(w, then, other) => match on_way(now, known, w) {
+            (_, some(n)) => some(.Goto(if n != 0 { then } else { other }, [])),
+            // The question moves to the end of this way.
+            (some(before), none) => some(.If(before, then, other)),
+            (none, none) => none,
+        }
+        _ => none,
+    }
+}
+
+/// The word before the block that is the same as `w`, if there is one, and its number, if it is
+/// known. `now` has the words of the block.
+fn on_way(
+    now: Map<Id<Word>, (Option<Id<Word>>, Option<Int>)>,
+    known: Map<Id<Word>, Int>,
+    w: Id<Word>,
+) -> (Option<Id<Word>>, Option<Int>) {
+    now.get(w) ?? (some(w), known.get(w))
+}

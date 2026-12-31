@@ -1,0 +1,493 @@
+import ~/base.{Along, Id, in_order};
+import ~/check.{Comparison};
+import ~/lir.{Block, Function, Kind, Operation, Step, Width, Word};
+
+/// How often a limit of a parameter moves before it counts as unknown.
+val MOST_MOVES: Int = 2;
+/// After so many rounds without an end, nothing changes.
+val MOST_ROUNDS: Int = 16;
+/// How many conditions are looked at for one question.
+val MOST_FACTS: Int = 32;
+
+/// Leaves out checks that can't fail.
+///
+/// Each word has a smallest and a largest number that it can be: a byte that became a larger number
+/// is never below 0. A condition that holds on every way to a block says more: inside
+/// `while at < len`, `at` is below `len`.
+///
+/// Applies to comparisons whose answer follows from this, to an `Add`, `Subtract` or `Multiply`
+/// whose result always fits, and to a word that is a small number already.
+///
+/// Not to floats. Nor to the result of a step that has failed: only behind the question, it is
+/// known to fit.
+///
+/// No program notices it, because the check never failed.
+pub fn unneeded_checks(mut f: Function) -> Bool {
+    val checks = f.blocks.ids().any(
+        fn(b) => f.blocks[b].steps.any(
+            fn(s) => match s {
+                .Checked(_, _, _, _, _, _) | .Compare(_, _, _, _, _) | .Extend(_, _, _, _) => true,
+                _ => false,
+            },
+        ),
+    );
+    if !checks { return false; }
+    val found = found_ranges(f) ?? return false;
+    mut is_now: Map<Id<Word>, Id<Word>> = [:];
+    mut has_changed = false;
+    mut all: List<(Id<Block>, List<Step>)> = [];
+    for at, p in found.places.enumerate() {
+        mut steps: List<Step> = [];
+        for s in f.blocks[p.block].steps {
+            match s {
+                .Compare(to, a, comparison, b, signed) if f.words[a].kind == .Whole => {
+                    val fact = Fact.Compared(a, ways_of(comparison), b, signed);
+                    if found.answer(fact, at) is some(yes) {
+                        steps.push(.Number(to, if yes { 1 } else { 0 }));
+                        has_changed = true;
+                        continue;
+                    }
+                }
+                .Checked(to, failed, left, operation, right, _) => {
+                    if found.checked(s, at) is some((true, _)) {
+                        steps.push(.Compute(to, left, operation, right));
+                        steps.push(.Number(to: failed, value: 0));
+                        has_changed = true;
+                        continue;
+                    }
+                }
+                .Extend(to, w, width, signed) => {
+                    if found.range(w, at) is some(r) && r.is_in(Range.small(width, signed)) {
+                        is_now[to] = w;
+                        has_changed = true;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            steps.push(s.copy());
+        }
+        all.push((p.block, steps));
+    }
+    if !has_changed { return false; }
+    for (b, steps) in all { f.blocks[b].steps = steps.copy(); }
+    if !is_now.is_empty() { f.rename_words(is_now); }
+    true
+}
+
+/// The numbers with a sign that a word can be, from the first to the last.
+@derive(Plain, Eq, Debug)
+struct Range { first: Int128, last: Int128 }
+
+/// The numbers of 64 bits with a sign.
+val ALL: Range = Range { first: Int128(Int.MIN), last: Int128(Int.MAX) };
+/// The same without one.
+val ALL_UNSIGNED: Range = Range { first: 0, last: Int128(UInt.MAX) };
+
+impl Range {
+    fn one(n: Int128) -> Range => Range { first: n, last: n };
+
+    /// The numbers with this width.
+    fn small(width: Width, signed: Bool) -> Range {
+        if width == .Eight { return ALL; }
+        val count = Int128(1) << (width.size() * 8);
+        if signed {
+            Range { first: -(count / 2), last: count / 2 - 1 }
+        } else {
+            Range { first: 0, last: count - 1 }
+        }
+    }
+
+    /// The same bits as numbers with or without a sign.
+    fn read(self, signed: Bool) -> Range {
+        if signed || self.first >= 0 { self } else { ALL_UNSIGNED }
+    }
+
+    /// All numbers if one doesn't fit.
+    fn fit(self) -> Range => if self.is_in(ALL) { self } else { ALL };
+
+    fn is_in(self, o: Range) -> Bool => o.first <= self.first && self.last <= o.last;
+
+    /// Both, and what is between them.
+    fn with(self, o: Range) -> Range => Range {
+        first: self.first.min(o.first),
+        last: self.last.max(o.last),
+    };
+
+    /// The numbers in both, if there are any.
+    fn both(self, o: Range) -> Option<Range> {
+        val (first, last) = (self.first.max(o.first), self.last.min(o.last));
+        if first <= last { some(Range { first, last }) } else { none }
+    }
+
+    /// From the smallest to the largest of what `compute` makes of the ends.
+    fn corners(self, o: Range, compute: fn(Int128, Int128) -> Int128) -> Range {
+        val all = [
+            compute(self.first, o.first),
+            compute(self.first, o.last),
+            compute(self.last, o.first),
+            compute(self.last, o.last),
+        ];
+        mut r = Range.one(all[0]);
+        for n in all { r = r.with(Range.one(n)); }
+        r
+    }
+
+    /// The results of an `Add`, `Subtract` or `Multiply`, without a limit.
+    fn compute(self, operation: Operation, o: Range) -> Range => match operation {
+        .Add => Range { first: self.first + o.first, last: self.last + o.last },
+        .Subtract => Range { first: self.first - o.last, last: self.last - o.first },
+        // At most 2 to the power of 127, and only for the product of two numbers without a sign.
+        _ => self.corners(o, fn(a, b) => a.saturating_mul(b)),
+    };
+}
+
+/// How two numbers can be to each other.
+val LESS: Int = 1;
+val SAME: Int = 2;
+val MORE: Int = 4;
+
+fn ways_of(comparison: Comparison) -> Int => match comparison {
+    .Equal => SAME,
+    .NotEqual => LESS | MORE,
+    .Less => LESS,
+    .LessEqual => LESS | SAME,
+    .Greater => MORE,
+    .GreaterEqual => MORE | SAME,
+};
+
+/// The same with the two numbers the other way round.
+fn turned(ways: Int) -> Int {
+    (ways & SAME)
+        | (if ways & MORE != 0 { LESS } else { 0 })
+        | (if ways & LESS != 0 { MORE } else { 0 })
+}
+
+/// What a condition says where it holds.
+@derive(Plain)
+enum Fact {
+    /// How the two words can be to each other.
+    Compared(Id<Word>, Int, Id<Word>, Bool),
+    /// The step that made the word hasn't failed.
+    Fits(Id<Word>),
+}
+
+/// A block that something leads to.
+@derive(Copy)
+struct Place {
+    block: Id<Block>,
+    fact: Option<Fact>,
+    /// The nearest place with a fact that each way to this one goes through.
+    over: Option<Int>,
+}
+
+/// What is known about the words of a function.
+struct Found {
+    kinds: Along<Word, Kind>,
+    places: List<Place>,
+    ranges: Along<Word, Option<Range>>,
+    /// For the result of a `Checked`, what it can be if it hasn't failed.
+    fitting: Map<Id<Word>, Range>,
+}
+
+/// The blocks in the order in which a program reaches them, with their facts.
+fn places_of(f: Function) -> List<Place> {
+    val order = in_order(f.blocks, f.blocks.ids()[0], fn(b) => f.blocks[b].leads_to());
+    mut place: Along<Block, Int> = Along.new(f.blocks, fn(_, _) => -1);
+    for at, b in order.enumerate() { place[b] = at; }
+    mut from: List<List<Int>> = order.map(fn(_) => []);
+    for at, b in order.enumerate() {
+        for to in f.blocks[b].leads_to() { from[place[to]].push(at); }
+    }
+    // The nearest place that each way goes through.
+    mut above = List.filled(-1, order.len());
+    above[0] = 0;
+    mut goes_on = true;
+    while goes_on {
+        goes_on = false;
+        for at in 1..order.len() {
+            mut new = -1;
+            for start in from[at] {
+                if above[start] == -1 { continue; }
+                mut p = start;
+                while new != -1 && p != new {
+                    if p > new { p = above[p]; } else { new = above[new]; }
+                }
+                new = p;
+            }
+            if above[at] != new {
+                above[at] = new;
+                goes_on = true;
+            }
+        }
+    }
+    val asked = questions(f);
+    mut all: List<Place> = [];
+    for at, b in order.enumerate() {
+        mut fact: Option<Fact> = none;
+        // The function itself begins in the first one.
+        if at > 0 && from[at].len() == 1 {
+            if f.blocks[order[from[at][0]]].end is .If(w, then, other) && then != other {
+                fact = asked.get(w).and_then(fn(q) => q.when(b == then));
+            }
+        }
+        val over = if at == 0 {
+            none
+        } else if all[above[at]].fact.is_some() {
+            some(above[at])
+        } else {
+            all[above[at]].over
+        };
+        all.push(Place { block: b, fact, over });
+    }
+    all
+}
+
+impl Fact {
+    /// What follows if the word that asks isn't 0, or if it is.
+    fn when(self, holds: Bool) -> Option<Fact> => match self {
+        .Compared(a, ways, b, signed) => {
+            some(.Compared(a, if holds { ways } else { ways ^ (LESS | SAME | MORE) }, b, signed))
+        }
+        .Fits(_) => if holds { none } else { some(self) }
+    };
+}
+
+/// What each word says that is the answer to a question. `Fits` is for one that says the opposite.
+fn questions(f: Function) -> Map<Id<Word>, Fact> {
+    mut all: Map<Id<Word>, Fact> = [:];
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            match s {
+                .Compare(to, a, comparison, b2, signed) if f.words[a].kind == .Whole => {
+                    all[to] = .Compared(a, ways_of(comparison), b2, signed);
+                }
+                .Checked(to, failed, _, _, _, _) => all[failed] = .Fits(to),
+                _ => {}
+            }
+        }
+    }
+    all
+}
+
+impl Found {
+    /// The conditions that hold at a place, the nearest first.
+    fn facts(self, at: Int) -> List<Fact> {
+        mut all: List<Fact> = [];
+        mut next = some(at);
+        while next is some(p) && all.len() < MOST_FACTS {
+            if self.places[p].fact is some(fact) { all.push(fact); }
+            next = self.places[p].over;
+        }
+        all
+    }
+
+    /// The numbers that `w` can be at a place.
+    fn range(self, w: Id<Word>, at: Int) -> Option<Range> {
+        mut r = self.ranges[w] ?? return none;
+        if r.first == r.last { return some(r); }
+        for fact in self.facts(at) {
+            val (other, ways, signed) = match fact {
+                .Fits(x) => {
+                    if x == w && self.fitting.get(w) is some(fits) { r = r.both(fits) ?? r; }
+                    continue;
+                }
+                .Compared(a, ways, b, signed) if a == w => (b, ways, signed),
+                .Compared(a, ways, b, signed) if b == w => (a, turned(ways), signed),
+                _ => continue,
+            };
+            val o = (self.ranges[other] ?? continue).read(signed);
+            mut limit = r.read(signed);
+            val step: Int128 = if ways & SAME == 0 { 1 } else { 0 };
+            if ways & MORE == 0 { limit = Range { last: limit.last.min(o.last - step), ..limit }; }
+            if ways & LESS == 0 {
+                limit = Range { first: limit.first.max(o.first + step), ..limit };
+            }
+            // Without a sign, it only says something about the numbers from 0.
+            if limit.first <= limit.last && (signed || limit.last <= ALL.last) {
+                r = r.both(limit) ?? r;
+            }
+        }
+        some(r)
+    }
+
+    /// The answer to a comparison at a place.
+    fn answer(self, question: Fact, at: Int) -> Option<Bool> {
+        val (x, wanted, y, signed) = match question {
+            .Compared(a, ways, b, with_sign) => (a, ways, b, with_sign),
+            .Fits(_) => return none,
+        };
+        val (a, b) = ((self.range(x, at) ?? return none), (self.range(y, at) ?? return none));
+        val natural = a.first >= 0 && b.first >= 0;
+        val (left, right) = (a.read(signed), b.read(signed));
+        mut can = 0;
+        if left.first < right.last { can = can | LESS; }
+        if left.last > right.first { can = can | MORE; }
+        if left.both(right).is_some() { can = can | SAME; }
+        for fact in self.facts(at) {
+            mut (ways, with_sign) = match fact {
+                .Compared(c, those, d, s) if c == x && d == y => (those, s),
+                .Compared(c, those, d, s) if c == y && d == x => (turned(those), s),
+                _ => continue,
+            };
+            // Whether they are the same doesn't depend on the sign.
+            if with_sign != signed && !natural && ways & (LESS | MORE) != 0 {
+                ways = ways | LESS | MORE;
+            }
+            can = can & ways;
+        }
+        if can == 0 { return none; }
+        if can & wanted == can { return some(true); }
+        if can & wanted == 0 { return some(false); }
+        none
+    }
+
+    /// Whether a `Checked` always fits, and what its result is if it does.
+    fn checked(self, s: Step, at: Int) -> Option<(Bool, Range)> {
+        val (left, operation, right, signed) = match s {
+            .Checked(_, _, a, how, b, with_sign) => (a, how, b, with_sign),
+            _ => return none,
+        };
+        val (a, b) = (
+            (self.range(left, at) ?? return none).read(signed),
+            (self.range(right, at) ?? return none).read(signed),
+        );
+        val all = if signed { ALL } else { ALL_UNSIGNED };
+        val r = a.compute(operation, b);
+        some((r.is_in(all), r.both(all).map_or(ALL, fn(x) => x.fit())))
+    }
+
+    /// The numbers that each word of a step can be, once those that it needs are known.
+    fn results(mut self, s: Step, at: Int) -> List<(Id<Word>, Range)> {
+        val made: Option<(Id<Word>, Range)> = match s {
+            .Number(to, n) if self.kinds[to] == .Whole => some((to, Range.one(Int128(n)))),
+            .Load(to, _, width, signed) | .LoadNow(to, _, width, signed) if self.kinds[to]
+                == .Whole => some((to, Range.small(width, signed))),
+            .Checked(to, failed, _, _, _, _) => {
+                val (always, fits) = match self.checked(s, at) {
+                    some(found) => found,
+                    none => return [],
+                };
+                // The bits of one that failed can be any number.
+                val before = self.fitting.get(to);
+                self.fitting[to] = before.map_or(fits, fn(r) => r.with(fits));
+                return [
+                    (to, if always { fits } else { ALL }),
+                    (failed, Range { first: 0, last: if always { 0 } else { 1 } }),
+                ];
+            }
+            .Compare(to, a, comparison, b, signed) => {
+                if self.kinds[a] != .Whole {
+                    some((to, Range { first: 0, last: 1 }))
+                } else if self.ranges[a].is_none() || self.ranges[b].is_none() {
+                    none
+                } else {
+                    some(
+                        (
+                            to,
+                            match self.answer(.Compared(a, ways_of(comparison), b, signed), at) {
+                                some(yes) => Range.one(if yes { 1 } else { 0 }),
+                                none => Range { first: 0, last: 1 },
+                            },
+                        ),
+                    )
+                }
+            }
+            .Extend(to, w, width, signed) => self.range(w, at).map(fn(r) {
+                val small = Range.small(width, signed);
+                (to, if r.is_in(small) { r } else { small })
+            }),
+            .Compute(to, a, operation, b) if self.kinds[to] == .Whole => {
+                match (self.range(a, at), self.range(b, at)) {
+                    (some(x), some(y)) => some((to, computed(x, operation, y))),
+                    _ => none,
+                }
+            }
+            _ => return s.makes().map(fn(w) => (w, ALL)),
+        };
+        match made {
+            some(one) => [one],
+            none => [],
+        }
+    }
+}
+
+/// The numbers that a `Compute` can make.
+fn computed(a: Range, operation: Operation, b: Range) -> Range {
+    val natural = a.first >= 0;
+    match operation {
+        .Add | .Subtract | .Multiply => a.compute(operation, b).fit(),
+        .And if natural && b.first >= 0 => Range { first: 0, last: a.last.min(b.last) },
+        .And if natural => Range { first: 0, last: a.last },
+        .And if b.first >= 0 => Range { first: 0, last: b.last },
+        // No bit is above the highest one of both.
+        .Or | .Xor if a.is_in(BOOL) && b.is_in(BOOL) => BOOL,
+        .ShiftRight(_) if natural && b.is_in(SHIFTS) => { a.corners(b, fn(x, y) => x >> Int(y)) }
+        .ShiftRight(signed: true) if b.is_in(SHIFTS) => a.corners(b, fn(x, y) => x >> Int(y)),
+        .Divide(_) if natural && b.first > 0 => {
+            Range { first: a.first / b.last, last: a.last / b.first }
+        }
+        .Divide(signed: true) if b.first > 0 => a.corners(b, fn(x, y) => x / y),
+        .Remainder(_) if natural && b.first > 0 => {
+            Range { first: 0, last: a.last.min(b.last - 1) }
+        }
+        .Remainder(signed: true) if b.first > 0 => { Range { first: 1 - b.last, last: b.last - 1 } }
+        _ => ALL,
+    }
+}
+
+/// The numbers of a `Bool`.
+val BOOL: Range = Range { first: 0, last: 1 };
+/// The numbers of bits that a shift can move by.
+val SHIFTS: Range = Range { first: 0, last: 63 };
+
+/// The numbers that all words can be, or `none` if it takes too long.
+fn found_ranges(f: Function) -> Option<Found> {
+    mut l = Found {
+        kinds: Along.new(f.words, fn(_, w) => w.kind),
+        places: places_of(f),
+        ranges: Along.new(f.words, fn(_, _) => none),
+        fitting: [:],
+    };
+    // How often the first and the last number of a parameter moved.
+    mut moves: Along<Word, (Int, Int)> = Along.new(f.words, fn(_, _) => (0, 0));
+    for _ in 0..MOST_ROUNDS {
+        mut goes_on = false;
+        for at in 0..l.places.len() {
+            val b = l.places[at].block;
+            for s in f.blocks[b].steps {
+                val before = s.makes().map(fn(w) => l.fitting.get(w));
+                for (w, r) in l.results(s, at) {
+                    val new = l.ranges[w].map_or(r, fn(o) => o.with(r));
+                    if l.ranges[w] != some(new) { goes_on = true; }
+                    l.ranges[w] = some(new);
+                }
+                if s.makes().map(fn(w) => l.fitting.get(w)) != before { goes_on = true; }
+            }
+            if f.blocks[b].end is .Goto(to, given) {
+                for (param, w) in f.blocks[to].params.zip(given) {
+                    val r = l.range(w, at) ?? continue;
+                    mut new = r;
+                    if l.ranges[param] is some(old) {
+                        new = old.with(r);
+                        val old_moves = moves[param];
+                        mut (low, high) = (old_moves.0, old_moves.1);
+                        if new.first < old.first {
+                            low += 1;
+                            if low > MOST_MOVES { new = Range { first: ALL.first, ..new }; }
+                        }
+                        if new.last > old.last {
+                            high += 1;
+                            if high > MOST_MOVES { new = Range { last: ALL.last, ..new }; }
+                        }
+                        moves[param] = (low, high);
+                    }
+                    if l.ranges[param] != some(new) { goes_on = true; }
+                    l.ranges[param] = some(new);
+                }
+            }
+        }
+        if !goes_on { return some(l); }
+    }
+    none
+}

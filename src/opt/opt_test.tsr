@@ -463,3 +463,232 @@ test "a caller gets only copies that do the same there" {
         ),
     );
 }
+
+test "the lowest bits of a number are one with or without a sign" {
+    expect(small_part(255, .One, signed: true) == -1);
+    expect(small_part(128, .One, signed: true) == -128);
+    expect(small_part(127, .One, signed: true) == 127);
+    expect(small_part(-1, .One, signed: false) == 255);
+    expect(small_part(0x1_8000, .Two, signed: true) == -0x8000);
+    expect(small_part(-1, .Four, signed: false) == 0xffff_ffff);
+    expect(small_part(-1, .Eight, signed: false) == -1);
+}
+
+test "without a sign, the numbers below 0 are the largest ones" {
+    expect(holds(-1, .Less, 1, signed: true));
+    expect(!holds(-1, .Less, 1, signed: false));
+    expect(holds(1, .LessEqual, -1, signed: false));
+    expect(holds(-1, .Greater, -2, signed: false));
+    expect(holds(-1, .GreaterEqual, -1, signed: false));
+    expect(!holds(-1, .Equal, 1, signed: false));
+}
+
+test "a condition holds only where each way goes through it" {
+    mut t = Written.new();
+    val (w, b) = (t.words(6), t.blocks(4));
+    t.write(
+        b[0],
+        [.Arguments([w[0]]), .Number(w[1], 5), .Compare(w[2], w[0], .Less, w[1], signed: true)],
+        .If(w[2], then: b[1], other: b[2]),
+    );
+    t.write(
+        b[1],
+        [.Compare(w[3], w[0], .LessEqual, w[1], signed: true)],
+        .If(w[3], then: b[2], other: b[3]),
+    );
+    // Two ways lead here.
+    t.write(b[2], [.Compare(w[4], w[0], .Less, w[1], signed: true)], .Return(some(w[4])));
+    t.write(b[3], [], .Return(some(w[0])));
+    expect(t.after(.Checks) == """
+        block 0:
+        w0 = the arguments
+        w1 = 5
+        w2 = w0 < w1
+        if w2 block 1 else block 2
+        block 1:
+        w3 = 1
+        if w3 block 2 else block 3
+        block 2:
+        w4 = w0 < w1
+        return w4
+        block 3:
+        return w0""");
+}
+
+test "a result that failed can be any number" {
+    mut t = Written.new();
+    val (w, b) = (t.words(9), t.blocks(3));
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0]]),
+            .Extend(w[1], w[0], .One, signed: false),
+            .Number(w[2], Int.MAX),
+            .Checked(w[3], w[4], w[1], .Add, w[2], signed: true),
+            .Number(w[5], 0),
+            .Compare(w[6], w[3], .Less, w[5], signed: true),
+        ],
+        .If(w[4], then: b[1], other: b[2]),
+    );
+    t.write(b[1], [], .Return(some(w[6])));
+    t.write(b[2], [.Compare(w[7], w[3], .Less, w[5], signed: true)], .Return(some(w[7])));
+    expect(t.after(.Checks) == """
+        block 0:
+        w0 = the arguments
+        w1 = 8 bits w0
+        w2 = 9223372036854775807
+        w3, w4 = w1 + w2
+        w5 = 0
+        w6 = w3 < w5
+        if w4 block 1 else block 2
+        block 1:
+        return w6
+        block 2:
+        w7 = 0
+        return w7""");
+}
+
+test "a comparison with a sign says little about one without" {
+    mut t = Written.new();
+    val (w, b) = (t.words(6), t.blocks(3));
+    t.write(
+        b[0],
+        [.Arguments([w[0], w[1]]), .Compare(w[2], w[0], .Less, w[1], signed: true)],
+        .If(w[2], then: b[1], other: b[2]),
+    );
+    t.write(
+        b[1],
+        [
+            .Compare(w[3], w[0], .Less, w[1], signed: false),
+            .Compare(w[4], w[0], .Equal, w[1], signed: false),
+            .Store(Address { base: .Word(w[0]), offset: 0 }, w[3], .Eight),
+        ],
+        .Return(some(w[4])),
+    );
+    t.write(b[2], [], .Return(none));
+    expect(t.after(.Checks) == """
+        block 0:
+        w0, w1 = the arguments
+        w2 = w0 < w1
+        if w2 block 1 else block 2
+        block 1:
+        w3 = w0 < w1 without a sign
+        w4 = 0
+        64 bits [w0] = w3
+        return w4
+        block 2:
+        return""");
+}
+
+test "a number that is small already needs no other bits" {
+    mut t = Written.new();
+    val (w, b) = (t.words(6), t.blocks(1));
+    t.write(
+        b[0],
+        [
+            .Arguments([w[0]]),
+            .Extend(w[1], w[0], .One, signed: false),
+            .Extend(w[2], w[1], .One, signed: false),
+            // From 128 on, this is another number.
+            .Extend(w[3], w[2], .One, signed: true),
+            .Extend(w[4], w[3], .Two, signed: true),
+            .Compute(w[5], w[2], .Add, w[4]),
+        ],
+        .Return(some(w[5])),
+    );
+    expect(t.after(.Checks) == """
+        block 0:
+        w0 = the arguments
+        w1 = 8 bits w0
+        w3 = 8 bits with a sign w1
+        w5 = w1 + w3
+        return w5""");
+}
+
+test "a loop needs no check for what its condition says" {
+    mut t = Written.new();
+    val (w, b) = (t.words(10), t.blocks(6));
+    t.write(b[0], [.Arguments([w[0]]), .Number(w[1], 0)], .Goto(b[1], [w[1]]));
+    t.f.blocks[b[1]] = Block {
+        params: [w[2]],
+        steps: [.Compare(w[3], w[2], .Less, w[0], signed: true)],
+        end: .If(w[3], then: b[2], other: b[5]),
+    };
+    t.write(
+        b[2],
+        [.Compare(w[4], w[2], .Less, w[1], signed: true)],
+        .If(w[4], then: b[5], other: b[3]),
+    );
+    t.write(
+        b[3],
+        [.Number(w[5], 1), .Checked(w[6], w[7], w[2], .Add, w[5], signed: true)],
+        .If(w[7], then: b[5], other: b[4]),
+    );
+    t.write(b[4], [], .Goto(b[1], [w[6]]));
+    t.write(b[5], [], .Return(none));
+    expect(t.after(.Checks) == """
+        block 0:
+        w0 = the arguments
+        w1 = 0
+        goto block 1(w1)
+        block 1(w2):
+        w3 = w2 < w0
+        if w3 block 2 else block 5
+        block 2:
+        w4 = 0
+        if w4 block 5 else block 3
+        block 3:
+        w5 = 1
+        w6 = w2 + w5
+        w7 = 0
+        if w7 block 5 else block 4
+        block 4:
+        goto block 1(w6)
+        block 5:
+        return""");
+}
+
+test "a jump goes on where the block after it leads" {
+    mut t = Written.new();
+    val (w, b) = (t.words(8), t.blocks(6));
+    // `w0 || w1`, and then a question about the answer.
+    t.write(b[0], [.Arguments([w[0], w[1]])], .If(w[0], then: b[1], other: b[2]));
+    t.write(b[1], [.Number(w[2], 1)], .Goto(b[3], [w[2]]));
+    t.write(b[2], [], .Goto(b[3], [w[1]]));
+    t.f.blocks[b[3]] = Block { params: [w[3]], steps: [], end: .If(w[3], then: b[4], other: b[5]) };
+    t.write(b[4], [], .Return(some(w[0])));
+    t.write(b[5], [], .Return(some(w[1])));
+    expect(t.after(.Jumps) == """
+        block 0:
+        w0, w1 = the arguments
+        if w0 block 1 else block 2
+        block 1:
+        w2 = 1
+        goto block 3
+        block 2:
+        if w1 block 3 else block 4
+        block 3:
+        return w0
+        block 4:
+        return w1""");
+}
+
+test "a block stays if another one needs its words" {
+    mut t = Written.new();
+    val (w, b) = (t.words(4), t.blocks(4));
+    t.write(b[0], [.Arguments([w[0]]), .Number(w[1], 1)], .Goto(b[1], [w[1]]));
+    t.f.blocks[b[1]] = Block { params: [w[2]], steps: [], end: .If(w[2], then: b[2], other: b[3]) };
+    t.write(b[2], [], .Return(some(w[2])));
+    t.write(b[3], [], .Return(some(w[0])));
+    expect(t.after(.Jumps) == """
+        block 0:
+        w0 = the arguments
+        w1 = 1
+        goto block 1(w1)
+        block 1(w2):
+        if w2 block 2 else block 3
+        block 2:
+        return w2
+        block 3:
+        return w0""");
+}

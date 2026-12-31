@@ -1,0 +1,104 @@
+import ~/base.{Id};
+import ~/check.{Comparison};
+import ~/lir.{Function, Step, Width, Word};
+
+/// Works out what is known already.
+///
+/// Applies to a comparison, an `&`, `|` or `^`, and a small number, all of known numbers, and to a
+/// jump that asks for one. Code that was copied into a caller often asks about a number that is
+/// known there.
+///
+/// Not to floats, nor to steps that can fail.
+///
+/// No program notices it: the answer is the same each time.
+pub fn known_answers(mut f: Function) -> Bool {
+    mut known: Map<Id<Word>, Int> = [:];
+    mut has_changed = false;
+    mut goes_on = true;
+    // A block can come before the one that makes its words.
+    while goes_on {
+        goes_on = false;
+        for b in f.blocks.ids() {
+            for n in 0..f.blocks[b].steps.len() {
+                val s = f.blocks[b].steps[n].copy();
+                if s is .Number(w, value) {
+                    if f.words[w].kind == .Whole && !known.contains_key(w) {
+                        known[w] = value;
+                        goes_on = true;
+                    }
+                    continue;
+                }
+                if answer(f, s, fn(w) => known.get(w)) is some((w, value)) {
+                    f.blocks[b].steps[n] = .Number(w, value);
+                    known[w] = value;
+                    goes_on = true;
+                    has_changed = true;
+                }
+            }
+        }
+    }
+    mut leads_elsewhere = false;
+    for b in f.blocks.ids() {
+        val to = match f.blocks[b].end {
+            .If(w, then, other) => known.get(w).map(fn(n) => if n != 0 { then } else { other }),
+            .Switch(w, cases, other) => known.get(w).map(fn(n) {
+                cases.find(fn(c) => c.0 == n).map_or(other, fn(c) => c.1)
+            }),
+            _ => none,
+        };
+        if to is some(next) {
+            f.blocks[b].end = .Goto(next, []);
+            leads_elsewhere = true;
+        }
+    }
+    if leads_elsewhere { f.leave_out_unreached(); }
+    has_changed || leads_elsewhere
+}
+
+/// The word that a step makes, and its number, if `of` knows enough of the words that it needs.
+pub fn answer(f: Function, s: Step, of: fn(Id<Word>) -> Option<Int>) -> Option<(Id<Word>, Int)> {
+    match s {
+        .Compare(to, left, comparison, right, signed) if f.words[left].kind == .Whole => {
+            val (a, b) = ((of(left) ?? return none), (of(right) ?? return none));
+            some((to, if holds(a, comparison, b, signed) { 1 } else { 0 }))
+        }
+        .Extend(to, w, width, signed) => some(
+            (to, small_part(of(w) ?? return none, width, signed)),
+        ),
+        // One side is enough.
+        .Compute(to, left, .And, right) if of(left) == some(0) || of(right) == some(0) => {
+            some((to, 0))
+        }
+        .Compute(to, left, .And, right) => some(
+            (to, (of(left) ?? return none) & (of(right) ?? return none)),
+        ),
+        .Compute(to, left, .Or, right) => some(
+            (to, (of(left) ?? return none) | (of(right) ?? return none)),
+        ),
+        .Compute(to, left, .Xor, right) => some(
+            (to, (of(left) ?? return none) ^ (of(right) ?? return none)),
+        ),
+        _ => none,
+    }
+}
+
+fn holds(a: Int, comparison: Comparison, b: Int, signed: Bool) -> Bool {
+    // Without a sign, the numbers below 0 are the largest ones.
+    val is_less = if signed || (a < 0) == (b < 0) { a < b } else { b < 0 };
+    match comparison {
+        .Equal => a == b,
+        .NotEqual => a != b,
+        .Less => is_less,
+        .LessEqual => is_less || a == b,
+        .Greater => !is_less && a != b,
+        .GreaterEqual => !is_less,
+    }
+}
+
+/// The number that the lowest bits of `n` are.
+fn small_part(n: Int, width: Width, signed: Bool) -> Int {
+    if width == .Eight { return n; }
+    val bits = width.size() * 8;
+    val low = n & ((1 << bits) - 1);
+    if signed && low >= 1 << (bits - 1) { low - (1 << bits) } else { low }
+}
