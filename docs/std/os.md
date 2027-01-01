@@ -53,7 +53,7 @@ The real implementation uses the operating system's cryptographically secure gen
 | `rand.bytes(n: Int) -> Bytes with Rand` | `n` random bytes |
 | `rand.pick(xs: List<T>) -> Option<T> with Rand` | a copy of one item, chosen uniformly; `none` for an empty list. `T: Copy` |
 | `rand.shuffle(mut xs: List<T>) -> () with Rand` | puts the items in a random order, each order equally likely |
-| `rand.uuid() -> Uuid with Rand` (*planned*) | version 4, the same as `Uuid.v4()` ([uuid](uuid.md)); for tokens, see [crypto](crypto.md) |
+| `rand.uuid() -> Uuid with Rand` | version 4, the same as `Uuid.v4()` ([uuid](uuid.md)); for tokens, see [crypto](crypto.md) |
 
 ## Signals
 

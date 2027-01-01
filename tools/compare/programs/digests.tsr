@@ -1,0 +1,162 @@
+//! Hashes, HMAC, constant-time operations, tokens and UUIDs.
+
+import std/crypto;
+import std/crypto.{Blake3, blake3, Sha256, sha256, Sha384, sha384, Sha512, sha512};
+import std/crypto/ct;
+import std/crypto/hmac;
+import std/crypto/token;
+import std/json;
+import std/os/rand;
+import std/testing.{FakeClock, SeededRand};
+import std/uuid.{Uuid};
+
+/// The published examples of each standard, and the lengths around the end of a block.
+fn hashes() -> () with Stdio {
+    for text in ["", "abc", "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"] {
+        val data = text.to_bytes();
+        println("{text:?}\n  {sha256(data)}\n  {sha384(data)}\n  {sha512(data)}\n  {blake3(data)}");
+    }
+    // The input of the official test vectors of BLAKE3.
+    val long = Bytes.from(List.from_fn(4097, fn(i) => Byte(i % 251)));
+    for n in [
+        1, 55, 56, 63, 64, 65, 111, 112, 127, 128, 129, 1023, 1024, 1025, 2048, 2049, 3073, 4097,
+    ] {
+        val data = long.slice(0..n);
+        val all = [sha256(data), sha384(data), sha512(data), blake3(data)];
+        println("{n} {all.map(fn(d) => d.to_hex().take(16)).join(" ")}");
+        for step in [1, 63, 64, 1000] {
+            mut a = Sha256.new();
+            mut b = Sha384.new();
+            mut c = Sha512.new();
+            mut d = Blake3.new();
+            mut at = 0;
+            while at < n {
+                val part = data.slice(at..min(at + step, n));
+                a.update(part);
+                b.update(part);
+                c.update(part);
+                d.update(part);
+                // Asking in between changes nothing.
+                if at == 0 { assert(a.finish() == sha256(part)); }
+                at += step;
+            }
+            assert([a.finish(), b.finish(), c.finish(), d.finish()] == all);
+        }
+    }
+    println("{sha256("a") < sha256("b")} {sha256("a") == sha256("a")} {sha256("a"):?}");
+}
+
+fn messages() -> () with Stdio {
+    // RFC 4231, cases 1, 2 and 6.
+    val long = Bytes.from(List.from_fn(131, fn(_) => Byte(0xaa)));
+    val keys = [Bytes.from(List.from_fn(20, fn(_) => Byte(0x0b))), b"Jefe", long];
+    val texts = [
+        b"Hi There",
+        b"what do ya want for nothing?",
+        b"Test Using Larger Than Block-Size Key - Hash Key First",
+    ];
+    for (key, text) in keys.zip(texts) {
+        val tag = hmac.sign(key, text);
+        println(
+            "{tag.to_hex()} {hmac.verify(key, text, tag: tag)} {hmac.verify(key, text + b"!", tag: tag)}",
+        );
+        assert(!hmac.verify(key, text, tag: tag.slice(0..31)) && !hmac.verify(key, text, tag: b""));
+    }
+    println(
+        "{crypto.equal("abc", "abc")} {crypto.equal("abc", "abd")} {crypto.equal("abc", "ab")} {crypto.equal("", "")}",
+    );
+    println("{panic_of(fn() => { _ = hmac.sign(b"", b"x"); })}");
+}
+
+/// Compares the operations with the ordinary ones.
+fn agree<T: ct.Number + Ord + Copy + Default>(numbers: List<T>) -> () {
+    val zero = T.default();
+    for a in numbers {
+        assert(ct.is_zero(a).reveal() == (a == zero));
+        for b in numbers {
+            assert(ct.eq(a, b).reveal() == (a == b));
+            assert(ct.less(a, b).reveal() == (a < b));
+            assert(ct.select(ct.less(a, b), a, b) == min(a.copy(), b.copy()));
+            assert(ct.select(ct.less(a, b).not(), a, b) == max(a.copy(), b.copy()));
+        }
+    }
+}
+
+fn constant_time() -> () with Stdio {
+    agree<UInt8>([0, 1, 127, 128, 255]);
+    agree<Int8>([-128, -1, 0, 1, 127]);
+    agree<UInt16>([0, 1, 32768, 65535]);
+    agree<Int16>([Int16.MIN, -1, 0, 1, Int16.MAX]);
+    agree<UInt32>([0, 1, 1 << 31, UInt32.MAX]);
+    agree<Int32>([Int32.MIN, -1, 0, 1, Int32.MAX]);
+    agree<UInt64>([0, 1, 1 << 63, UInt64.MAX]);
+    agree<Int64>([Int64.MIN, -1, 0, 1, Int64.MAX]);
+    agree<UInt128>([0, 1, 1 << 64, (1 << 64) + 1, 1 << 127, UInt128.MAX]);
+    agree<Int128>([Int128.MIN, -(1 << 64), -1, 0, 1, 1 << 64, (1 << 64) + 1, Int128.MAX]);
+    val (x, y): ([Byte; 4], [Byte; 4]) = ([1, 2, 3, 4], [0, 0, 0, 0]);
+    val (yes, no) = (ct.eq(1, 1), ct.eq(1, 2));
+    println(
+        "{ct.select(yes, x, y)} {ct.select(no, x, y)} {ct.eq(x, x).reveal()} {ct.is_zero(x).reveal()} {ct.is_zero(y).reveal()}",
+    );
+    println(
+        "{ct.select(yes, b"ab", b"cd"):?} {ct.select(no, b"ab", b"cd"):?} {ct.is_zero(b"\0\0").reveal()}",
+    );
+    println("{yes.and(no).reveal()} {yes.or(no).reveal()} {no.not().reveal()}");
+    val table: [Int; 4] = [10, -20, 30, -40];
+    println("{List.from_fn(4, fn(i) => ct.lookup(table, i))}");
+    println(
+        "{panic_of(fn() => { _ = ct.lookup(table, 4); })}; {panic_of(fn() => { _ = ct.lookup(table, -1); })}",
+    );
+    println(panic_of(fn() => { _ = ct.select(ct.eq(1, 1), b"a", b"bc"); }));
+}
+
+fn panic_of(f: fn() -> ()) -> Str => match isolate(f) {
+    ok(_) => "no panic",
+    err(e) => "{e}",
+};
+
+fn ids() -> () with Stdio, Rand, Clock {
+    println("{token.url_safe()} {token.hex(16)} {token.url_safe(16).len()} {token.hex().len()}");
+    println(panic_of(fn() => { _ = token.hex(15); }));
+    println("{Uuid.v4()} {rand.uuid().version()} {Uuid.v4().time():?}");
+    val first = Uuid.v7();
+    println("{first} {first.version()} {first.time():?}");
+    mut last = first;
+    for _ in 0..50 {
+        sleep(1us);
+        val next = Uuid.v7();
+        assert(last < next);
+        last = next;
+    }
+    println(
+        "{Uuid.v5(Uuid.NS_DNS, "www.example.com")} {Uuid.v5(Uuid.NS_URL, "https://example.com/é")}",
+    );
+    println("{Uuid.NIL} {Uuid.MAX} {Uuid.NIL.version()} {Uuid.MAX.version()} {Uuid.MAX.time():?}");
+    val id = Uuid.parse("0190F2A4-7C1E-7B3A-9F00-2D4C8E6B1A55") catch { e => panic("{e}") };
+    println("{id} {id.simple()} {id:?} {id.to_bytes()} {id.time():?}");
+    assert(Uuid.from_bytes(id.to_bytes()) == id);
+    println(json.encode([id]));
+    println("{json.decode<List<Uuid>>("[\"{id.simple()}\"]") catch { e => panic("{e}") }}");
+    println("{json.decode<Uuid>("\"42\"") catch { e => { println("{e}"); Uuid.NIL } }}");
+    for s in [
+        id.simple(),
+        "\{{id}\}",
+        "",
+        "42",
+        "\{{id}",
+        "{id}\}",
+        "\{{id.simple()}\}",
+        "0190f2a4-7c1e-7b3a-9f00-2d4c8e6b1a5g",
+        "0190f2a47-c1e-7b3a-9f00-2d4c8e6b1a55",
+        "0190f2a4-7c1e-7b3a-9f00-2d4c8e6b1a-5",
+        "0190f2a4-7c1é-7b3a-9f00-2d4c8e6b1a5",
+        "éééééééééééééééé",
+    ] { println("{s.parse<Uuid>() catch { e => { println("{e}"); continue; } }}"); }
+}
+
+fn main() -> () {
+    hashes();
+    messages();
+    constant_time();
+    using Rand = SeededRand.new(3), Clock = FakeClock.at("2026-03-01T09:30:00.123456Z") { ids(); }
+}

@@ -1,0 +1,139 @@
+//! Ids that are made anywhere (RFC 9562, `https://github.com/tsootr/lang/blob/main/docs/std/uuid.md`).
+
+import std/crypto.{sha1};
+import std/encoding/hex;
+
+/// The two bits that say which of the layouts an id has.
+val LAYOUT: UInt64 = 0x8000_0000_0000_0000;
+
+/// An id with 128 bits.
+@derive(Plain, Eq, Ord, Hash)
+export opaque struct Uuid { high: UInt64, low: UInt64 }
+
+/// A text that isn't a UUID.
+@derive(Error, Eq, Debug)
+@{ msg: "invalid UUID {input:?}: {reason}" }
+export struct UuidError { input: Str, reason: Str }
+
+impl Uuid {
+    /// All zeros.
+    val NIL: Uuid = Uuid { high: 0, low: 0 };
+
+    /// All ones.
+    val MAX: Uuid = Uuid { high: UInt64.MAX, low: UInt64.MAX };
+
+    /// The namespace of names of computers.
+    val NS_DNS: Uuid = Uuid { high: 0x6ba7b810_9dad11d1, low: 0x80b400c0_4fd430c8 };
+
+    /// The namespace of addresses.
+    val NS_URL: Uuid = Uuid { high: 0x6ba7b811_9dad11d1, low: 0x80b400c0_4fd430c8 };
+
+    /// Random bits.
+    fn v4() -> Uuid with Rand {
+        val b = Rand.bytes(16);
+        Uuid.made(b.u64_be(0), b.u64_be(8), version: 4)
+    }
+
+    /// The time, then random bits: ids that are made later sort after earlier ones. Panics before
+    /// 1970.
+    fn v7() -> Uuid with Rand, Clock {
+        val now = Time.now() - Time.from_unix(0);
+        if now < 0ns { panic("a UUID of version 7 needs a time after 1970"); }
+        val nanos = now.as_nanos();
+        val millis = UInt64(nanos / 1_000_000);
+        // The 12 bits after the version: the part of the millisecond.
+        val part = UInt64(nanos % 1_000_000 * 4096 / 1_000_000);
+        Uuid.made((millis << 16) | part, Rand.bytes(8).u64_be(0), version: 7)
+    }
+
+    /// The same id every time for the same name.
+    fn v5(namespace: Uuid, name: Str) -> Uuid {
+        mut text = BytesBuilder.new();
+        text.put_u64_be(namespace.high);
+        text.put_u64_be(namespace.low);
+        text.write(name.to_bytes());
+        val hash = sha1(text.finish());
+        Uuid.made(hash.u64_be(0), hash.u64_be(8), version: 5)
+    }
+
+    /// Reads 32 hexadecimal digits, with the usual hyphens or none, or the usual form in braces.
+    fn parse(s: Str) -> Uuid fails UuidError {
+        val wrong = fn(reason: Str) => UuidError { input: s.copy(), reason: reason.copy() };
+        val inner = match s.strip_prefix("\{") {
+            some(rest) => rest.strip_suffix("\}") ?? fail wrong("the closing brace is missing"),
+            none => s,
+        };
+        val b = inner.to_bytes();
+        val digits = if b.len() == 36 {
+            for at in [8, 13, 18, 23] {
+                if b[at] != b'-' { fail wrong("a hyphen is missing at position {at}"); }
+            }
+            inner.replace("-", "")
+        } else if b.len() == 32 && inner.len() == s.len() {
+            inner.copy()
+        } else {
+            fail wrong("it has to have 32 hexadecimal digits, or 36 characters with hyphens")
+        };
+        if digits.len() != 32 { fail wrong("a hyphen is in the wrong place"); }
+        val bytes = hex.decode(digits) catch {
+            _ => fail wrong("it has a character that isn't a hexadecimal digit"),
+        };
+        Uuid { high: bytes.u64_be(0), low: bytes.u64_be(8) }
+    }
+
+    /// From the 16 bytes, the highest one first.
+    fn from_bytes(b: [Byte; 16]) -> Uuid {
+        mut bytes = BytesBuilder.with_capacity(16);
+        for x in b { bytes.write_byte(x); }
+        val all = bytes.finish();
+        Uuid { high: all.u64_be(0), low: all.u64_be(8) }
+    }
+
+    /// The 16 bytes, the highest one first.
+    fn to_bytes(self) -> [Byte; 16] {
+        mut out = BytesBuilder.with_capacity(16);
+        out.put_u64_be(self.high);
+        out.put_u64_be(self.low);
+        out.finish().array(0)
+    }
+
+    /// In lower case, with hyphens.
+    fn to_str(self) -> Str {
+        val s = self.simple();
+        "{s.slice(0..8)}-{s.slice(8..12)}-{s.slice(12..16)}-{s.slice(16..20)}-{s.slice(20..32)}"
+    }
+
+    /// In lower case, without hyphens.
+    fn simple(self) -> Str => "{self.high:016x}{self.low:016x}";
+
+    /// How it was made: 4, 5, 7 and so on.
+    fn version(self) -> Int => Int((self.high >> 12) & 15);
+
+    /// When an id of version 7 was made, in milliseconds; `none` for other versions.
+    fn time(self) -> Option<Time> {
+        if self.version() != 7 || self.low >> 62 != 2 { return none; }
+        val millis = Int(self.high >> 16);
+        // A `Time` ends in 2262, and the 48 bits don't.
+        if millis > Int.MAX / 1_000_000 { return none; }
+        some(Time.from_unix_millis(millis))
+    }
+
+    /// The id with these bits, except for those that say how it was made.
+    helper fn made(high: UInt64, low: UInt64, version: UInt64) -> Uuid => Uuid {
+        high: (high & ~UInt64(0xf000)) | (version << 12),
+        low: (low & (LAYOUT >> 1) - 1) | LAYOUT,
+    };
+}
+
+impl Show for Uuid {
+    fn show(self) -> Str => self.to_str();
+}
+
+impl Debug for Uuid {
+    fn debug(self) -> Str => self.to_str();
+}
+
+impl Parse for Uuid {
+    type Error = UuidError;
+    fn parse(s: Str) -> Uuid fails UuidError => try Uuid.parse(s);
+}

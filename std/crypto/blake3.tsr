@@ -1,0 +1,169 @@
+//! BLAKE3 (`https://github.com/BLAKE3-team/BLAKE3-specs`).
+//!
+//! The data is cut into chunks of 1024 bytes. They are the leaves of a tree, in which each pair
+//! of hashes makes another one.
+
+/// The bytes of a chunk, which has 16 blocks.
+val CHUNK: Int = 1024;
+
+/// What the blocks are for.
+val CHUNK_START: UInt32 = 1;
+val CHUNK_END: UInt32 = 2;
+val PARENT: UInt32 = 4;
+val ROOT: UInt32 = 8;
+
+/// The places of the words of a block in each of the 7 rounds.
+val ORDERS: [[Int; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
+
+/// BLAKE3: 32 bytes.
+export fn blake3(data: Bytes) -> Digest {
+    mut h = Blake3.new();
+    h.update(data);
+    h.finish()
+}
+
+/// BLAKE3 of data that comes in parts.
+@derive(Copy)
+export opaque struct Blake3 {
+    /// The data of the chunk that isn't full, or is full and may be the last one.
+    rest: Bytes,
+    /// How many chunks are before it.
+    chunks: UInt64,
+    /// The hashes of the full trees before it, the largest one first.
+    trees: List<[UInt32; 8]>,
+}
+
+impl Blake3 {
+    /// Of no data yet.
+    fn new() -> Blake3 => Blake3 { rest: b"", chunks: 0, trees: [] };
+
+    /// Adds the next part.
+    fn update(mut self, data: Bytes) -> () {
+        mut at = min(CHUNK - self.rest.len(), data.len());
+        self.rest.append(data.slice(0..at));
+        if at == data.len() { return; }
+        // More comes, so this chunk isn't the last one.
+        self.add_chunk(self.rest.copy(), at: 0);
+        while data.len() - at > CHUNK {
+            self.add_chunk(data, at);
+            at += CHUNK;
+        }
+        self.rest = data.slice(at..data.len());
+    }
+
+    /// The hash of all parts so far.
+    fn finish(self) -> Digest {
+        mut last = chunk_end(self.rest, at: 0, len: self.rest.len(), number: self.chunks);
+        mut i = self.trees.len();
+        while i > 0 {
+            i -= 1;
+            last = parent(self.trees[i], last.sums());
+        }
+        last.flags |= ROOT;
+        mut out = BytesBuilder.with_capacity(32);
+        for x in last.sums() { out.put_u32_le(x); }
+        Digest { bytes: out.finish() }
+    }
+
+    /// Adds a full chunk, which isn't the last one, and the trees that it completes.
+    helper fn add_chunk(mut self, data: Bytes, at: Int) -> () {
+        mut sums = chunk_end(data, at, len: CHUNK, number: self.chunks).sums();
+        self.chunks += 1;
+        mut n = self.chunks;
+        while n & 1 == 0 {
+            val left = self.trees.pop() ?? break;
+            sums = parent(left, sums).sums();
+            n = n >> 1;
+        }
+        self.trees.push(sums);
+    }
+}
+
+/// A last block that isn't hashed yet: one at the root gets another flag.
+struct Last { start: [UInt32; 8], words: [UInt32; 16], number: UInt64, len: UInt32, flags: UInt32 }
+
+impl Last {
+    fn sums(self) -> [UInt32; 8] {
+        compress(self.start, self.words, self.number, self.len, self.flags)
+    }
+}
+
+/// The last block of a pair of trees.
+fn parent(left: [UInt32; 8], right: [UInt32; 8]) -> Last {
+    mut words: [UInt32; 16] = [0; 16];
+    for i in 0..8 {
+        words[i] = left[i];
+        words[i + 8] = right[i];
+    }
+    Last { start: START, words, number: 0, len: 64, flags: PARENT }
+}
+
+/// Hashes the chunk at `at` up to its last block.
+fn chunk_end(data: Bytes, at: Int, len: Int, number: UInt64) -> Last {
+    mut sums = START;
+    mut flags = CHUNK_START;
+    mut done = 0;
+    while len - done > BLOCK {
+        mut words: [UInt32; 16] = [0; 16];
+        for i in 0..16 { words[i] = data.u32_le(at + done + 4 * i); }
+        sums = compress(sums, words, number, len: 64, flags: flags);
+        flags = 0;
+        done += BLOCK;
+    }
+    mut words: [UInt32; 16] = [0; 16];
+    for i in 0..len - done { words[i / 4] |= UInt32(data[at + done + i]) << 8 * (i % 4); }
+    Last { start: sums, words, number, len: UInt32(len - done), flags: flags | CHUNK_END }
+}
+
+/// Mixes a block into the sums.
+fn compress(sums: [UInt32; 8], words: [UInt32; 16], number: UInt64, len: UInt32, flags: UInt32) -> [
+    UInt32; 8
+] {
+    mut v: [UInt32; 16] = [0; 16];
+    for i in 0..8 { v[i] = sums[i]; }
+    for i in 0..4 { v[i + 8] = START[i]; }
+    v[12] = number.truncate<UInt32>();
+    v[13] = (number >> 32).truncate<UInt32>();
+    v[14] = len;
+    v[15] = flags;
+    for round in 0..7 {
+        val m = ORDERS[round];
+        mix(&v, a: 0, b: 4, c: 8, d: 12, x: words[m[0]], y: words[m[1]]);
+        mix(&v, a: 1, b: 5, c: 9, d: 13, x: words[m[2]], y: words[m[3]]);
+        mix(&v, a: 2, b: 6, c: 10, d: 14, x: words[m[4]], y: words[m[5]]);
+        mix(&v, a: 3, b: 7, c: 11, d: 15, x: words[m[6]], y: words[m[7]]);
+        mix(&v, a: 0, b: 5, c: 10, d: 15, x: words[m[8]], y: words[m[9]]);
+        mix(&v, a: 1, b: 6, c: 11, d: 12, x: words[m[10]], y: words[m[11]]);
+        mix(&v, a: 2, b: 7, c: 8, d: 13, x: words[m[12]], y: words[m[13]]);
+        mix(&v, a: 3, b: 4, c: 9, d: 14, x: words[m[14]], y: words[m[15]]);
+    }
+    mut out: [UInt32; 8] = [0; 8];
+    for i in 0..8 { out[i] = v[i] ^ v[i + 8]; }
+    out
+}
+
+/// Mixes two words of the block into four of the state.
+@inline
+fn mix(mut v: [UInt32; 16], a: Int, b: Int, c: Int, d: Int, x: UInt32, y: UInt32) -> () {
+    mut (p, q, r, s) = (v[a], v[b], v[c], v[d]);
+    p = p +% q +% x;
+    s = (s ^ p).rotate_right(16);
+    r = r +% s;
+    q = (q ^ r).rotate_right(12);
+    p = p +% q +% y;
+    s = (s ^ p).rotate_right(8);
+    r = r +% s;
+    q = (q ^ r).rotate_right(7);
+    v[a] = p;
+    v[b] = q;
+    v[c] = r;
+    v[d] = s;
+}

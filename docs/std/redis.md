@@ -214,7 +214,7 @@ val router = Router.new()
 For browser sessions, pass `redis.SessionStore.new(r)` to the HTTP sessions middleware: it handles the cookie, the id, renewal and expiry ([http](http.md#sessions)). To manage sessions yourself (for an API, for example), store each one with `set_data` under a random key, with a TTL, and refresh the TTL with `expire` on each request:
 
 ```tsootr
-import std/crypto.{token};
+import std/crypto/token;
 
 @derive(Data)
 struct ApiSession { user_id: Int }

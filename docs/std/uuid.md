@@ -13,9 +13,10 @@ Generating needs `Rand`; version 7 also needs `Clock`.
 @derive(Data, Debug)
 struct Order { id: Uuid, total: Decimal }
 
-fn new_order(total: Decimal) -> Order with Rand, Clock => Order { id: Uuid.v7(), total };
+fn new_order(own total: Decimal) -> Order with Rand, Clock => Order { id: Uuid.v7(), total };
 
 val a = new_order(10.00);
+sleep(1ms);
 val b = new_order(25.00);
 println(a.id.version());
 println(a.id < b.id);                              // version 7 ids sort by creation time
@@ -28,14 +29,19 @@ println(try Uuid.parse("0190F2A4-7C1E-7B3A-9F00-2D4C8E6B1A55"));
 
 Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md).
 
-In a handler, a `Path<Uuid>` parameter parses the id from the URL:
+In a web service, a malformed id in an address is a mistake of the client:
 
 ```tsootr
-import std/http;
+import std/http.{BadRequest, Request, Router, TestClient};
 
-fn show_order(id: http.Path<Uuid>) -> Str => "order {id}";
+fn show_order(req: Request) -> Str fails BadRequest {
+    val id = Uuid.parse(try req.param("id")) catch {
+        _ => fail .InvalidParam(name: "id", expected: "UUID"),
+    };
+    "order {id}"
+}
 
-val app = http.TestClient.new(http.Router.new().get("/orders/:id", show_order));
+val app = TestClient.new(Router.new().get("/orders/:id", show_order));
 println(app.get("/orders/0190f2a4-7c1e-7b3a-9f00-2d4c8e6b1a55").text());
 println(app.get("/orders/42").status.code());      // a malformed id is a 400
 // Output:
@@ -47,7 +53,7 @@ println(app.get("/orders/42").status.code());      // a malformed id is a 400
 
 | Version | Made of | Use it for |
 |---|---|---|
-| `Uuid.v7()` | the current time in milliseconds, then random bits | **database keys**: new ids sort after older ones, so inserts stay at the end of the index |
+| `Uuid.v7()` | the current time, then random bits | **database keys**: new ids sort after older ones, so inserts stay at the end of the index |
 | `Uuid.v4()` | random bits only | ids that must not reveal when they were created |
 | `Uuid.v5(namespace, name)` | a SHA-1 hash of a namespace and a name | the same id every time for the same name, such as an id derived from a URL |
 
@@ -58,18 +64,25 @@ A UUID is an identifier, not a secret: anyone who sees it can copy it. For sessi
 | Signature | Description |
 |---|---|
 | `Uuid.v4() -> Uuid with Rand` | also `rand.uuid()` ([os](os.md#randomness-rand-capability-rand)) |
-| `Uuid.v7() -> Uuid with Rand, Clock` | ids made in the same millisecond by one process still sort in creation order |
-| `Uuid.v5(namespace: Uuid, name: Str) -> Uuid` | deterministic; `Uuid.ns_dns`, `Uuid.ns_url` are the standard namespaces |
-| `Uuid.parse(s: Str) -> Uuid fails UuidError` | `"0190f2a4-7c1e-7b3a-9f00-2d4c8e6b1a55"`; either case, with or without braces or hyphens |
+| `Uuid.v7() -> Uuid with Rand, Clock` | sorts after every id that was made at least a quarter of a microsecond earlier by the same clock. Panics before 1970 |
+| `Uuid.v5(namespace: Uuid, name: Str) -> Uuid` | deterministic; `Uuid.NS_DNS` and `Uuid.NS_URL` are the standard namespaces |
+| `Uuid.parse(s: Str) -> Uuid fails UuidError` | `"0190f2a4-7c1e-7b3a-9f00-2d4c8e6b1a55"`; either case. Also without hyphens (`0190f2a47c1e7b3a9f002d4c8e6b1a55`) or in braces (`{0190f2a4-…}`); nothing else, such as hyphens in other places |
 | `Uuid.from_bytes(b: [Byte; 16]) -> Uuid` | from the 16 bytes, most significant first |
-| `Uuid.nil` | all zeros; `Uuid.max` is all ones |
+| `Uuid.NIL`, `Uuid.MAX` | all zeros, and all ones |
 | `fn to_bytes(self) -> [Byte; 16]` | the 16 bytes, most significant first: the compact form for storage |
 | `fn to_str(self) -> Str` | lowercase with hyphens; also its `Show` form |
 | `fn simple(self) -> Str` | lowercase without hyphens |
-| `fn version(self) -> Int` | `4`, `5`, `7`, … |
-| `fn time(self) -> Option<Time>` | for a version 7 UUID, when it was created; `none` for other versions |
+| `fn version(self) -> Int` | `4`, `5`, `7`, …; `0` for `NIL` and `15` for `MAX` |
+| `fn time(self) -> Option<Time>` | for a version 7 UUID, when it was created, in milliseconds; `none` for other versions |
 
-`Uuid` is `Plain`, `Eq`, `Ord` (byte order, which is creation order for version 7), `Hash` and `Parse`, so it works as a map key, in `config` and in path extraction.
+`Uuid` is `Plain`, `Eq`, `Ord` (byte order, which is creation order for version 7), `Hash`, `Parse` and `Data`, so it works as a map key, as an option of a [command](cli.md) and in JSON.
+
+For the same id from the same name:
+
+```tsootr
+println(Uuid.v5(Uuid.NS_URL, "https://example.com/a"));
+// Output: 6639460f-3425-5329-8097-a58f06127860
+```
 
 ## How it is stored
 
@@ -114,5 +127,6 @@ test "order ids are repeatable" {
 ## Design rationale
 
 - **Version 7 for keys.** Random ids scatter inserts across an index; ids that start with the time keep new rows together, which keeps databases fast. Version 4 remains for ids that must not reveal a time.
+- **No counter for ids of the same moment.** Version 7 has 12 bits after the milliseconds, and they hold the fraction of the millisecond. A counter would have to be shared by all tasks of a program, hidden from it, and ids in tests would depend on what ran before.
 - **Generation is a capability call.** `Uuid.v7()` needs `Rand` and `Clock`, so tests get repeatable ids from `SeededRand` and `FakeClock`.
 - **A UUID is not a secret.** Its format is public and version 7 includes the time; the page points to `crypto` for tokens that must not be guessed.

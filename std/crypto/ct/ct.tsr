@@ -1,0 +1,275 @@
+//! Operations whose time doesn't depend on the values
+//! (`https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#constant-time-operations`).
+//!
+//! Nothing here may branch on a value or use one as an index. `tools/constant-time`
+//! follows the machine code of these functions with several secrets.
+
+/// A `Bool` that can't decide a branch before `reveal`.
+@derive(Plain)
+export opaque struct Choice {
+    /// 0 or 1.
+    bit: UInt64,
+}
+
+impl Choice {
+    /// Whether both are true.
+    fn and(self, o: Choice) -> Choice => Choice { bit: self.bit & o.bit };
+
+    /// Whether one of them is true, or both.
+    fn or(self, o: Choice) -> Choice => Choice { bit: self.bit | o.bit };
+
+    /// The opposite.
+    fn not(self) -> Choice => Choice { bit: self.bit ^ 1 };
+
+    /// An ordinary `Bool`, where it isn't secret any more.
+    fn reveal(self) -> Bool => self.bit == 1;
+
+    /// Ones for true, zeros for false.
+    helper fn mask(self) -> UInt64 => self.bit.wrapping_neg();
+}
+
+/// An integer, `[Byte; N]` or `Bytes`.
+export trait Value {
+    /// 0 only when both are equal.
+    fn difference(self, other: Self) -> UInt64;
+
+    /// 0 only when every bit is 0.
+    fn bits(self) -> UInt64;
+
+    /// `self` where `mask` has ones, and `other` where it has zeros.
+    fn chosen(self, other: Self, mask: UInt64) -> Self;
+}
+
+/// An integer.
+export trait Number: Value {
+    /// The high and the low half of a number that is ordered as `self`.
+    fn halves(self) -> (UInt64, UInt64);
+
+    /// The number with these halves.
+    fn of_halves(high: UInt64, low: UInt64) -> Self;
+}
+
+/// Whether `a` and `b` are equal. The length of `Bytes` isn't secret.
+export fn eq<T: Value>(a: T, b: T) -> Choice => zero(a.difference(b));
+
+/// Whether the integer is 0, or every byte.
+export fn is_zero<T: Value>(a: T) -> Choice => zero(a.bits());
+
+/// Whether `a < b`.
+export fn less<T: Number>(a: T, b: T) -> Choice {
+    val (high_a, low_a) = a.halves();
+    val (high_b, low_b) = b.halves();
+    val low = borrow(low_a, low_b) & zero(high_a ^ high_b).bit;
+    Choice { bit: borrow(high_a, high_b) | low }
+}
+
+/// `a` if `c` is true, otherwise `b`. Panics for `Bytes` of different lengths.
+export fn select<T: Value>(c: Choice, a: T, b: T) -> T => a.chosen(b, c.mask());
+
+/// `table[i]`, by reading every entry. Panics when there is no such entry.
+export fn lookup<T: Number, comptime N: Int>(table: [T; N], i: Int) -> T {
+    // This is true for every right `i`, so it says nothing about it.
+    if i.truncate<UInt64>() >= UInt64(N) { panic("the table has {N} entries, and none at {i}"); }
+    mut (high, low): (UInt64, UInt64) = (0, 0);
+    for at in 0..N {
+        val mask = eq(at, i).mask();
+        val (h, l) = table[at].halves();
+        high |= h & mask;
+        low |= l & mask;
+    }
+    T.of_halves(high, low)
+}
+
+/// Whether `x` is 0: otherwise `x` or its opposite has the highest bit.
+fn zero(x: UInt64) -> Choice => Choice { bit: ((x | x.wrapping_neg()) >> 63) ^ 1 };
+
+/// 1 if `a < b`, otherwise 0: what `a - b` borrows.
+fn borrow(a: UInt64, b: UInt64) -> UInt64 => ((~a & b) | ((~a | b) & (a -% b))) >> 63;
+
+/// One of two words.
+fn pick(a: UInt64, b: UInt64, mask: UInt64) -> UInt64 => b ^ (mask & (a ^ b));
+
+fn difference_of<T: Number>(a: T, b: T) -> UInt64 {
+    val (high_a, low_a) = a.halves();
+    val (high_b, low_b) = b.halves();
+    (high_a ^ high_b) | (low_a ^ low_b)
+}
+
+fn choose<T: Number>(a: T, b: T, mask: UInt64) -> T {
+    val (high_a, low_a) = a.halves();
+    val (high_b, low_b) = b.halves();
+    T.of_halves(pick(high_a, high_b, mask), pick(low_a, low_b, mask))
+}
+
+impl Value for Bytes {
+    fn difference(self, other: Self) -> UInt64 {
+        if self.len() != other.len() { return 1; }
+        mut all: UInt64 = 0;
+        for i in 0..self.len() { all |= UInt64(self[i] ^ other[i]); }
+        all
+    }
+
+    fn bits(self) -> UInt64 {
+        mut all: UInt64 = 0;
+        for b in self { all |= UInt64(b); }
+        all
+    }
+
+    fn chosen(self, other: Self, mask: UInt64) -> Self {
+        if self.len() != other.len() { panic("`ct.select` needs `Bytes` of the same length"); }
+        mut out = BytesBuilder.with_capacity(self.len());
+        for i in 0..self.len() {
+            out.write_byte(pick(UInt64(self[i]), UInt64(other[i]), mask).truncate<Byte>());
+        }
+        out.finish()
+    }
+}
+
+impl<comptime N: Int> Value for [Byte; N] {
+    fn difference(self, other: Self) -> UInt64 {
+        mut all: UInt64 = 0;
+        for i in 0..N { all |= UInt64(self[i] ^ other[i]); }
+        all
+    }
+
+    fn bits(self) -> UInt64 {
+        mut all: UInt64 = 0;
+        for i in 0..N { all |= UInt64(self[i]); }
+        all
+    }
+
+    fn chosen(self, other: Self, mask: UInt64) -> Self {
+        mut out = other;
+        for i in 0..N { out[i] = pick(UInt64(self[i]), UInt64(other[i]), mask).truncate<Byte>(); }
+        out
+    }
+}
+
+impl Value for UInt8 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for UInt8 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>());
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => low.truncate<UInt8>();
+}
+
+impl Value for UInt16 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for UInt16 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>());
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => low.truncate<UInt16>();
+}
+
+impl Value for UInt32 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for UInt32 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>());
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => low.truncate<UInt32>();
+}
+
+impl Value for UInt64 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for UInt64 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self);
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => low;
+}
+
+impl Value for UInt128 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for UInt128 {
+    fn halves(self) -> (UInt64, UInt64) => (
+        (self >> 64).truncate<UInt64>(),
+        self.truncate<UInt64>(),
+    );
+    fn of_halves(high: UInt64, low: UInt64) -> Self => (high.truncate<UInt128>() << 64)
+        | low.truncate<UInt128>();
+}
+
+impl Value for Int8 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for Int8 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>() ^ 0x8000_0000_0000_0000);
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => (low ^ 0x8000_0000_0000_0000).truncate<
+        Int8,
+    >();
+}
+
+impl Value for Int16 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for Int16 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>() ^ 0x8000_0000_0000_0000);
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => (low ^ 0x8000_0000_0000_0000).truncate<
+        Int16,
+    >();
+}
+
+impl Value for Int32 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for Int32 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>() ^ 0x8000_0000_0000_0000);
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => (low ^ 0x8000_0000_0000_0000).truncate<
+        Int32,
+    >();
+}
+
+impl Value for Int64 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+impl Number for Int64 {
+    fn halves(self) -> (UInt64, UInt64) => (0, self.truncate<UInt64>() ^ 0x8000_0000_0000_0000);
+    fn of_halves(_high: UInt64, low: UInt64) -> Self => (low ^ 0x8000_0000_0000_0000).truncate<
+        Int64,
+    >();
+}
+
+impl Value for Int128 {
+    fn difference(self, other: Self) -> UInt64 => difference_of(self, other);
+    fn bits(self) -> UInt64 => difference_of(self, 0);
+    fn chosen(self, other: Self, mask: UInt64) -> Self => choose(self, other, mask);
+}
+
+/// `>>` of a negative `Int128` has a branch for the sign, so the shift is one of `UInt128`.
+impl Number for Int128 {
+    fn halves(self) -> (UInt64, UInt64) => (
+        (self.truncate<UInt128>() >> 64).truncate<UInt64>() ^ 0x8000_0000_0000_0000,
+        self.truncate<UInt64>(),
+    );
+    fn of_halves(high: UInt64, low: UInt64) -> Self => (
+        (high ^ 0x8000_0000_0000_0000).truncate<Int128>() << 64
+    )
+        | low.truncate<Int128>();
+}
