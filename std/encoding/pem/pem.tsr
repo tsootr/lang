@@ -1,0 +1,106 @@
+//! PEM (`https://github.com/tsootr/lang/blob/main/docs/std/encoding.md#pem`).
+
+import std/encoding.{DecodeError};
+import std/encoding/base64;
+
+/// A block of a PEM file: what its first line says, and its content.
+@derive(Copy, Eq)
+export struct Pem { label: Str, data: Bytes }
+
+/// Shows only the length of the data, which may be a private key.
+impl Debug for Pem {
+    fn debug(self) -> Str => "Pem \{ label: {self.label:?}, data: {self.data.len()} bytes \}";
+}
+
+val LINE: Int = 64;
+val DASHES: Str = "-----";
+
+/// The block as text, with lines of 64 characters. Panics for a label that can't stand in
+/// its first line.
+export fn encode(block: Pem) -> Str {
+    val label = block.label;
+    assert(
+        label.bytes().all(fn(b) => b >= 32 && b < 127) && !label.contains(DASHES),
+        "the label of a PEM block is printable ASCII without `-----`",
+    );
+    mut out = StrBuilder.new();
+    out.write("{DASHES}BEGIN {label}{DASHES}\n");
+    val text = base64.encode(block.data);
+    mut at = 0;
+    while at < text.len() {
+        out.write(text.slice(at..min(at + LINE, text.len())));
+        out.write("\n");
+        at += LINE;
+    }
+    out.write("{DASHES}END {label}{DASHES}\n");
+    out.finish()
+}
+
+/// Several blocks, one after the other.
+export fn encode_all(blocks: List<Pem>) -> Str => blocks.map(fn(b) => encode(b)).join("");
+
+/// The only block in the text.
+export fn decode(text: Str) -> Pem fails DecodeError {
+    mut blocks = try read(text);
+    if blocks.len() > 1 { fail wrong(blocks[1].at, "there is more than one block"); }
+    val only = blocks.pop() ?? fail wrong(text.len(), "there is no block");
+    only.block
+}
+
+/// Every block in the text, in order.
+export fn decode_all(text: Str) -> List<Pem> fails DecodeError => (try read(text)).map(
+    fn(b) => b.block.copy(),
+);
+
+fn wrong(at: Int, reason: Str) -> DecodeError => DecodeError {
+    format: "pem",
+    at,
+    reason: reason.copy(),
+};
+
+/// A block and where it begins.
+struct Found { block: Pem, at: Int }
+
+/// What `-----BEGIN A-----` names.
+fn label_in(line: Str, word: Str) -> Option<Str> => (
+    line.strip_prefix("{DASHES}{word} ") ?? return none
+).strip_suffix(DASHES);
+
+fn read(text: Str) -> List<Found> fails DecodeError {
+    mut found: List<Found> = [];
+    /// The label of the block that is being read, and where it begins.
+    mut opened: Option<(Str, Int)> = none;
+    mut content = "";
+    // Where each line of the content begins, in the content and in the text.
+    mut lines: List<(Int, Int)> = [];
+    mut next = 0;
+    for whole in text.split("\n") {
+        val at = next;
+        next += whole.len() + 1;
+        val line = whole.trim_end();
+        if label_in(line, "BEGIN") is some(label) {
+            if opened.is_some() { fail wrong(at, "a block begins inside another one"); }
+            opened = some((label, at));
+            content = "";
+            lines.clear();
+            continue;
+        }
+        guard opened is some((label, start)) else { continue; }
+        if label_in(line, "END") is some(ended) {
+            if ended != label { fail wrong(at, "the block ends with another label"); }
+            val data = base64.decode(content) catch e {
+                val (before, line_at) = lines.iter().filter(fn((c, _)) => c <= e.at).last()
+                    ?? (0, at);
+                fail wrong(line_at + e.at - before, e.reason);
+            };
+            found.push(Found { block: Pem { label: label.copy(), data }, at: start });
+            opened = none;
+            continue;
+        }
+        if line.contains(":") { fail wrong(at, "blocks with header lines aren't supported"); }
+        lines.push((content.len(), at));
+        content.push_str(line);
+    }
+    if opened is some((_, start)) { fail wrong(start, "this block has no last line"); }
+    found
+}

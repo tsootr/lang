@@ -3,9 +3,10 @@
 Generating HTML pages and fragments. You write the markup directly in your code as an `html"…"` template literal. The compiler parses it as HTML, checks it, and escapes every inserted value according to where it appears, so a page can't be broken, and can't be attacked, by data that happens to contain `<`, `"` or `javascript:`.
 
 ```tsootr
-import std/encoding.{url};
+import std/net/url;
+import std/net/url.{Url};
 import std/html;
-import std/html.{Html, Url, Attrs, json, json_attr};
+import std/html.{Html, Attrs, json, json_attr};
 ```
 
 For XML documents and XML APIs, see [xml](xml.md): the same template rules, with XML parsing and `@derive(Xml)`.
@@ -81,7 +82,7 @@ Each `{…}` is escaped for the place where it appears. The rule is decided at c
 |---|---|---|
 | text between tags | any `ToHtml` value | `<`, `>`, `&`, `"`, `'` become entities |
 | attribute value | any `ToHtml` value, `Bool` for boolean attributes, `Map<Str, Bool>` for `class` | attribute escaping |
-| URL attribute (`href`, `src`, `action`, `formaction`, `poster`, …) | only `Url` values (from `url"…"`, `Url.parse` or `Url.trusted`) | percent-encoding by part; `javascript:` and `data:` URLs can't be produced |
+| URL attribute (`href`, `src`, `action`, `formaction`, `poster`, …) | only `Url` values (from `url"…"` or `Url.parse`) with the scheme `http`, `https` or `mailto`, or none | percent-encoding by part; `javascript:` and `data:` URLs can't be produced |
 | `style` attribute, `<style>` | no interpolation (compile error) | use classes, or `style={css_vars(["--accent": color])}` for custom properties |
 | `<script>`, event attributes (`onclick`, …) | no interpolation (compile error `E1403`) | pass data with `data-x={json_attr(v)}` or `<script type="application/json">{json(v)}</script>` |
 | element or attribute **name** | no interpolation | names are always literal |
@@ -215,20 +216,19 @@ With [http](http.md):
 | Signature | Description |
 |---|---|
 | `url"…"` | a URL template: each `{value}` is percent-encoded for its part (path segment, query value); the result is a `Url` |
-| `Url.parse(s: Str) -> Url fails DecodeError` | a URL from outside; only `http`, `https`, `mailto` and relative URLs are accepted |
-| `Url.trusted(s: Str) -> Url` | a constant URL you wrote yourself; the argument must be a string literal |
+| `Url.parse(s: Str) -> Url fails UrlError` | a URL from outside; only `http`, `https`, `mailto` and relative URLs are accepted |
 | `fn with_query(own self, name: Str, value: Str) -> Url` | adds a query parameter, encoded |
 
-`Url` is the same type as in [encoding](encoding.md#url).
+`Url` is the type of [net/url](url.md).
 
 ```tsootr
 val search = "café & bar";
 println(url"/search?q={search}".with_query("page", "2"));
-println(Url.parse("javascript:alert(1)").is_err());
+println(Url.parse("javascript:alert(1)") catch { _ => url"/" });
 println(Html.text("<b>bold?</b>"));
 // Output:
 // /search?q=caf%C3%A9%20%26%20bar&page=2
-// true
+// /
 // &lt;b&gt;bold?&lt;/b&gt;
 ```
 

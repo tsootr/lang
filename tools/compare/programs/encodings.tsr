@@ -1,0 +1,199 @@
+//! The encodings and `std/net/url`.
+
+import std/encoding.{DecodeError};
+import std/encoding/base32;
+import std/encoding/base58;
+import std/encoding/base64;
+import std/encoding/base85;
+import std/encoding/hex;
+import std/encoding/pem;
+import std/encoding/pem.{Pem};
+import std/json;
+import std/net/url;
+import std/net/url.{Url, UrlError};
+
+fn refused(name: Str, read: fn(Str) -> Bytes fails DecodeError, texts: List<Str>) -> () with Stdio {
+    for t in texts {
+        val b = read(t) catch {
+            e => {
+                println("{t:?}: {e}");
+                continue;
+            }
+        };
+        println("{name} {t:?}: {b:?}");
+    }
+}
+
+fn encodings() -> () fails DecodeError with Stdio {
+    // RFC 4648, 10.
+    for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+        val b = Bytes.from(s);
+        println(
+            "{base64.encode(b)} {base32.encode(b)} {base32.encode(b, padding: false)} {hex.encode(b)}",
+        );
+        assert(try base64.decode(base64.encode(b)) == b);
+        assert(try base64.url_decode(base64.url_encode(b)) == b);
+        assert(try base32.decode(base32.encode(b).to_lower()) == b);
+        assert(try hex.decode(hex.encode(b).to_upper()) == b);
+        assert(try base58.decode(base58.encode(b)) == b);
+        assert(try base85.decode(base85.encode(b)) == b);
+        assert(try base85.ascii85_decode(base85.ascii85_encode(b)) == b);
+    }
+    val zeros = b"\0\0\0\0\xff";
+    println("{base58.encode(zeros)} {base85.encode(zeros)} {base85.ascii85_encode(zeros)}");
+    println("{try base85.ascii85_decode(" z\n rr "):?}");
+    refused(
+        "base64",
+        base64.decode,
+        ["Zg=", "Zh==", "Z", "Zg===", "Z=g=", "Zm9v ", "-_8=", "Zg", "é"],
+    );
+    refused("base32", base32.decode, ["MZ======", "MY=====", "M1", "MY"]);
+    refused("hex", hex.decode, ["0", "0g", "00=="]);
+    refused("base58", base58.decode, ["0", "l", ""]);
+    refused("base85", base85.decode, ["~~~~~", "0", "0 ", "01"]);
+    _ = base58.decode("1".repeat(1001)) catch {
+        e => {
+            println(e);
+            b""
+        }
+    };
+}
+
+fn blocks() -> () fails DecodeError with Stdio {
+    val key = Pem { label: "PRIVATE KEY", data: Bytes.from(List.from_fn(50, fn(i) => Byte(i))) };
+    val text = pem.encode(key);
+    println("{text}{key:?}");
+    assert(try pem.decode("before\r\n{text.replace("\n", "\r\n")}after") == key);
+    assert((try pem.decode_all("{text}{text}")).len() == 2);
+    for bad in [
+        "",
+        "{text}{text}",
+        text.replace("END PRIVATE", "END PUBLIC"),
+        text.replace("AAEC", "A\nEC"),
+        text.replace("AAEC", "A:EC"),
+        text.replace("AAEC", "A*EC"),
+        text.take(40),
+    ] {
+        _ = pem.decode(bad) catch {
+            e => {
+                println(e);
+                key.copy()
+            }
+        };
+    }
+}
+
+fn addresses() -> () fails Error with Stdio {
+    val id = 7;
+    val name = "a/b ü&?#%";
+    val api = try Url.parse("HTTPS://API.Example.com:443/v1/");
+    println(url"/users/{id}/files/{name}?q={name}&all={true}#{name}");
+    println(url"{api}/users/{name}");
+    println(url"{api}");
+    println(url"https://example.com/a-{id}.png");
+    println(url"mailto:{"someone@example.com"}?subject={"Hi there"}");
+    println(
+        "{api:?} {api.scheme()} {api.host()} {api.port():?} {api.path()} {api.segments()} {api.is_absolute()}",
+    );
+
+    val page = try Url.parse("https://example.com/docs/std/url.html?a=1&a=2&b=x+y%21#Top%20part");
+    println("{page.query():?} {page.pairs():?} {page.fragment():?}");
+    for link in [
+        "sync.html",
+        "../../../x",
+        "/top",
+        "?c=3",
+        "#here",
+        "",
+        "//cdn.example.com/x",
+        "https://other.org",
+        ".",
+    ] { println("{link:?} -> {try page.join(link)}"); }
+    val db = try Url.parse("postgres://app:p%40ss@db:5432", schemes: ["postgres"]);
+    println("{db} {db:?} {db.user()} {db.password():?} {db.password()?.reveal():?}");
+    // Nothing of a link may become a part of the host.
+    println("{try db.join("a/b")} {db.join("a/b") catch { _ => db.copy() }.host()}");
+    println(page.same_origin(try Url.parse("https://EXAMPLE.com:443/")));
+    println(page.same_origin(try Url.parse("http://example.com/")));
+    println(api.copy().with_query("a b", "c&d").with_query("e", "").with_fragment("x y"));
+    println(json.encode([api, db.copy()]));
+    println(
+        json.decode<List<Url>>("[\"javascript:x\"]") catch {
+            e => {
+                println(e);
+                []
+            }
+        },
+    );
+
+    for bad in [
+        "javascript:alert(1)",
+        " https://a.b",
+        "https:a.b",
+        "https://",
+        "https://u:p@a.b",
+        "https://a.b\\@c.d",
+        "https://a b/",
+        "https://é.com",
+        "https://127.1",
+        "https://1.2.3.4.5",
+        "https://[1.2.3.4]",
+        "https://[::1",
+        "https://a..b",
+        "https://a.b:65536",
+        "https://a.b:8x",
+        "https://a.b/%2",
+        "//a.b/x",
+        "/a\\b",
+        "/a\nb",
+    ] {
+        val u = Url.parse(bad) catch {
+            e => {
+                println("{bad:?}: {e}");
+                continue;
+            }
+        };
+        println("NOT REFUSED {bad:?}: {u}");
+    }
+    println(
+        db.join("javascript:x") catch {
+            e => {
+                println(e);
+                db.copy()
+            }
+        },
+    );
+}
+
+fn parts() -> () fails UrlError with Stdio {
+    println("{url.encode("a/b ü")} {try url.decode("a%2Fb%20%C3%BC+")}");
+    println(url.encode_query(["a b": "1&2", "c": ""]));
+    println(try url.parse_query("a=1&b=x+y&a=2&&c"));
+    println(url.decode("%zz") catch { e => "{e}" });
+    println(url.decode("%ff") catch { e => "{e}" });
+    println(
+        url.parse_query("a=1&b=%") catch {
+            e => {
+                println(e);
+                [:]
+            }
+        },
+    );
+}
+
+/// A step of a path that a value makes `..` ends the task.
+fn climbing(name: Str) -> () with Stdio {
+    val made = match isolate(fn() => "{url"/users/{name}/files"}") {
+        ok(text) => text,
+        err(p) => p.message,
+    };
+    println("{name:?}: {made}");
+}
+
+fn main() -> () fails Error {
+    try encodings();
+    try blocks();
+    try addresses();
+    try parts();
+    for name in ["..", ".", "...", "%2e", "a"] { climbing(name); }
+}

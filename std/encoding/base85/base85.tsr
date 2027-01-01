@@ -1,0 +1,119 @@
+//! Base85 (`https://github.com/tsootr/lang/blob/main/docs/std/encoding.md#base85`).
+
+import std/encoding.{ascii, DecodeError, NO_DIGIT, values_of};
+
+val DIGITS: Bytes = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+val VALUES: Bytes = values_of(DIGITS, any_case: false);
+
+/// The digits of Ascii85 begin here and follow each other in ASCII.
+val FIRST: Byte = b'!';
+val ASCII85_DIGITS: Bytes = Bytes.from(List.from_fn(85, fn(i) => FIRST + Byte(i)));
+val ASCII85_VALUES: Bytes = values_of(ASCII85_DIGITS, any_case: false);
+
+/// The five digits for up to four bytes, of which the first `count + 1` are written.
+fn write_group(mut out: BytesBuilder, bytes: Bytes, digits: Bytes) -> () {
+    mut n = 0;
+    for i in 0..4 { n = n * 256 + Int(bytes.get(i) ?? 0); }
+    mut unit = 85 * 85 * 85 * 85;
+    for _ in 0..=bytes.len() {
+        out.write_byte(digits[n / unit % 85]);
+        unit /= 85;
+    }
+}
+
+/// The bytes that `values` stand for: two to five digits for one to four bytes.
+fn read_group(mut out: BytesBuilder, values: List<Byte>, digits: Bytes) -> Option<Str> {
+    if values.len() == 1 { return some("the last byte isn't complete"); }
+    mut n = 0;
+    for i in 0..5 { n = n * 85 + Int(values.get(i) ?? 84); }
+    if n > Int(UInt32.MAX) { return some("these digits are more than four bytes"); }
+    mut bytes = BytesBuilder.with_capacity(4);
+    bytes.put_u32_be(UInt32(n));
+    val group = bytes.finish().slice(0..values.len() - 1);
+    // Several last digits give the same bytes. Only one of them is written.
+    mut again = BytesBuilder.with_capacity(5);
+    write_group(&again, group, digits);
+    val right = again.finish();
+    for i in 0..values.len() {
+        if right[i] != digits[Int(values[i])] {
+            return some("the last digit has bits that belong to no byte");
+        }
+    }
+    out.write(group);
+    none
+}
+
+/// Reads the digits of `text`. `is_ascii85` allows `z` and white space.
+fn read(text: Bytes, values: Bytes, digits: Bytes, is_ascii85: Bool) -> Bytes fails DecodeError {
+    val format = if is_ascii85 { "ascii85" } else { "base85" };
+    mut out = BytesBuilder.with_capacity(text.len() * 4 / 5);
+    mut group: List<Byte> = [];
+    mut last = 0;
+    for at in 0..text.len() {
+        val b = text[at];
+        if is_ascii85 && (b == b' ' || b == b'\n' || b == b'\r' || b == b'\t') { continue; }
+        if is_ascii85 && b == b'z' && group.is_empty() {
+            out.write(b"\0\0\0\0");
+            continue;
+        }
+        val x = values[Int(b)];
+        if x == NO_DIGIT {
+            fail DecodeError { format, at, reason: "this character isn't a digit" };
+        }
+        group.push(x);
+        last = at;
+        if group.len() == 5 {
+            if read_group(&out, group, digits) is some(reason) {
+                fail DecodeError { format, at, reason };
+            }
+            group.clear();
+        }
+    }
+    if !group.is_empty() && read_group(&out, group, digits) is some(reason) {
+        fail DecodeError { format, at: last, reason };
+    }
+    out.finish()
+}
+
+/// The bytes with the alphabet of Git and Python.
+export fn encode(b: Bytes) -> Str {
+    mut out = BytesBuilder.with_capacity(b.len() * 5 / 4 + 5);
+    mut at = 0;
+    while at < b.len() {
+        write_group(&out, b.slice(at..min(at + 4, b.len())), DIGITS);
+        at += 4;
+    }
+    ascii(out)
+}
+
+/// Reads what `encode` writes.
+export fn decode(s: Str) -> Bytes fails DecodeError => try read(
+    s.to_bytes(),
+    VALUES,
+    DIGITS,
+    is_ascii85: false,
+);
+
+/// The bytes with the alphabet of PostScript and PDF, and `z` for four zero bytes.
+export fn ascii85_encode(b: Bytes) -> Str {
+    mut out = BytesBuilder.with_capacity(b.len() * 5 / 4 + 5);
+    mut at = 0;
+    while at < b.len() {
+        val group = b.slice(at..min(at + 4, b.len()));
+        if group == b"\0\0\0\0" {
+            out.write_byte(b'z');
+        } else {
+            write_group(&out, group, ASCII85_DIGITS);
+        }
+        at += 4;
+    }
+    ascii(out)
+}
+
+/// Reads what `ascii85_encode` writes, also with white space in it.
+export fn ascii85_decode(s: Str) -> Bytes fails DecodeError => try read(
+    s.to_bytes(),
+    ASCII85_VALUES,
+    ASCII85_DIGITS,
+    is_ascii85: true,
+);

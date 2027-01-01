@@ -1,0 +1,550 @@
+//! Addresses such as `https://example.com/docs?page=2`
+//! (`https://github.com/tsootr/lang/blob/main/docs/std/url.md`).
+
+import std/data.{Data, DecodeError, Decoder, Encoder};
+import std/net.{IpAddr};
+import std/secret.{Secret};
+
+/// A text isn't an address. `at` counts bytes from 0 on.
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "invalid address at byte {at}: {reason}" }
+export struct UrlError { at: Int, reason: Str }
+
+fn wrong(at: Int, reason: Str) -> UrlError => UrlError { at, reason: reason.copy() };
+
+/// The schemes of `Url.parse`, when it isn't given others.
+val USUAL: List<Str> = ["http", "https", "mailto"];
+
+/// Programs can run what such an address contains.
+val NEVER: List<Str> = ["javascript", "vbscript", "data"];
+
+/// An address, written in the only way that equal ones are.
+@derive(Copy, Eq, Ord, Hash)
+export opaque struct Url {
+    /// In lower case; empty without one.
+    scheme: Str,
+    /// Encoded, like the password, the path, the query and the fragment.
+    user: Str,
+    password: Option<Str>,
+    /// A name or an IP address, without brackets. `none` for an address without `//`.
+    host: Option<Str>,
+    /// Only a port that isn't the usual one.
+    port: Option<Int>,
+    path: Str,
+    query: Option<Str>,
+    fragment: Option<Str>,
+}
+
+/// The port that an address of the web has when it names none.
+fn usual_port(scheme: Str) -> Option<Int> => match scheme {
+    "http" | "ws" => some(80),
+    "https" | "wss" => some(443),
+    _ => none,
+};
+
+fn is_of_web(scheme: Str) -> Bool => usual_port(scheme).is_some();
+
+impl Url {
+    /// Reads an address with one of `schemes`, or without one.
+    fn parse(s: Str, schemes: List<Str> = ["http", "https", "mailto"]) -> Url
+        fails UrlError => try read(s, some(schemes.copy()));
+
+    /// In lower case; empty for an address without one.
+    fn scheme(self) -> Str => self.scheme.copy();
+
+    /// In lower case, without the brackets of an IPv6 address; empty if there is none.
+    fn host(self) -> Str => self.host.copy() ?? "";
+
+    /// The port, or the usual one of the scheme.
+    fn port(self) -> Option<Int> {
+        if self.port.is_some() { self.port } else { usual_port(self.scheme) }
+    }
+
+    /// The user before the `@`, decoded; empty if there is none.
+    fn user(self) -> Str => decoded_loosely(self.user);
+
+    /// The password before the `@`, decoded.
+    fn password(self) -> Option<Secret> => match self.password {
+        some(p) => some(Secret.new(decoded_loosely(p))),
+        none => none,
+    };
+
+    /// As the address has it, so with `%2F`.
+    fn path(self) -> Str => self.path.copy();
+
+    /// The steps of the path, decoded.
+    fn segments(self) -> List<Str> {
+        val steps = self.path.strip_prefix("/") ?? self.path.copy();
+        if steps.is_empty() { return []; }
+        steps.split("/").map(fn(s) => decoded_loosely(s))
+    }
+
+    /// The text after the `?`, as the address has it.
+    fn query(self) -> Option<Str> => self.query.copy();
+
+    /// The query, decoded: all values of each name.
+    fn pairs(self) -> Map<Str, List<Str>> => pairs_of(
+        self.query.copy() ?? "",
+        fn(s) => Str.from_utf8_lossy(bytes_of(s, plus: true)),
+    );
+
+    /// The text after the `#`, decoded.
+    fn fragment(self) -> Option<Str> => match self.fragment {
+        some(f) => some(decoded_loosely(f)),
+        none => none,
+    };
+
+    /// Whether it has a scheme.
+    fn is_absolute(self) -> Bool => !self.scheme.is_empty();
+
+    /// Whether scheme, host and port are equal. Addresses without a host have no origin.
+    fn same_origin(self, other: Url) -> Bool {
+        self.host.is_some()
+            && self.host == other.host
+            && self.scheme == other.scheme
+            && self.port == other.port
+    }
+
+    /// Where `link` leads on the page with this address.
+    fn join(self, link: Str) -> Url fails UrlError {
+        if scheme_of(link).is_some() {
+            mut schemes = USUAL.copy();
+            schemes.push(self.scheme.copy());
+            return try read(link, some(schemes));
+        }
+        if link.starts_with("//") {
+            guard self.host.is_some() else { fail wrong(0, "a host needs a scheme before it"); }
+            return read("{self.scheme}:{link}", none) catch e {
+                fail wrong(max(0, e.at - self.scheme.len() - 1), e.reason)
+            };
+        }
+        val to = try read(link, none);
+        if self.is_absolute()
+            && self.host.is_none()
+            && !(to.path.is_empty() && to.query.is_none()) {
+            fail wrong(0, "nothing is relative to an address without a host");
+        }
+        mut out = self.copy();
+        out.fragment = to.fragment;
+        if to.path.is_empty() {
+            if to.query.is_some() { out.query = to.query; }
+            return out;
+        }
+        out.query = to.query;
+        out.path = if to.path.starts_with("/") {
+            to.path
+        } else if self.path.is_empty() && self.host.is_some() {
+            // Without the `/`, the path would become a part of the host.
+            without_dots("/{to.path}")
+        } else {
+            without_dots("{self.path.slice(0..folder_end(self.path))}{to.path}")
+        };
+        try out.check_start(0);
+        out
+    }
+
+    /// Adds a pair to the query.
+    fn with_query(own self, name: Str, value: Str) -> Url {
+        mut out = self;
+        val pair = "{encode(name)}={encode(value)}";
+        out.query = match out.query {
+            some("") | none => some(pair),
+            some(q) => some("{q}&{pair}"),
+        };
+        out
+    }
+
+    /// Puts `text` after the `#`.
+    fn with_fragment(own self, text: Str) -> Url {
+        mut out = self;
+        out.fragment = some(encode(text));
+        out
+    }
+
+    /// Without a host, a path can't begin with `//`: what follows would be the host.
+    helper fn check_start(self, at: Int) -> () fails UrlError {
+        if self.host.is_none() && self.path.starts_with("//") {
+            fail wrong(at, "a host needs a scheme before it");
+        }
+    }
+}
+
+/// The address, with `***` for a password.
+impl Show for Url {
+    fn show(self) -> Str {
+        mut out = StrBuilder.new();
+        if self.is_absolute() { out.write("{self.scheme}:"); }
+        if self.host is some(host) {
+            out.write("//{self.user}");
+            if self.password.is_some() { out.write(":***"); }
+            if self.password.is_some() || !self.user.is_empty() { out.write("@"); }
+            out.write(if host.contains(":") { "[{host}]" } else { host.copy() });
+            if self.port is some(port) { out.write(":{port}"); }
+        }
+        out.write(self.path);
+        if self.query is some(q) { out.write("?{q}"); }
+        if self.fragment is some(f) { out.write("#{f}"); }
+        out.finish()
+    }
+}
+
+impl Debug for Url {
+    fn debug(self) -> Str => self.show().debug();
+}
+
+impl Parse for Url {
+    type Error = UrlError;
+    fn parse(s: Str) -> Url fails UrlError => try Url.parse(s);
+}
+
+impl Data for Url {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str(self.show());
+    }
+    fn decode(mut from: Decoder) -> Url fails DecodeError {
+        val text = try from.str();
+        Url.parse(text) catch {
+            // The text may have a password in it.
+            _ => fail .WrongType(path: from.path(), expected: "address", found: "another text"),
+        }
+    }
+}
+
+// ---- Reading ----------------------------------------------------------------
+
+/// The scheme that `s` begins with, in lower case, and its length.
+fn scheme_of(s: Str) -> Option<Str> {
+    val at = s.find(":") ?? return none;
+    val name = s.slice(0..at).to_lower();
+    val first = name.bytes().next() ?? return none;
+    val fits = first >= b'a'
+        && first <= b'z'
+        && name.bytes().all(
+            fn(b) => match b {
+                b'a'..=b'z' | b'0'..=b'9' | b'+' | b'-' | b'.' => true,
+                _ => false,
+            },
+        );
+    if fits { some(name) } else { none }
+}
+
+/// Where the first of `ends` is from `from` on, or the end.
+fn until(b: Bytes, from: Int, ends: Bytes) -> Int {
+    mut i = from;
+    while i < b.len() && ends.find(b.slice(i..i + 1)).is_none() { i += 1; }
+    i
+}
+
+/// Reads an address. Without `schemes`, all are right, except those that never are.
+fn read(s: Str, schemes: Option<List<Str>>) -> Url fails UrlError {
+    val b = s.to_bytes();
+    for i in 0..b.len() { if b[i] < 32 || b[i] == 127 { fail wrong(i, "a control character"); } }
+    if s.starts_with(" ") { fail wrong(0, "a space at the start"); }
+    if s.ends_with(" ") { fail wrong(b.len() - 1, "a space at the end"); }
+    mut out = Url {
+        scheme: "",
+        user: "",
+        password: none,
+        host: none,
+        port: none,
+        path: "",
+        query: none,
+        fragment: none,
+    };
+    mut at = 0;
+    if scheme_of(s) is some(scheme) {
+        val is_right = match schemes {
+            some(all) => all.any(fn(a) => a.to_lower() == scheme),
+            none => true,
+        };
+        if !is_right || scheme in NEVER { fail wrong(0, "this scheme isn't accepted here"); }
+        at = scheme.len() + 1;
+        out.scheme = scheme;
+    }
+    if b.slice(at..b.len()).starts_with(b"//") {
+        if !out.is_absolute() { fail wrong(0, "a host needs a scheme before it"); }
+        val end = until(b, from: at + 2, ends: b"/\\?#");
+        try read_authority(&out, s, from: at + 2, end);
+        at = end;
+    } else if is_of_web(out.scheme) {
+        fail wrong(at, "`//` and a host are missing");
+    }
+    val path_end = until(b, from: at, ends: b"?#");
+    if b.slice(at..path_end).find(b"\\") is some(i) {
+        fail wrong(at + i, "programs disagree about `\\`: write `/` or `%5C`");
+    }
+    val path = try normal(s, from: at, end: path_end);
+    // Only a path from the top can be resolved; the others wait for `join`.
+    out.path = if path.starts_with("/") { without_dots(path) } else { path };
+    if is_of_web(out.scheme) && out.path.is_empty() { out.path = "/"; }
+    try out.check_start(at);
+    at = path_end;
+    if at < b.len() && b[at] == b'?' {
+        val end = until(b, from: at, ends: b"#");
+        out.query = some(try normal(s, from: at + 1, end));
+        at = end;
+    }
+    if at < b.len() { out.fragment = some(try normal(s, from: at + 1, end: b.len())); }
+    out
+}
+
+/// Reads `user:password@host:port`.
+fn read_authority(mut out: Url, s: Str, from: Int, end: Int) -> () fails UrlError {
+    mut at = from;
+    val b = s.to_bytes();
+    val name_end = until(b, from, ends: b"@");
+    if name_end < end {
+        if is_of_web(out.scheme) { fail wrong(from, "a user isn't accepted in such an address"); }
+        if until(b, from: name_end + 1, ends: b"@") < end {
+            fail wrong(name_end, "more than one `@`");
+        }
+        val colon = until(b, from, ends: b":");
+        out.user = try encoded_again(s, from, end: min(colon, name_end));
+        if colon < name_end {
+            out.password = some(try encoded_again(s, from: colon + 1, end: name_end));
+        }
+        at = name_end + 1;
+    }
+    mut host_end = at;
+    if at < end && b[at] == b'[' {
+        host_end = until(b, from: at, ends: b"]");
+        if host_end >= end { fail wrong(at, "this `[` is never closed"); }
+        val ip = IpAddr.parse(s.slice(at + 1..host_end)) catch {
+            _ => fail wrong(at, "what stands in brackets isn't an IPv6 address"),
+        };
+        if ip.is_v4() { fail wrong(at, "what stands in brackets isn't an IPv6 address"); }
+        out.host = some("{ip}");
+        host_end += 1;
+        if host_end < end && b[host_end] != b':' {
+            fail wrong(host_end, "expected `:` or the end");
+        }
+    } else {
+        host_end = min(until(b, from: at, ends: b":"), end);
+        out.host = some(try read_host(s, from: at, end: host_end));
+    }
+    if out.host() == "" && (is_of_web(out.scheme) || end > from) {
+        fail wrong(at, "the host is missing");
+    }
+    if host_end == end { return; }
+    val digits = s.to_bytes().slice(host_end + 1..end);
+    mut port = 0;
+    for i in 0..digits.len() {
+        val d = digits[i];
+        if d < b'0' || d > b'9' { fail wrong(host_end + 1 + i, "a port has only digits"); }
+        port = port * 10 + Int(d - b'0');
+        if port > 65535 { fail wrong(host_end + 1, "a port is at most 65535"); }
+    }
+    if !digits.is_empty() && some(port) != usual_port(out.scheme) { out.port = some(port); }
+}
+
+/// The name of a host, or an IPv4 address.
+fn read_host(s: Str, from: Int, end: Int) -> Str fails UrlError {
+    val b = s.to_bytes();
+    for i in from..end {
+        match b[i] {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' => {}
+            128..=255 => fail wrong(i, "write this name in its `xn--` form"),
+            _ => fail wrong(i, "this character can't be in a host"),
+        }
+    }
+    val host = Str.from_utf8(b.slice(from..end)) catch { _ => unreachable() };
+    val name = host.to_lower();
+    if name.is_empty() { return name; }
+    // A name may end with a `.`, which says that it is complete.
+    val labels = (name.strip_suffix(".") ?? name.copy()).split(".");
+    if name.len() > 253 || labels.any(fn(l) => l.is_empty() || l.len() > 63) {
+        fail wrong(from, "a part of the host is empty or too long");
+    }
+    val last = labels[labels.len() - 1];
+    val is_number = last.bytes().all(fn(d) => d >= b'0' && d <= b'9')
+        || last.starts_with("0x") && last.bytes().skip(2).all(fn(d) => digit_of(d).is_some());
+    if is_number {
+        val ip = IpAddr.parse(name) catch {
+            _ => fail wrong(from, "a host that ends with a number is an IPv4 address"),
+        };
+        return "{ip}";
+    }
+    name
+}
+
+// ---- Writing and reading characters -----------------------------------------
+
+/// Letters, digits and the signs that mean nothing in an address.
+fn is_plain(b: Byte) -> Bool => match b {
+    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => true,
+    _ => false,
+};
+
+/// The other characters that can stand in a path, a query or a fragment.
+fn is_sign(b: Byte) -> Bool => match b {
+    b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' => true,
+    b':' | b'@' | b'/' | b'?' => true,
+    _ => false,
+};
+
+val HEX: Bytes = b"0123456789ABCDEF";
+
+fn digit_of(b: Byte) -> Option<Int> => match b {
+    b'0'..=b'9' => some(Int(b - b'0')),
+    b'a'..=b'f' => some(Int(b - b'a') + 10),
+    b'A'..=b'F' => some(Int(b - b'A') + 10),
+    _ => none,
+};
+
+fn write_encoded(mut out: BytesBuilder, b: Byte) -> () {
+    out.write_byte(b'%');
+    out.write_byte(HEX[Int(b) / 16]);
+    out.write_byte(HEX[Int(b) % 16]);
+}
+
+fn text_of(own b: BytesBuilder) -> Str => Str.from_utf8(b.finish()) catch { _ => unreachable() };
+
+/// The byte that `%XX` at `i` stands for.
+fn escape_at(b: Bytes, i: Int, end: Int) -> Option<Byte> {
+    if i + 2 >= end { return none; }
+    val high = digit_of(b[i + 1]) ?? return none;
+    val low = digit_of(b[i + 2]) ?? return none;
+    some(Byte(high * 16 + low))
+}
+
+/// A part of an address in the way it is always written: what can't stand there is encoded,
+/// what needn't be encoded isn't, and the digits after `%` are in upper case.
+fn normal(s: Str, from: Int, end: Int) -> Str fails UrlError {
+    val b = s.to_bytes();
+    mut out = BytesBuilder.with_capacity(end - from);
+    mut i = from;
+    while i < end {
+        if b[i] == b'%' {
+            val x = escape_at(b, i, end) ?? fail wrong(i, "a `%` needs two hexadecimal digits");
+            if is_plain(x) { out.write_byte(x); } else { write_encoded(&out, x); }
+            i += 3;
+        } else {
+            if is_plain(b[i]) || is_sign(b[i]) {
+                out.write_byte(b[i]);
+            } else {
+                write_encoded(&out, b[i]);
+            }
+            i += 1;
+        }
+    }
+    text_of(out)
+}
+
+/// Like `normal`, but everything that isn't plain is encoded.
+fn encoded_again(s: Str, from: Int, end: Int) -> Str fails UrlError {
+    val b = s.to_bytes();
+    mut out = BytesBuilder.with_capacity(end - from);
+    mut i = from;
+    while i < end {
+        mut x = b[i];
+        if x == b'%' {
+            x = escape_at(b, i, end) ?? fail wrong(i, "a `%` needs two hexadecimal digits");
+            i += 2;
+        }
+        i += 1;
+        if is_plain(x) { out.write_byte(x); } else { write_encoded(&out, x); }
+    }
+    text_of(out)
+}
+
+/// Where the last step of a path begins.
+fn folder_end(path: Str) -> Int => match path.rfind("/") {
+    some(at) => at + 1,
+    none => 0,
+};
+
+/// A path without the steps `.` and `..`. One from the top never leads above it.
+fn without_dots(path: Str) -> Str {
+    val is_from_top = path.starts_with("/");
+    val steps = path.split("/");
+    if !steps.any(fn(s) => s == "." || s == "..") { return path.copy(); }
+    mut out: List<Str> = [];
+    for i, step in steps.enumerate() {
+        val is_last = i == steps.len() - 1;
+        if step == ".." {
+            val can_go_up = match out.last() {
+                some("..") | none => false,
+                some(_) => !(is_from_top && out.len() == 1),
+            };
+            if can_go_up { _ = out.pop(); } else if !is_from_top { out.push(".."); }
+            if is_last { out.push(""); }
+        } else if step == "." {
+            if is_last { out.push(""); }
+        } else {
+            out.push(step.copy());
+        }
+    }
+    out.join("/")
+}
+
+/// `s` for a step of a path, or for a name or a value in a query.
+export fn encode(s: Str) -> Str {
+    val b = s.to_bytes();
+    if b.iter().all(is_plain) { return s.copy(); }
+    mut out = BytesBuilder.with_capacity(b.len() + 16);
+    for x in b { if is_plain(x) { out.write_byte(x); } else { write_encoded(&out, x); } }
+    text_of(out)
+}
+
+/// The bytes of `s` with every `%XX` read. A `%` without two digits stays.
+fn bytes_of(s: Str, plus: Bool) -> Bytes {
+    val b = s.to_bytes();
+    mut out = BytesBuilder.with_capacity(b.len());
+    mut i = 0;
+    while i < b.len() {
+        mut x = b[i];
+        if x == b'%' && escape_at(b, i, b.len()) is some(y) {
+            x = y;
+            i += 2;
+        } else if x == b'+' && plus {
+            x = b' ';
+        }
+        out.write_byte(x);
+        i += 1;
+    }
+    out.finish()
+}
+
+fn decoded_loosely(s: Str) -> Str => Str.from_utf8_lossy(bytes_of(s, plus: false));
+
+fn decoded(s: Str, plus: Bool) -> Str fails UrlError {
+    val b = s.to_bytes();
+    for i in 0..b.len() {
+        if b[i] == b'%' && escape_at(b, i, b.len()) is none {
+            fail wrong(i, "a `%` needs two hexadecimal digits");
+        }
+    }
+    Str.from_utf8(bytes_of(s, plus)) catch { _ => fail wrong(0, "the decoded bytes aren't text") }
+}
+
+/// Turns every `%XX` back into its character.
+export fn decode(s: Str) -> Str fails UrlError => try decoded(s, plus: false);
+
+/// `a=1&b=2`, in the order of the map.
+export fn encode_query(pairs: Map<Str, Str>) -> Str {
+    val all: List<Str> = pairs.iter().map(fn((k, v)) => "{encode(k)}={encode(v)}").collect();
+    all.join("&")
+}
+
+fn pairs_of<E>(query: Str, read: fn(Str) -> Str fails E) -> Map<Str, List<Str>> fails E {
+    mut out: Map<Str, List<Str>> = [:];
+    for pair in query.split("&") {
+        if pair.is_empty() { continue; }
+        val (name, value) = pair.split_once("=") ?? (pair, "");
+        val key = try read(name);
+        mut all = out.remove(key) ?? [];
+        all.push(try read(value));
+        out[key] = all;
+    }
+    out
+}
+
+/// Every value of every name, decoded. Here a `+` is a space.
+export fn parse_query(s: Str) -> Map<Str, List<Str>> fails UrlError {
+    mut at = 0;
+    for pair in s.split("&") {
+        _ = decoded(pair, plus: true) catch e { fail wrong(at + e.at, e.reason) };
+        at += pair.len() + 1;
+    }
+    try pairs_of(s, fn(part) => try decoded(part, plus: true))
+}

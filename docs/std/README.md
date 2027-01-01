@@ -57,7 +57,9 @@ The goal of the standard library is that a production web service (HTTP, JSON, a
 | `std/compress` | [compress](compress.md) | | gzip, zstd, brotli, deflate; xz and bzip2 to read |
 | `std/archive` | [archive](archive.md) | `Fs` (path functions) | tar and zip: create, list, extract safely |
 | `std/wire` | [wire](wire.md) | | binary messages with safe schema evolution, zero-copy views, Protocol Buffers |
-| `std/encoding` | [encoding](encoding.md) | | base64, hex, URL, CSV |
+| `std/encoding` | [encoding](encoding.md) | | bytes as text: `std/encoding/base64`, `hex`, `base32`, `base58`, `base85`, `pem` |
+| `std/net/url` | [url](url.md) | | `Url`, and the `url"…"` literal that encodes its values |
+| `std/data/csv` | [csv](csv.md) | | CSV tables with typed rows (*planned*) |
 | `std/math` | [math](math.md) | | number methods, constants, rounding modes, `Decimal`, `BigInt`; `std/math/stats` |
 | `std/simd` | [simd](simd.md) | | portable vector instructions, `@multiversion` |
 | `std/gpu` | [gpu](gpu.md) | `Gpu` | GPU devices, buffers, queues, kernel launches, recorded sequences |

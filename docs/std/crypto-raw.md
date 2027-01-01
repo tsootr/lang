@@ -31,7 +31,7 @@ Tsootr code can't issue a specific processor instruction ([simd](simd.md#what-li
 Key types are `@secret` ([crypto](crypto.md#constant-time-operations)), so the `secret-branch` lint applies to them.
 
 ```tsootr
-import std/encoding.{hex};
+import std/encoding/hex;
 
 // The test vector of the AES standard (FIPS-197, appendix C.1)
 val key: [Byte; 16] = (try hex.decode("000102030405060708090a0b0c0d0e0f")).array(0);

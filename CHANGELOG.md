@@ -21,6 +21,8 @@ What changed in the language, the standard library and the compiler, for each [v
 - [std/cli](docs/std/cli.md#completions) makes completion scripts for Bash, Zsh, fish and PowerShell: `cli.completions`. Options can have the types `Duration`, `Time` and `Date`.
 - `Secret` of the new module [std/secret](docs/std/secret.md) is a text that is hidden wherever it is shown.
 - [std/sync](docs/std/sync.md) has `RwLock`, `Semaphore`, `Once`, `Lazy`, `WorkQueue` and `broadcast`. The documents had `broadcast` in `channel`, and a function `spawn_blocking`: functions of C with `@blocking` do its work ([R2522](docs/rules/R2522.md)).
+- [std/encoding](docs/std/encoding.md) has `base64`, `hex`, `base32`, `base58`, `base85` and `pem`, each in a module of its own. They read only what they would write.
+- <code>url"…"</code> and `Url` of the new module [std/net/url](docs/std/url.md): a value in an address is always encoded, `Url.parse` accepts only the schemes that it is given, and a password is never shown. The documents had them in `std/encoding`.
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 

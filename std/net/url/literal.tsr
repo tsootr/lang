@@ -1,0 +1,150 @@
+//! The literal `url"…"`.
+
+import std/template.{Slot, TemplateError, TemplateFormat};
+
+/// The format of `url"…"`: an address whose values are encoded.
+export struct url;
+
+/// A value in a `url"…"` literal. Numbers and `Bool` come as text.
+@derive(Copy)
+export opaque struct Inserted { text: Str, base: Option<Url> }
+
+impl From<Str> for Inserted {
+    fn from(own s: Str) -> Inserted => Inserted { text: encode(s), base: none };
+}
+impl From<Url> for Inserted {
+    fn from(own u: Url) -> Inserted => Inserted { text: "", base: some(u) };
+}
+
+/// The types of the values, apart from `Url`.
+val TYPES: List<Str> = [
+    "Str",
+    "Bool",
+    "Int",
+    "Int8",
+    "Int16",
+    "Int32",
+    "Int64",
+    "Int128",
+    "UInt",
+    "UInt8",
+    "UInt16",
+    "UInt32",
+    "UInt64",
+    "UInt128",
+];
+
+/// Whether `at` is in the scheme or in what follows `//`, up to the first `/`, `?` or `#`.
+comptime fn is_before_path(text: Str, at: Int) -> Bool {
+    val scheme = match scheme_of(text) {
+        some(scheme) => scheme.len() + 1,
+        none => 0,
+    };
+    val b = text.to_bytes();
+    if !b.slice(scheme..b.len()).starts_with(b"//") { return at < scheme; }
+    // Right behind the host, the value would be a part of it.
+    at <= until(b, from: scheme + 2, ends: b"/\\?#")
+}
+
+impl TemplateFormat for url {
+    type Output = Url;
+    /// The text before each value, and after the last one.
+    type Plan = List<Str>;
+    type Value = Inserted;
+
+    comptime fn parse(text: Str, slots: List<Slot>) -> List<Str> fails TemplateError {
+        val has_base = !slots.is_empty() && slots[0].at == 0 && slots[0].ty == Url;
+        for i, s in slots.enumerate() {
+            if s.ty == Url && (i > 0 || s.at > 0) {
+                fail TemplateError { at: s.at, reason: "a `Url` can only stand at the beginning" };
+            }
+            if s.ty == Url { continue; }
+            if !("{s.ty}" in TYPES) {
+                fail TemplateError {
+                    at: s.at,
+                    reason: "a `{s.ty}` can't be in an address: only a `Str`, a whole number or a `Bool` can",
+                };
+            }
+            if s.at == 0 || !has_base && is_before_path(text, s.at) {
+                fail TemplateError {
+                    at: s.at,
+                    reason: "a value can't be in the part before the path: put a `Url` at the beginning",
+                };
+            }
+        }
+        mut texts: List<Str> = [];
+        // The text with an `x` for each value, to check it.
+        mut sample = "";
+        mut from = 0;
+        for s in slots {
+            val before = text.slice(from..s.at);
+            sample += if s.ty == Url { before.copy() } else { "{before}x" };
+            texts.push(before);
+            from = s.at;
+        }
+        val rest = text.slice(from..text.len());
+        sample += rest;
+        texts.push(rest);
+        if has_base && !(sample.is_empty() || "/?#".contains(sample.take(1))) {
+            fail TemplateError { at: 0, reason: "after a `Url` comes `/`, `?` or `#`" };
+        }
+        _ = read(sample, none) catch e {
+            // Each `x` before the mistake isn't in the text of the literal.
+            mut at = e.at;
+            for s in slots { if s.ty != Url && s.at < at { at -= 1; } }
+            fail TemplateError { at: clamped(at, text.len()), reason: e.reason };
+        };
+        texts
+    }
+
+    fn build(plan: List<Str>, values: List<Inserted>) -> Url {
+        mut text = "";
+        // Where the values are in the text.
+        mut places: List<Int> = [];
+        for i, before in plan.enumerate() {
+            text += before;
+            if i < values.len() {
+                places.push(text.len());
+                text += values[i].text;
+            }
+        }
+        check_steps(text, places);
+        val rest = read(text, none) catch e {
+            panic("a value makes the address wrong: {e.reason}")
+        };
+        val base = match values.get(0) {
+            some(first) => first.base ?? return rest,
+            none => return rest,
+        };
+        Url {
+            path: if rest.path.is_empty() {
+                base.path
+            } else {
+                "{base.path.strip_suffix("/") ?? base.path.copy()}{rest.path}"
+            },
+            query: rest.query,
+            fragment: rest.fragment,
+            ..base,
+        }
+    }
+}
+
+fn clamped(at: Int, most: Int) -> Int => max(0, min(at, most));
+
+/// Panics when a value makes a step of the path that programs take for `.` or `..`.
+fn check_steps(text: Str, places: List<Int>) -> () {
+    val b = text.to_bytes();
+    val end = until(b, from: 0, ends: b"?#");
+    for at in places {
+        if at > end { return; }
+        mut first = at;
+        while first > 0 && b[first - 1] != b'/' && b[first - 1] != b':' { first -= 1; }
+        val step = bytes_of(
+            text.slice(first..min(until(b, from: at, ends: b"/"), end)),
+            plus: false,
+        );
+        if step == b"." || step == b".." {
+            panic("a value makes a step of the path `.` or `..`, which would lead elsewhere");
+        }
+    }
+}

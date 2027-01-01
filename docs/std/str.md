@@ -310,7 +310,7 @@ variant ParseIntError {
 ## See also
 
 - [unicode](unicode.md): graphemes, normalisation, case folding.
-- [encoding](encoding.md): base64, hex, URL encoding.
+- [encoding](encoding.md): base64 and hex. [net/url](url.md): addresses.
 - [regex](regex.md): searching, validating and splitting with patterns.
 - [html](html.md), [14](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md#sql): `html"…"`, `sql"…"`, `url"…"` template literals for injection-safe text ([15](https://github.com/tsootr/book/blob/main/15-metaprogramming.md#template-literals)).
 

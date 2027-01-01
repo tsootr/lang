@@ -197,7 +197,7 @@ variant DecodeError {                                   // xml.DecodeError
 ## See also
 
 - [html](html.md), whose template rules `xml"…"` shares.
-- [json](json.md) and [encoding](encoding.md) for other formats.
+- [json](json.md) and [csv](csv.md) for other formats.
 - [http](http.md#response) for `Response.xml`.
 
 ## Design rationale

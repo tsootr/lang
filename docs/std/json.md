@@ -195,7 +195,7 @@ test "orders survive a round trip" for (qty: Int) in any {
 
 ## See also
 
-[toml](toml.md) and [yaml](yaml.md) (same derive), [xml](xml.md) for XML data, [encoding](encoding.md) for CSV and other formats.
+[toml](toml.md) and [yaml](yaml.md) (same derive), [xml](xml.md) for XML data, [csv](csv.md) for tables.
 
 ## Design rationale
 
