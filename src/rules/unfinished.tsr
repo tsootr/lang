@@ -1,0 +1,91 @@
+import ~/base.{Id};
+import ~/check.{Bodies, Body, Expr, Local};
+import ~/diag.{Diagnostic};
+import ~/names.{Declared};
+import ~/types.{Program};
+
+/// R3153, the lint `unflushed-writer`: a variable with a stream that nothing finishes, flushes,
+/// passes on or returns. What is still in its buffer is written at the end, where no error can be reported.
+fn unfinished_streams(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    val streams = streams_to_finish(p);
+    if streams.is_empty() { return []; }
+    mut out: List<Diagnostic> = [];
+    for b in bodies.all.ids() {
+        val candidates = declared_in(bodies.all[b]).filter(
+            fn(l) => !bodies.all[b].locals[l].name.starts_with("_")
+                && p.types[bodies.all[b].locals[l].ty] is .Declared(d, _)
+                && streams.contains(d),
+        );
+        if candidates.is_empty() { continue; }
+        val moved = variables_moved(p, bodies.all[b]);
+        for l in candidates {
+            if moved.contains(l) { continue; }
+            val name = bodies.all[b].locals[l].name.copy();
+            val message = "nothing finishes the stream `{name}`";
+            val at = bodies.all[b].locals[l].at;
+            out.push(Diagnostic.lint("unflushed-writer", "R3153", at, message).with_help(
+                "call `{name}.finish()` at the end: otherwise nobody hears when the last bytes can't be written",
+            ));
+        }
+    }
+    out
+}
+
+/// The types that implement `Write` and have a `finish` that takes them and can fail.
+fn streams_to_finish(p: Program) -> List<Id<Declared>> {
+    val io = p.packages.module(p.packages.library, "io") ?? return [];
+    val write = p.names.modules[io].get("Write") ?? return [];
+    mut writes: List<Id<Declared>> = [];
+    mut finished: List<Id<Declared>> = [];
+    for b in p.names.blocks.ids() {
+        val d = match p.types[p.blocks[b].for_type] {
+            .Declared(d, _) => d,
+            _ => continue,
+        };
+        match p.blocks[b].of {
+            some(t) => if p.types[t] is .Trait(of, _) && of == write { writes.push(d); }
+            none => {
+                val can_finish = p.blocks[b].members.functions.any(
+                    fn(f) => p.functions[f].name.text == "finish"
+                        && p.functions[f].receiver == some(.Own)
+                        && p.functions[f].errors != p.types.known.never,
+                );
+                if can_finish { finished.push(d); }
+            }
+        }
+    }
+    finished.filter(fn(d) => writes.contains(d))
+}
+
+/// The variables whose whole value goes somewhere else, or whose `flush` is called. Each use counts that doesn't only lend
+/// the variable, so that a doubtful one isn't reported.
+fn variables_moved(p: Program, body: Body) -> List<Id<Local>> {
+    mut lent: Set<Id<Expr>> = Set.new();
+    for e in body.changed_places(p) { _ = lent.insert(e); }
+    for e in body.exprs.ids() {
+        match body.exprs[e].kind {
+            .Field(of, _) | .Inside(of) | .Element(of, _) => { _ = lent.insert(of); }
+            .Call(f, _, _, receiver, arguments) => {
+                if receiver is some(r) && p.functions[f].receiver != some(.Own) {
+                    _ = lent.insert(r);
+                }
+                for (i, a) in arguments {
+                    if p.functions[f].params[i].convention != .Own { _ = lent.insert(a); }
+                }
+            }
+            .CallValue(_, arguments) => {
+                for (convention, a) in arguments { if convention != .Own { _ = lent.insert(a); } }
+            }
+            _ => {}
+        }
+    }
+    body.exprs.ids().filter_map(
+        fn(e) => match body.exprs[e].kind {
+            .Call(f, _, _, some(r), _) if p.functions[f].name.text == "flush" => {
+                variable_of(body, r)
+            }
+            .Local(l) if !lent.contains(e) => some(l),
+            _ => none,
+        },
+    )
+}

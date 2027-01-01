@@ -1197,6 +1197,7 @@ When a value is destroyed, how a value can have several owners, and how a functi
 - [R2018](R2018.md) `drop` runs exactly once for each value
 - [R2019](R2019.md) `drop` can't be called
 - [R2020](R2020.md) `discard` destroys a value early
+- [R3153](R3153.md) A buffered stream is finished or flushed
 
 ### Life of a value / `defer`
 

@@ -91,6 +91,36 @@ println((try out.finish()).finish().len());
 
 A `Writer` that is dropped without `finish()` flushes but can't report an error; the lint `unflushed-writer` reminds you to call `finish()`.
 
+## `Seek`
+
+Some streams also have a position, from which they read and at which they write: files do, sockets and standard input don't.
+
+| Signature | Description |
+|---|---|
+| `fn seek(mut self, to: SeekFrom) -> Int fails IoError` | moves the position, and returns the new one, counted in bytes from the start |
+| `fn position(mut self) -> Int fails IoError` | where it is now; the same as `seek(.Current(0))` |
+
+`SeekFrom` has the cases `.Start(n: Int)`, `.Current(n: Int)` and `.End(n: Int)`: `n` bytes after the start, the position or the end. `n` can be negative for the last two.
+
+```tsootr
+import std/io.{Read, Seek};
+# import std/fs.{File};
+
+/// The last `n` bytes of a file.
+fn tail(p: Path, n: Int) -> Bytes fails FsError, IoError with Fs {
+    mut f = try File.open(p);
+    discard(try f.seek(.End(-n)));
+    try f.read_all()
+}
+
+# try fs.write_str("app.log", "first\nlast");
+println(try Str.from_utf8(try tail("app.log", 4)));
+// Output: last
+```
+
+1. A position before the start is an error, and the old one stays. One after the end is allowed: nothing can be read there, and what is written there leaves a gap of zeros.
+2. A `Reader` and a `Writer` have no `seek`, because their buffer would hold bytes of another place. Seek before `reader()` or `writer()`.
+
 ## Functions
 
 | Signature | Description |

@@ -1,0 +1,149 @@
+//! Patterns of paths (`https://github.com/tsootr/lang/blob/main/docs/std/fs.md`, patterns).
+
+/// What a part of a pattern fits.
+@derive(Copy)
+variant Part {
+    /// This name.
+    Name(Str),
+    /// Every name that the marks fit.
+    Pattern(List<Mark>),
+    /// `**`: any number of directories.
+    Below,
+}
+
+/// What a piece of a part fits.
+@derive(Copy)
+variant Mark {
+    /// This character.
+    One(Char),
+    /// `?`: one character.
+    Any,
+    /// `*`: any text.
+    Text,
+    /// `[a-z]`: a character from one of the ranges. `[!a-z]`: one from none.
+    Among(ranges: List<(Char, Char)>, except: Bool),
+}
+
+/// The parts of a pattern between its separators.
+fn parts_of(pattern: Str) -> List<Part> fails FsError {
+    mut out: List<Part> = [];
+    for text in pattern.split("/") {
+        if text.is_empty() { continue; }
+        if text == "**" {
+            // Two of them fit the same as one.
+            if !(out.last() is some(.Below)) { out.push(.Below); }
+        } else if text.contains("*") || text.contains("?") || text.contains("[") {
+            out.push(.Pattern(try marks_of(text, pattern)));
+        } else {
+            out.push(.Name(text.copy()));
+        }
+    }
+    out
+}
+
+fn marks_of(text: Str, pattern: Str) -> List<Mark> fails FsError {
+    val chars = text.char_list();
+    mut out: List<Mark> = [];
+    mut i = 0;
+    while i < chars.len() {
+        val c = chars[i];
+        i += 1;
+        if c == '*' {
+            out.push(.Text);
+        } else if c == '?' {
+            out.push(.Any);
+        } else if c == '[' {
+            val except = i < chars.len() && chars[i] == '!';
+            if except { i += 1; }
+            mut ranges: List<(Char, Char)> = [];
+            while i < chars.len() && chars[i] != ']' {
+                val first = chars[i];
+                if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+                    ranges.push((first, chars[i + 2]));
+                    i += 3;
+                } else {
+                    ranges.push((first, first));
+                    i += 1;
+                }
+            }
+            if i == chars.len() || ranges.is_empty() {
+                fail .Other(
+                    path: Path.new(pattern),
+                    detail: "the pattern has a `[` without characters and a `]`",
+                );
+            }
+            i += 1;
+            out.push(.Among(ranges, except));
+        } else {
+            out.push(.One(c));
+        }
+    }
+    out
+}
+
+/// Whether the marks fit the whole name.
+fn fits(marks: List<Mark>, name: Str) -> Bool {
+    if name.starts_with(".") && !(marks.first() is some(.One('.'))) { return false; }
+    val chars = name.char_list();
+    mut (m, c) = (0, 0);
+    // The last `*`, and where the text that it fits ends.
+    mut star: Option<(Int, Int)> = none;
+    while c < chars.len() {
+        if m < marks.len() && marks[m] is .Text {
+            star = some((m, c));
+            m += 1;
+        } else if m < marks.len() && fits_one(marks[m], chars[c]) {
+            m += 1;
+            c += 1;
+        } else if star is some((at, end)) {
+            // It fits one character more.
+            star = some((at, end + 1));
+            m = at + 1;
+            c = end + 1;
+        } else {
+            return false;
+        }
+    }
+    marks.slice(m..marks.len()).all(fn(x) => x is .Text)
+}
+
+fn fits_one(mark: Mark, c: Char) -> Bool => match mark {
+    .One(x) => x == c,
+    .Any => true,
+    .Text => false,
+    .Among(ranges, except) => ranges.any(fn(r) => r.0 <= c && c <= r.1) != except,
+};
+
+/// Adds the paths below `dir` that fit `parts`.
+fn add_fitting<F: Fs>(files: F, dir: Path, parts: List<Part>, mut found: List<Path>) -> () {
+    val rest = parts.slice(1..parts.len());
+    match parts[0] {
+        .Name(name) => {
+            val p = dir / name;
+            if rest.is_empty() {
+                discard(files.link_metadata(p) catch { _ => return });
+                found.push(p);
+            } else {
+                add_fitting(files, p, rest, &found);
+            }
+        }
+        .Pattern(marks) => {
+            for entry in files.read_dir(dir) catch { _ => return } {
+                if !fits(marks, entry.path.file_name() ?? "") { continue; }
+                if rest.is_empty() {
+                    found.push(entry.path.copy());
+                } else if entry.kind != .File {
+                    add_fitting(files, entry.path, rest, &found);
+                }
+            }
+        }
+        .Below => {
+            if !rest.is_empty() { add_fitting(files, dir, rest, &found); }
+            for entry in files.read_dir(dir) catch { _ => return } {
+                if (entry.path.file_name() ?? "").starts_with(".") { continue; }
+                if rest.is_empty() { found.push(entry.path.copy()); }
+                if entry.kind == .Dir { add_fitting(files, entry.path, parts, &found); }
+            }
+        }
+    }
+}

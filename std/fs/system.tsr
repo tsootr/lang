@@ -1,9 +1,11 @@
 //! The file system of the computer.
 
-import std/io.{io_error, IoError};
+import std/io.{io_error, IoError, Read, SeekFrom};
 import std/runtime.{
     allow_start,
     close_file,
+    current_dir,
+    cut_file,
     entries_of,
     error_text,
     Facts,
@@ -11,13 +13,17 @@ import std/runtime.{
     facts_of_file,
     Failed,
     make_dir,
+    make_link,
     Moment,
+    move_in_file,
     open_path,
     read_file,
     remove_path,
     rename_path,
     sync_file,
+    target_of,
     text_of,
+    variable_named,
     write_file,
 };
 
@@ -43,6 +49,20 @@ impl SystemFs {
             fail .IsDir(path: p.copy());
         }
         file
+    }
+
+    /// The current directory.
+    @builtin
+    helper fn start_dir() -> Str => current_dir();
+
+    /// Where the user wants temporary files; empty if nothing says it.
+    @builtin
+    helper fn temp_root() -> Str => variable_named("TMPDIR") ?? "";
+
+    /// Creates a directory that only the user can open.
+    @builtin
+    helper fn create_private_dir(self, p: Path) -> () fails FsError {
+        make_dir(p.text, private: true) catch { e => fail about(p, e) }
     }
 }
 
@@ -116,12 +136,67 @@ impl Fs for SystemFs {
         if facts.is_dir() { fail .IsDir(path: p.copy()); }
         allow_start(p.text, on) catch { e => fail about(p, e) }
     }
+
+    @builtin
+    fn create_link(self, target: Path, at: Path) -> () fails FsError {
+        make_link(target.text, at.text) catch { e => fail about(at, e) }
+    }
+
+    @builtin
+    fn read_link(self, p: Path) -> Path fails FsError {
+        val target = target_of(p.text) catch {
+            e if e.number == 22 => fail .Other(path: p.copy(), detail: "not a link"),
+            e => fail about(p, e),
+        };
+        Path.new(
+            Str.from_utf8(target) catch {
+                _ => {
+                    val shown = Str.from_utf8_lossy(target);
+                    fail .Other(path: p.copy(), detail: "{shown:?} isn't UTF-8");
+                }
+            },
+        )
+    }
+
+    @builtin
+    fn link_metadata(self, p: Path) -> Metadata fails FsError {
+        metadata_of(facts_of(p.text, false) catch { e => fail about(p, e) })
+    }
+
+    fn create_temp_dir(self) -> Path fails FsError {
+        val named = Path.new(SystemFs.temp_root());
+        val dir = if named.is_absolute() { named } else { Path.new("/tmp") };
+        loop {
+            val source = Path.new("/dev/urandom");
+            mut random = try self.open(source, OpenOptions.new().read());
+            val name = random.read_exact(8) catch { e => fail failed(source, e) };
+            val p = dir / "tsootr-{name.u64_le(0):016x}";
+            self.create_private_dir(p) catch {
+                .AlreadyExists(..) => continue,
+                e => fail e,
+            };
+            return p;
+        }
+    }
+
+    fn canonicalize(self, p: Path) -> Path fails FsError {
+        // An empty path is the current directory too.
+        val full = if p.is_absolute() { p.copy() } else { Path.new(SystemFs.start_dir()) / p.text };
+        try without_links(self, full)
+    }
 }
 
 /// An open file of the system.
 struct SystemFile { number: Int, path: Path }
 
 impl SystemFile {
+    /// Moves the position to `n` bytes after the start, the position or the
+    /// end, which are 0, 1 and 2.
+    @builtin
+    fn move_to(self, n: Int, from: Int) -> Int fails IoError {
+        move_in_file(self.number, n, from) catch { e => fail io_error(e.number) }
+    }
+
     /// Safety: `self` isn't used afterwards.
     @builtin
     @system
@@ -154,6 +229,19 @@ impl FileHandle for SystemFile {
     @builtin
     fn metadata(self) -> Metadata fails FsError {
         metadata_of(facts_of_file(self.number) catch { e => fail about(self.path, e) })
+    }
+
+    fn seek(self, to: SeekFrom) -> Int fails IoError {
+        match to {
+            .Start(n) => try self.move_to(n, 0),
+            .Current(n) => try self.move_to(n, 1),
+            .End(n) => try self.move_to(n, 2),
+        }
+    }
+
+    @builtin
+    fn set_len(self, n: Int) -> () fails FsError {
+        cut_file(self.number, n) catch { e => fail about(self.path, e) }
     }
 }
 

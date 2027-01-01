@@ -1,0 +1,185 @@
+//! Places in files, links, patterns and temporary directories, on the disk and in memory.
+
+import std/fs;
+import std/fs.{File, FsError, OpenOptions};
+import std/io.{Read, Seek, Write};
+import std/testing.{MemFs};
+
+fn tell<T: Show>(what: Str, r: Result<T, FsError>) -> () with Stdio {
+    match r {
+        ok(x) => println("{what}: {x}"),
+        err(e) => println("{what}: failed: {e}"),
+    }
+}
+
+fn places() -> () fails Error with Fs, Stdio {
+    try fs.write_str("a.txt", "one\ntwo\nthree\n");
+    mut f = try File.open("a.txt");
+    println("{try f.read_line()} {try f.position()} {try f.seek(.Current(1))} {try f.read_line()}");
+    println("{try f.seek(.End(-6))} {try f.read_to_str():?} {try f.position()}");
+    println(
+        "{f.seek(.Current(-100)) catch { _ => -1 }} {f.seek(.Start(-1)) catch { _ => -1 }} {try f.position()}",
+    );
+    println("{try f.seek(.Start(100))} {(try f.read_all()).len()} {try f.position()}");
+    tell(
+        "cut one that is only read",
+        Result.of(fn() => {
+            try f.set_len(1);
+            0
+        }),
+    );
+    mut w = try OpenOptions.new().read().write().open("a.txt");
+    discard(try w.seek(.Start(16)));
+    try w.write_str("end");
+    discard(try w.seek(.Start(0)));
+    println("{try w.read_to_str():?}");
+    discard(try w.seek(.Start(0)));
+    println(try w.read_line());
+    try w.set_len(6);
+    println("{try w.position()} {try w.read_to_str():?}");
+    try w.set_len(8);
+    println("{try fs.read_to_str("a.txt"):?}");
+    tell(
+        "a negative length",
+        Result.of(fn() => {
+            try w.set_len(-1);
+            0
+        }),
+    );
+    mut e = try OpenOptions.new().read().append().open("a.txt");
+    discard(try e.seek(.Start(0)));
+    try e.write_str("!");
+    println("{try fs.read_to_str("a.txt"):?}");
+}
+
+fn links() -> () fails Error with Fs, Stdio {
+    try fs.create_dir_all("d/e");
+    try fs.write_str("d/e/x.txt", "x");
+    try fs.create_link("e/x.txt", at: "d/link");
+    try fs.create_link("../d", at: "d/up");
+    try fs.create_link("nowhere", at: "d/dangling");
+    try fs.create_link("round", at: "round");
+    println(
+        "{try fs.read_to_str("d/link")} {try fs.read_to_str("d/up/up/link")} {fs.exists("d/dangling")}",
+    );
+    println(
+        "{try fs.read_link("d/up")} {(try fs.link_metadata("d/link")).kind:?} {(try fs.metadata("d/link")).kind:?}",
+    );
+    println("{(try fs.link_metadata("d/link")).size} {(try fs.link_metadata("d")).kind:?}");
+    for p in ["d/e", "d/missing"] {
+        tell("read_link {p}", Result.of(fn() => try fs.read_link(Path.new(p))));
+    }
+    tell(
+        "a link where something is",
+        Result.of(fn() => {
+            try fs.create_link("x", at: "d/e");
+            0
+        }),
+    );
+    tell(
+        "a link in no directory",
+        Result.of(fn() => {
+            try fs.create_link("x", at: "no/e");
+            0
+        }),
+    );
+    tell("a round", Result.of(fn() => (try fs.read("round")).len()));
+    val here = try fs.canonicalize("");
+    for p in [
+        "d/up/./up/link",
+        "d/e/../link",
+        "d/up/../a.txt",
+        ".",
+        "d/dangling",
+        "round",
+        "a.txt/b",
+        "d/e/x.txt/",
+    ] {
+        val found = Result.of(fn() => try fs.canonicalize(Path.new(p)));
+        match found {
+            ok(x) => println("{p} is {x.relative_to(here)}"),
+            err(e) => println("{p}: {"{e}".replace("{here}/", "")}"),
+        }
+    }
+    // Writing through a link, and removing what it leads to or itself.
+    try fs.write_str("d/dangling", "new");
+    println(
+        "{try fs.read_to_str("d/nowhere")} {(try fs.read_dir("d")).map(fn(e) => "{e.path} {e.kind:?}")}",
+    );
+    try fs.rename("d/link", "d/moved");
+    println(try fs.read_link("d/moved"));
+    try fs.remove("d/moved");
+    println("{fs.exists("d/e/x.txt")} {(try fs.walk("d")).len()}");
+}
+
+fn patterns() -> () fails Error with Fs, Stdio {
+    for p in [
+        "g/a1.txt",
+        "g/a2.txt",
+        "g/b.md",
+        "g/.hidden",
+        "g/s/a1.txt",
+        "g/s/t/é.txt",
+        "g/.h/a1.txt",
+        "g/s/[x].txt",
+    ].map(fn(t) => Path.new(t)) {
+        try fs.create_dir_all(p.parent() ?? "");
+        try fs.write_str(p, "");
+    }
+    try fs.create_link("s", at: "g/to-s");
+    for p in [
+        "g/*.txt",
+        "g/a?.txt",
+        "g/a[2-9].txt",
+        "g/a[!2-9].txt",
+        "g/[ab]*",
+        "g/*",
+        "g/.*",
+        "g/**/a1.txt",
+        "g/**/**/a1.txt",
+        "g/**",
+        "g/s/t/?.txt",
+        "g/*/a1.txt",
+        "g/b.md",
+        "g/no",
+        "no/*",
+        "g/b.md/*",
+        "**/t",
+        "g/s/[[]x].txt",
+        "",
+        "g/a*1*t",
+        "./g/b*",
+    ] { println("{p:?}: {try fs.glob(p)}"); }
+    tell("open", Result.of(fn() => (try fs.glob("g/[a")).len()));
+    tell("empty", Result.of(fn() => (try fs.glob("g/[]")).len()));
+}
+
+fn temporary() -> () fails Error with Fs, Stdio {
+    val (a, b) = (try fs.temp_dir(), try fs.temp_dir());
+    println("{a.path() != b.path()} {a.path().is_absolute()} {(try fs.read_dir(a.path())).len()}");
+    try fs.create_dir_all(a.path() / "x/y");
+    try fs.write_str(a.path() / "x/y/z", "z");
+    val (at_a, at_b) = (a.path(), b.path());
+    try a.close();
+    println("{fs.exists(at_a)} {fs.exists(at_b)}");
+    val kept = b.keep();
+    println("{kept == at_b} {fs.exists(kept)}");
+    try fs.remove(kept);
+    val dropped = {
+        val c = try fs.temp_dir();
+        c.path()
+    };
+    println(fs.exists(dropped));
+}
+
+fn all() -> () fails Error with Fs, Stdio {
+    try places();
+    try links();
+    try patterns();
+    try temporary();
+    for p in ["a.txt", "d", "g", "round"] { try fs.remove_all(Path.new(p)); }
+}
+
+fn main() -> () fails Error with Fs, Stdio {
+    using Fs = MemFs.new() { try all(); }
+}

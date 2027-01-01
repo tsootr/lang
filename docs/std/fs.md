@@ -54,8 +54,12 @@ For files that fit in memory, these are all you need.
 | `fs.set_executable(p: Path, on: Bool) -> () fails FsError with Fs` | allows that a file is started as a program, for everybody who may read it, or for nobody |
 | `fs.read_dir(p: Path) -> List<DirEntry> fails FsError with Fs` | sorted by name |
 | `fs.walk(p: Path) -> List<DirEntry> fails FsError with Fs` | everything below `p`; a directory comes before what is in it, and links aren't followed |
-| `fs.glob(pattern: Str) -> List<Path> fails FsError with Fs` | `"migrations/*.sql"` |
-| `fs.temp_dir() -> TempDir fails FsError with Fs` | a new empty directory, deleted when the value is dropped |
+| `fs.glob(pattern: Str) -> List<Path> fails FsError with Fs` | the paths that fit `"migrations/*.sql"`, sorted ([below](#patterns-fsglob)) |
+| `fs.temp_dir() -> TempDir fails FsError with Fs` | a new empty directory, deleted when the value is dropped ([below](#temporary-directories-tempdir)) |
+| `fs.canonicalize(p: Path) -> Path fails FsError with Fs` | the absolute path without links, `.` and `..`; `p` must exist |
+| `fs.create_link(target: Path, at: Path) -> () fails FsError with Fs` | a symbolic link at `at` that leads to `target`, which needn't exist. A relative `target` starts at the directory of `at` |
+| `fs.read_link(p: Path) -> Path fails FsError with Fs` | where a link leads, as it was written; fails if `p` isn't a link |
+| `fs.link_metadata(p: Path) -> Metadata fails FsError with Fs` | like `metadata`, but of a link itself |
 
 A string literal can be given where a `Path` or `Bytes` is expected, as in the examples of this page. A `Str` in a variable is converted by a call: `fs.write(Path.new(name), text.to_bytes())`, or `fs.write_str(Path.new(name), text)`.
 
@@ -72,6 +76,8 @@ For large files and streaming. A `File` is closed when it is dropped; it is not 
 | `fn reader(own self) -> Reader` / `fn writer(own self) -> Writer<File>` | the file as a buffered stream ([io](io.md)); `finish` of a `Writer` gives the file back |
 | `fn sync(mut self) -> () fails FsError` | flushes to the disk |
 | `fn metadata(self) -> Metadata fails FsError` | size, kind and times of the open file |
+| `fn seek(mut self, to: SeekFrom) -> Int fails IoError` | moves to another place in the file; from the trait [`Seek`](io.md#seek). A file opened with `append` still writes at its end |
+| `fn set_len(mut self, n: Int) -> () fails FsError` | cuts the file off after `n` bytes, or fills it up with zeros. The position stays |
 
 A `File` also implements `Read` and `Write` ([io](io.md)), without a buffer for what is written. A file that is only written can't be created with `File.open`, and options that contradict each other, such as `read().truncate()`, make `open` fail with `FsError.Other`.
 
@@ -122,6 +128,70 @@ println(upload.starts_with("uploads"));             // rejected: it escapes
 ```
 
 The separator is `/` on every system.
+
+**Links.** `normalize` and `starts_with` only look at the text. If somebody else can create links below a directory, compare the results of `fs.canonicalize` instead:
+
+```tsootr
+fn is_inside(p: Path, dir: Path) -> Bool fails FsError with Fs {
+    (try fs.canonicalize(p)).starts_with(try fs.canonicalize(dir))
+}
+
+try fs.create_dir_all("shared");
+try fs.write_str("secret.txt", "42");
+try fs.create_link("../secret.txt", at: "shared/notes.txt");
+println(Path.new("shared/notes.txt").starts_with("shared"));
+println(try is_inside("shared/notes.txt", "shared"));
+// Output:
+// true
+// false
+```
+
+## Patterns: `fs.glob`
+
+| In a pattern | Fits |
+|---|---|
+| `*` | any text in one part of a path, also none |
+| `?` | one character |
+| `[abc]`, `[a-z]`, `[!a-z]` | one of these characters; one that isn't among them |
+| `**`, as a whole part | any number of directories, also none |
+| everything else | itself |
+
+```tsootr
+for p in ["src/main.tsr", "src/web/page.tsr", "src/web/.draft.tsr", "src/notes.md"] {
+    try fs.create_dir_all(Path.new(p).parent() ?? "");
+    try fs.write_str(Path.new(p), "");
+}
+println(try fs.glob("src/*.tsr"));
+println(try fs.glob("src/**/*.tsr"));
+// Output:
+// [src/main.tsr]
+// [src/main.tsr, src/web/page.tsr]
+```
+
+1. A name that starts with `.` fits only a part that starts with `.` too.
+2. `**` doesn't follow links. At the end of a pattern it fits everything below.
+3. No match is an empty list. A directory that is missing or can't be read has no matches either.
+4. A `[` without its `]` is an error, `FsError.Other`. To use a name from outside in a pattern, don't: read the directory instead, and compare the names.
+
+## Temporary directories: `TempDir`
+
+| Signature | Description |
+|---|---|
+| `fn path(self) -> Path` | where it is |
+| `fn keep(own self) -> Path` | gives the path, and doesn't delete the directory |
+| `fn close(own self) -> () fails FsError with Fs` | deletes it now, and says whether that failed. Dropping it can't report that |
+
+```tsootr
+val path = {
+    val dir = try fs.temp_dir();
+    try fs.write_str(dir.path() / "part.txt", "half done");
+    dir.path()
+};
+println(fs.exists(path));
+// Output: false
+```
+
+The directory has a new name in the directory that the system has for this (`TMPDIR`, or `/tmp`), and only the user of this program can open it. It stays when the process ends without unwinding, as after `exit`.
 
 ## `Metadata` and `DirEntry`
 
@@ -180,6 +250,11 @@ Another file system implements these methods. The trait builds the other functio
 | `fn remove(self, p: Path) -> () fails FsError` | a file, a link or an empty directory |
 | `fn create_dir(self, p: Path) -> () fails FsError` | one directory |
 | `fn set_executable(self, p: Path, on: Bool) -> () fails FsError` | whether a file can be started as a program; without it, this always fails |
+| `fn create_link(self, target: Path, at: Path) -> () fails FsError` | a symbolic link; without it, this always fails |
+| `fn read_link(self, p: Path) -> Path fails FsError` | where a link leads; without it, this always fails |
+| `fn link_metadata(self, p: Path) -> Metadata fails FsError` | of a link itself; without it, the same as `metadata` |
+| `fn canonicalize(self, p: Path) -> Path fails FsError` | the path without links; without it, they are followed one by one, and a relative path stays relative |
+| `fn create_temp_dir(self) -> Path fails FsError` | the new directory of `fs.temp_dir`; without it, a directory below `/tmp` |
 
 The `File` that `open` returns is made with `File.over(h)`, where `h` implements `FileHandle`:
 
@@ -190,6 +265,8 @@ trait FileHandle: Send {
     fn write(self, data: Bytes) -> () fails IoError;     // all of `data`
     fn sync(self) -> () fails FsError;
     fn metadata(self) -> Metadata fails FsError;
+    fn seek(self, to: SeekFrom) -> Int fails IoError;
+    fn set_len(self, n: Int) -> () fails FsError;
 }
 ```
 
@@ -210,7 +287,7 @@ test "templates are loaded by name" {
 }
 ```
 
-Its times are exact too: each change happens one second after the one before, starting at 1970-01-01T00:00:01Z.
+It has links too, but no current directory: `fs.canonicalize` leaves a relative path relative. Its times are exact: each change happens one second after the one before, starting at 1970-01-01T00:00:01Z.
 
 ## See also
 

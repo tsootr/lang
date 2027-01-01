@@ -69,6 +69,53 @@ export capability trait Fs {
         fail .Other(path: p.copy(), detail: "this file system has no programs");
     }
 
+    /// Creates a symbolic link at `at` that leads to `target`.
+    fn create_link(self, target: Path, at: Path) -> () fails FsError {
+        fail .Other(path: at.copy(), detail: "this file system has no links");
+    }
+
+    /// Where a symbolic link leads.
+    fn read_link(self, p: Path) -> Path fails FsError {
+        fail .Other(path: p.copy(), detail: "this file system has no links");
+    }
+
+    /// Like `metadata`, but of a link itself.
+    fn link_metadata(self, p: Path) -> Metadata fails FsError => try self.metadata(p);
+
+    /// A new empty directory for temporary files.
+    fn create_temp_dir(self) -> Path fails FsError {
+        val dir = Path.new("/tmp");
+        try self.create_dir_all(dir);
+        mut n = 0;
+        loop {
+            val p = dir / "tsootr-{n}";
+            self.create_dir(p) catch {
+                .AlreadyExists(..) => {
+                    n += 1;
+                    continue;
+                }
+                e => fail e,
+            };
+            return p;
+        }
+    }
+
+    /// The path of the same thing without links, `.` and `..`. Where there is
+    /// no current directory, a relative path stays relative.
+    fn canonicalize(self, p: Path) -> Path fails FsError => try without_links(self, p);
+
+    /// The paths that fit `pattern`, sorted.
+    fn glob(self, pattern: Str) -> List<Path> fails FsError {
+        val parts = try parts_of(pattern);
+        mut found: List<Path> = [];
+        val start = Path.new(if pattern.starts_with("/") { "/" } else { "" });
+        if !parts.is_empty() { add_fitting(self, start, parts, &found); }
+        found.sort();
+        // With several `**`, one path can fit in several ways.
+        found.dedup();
+        found
+    }
+
     /// The whole file.
     fn read(self, p: Path) -> Bytes fails FsError {
         mut file = try self.open(p, OpenOptions.new().read());
@@ -184,6 +231,41 @@ export capability trait Fs {
     }
 }
 
+/// How many links one path can lead through, as in Linux.
+val MOST_LINKS: Int = 40;
+
+/// The path of what `p` names, without links, `.` and `..`.
+fn without_links<F: Fs>(files: F, p: Path) -> Path fails FsError {
+    mut out = Path.new(if p.is_absolute() { "/" } else { "" });
+    mut left = p.components().reversed();
+    mut links = 0;
+    while left.pop() is some(part) {
+        if part == "." { continue; }
+        if part == ".." {
+            out = (out / "..").normalize();
+            if out.to_str() == "." { out = Path.new(""); }
+            continue;
+        }
+        val next = out / part;
+        val found = try files.link_metadata(next);
+        if found.kind == .Symlink {
+            links += 1;
+            if links > MOST_LINKS {
+                fail .Other(path: p.copy(), detail: "too many levels of symbolic links");
+            }
+            val target = try files.read_link(next);
+            if target.is_absolute() { out = Path.new("/"); }
+            left.extend(target.components().reversed());
+            continue;
+        }
+        if found.kind != .Dir && !left.is_empty() {
+            fail .Other(path: p.copy(), detail: "not a directory");
+        }
+        out = next;
+    }
+    if out.to_str().is_empty() { Path.new(".") } else { out }
+}
+
 fn failed(p: Path, e: IoError) -> FsError => FsError.Other(path: p.copy(), detail: "{e}");
 
 /// The whole file.
@@ -260,3 +342,54 @@ export fn read_dir(p: Path) -> List<DirEntry> fails FsError with Fs => try Fs.re
 
 /// Everything below a directory.
 export fn walk(p: Path) -> List<DirEntry> fails FsError with Fs => try Fs.walk(p);
+
+/// The paths that fit a pattern such as `migrations/*.sql`, sorted.
+export fn glob(pattern: Str) -> List<Path> fails FsError with Fs => try Fs.glob(pattern);
+
+/// The absolute path of `p` without links, `.` and `..`.
+export fn canonicalize(p: Path) -> Path fails FsError with Fs => try Fs.canonicalize(p);
+
+/// Creates a symbolic link at `at` that leads to `target`.
+export fn create_link(target: Path, at: Path) -> () fails FsError with Fs {
+    try Fs.create_link(target, at);
+}
+
+/// Where a symbolic link leads, as it was written.
+export fn read_link(p: Path) -> Path fails FsError with Fs => try Fs.read_link(p);
+
+/// Like `metadata`, but of a link itself.
+export fn link_metadata(p: Path) -> Metadata fails FsError with Fs => try Fs.link_metadata(p);
+
+/// A new empty directory, which is deleted when the value is dropped.
+export fn temp_dir() -> TempDir fails FsError with Fs {
+    TempDir { place: some(try Fs.create_temp_dir()) }
+}
+
+/// A directory that is deleted with everything in it when the value is
+/// dropped.
+export opaque struct TempDir {
+    /// Empty once nothing is to be deleted any more.
+    place: Option<Path>,
+}
+
+impl TempDir {
+    /// Where it is.
+    fn path(self) -> Path => self.place.copy() ?? unreachable();
+
+    /// Gives the path, and doesn't delete the directory.
+    fn keep(own self) -> Path {
+        mut this = self;
+        this.place.take() ?? unreachable()
+    }
+
+    /// Deletes the directory now.
+    fn close(own self) -> () fails FsError with Fs {
+        try Fs.remove_all(self.keep());
+    }
+}
+
+impl Drop for TempDir with Fs {
+    fn drop(mut self) -> () {
+        if self.place.take() is some(p) { Fs.remove_all(p) catch {}; }
+    }
+}

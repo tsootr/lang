@@ -7,12 +7,15 @@ What changed in the language, the standard library and the compiler, for each [v
 ### Broken
 
 - Other programs have a module of their own, [std/process](docs/std/process.md). `Command`, `Output`, `Child`, `ChildInput`, `ChildHandle`, `Streams`, `ProcessError` and the capability `Programs` are there, and not in `std/os` any more ([R1004](docs/rules/R1004.md)). To change a program, import them from `std/process`.
-- An implementation of `ChildHandle` also needs `try_wait` and `signal`.
+- An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`.
 
 ### Standard library
 
 - <code>shell"…"</code> of [std/process](docs/std/process.md) writes a `Command` as in a shell, without one: it is split into arguments during compilation, and a value is never split.
 - `Child.try_wait` asks whether a program has ended, and `Child.signal` sends it a signal.
+- Files have a position: the trait `Seek` of [std/io](docs/std/io.md#seek), and `File.set_len`.
+- [std/fs](docs/std/fs.md) has symbolic links (`create_link`, `read_link`, `link_metadata`, `canonicalize`), patterns (`glob`) and temporary directories (`temp_dir`). `MemFs` has them too.
+- The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 
 ## 0.0.2
 
