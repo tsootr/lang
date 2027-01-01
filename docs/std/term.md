@@ -12,7 +12,7 @@ Everything goes through `Stdio` ([io](io.md)), so tests capture the output and s
 The examples use the `UserRepo` and `Orders` capabilities of [fixtures/term.tsr](fixtures/term.tsr).
 
 ```tsootr
-import std/crypto.{password};
+import std/crypto/password;
 
 fn create_user(email: Str, admin: Bool, yes: Bool) -> () fails Error with Stdio, UserRepo, Rand {
     if admin && !yes {

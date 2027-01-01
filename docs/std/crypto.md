@@ -47,7 +47,7 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | a checksum or content id | `sha256` | not for passwords |
 | the same for very large data | `blake3` | faster than `sha256`, but fewer other programs know it |
 | compare secrets | `crypto.equal` | takes the same time whether or not they match |
-| store a password | `password.hash`, `password.verify` (*planned*) | argon2id; never a plain hash |
+| store a password | `password.hash`, `password.verify` | argon2id; never a plain hash |
 | encrypt data that is stored | `aead.encrypt`, `aead.decrypt` | XChaCha20-Poly1305 |
 | signed tokens for other services | `jwt.sign`, `jwt.verify` (*planned*) | short-lived, with an expiry; HS256 between your own services, Ed25519 or ES256 when others verify |
 | two-factor codes from an authenticator app | `totp.new_secret`, `totp.verify` (*planned*) | 6 digits, 30 seconds |
@@ -135,18 +135,9 @@ println(ct.select(ct.less(3, 5), 10, 20));
 
 ## Passwords
 
-*Planned.*
+Never store a password, only a hash of it. `password.hash` uses argon2id, which is slow on purpose: somebody who steals the database has to spend the same time and memory on every guess.
 
-| Signature | Description |
-|---|---|
-| `password.hash(plain: Str) -> PasswordHash with Rand` | argon2id with recommended parameters and a random salt |
-| `password.verify(plain: Str, hash: PasswordHash) -> Bool` | constant time |
-| `password.needs_rehash(hash: PasswordHash) -> Bool` | `true` if the hash used older parameters: rehash at the next login |
-| `PasswordHash.parse(s: Str) -> PasswordHash fails CryptoError` | from the stored text form |
-
-`PasswordHash` stores as a string (`$argon2id$v=19$…`) and is redacted in `Show`/`Debug`.
-
-```tsootr fragment
+```tsootr
 import std/crypto/password;
 import std/crypto/password.{PasswordHash};
 
@@ -158,25 +149,78 @@ variant AuthError {
     WrongPassword,
 }
 
-fn register(email: Str, plain: Str) -> User with Rand {
-    val hash = password.hash(plain);                // argon2id with a random salt
-    User { email: email, password_hash: hash }
-}
-
-fn login(user: User, plain: Str) -> Str fails AuthError with Rand {
-    if !password.verify(plain, user.password_hash) { fail .WrongPassword; }
+fn login(user: Option<User>, plain: Str) -> Str fails AuthError with Rand {
+    val right = match user {
+        some(u) => password.verify(plain, u.password_hash),
+        // Takes as long as `verify`, so the time doesn't tell who has an account.
+        none => password.refuse(plain),
+    };
+    if !right { fail .WrongPassword; }
     token.url_safe(32)                              // the new session id
 }
 
-val ada = register("ada@example.com", "correct horse battery");
-println((try login(ada, "correct horse battery")).len());
-println(login(ada, "guess") catch { e => "{e}" });
-println("{ada.password_hash}");                    // hashes are redacted when shown
+val hash = password.hash("correct horse battery");  // with a random salt
+println("{hash}");                                  // hashes are hidden when shown
+val ada = User { email: "ada@example.com", password_hash: hash };
+println((try login(some(ada), "correct horse battery")).len());
+println(login(none, "guess") catch { e => "{e}" });
 // Output:
+// ***
 // 43
 // wrong email or password
-// ***
 ```
+
+| Signature | Description |
+|---|---|
+| `password.hash(plain: Str) -> PasswordHash with Rand` | the hash, with a random salt of 16 bytes |
+| `password.verify(plain: Str, hash: PasswordHash) -> Bool` | whether it is the password of this hash |
+| `password.refuse(plain: Str) -> Bool` | always `false`, after the time that `verify` takes with a hash of today. For a login with an unknown name |
+| `password.needs_rehash(hash: PasswordHash) -> Bool` | whether the hash is weaker than one that `password.hash` makes today |
+| `PasswordHash.parse(s: Str) -> PasswordHash fails CryptoError` | from the text in the database; fails with `.BadHash` |
+| `fn reveal(self) -> Str` | the text for the database, such as `$argon2id$v=19$m=19456,t=2,p=1$…` |
+
+**What it costs:** each call of `hash`, `verify` and `refuse` uses 19 MiB of memory, two passes over it and one thread. These are the values that OWASP recommends. It keeps one processor busy for about a tenth of a second. In a debug build, it can take a second.
+
+**Limit how many run at once.** Otherwise, a hundred logins at the same time need 2 GB. A [`Semaphore`](sync.md) with as many permits as there are processors is enough, together with a limit on the attempts for each account:
+
+```tsootr fragment
+import std/sync.{Semaphore};
+
+val logins = Semaphore.new(os.cpus());
+val right = logins.acquire(fn() => password.verify(plain, user.password_hash));
+```
+
+**The text has the usual form,** which other programs and languages write too. `verify` uses the values in it, so hashes from elsewhere and older ones keep working. They must be of argon2id, and within these limits, because whoever can write to the database could otherwise use up the memory of the server:
+
+| Value | Limits |
+|---|---|
+| memory (`m`) | 8 KiB for each lane to 256 MiB |
+| passes (`t`) | 1 to 16 |
+| lanes (`p`) | 1 to 16. They are calculated one after the other |
+| salt, hash | 8 to 64 bytes, 16 to 64 bytes |
+
+**To make old hashes stronger,** hash the password again after a successful login, the only time when the program knows it:
+
+```tsootr
+// From an older program, which used less memory.
+val stored = "$argon2id$v=19$m=8192,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$Qd/uPU2dNuqz/ljLQKUryhqKULDfO/egRNHbpCY1GDk";
+mut hash = try stored.parse<PasswordHash>();
+val plain = "correct horse battery";
+if password.verify(plain, hash) && password.needs_rehash(hash) {
+    hash = password.hash(plain);                    // store `hash.reveal()`
+}
+println(hash.reveal().starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+// Output:
+// true
+```
+
+`needs_rehash` is `true` if the hash has less memory, fewer passes, a shorter salt or a shorter result.
+
+**Every character counts.** A password may have any length, and nothing is cut off or changed. The same letter can have several forms in Unicode, such as `é` as one or as two characters, and these are different passwords.
+
+**Timing:** the comparison takes the same time wherever the first difference is. Argon2id itself reads memory at places that depend on the password in its later part. That belongs to the algorithm, and makes guessing with special hardware expensive.
+
+`PasswordHash` is shown as `***`, also by `Debug`, and can't be written as JSON. There is no `==` for it: two hashes of the same password differ.
 
 ## Encryption
 
@@ -340,7 +384,7 @@ Everything in this module is written in Tsootr. The few processor instructions i
 
 ## Errors
 
-`CryptoError` has `DecryptFailed` and `InvalidKey`. The rest is *planned*.
+`CryptoError` has `DecryptFailed`, `InvalidKey` and `BadHash`. The rest is *planned*.
 
 ```tsootr fragment
 // declared in std/crypto
@@ -352,8 +396,8 @@ variant CryptoError {
     @{ msg: "invalid key: {reason}" }
     InvalidKey(reason: Str),
 
-    @{ msg: "invalid password hash format" }
-    BadHash,
+    @{ msg: "invalid password hash: {reason}" }
+    BadHash(reason: Str),
 }
 
 @derive(Error, Problem, Debug)

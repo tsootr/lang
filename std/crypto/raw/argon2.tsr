@@ -1,0 +1,238 @@
+// Argon2id (RFC 9106), version 1.3.
+
+/// The numbers of 64 bits in a block of 1 KiB.
+val WORDS: Int = 128;
+
+/// What one hash costs.
+@derive(Copy, Eq)
+export(package) struct Argon2Cost {
+    /// In KiB, at least 8 for each lane.
+    memory: Int,
+    passes: Int,
+    lanes: Int,
+}
+
+/// Where a block is: its pass, its quarter of the lane, the lane, and the place in the quarter.
+@derive(Copy)
+struct Place { pass: Int, slice: Int, lane: Int, index: Int }
+
+/// The hash with `size` bytes, at least 4. The lanes are calculated one after the other.
+export(package) fn argon2id(plain: Bytes, salt: Bytes, cost: Argon2Cost, size: Int) -> Bytes {
+    val quarter = cost.memory / (4 * cost.lanes);
+    mut first = BytesBuilder.new();
+    for n in [cost.lanes, size, cost.memory, cost.passes, 0x13, 2, plain.len()] {
+        first.put_u32_le(UInt32(n));
+    }
+    first.write(plain);
+    first.put_u32_le(UInt32(salt.len()));
+    first.write(salt);
+    // No secret and no context.
+    first.put_u64_le(0);
+    val seed = blake2b(first.finish(), size: 64);
+
+    mut starts = BytesBuilder.with_capacity(2 * 8 * WORDS * cost.lanes);
+    for lane in 0..cost.lanes {
+        for i in 0..2 {
+            mut b = BytesBuilder.with_capacity(72);
+            b.write(seed);
+            b.put_u32_le(UInt32(i));
+            b.put_u32_le(UInt32(lane));
+            starts.write(long_blake2b(b.finish(), size: 8 * WORDS));
+        }
+    }
+    val last = argon2_memory(starts.finish(), quarter, cost.passes, cost.lanes);
+    long_blake2b(last, size)
+}
+
+/// Fills the memory, which begins with two blocks for each lane, and returns the sum of the last
+/// blocks. The interpreter of `bootstrap` has its own version, because it would take minutes.
+@builtin
+fn argon2_memory(starts: Bytes, quarter: Int, passes: Int, lanes: Int) -> Bytes {
+    val length = 4 * quarter;
+    val cost = Argon2Cost { memory: length * lanes, passes, lanes };
+    mut memory: List<UInt64> = List.filled(0, cost.memory * WORDS);
+    for lane in 0..lanes {
+        for w in 0..2 * WORDS {
+            memory[lane * length * WORDS + w] = starts.u64_le(8 * (2 * lane * WORDS + w));
+        }
+    }
+    for pass in 0..passes {
+        for slice in 0..4 {
+            for lane in 0..lanes {
+                fill_quarter(&memory, Place { pass, slice, lane, index: 0 }, cost, quarter);
+            }
+        }
+    }
+    mut out = BytesBuilder.with_capacity(8 * WORDS);
+    for w in 0..WORDS {
+        mut x: UInt64 = 0;
+        for lane in 0..lanes { x ^= memory[((lane + 1) * length - 1) * WORDS + w]; }
+        out.put_u64_le(x);
+    }
+    out.finish()
+}
+
+/// A hash of any length.
+fn long_blake2b(data: Bytes, size: Int) -> Bytes {
+    mut start = BytesBuilder.with_capacity(data.len() + 4);
+    start.put_u32_le(UInt32(size));
+    start.write(data);
+    mut part = blake2b(start.finish(), size: size.min(64));
+    if size <= 64 { return part; }
+    mut out = BytesBuilder.with_capacity(size);
+    mut left = size;
+    while left > 64 {
+        out.write(part.slice(0..32));
+        left -= 32;
+        part = blake2b(part, size: left.min(64));
+    }
+    out.write(part);
+    out.finish()
+}
+
+/// Calculates the blocks of a quarter of a lane.
+fn fill_quarter(mut memory: List<UInt64>, start: Place, cost: Argon2Cost, quarter: Int) -> () {
+    val Place { pass, slice, lane, .. } = start;
+    val length = 4 * quarter;
+    // In the first half of the first pass, the places don't depend on the password.
+    val fixed = pass == 0 && slice < 2;
+    mut input: [UInt64; 128] = [0; 128];
+    input[0] = UInt64(pass);
+    input[1] = UInt64(lane);
+    input[2] = UInt64(slice);
+    input[3] = UInt64(cost.memory);
+    input[4] = UInt64(cost.passes);
+    input[5] = 2;
+    mut places: [UInt64; 128] = [0; 128];
+    val skipped = if pass == 0 && slice == 0 { 2 } else { 0 };
+    for index in skipped..quarter {
+        if fixed && (index % WORDS == 0 || index == skipped) {
+            input[6] += 1;
+            places = input;
+            mix_block(&places);
+            mix_block(&places);
+        }
+        val at = lane * length + slice * quarter + index;
+        val before = if slice == 0 && index == 0 { at + length - 1 } else { at - 1 };
+        val chosen = if fixed { places[index % WORDS] } else { memory[before * WORDS] };
+        val other = other_block(chosen, Place { pass, slice, lane, index }, cost, quarter);
+        mut x: [UInt64; 128] = [0; 128];
+        for w in 0..WORDS { x[w] = memory[before * WORDS + w] ^ memory[other * WORDS + w]; }
+        mix_block(&x);
+        // Later passes keep what was there.
+        if pass == 0 {
+            for w in 0..WORDS { memory[at * WORDS + w] = x[w]; }
+        } else {
+            for w in 0..WORDS { memory[at * WORDS + w] ^= x[w]; }
+        }
+    }
+}
+
+/// The block that `chosen` stands for: one that is finished, more often a later one.
+fn other_block(chosen: UInt64, p: Place, cost: Argon2Cost, quarter: Int) -> Int {
+    val length = 4 * quarter;
+    val lane = if p.pass == 0 && p.slice == 0 { p.lane } else { Int(chosen >> 32) % cost.lanes };
+    val finished = if p.pass == 0 { p.slice * quarter } else { length - quarter };
+    val count = if lane == p.lane {
+        finished + p.index - 1
+    } else if p.index == 0 {
+        finished - 1
+    } else {
+        finished
+    };
+    val x = chosen & 0xFFFF_FFFF;
+    val back = UInt64(count) * (x * x >> 32) >> 32;
+    val first = if p.pass == 0 || p.slice == 3 { 0 } else { (p.slice + 1) * quarter };
+    lane * length + (first + count - 1 - Int(back)) % length
+}
+
+/// Mixes a block, and adds what it was before.
+fn mix_block(mut x: [UInt64; 128]) -> () {
+    val before = x;
+    for k in 0..8 {
+        val s = 16 * k;
+        mix_row(
+            &x,
+            [
+                s,
+                s + 1,
+                s + 2,
+                s + 3,
+                s + 4,
+                s + 5,
+                s + 6,
+                s + 7,
+                s + 8,
+                s + 9,
+                s + 10,
+                s + 11,
+                s + 12,
+                s + 13,
+                s + 14,
+                s + 15,
+            ],
+        );
+    }
+    for k in 0..8 {
+        val s = 2 * k;
+        mix_row(
+            &x,
+            [
+                s,
+                s + 1,
+                s + 16,
+                s + 17,
+                s + 32,
+                s + 33,
+                s + 48,
+                s + 49,
+                s + 64,
+                s + 65,
+                s + 80,
+                s + 81,
+                s + 96,
+                s + 97,
+                s + 112,
+                s + 113,
+            ],
+        );
+    }
+    for w in 0..WORDS { x[w] ^= before[w]; }
+}
+
+/// A round of BLAKE2b without data on 16 words at these places.
+fn mix_row(mut x: [UInt64; 128], i: [Int; 16]) -> () {
+    mix_four(&x, i[0], i[4], i[8], i[12]);
+    mix_four(&x, i[1], i[5], i[9], i[13]);
+    mix_four(&x, i[2], i[6], i[10], i[14]);
+    mix_four(&x, i[3], i[7], i[11], i[15]);
+    mix_four(&x, i[0], i[5], i[10], i[15]);
+    mix_four(&x, i[1], i[6], i[11], i[12]);
+    mix_four(&x, i[2], i[7], i[8], i[13]);
+    mix_four(&x, i[3], i[4], i[9], i[14]);
+}
+
+/// Every sum has twice the product of the low halves added. Products are what makes special hardware
+/// expensive. Written out, because calls take long in a debug build.
+fn mix_four(mut x: [UInt64; 128], ia: Int, ib: Int, ic: Int, id: Int) -> () {
+    mut a = x[ia];
+    mut b = x[ib];
+    mut c = x[ic];
+    mut d = x[id];
+    a = a +% b +% ((a & 0xFFFF_FFFF) *% (b & 0xFFFF_FFFF) << 1);
+    d ^= a;
+    d = d >> 32 | d << 32;
+    c = c +% d +% ((c & 0xFFFF_FFFF) *% (d & 0xFFFF_FFFF) << 1);
+    b ^= c;
+    b = b >> 24 | b << 40;
+    a = a +% b +% ((a & 0xFFFF_FFFF) *% (b & 0xFFFF_FFFF) << 1);
+    d ^= a;
+    d = d >> 16 | d << 48;
+    c = c +% d +% ((c & 0xFFFF_FFFF) *% (d & 0xFFFF_FFFF) << 1);
+    b ^= c;
+    b = b >> 63 | b << 1;
+    x[ia] = a;
+    x[ib] = b;
+    x[ic] = c;
+    x[id] = d;
+}
