@@ -180,7 +180,7 @@ A logging call never fails or panics because of a sink. When `Sink.write` fails:
 
 ### Flushing
 
-Some sinks hold records in memory before writing them, to write fewer, larger chunks. `log.flush()` asks every sink to write out what it holds. The runtime also flushes when the `Logger` is dropped, when `main` returns or fails, and before the process ends after a panic. It does not flush on `exit(code)`, which ends the process at once ([os](os.md#exiting)): call `log.flush()` first.
+Some sinks hold records in memory before writing them, to write fewer, larger chunks. `log.flush()` asks every sink to write out what it holds. The runtime also flushes when the `Logger` is dropped, when `main` returns or fails, and before the process ends after a panic. It does not flush on `exit(code)`, which ends the process at once ([os](os.md#this-process)): call `log.flush()` first.
 
 ## Sinks
 
@@ -318,14 +318,14 @@ Processors run in the order they were added, and a dropped record goes to no pro
 
 Any type can be a processor, a formatter or a sink by implementing the trait. Three short examples.
 
-A processor that adds the host name to every record. The host name is read once, when the processor is created ([os](os.md#exiting)):
+A processor that adds the host name to every record. The host name is read once, when the processor is created ([os](os.md#environment-env-capability-env)):
 
 ```tsootr
 # import std/log.{Field, Keep, Processor, Record};
 struct HostProcessor { host: Str }
 
 impl HostProcessor {
-    fn new() -> HostProcessor => HostProcessor { host: os.hostname() };
+    fn new() -> HostProcessor with Env => HostProcessor { host: os.hostname() };
 }
 
 impl Processor for HostProcessor {

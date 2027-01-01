@@ -7,7 +7,7 @@ What changed in the language, the standard library and the compiler, for each [v
 ### Broken
 
 - Other programs have a module of their own, [std/process](docs/std/process.md). `Command`, `Output`, `Child`, `ChildInput`, `ChildHandle`, `Streams`, `ProcessError` and the capability `Programs` are there, and not in `std/os` any more ([R1004](docs/rules/R1004.md)). To change a program, import them from `std/process`.
-- An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`.
+- An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`. One of `Env` needs `hostname`, and one of `Process` needs `pid` and `cpus`.
 
 ### Standard library
 
@@ -15,6 +15,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - `Child.try_wait` asks whether a program has ended, and `Child.signal` sends it a signal.
 - Files have a position: the trait `Seek` of [std/io](docs/std/io.md#seek), and `File.set_len`.
 - [std/fs](docs/std/fs.md) has symbolic links (`create_link`, `read_link`, `link_metadata`, `canonicalize`), patterns (`glob`) and temporary directories (`temp_dir`). `MemFs` has them too.
+- [std/os](docs/std/os.md) tells the name of the computer (`hostname`), the number of the process (`pid`) and how many CPUs it may use (`cpus`). `FakeProcess` of [std/testing](docs/std/testing.md#fakes) stands in for `Process`: a test sends the signals.
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 
 ## 0.0.2

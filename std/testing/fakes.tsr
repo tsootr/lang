@@ -494,11 +494,11 @@ fn example_fs() -> MemFs => MemFs.new();
 
 /// An environment with these variables and arguments. The program is `app`,
 /// and it was started in `/`.
-export opaque struct MapEnv { vars: Map<Str, Str>, args: List<Str> }
+export opaque struct MapEnv { vars: Map<Str, Str>, args: List<Str>, host: Str }
 
 impl MapEnv {
-    fn new(vars: Map<Str, Str> = [:], args: List<Str> = []) -> MapEnv {
-        MapEnv { vars: vars.copy(), args: args.copy() }
+    fn new(vars: Map<Str, Str> = [:], args: List<Str> = [], hostname: Str = "localhost") -> MapEnv {
+        MapEnv { vars: vars.copy(), args: args.copy(), host: hostname.copy() }
     }
 }
 
@@ -509,6 +509,7 @@ impl Env for MapEnv {
     fn program(self) -> Str => "app";
     fn cwd(self) -> Path => Path.new("/");
     fn home(self) -> Option<Path> => self.vars["HOME"].map(fn(p) => Path.new(p));
+    fn hostname(self) -> Str => self.host.copy();
 }
 
 /// The environment of a documentation example.
@@ -664,6 +665,60 @@ impl Rand for SeededRand {
 
 /// The random numbers of a documentation example.
 fn example_rand() -> SeededRand => SeededRand.new(0);
+
+/// A process whose signals a test sends. A copy is the same process.
+export opaque struct FakeProcess { state: SyncSharedPtr<Mutex<Heard>>, id: Int, cores: Int }
+
+/// The signals that nobody took yet, and the tasks that wait for some.
+struct Heard { arrived: List<Signal>, waiting: List<(List<Signal>, Sender<()>)> }
+
+impl FakeProcess {
+    fn new(pid: Int = 1, cpus: Int = 1) -> FakeProcess => FakeProcess {
+        state: SyncSharedPtr.new(Mutex.new(Heard { arrived: [], waiting: [] })),
+        id: pid,
+        cores: cpus,
+    };
+
+    /// Sends it a signal, which waits until the program asks for it. Several of
+    /// the same kind that nobody took yet count as one.
+    fn send(self, s: Signal) -> () {
+        self.state.lock(fn(mut h) => {
+            if !h.arrived.contains(s) { h.arrived.push(s); }
+            // Each of them looks whether the signal is still there. So it isn't lost
+            // when one was cancelled.
+            for (kinds, wake) in h.waiting {
+                if kinds.contains(s) { wake.try_send(()) catch { _ => {} }; }
+            }
+            h.waiting = h.waiting.filter(fn(w) => !w.0.contains(s));
+        });
+    }
+}
+
+impl Copy for FakeProcess {
+    fn copy(self) -> Self => FakeProcess { state: self.state, id: self.id, cores: self.cores };
+}
+
+impl Process for FakeProcess {
+    fn exit(self, code: Int) -> Never => panic("the program ended with the code {code}");
+
+    fn next_signal(self, kinds: List<Signal>) -> Signal {
+        assert(!kinds.is_empty(), "`next_signal` needs a kind of signals");
+        loop {
+            val (wake, woken) = channel<()>(capacity: 1);
+            val found = self.state.lock(fn(mut h) {
+                val at = h.arrived.position(fn(s) => kinds.contains(s));
+                if at is some(i) { return some(h.arrived.remove(i)); }
+                h.waiting.push((kinds.copy(), wake.copy()));
+                none
+            });
+            if found is some(s) { return s; }
+            _ = woken.recv();
+        }
+    }
+
+    fn pid(self) -> Int => self.id;
+    fn cpus(self) -> Int => self.cores;
+}
 
 /// Programs that don't exist, for `Command`. A copy is the same programs.
 export opaque struct FakePrograms { state: SyncSharedPtr<Mutex<Known>> }

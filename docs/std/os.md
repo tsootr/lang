@@ -35,6 +35,7 @@ Guide: [12 — The standard capabilities](https://github.com/tsootr/book/blob/ma
 | `env.program() -> Str with Env` | the program name as invoked; under `tsootr run`, the name of the package |
 | `env.cwd() -> Path with Env` | the directory the process was started in |
 | `env.home() -> Option<Path> with Env` | the user's home directory, if there is one |
+| `os.hostname() -> Str with Env` | the name of the computer in its network |
 
 Arguments and the directory are given as text: bytes that aren't UTF-8 become `\u{fffd}`. A variable whose name or value isn't UTF-8 is left out.
 
@@ -59,7 +60,6 @@ The real implementation uses the operating system's cryptographically secure gen
 | Signature | Description |
 |---|---|
 | `os.next_signal(kinds: List<Signal>) -> Signal with Process` | waits for the next of the listed signals |
-| `os.signals(kinds: List<Signal>) -> Receiver<Signal> with Process` | delivers the listed signals on a channel |
 | `variant Signal { Interrupt, Terminate, Hangup, User1, User2 }` | the signals a program can listen for: Ctrl-C, a request to stop, a lost terminal (often used for "reload"), two left to the program |
 
 ```tsootr no_run
@@ -81,16 +81,41 @@ fn main() -> () {
 4. `os.next_signal` panics when the list is empty.
 5. The interpreter doesn't hear signals. They end `tsootr run` at once, also when a task waits for them.
 
+To wait for a signal and for something else at once, a task passes the signals on to a channel, and `select` does the rest:
+
+```tsootr no_run
+import std/os;
+import std/os.{Signal};
+
+fn main() -> () {
+    val (tx, signals) = channel<Signal>(capacity: 1);
+    scope {
+        val listener = spawn {
+            loop { tx.send(os.next_signal([.Hangup, .Terminate])) catch { _ => break }; }
+        };
+        loop {
+            select {
+                s = signals.recv() => match s {
+                    some(.Hangup) => println("reads the configuration again"),
+                    _ => break,
+                },
+                after(30s) => println("looks for work"),
+            }
+        }
+        listener.cancel();                          // otherwise the scope waits for it
+    }
+}
+```
+
 The HTTP server already handles `Interrupt` and `Terminate` (graceful shutdown); listen for signals yourself only for custom behaviour, such as reloading configuration on `Hangup`.
 
-## Exiting
+## This process
 
 | Signature | Description |
 |---|---|
 | `exit(code: Int) -> Never with Process` | ends the process **without** unwinding: `defer` and `Drop` don't run; prefer returning from `main`. Systems keep the lowest 8 bits of `code` |
-| `os.pid() -> Int` | the process id |
-| `os.hostname() -> Str` | the machine's name |
-| `os.cpus() -> Int` | logical CPUs available to the process |
+| `os.pid() -> Int with Process` | the number of the process, as `kill` and a PID file use it |
+| `os.cpus() -> Int with Process` | how many logical CPUs the process may use, at least 1: a limit set with `taskset` or for a container's CPU set counts, a limit of its CPU time doesn't |
 
 `main` returning normally exits with code 0, a failure from `main` with code 1, and a panic with code 101 ([runtime](../rules/README.md#runtime--the-end-of-a-program)).
 
@@ -98,7 +123,8 @@ The HTTP server already handles `Interrupt` and `Terminate` (graceful shutdown);
 
 | Capability | Fake |
 |---|---|
-| `Env` | `MapEnv.new(vars: ["PORT": "9000"], args: ["--verbose"])` |
+| `Env` | `MapEnv.new(vars: ["PORT": "9000"], args: ["--verbose"], hostname: "web-1")` |
+| `Process` | `FakeProcess.new(pid: 1, cpus: 1)`, `fn send(self, s: Signal) -> ()` |
 | `Rand` | `SeededRand.new(42)` |
 
 ```tsootr
@@ -114,6 +140,28 @@ test "shuffling keeps every item" {
 }
 ```
 
+A `FakeProcess` keeps the signals that a test sends until the program asks for them. Its `exit` ends the test with a panic that names the code. A copy is the same process.
+
+```tsootr
+import std/os;
+import std/testing.{FakeProcess};
+
+fn reloads() -> Int with Process {
+    mut n = 0;
+    while os.next_signal([.Hangup, .Terminate]) == .Hangup { n += 1; }
+    n
+}
+
+test "a hangup reads the configuration again" {
+    val process = FakeProcess.new();
+    using Process = process {
+        process.send(.Hangup);
+        process.send(.Terminate);
+        expect_eq(reloads(), 1);
+    }
+}
+```
+
 ## See also
 
 - [config](config.md) for typed configuration from the environment and files.
@@ -125,5 +173,7 @@ test "shuffling keeps every item" {
 ## Design rationale
 
 - **Read-only environment.** Environment variables are shared by every task; changing them at run time would be hidden global state, so configuration is passed explicitly.
+- **No channel of signals.** Some task has to fill a channel, and every task belongs to a scope that waits for its end. So the program starts that task itself, and sees where it ends.
+- **The name of the computer is part of `Env`.** It is different on each computer, as a variable is, so a test chooses it.
 - **`exit` is a last resort.** It skips `defer` and `Drop`, so files may stay unflushed; returning from `main` runs them and gives the same exit codes.
 - **Secure randomness by default.** The real `Rand` uses the operating system's secure generator, so a value meant to be unpredictable is never generated by a weak one by mistake; tests pick a seed instead.
