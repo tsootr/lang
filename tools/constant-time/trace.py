@@ -3,11 +3,16 @@
 
     trace.py PROGRAM
 
-Runs PROGRAM (`secrets.tsr`, built with `--release`) with several secrets, one instruction at a
-time, and compares which instructions it executes between the lines `start` and `stop`. A branch
-that depends on a secret makes them differ. Only for Linux on x86-64.
+Runs PROGRAM (`secrets.tsr`, built with `--release`) with several secrets and compares which way
+it takes between the lines `start` and `stop`. A branch that depends on a secret makes them differ.
+Only for Linux on x86-64.
+
+The program stops after every instruction. In code that runs often, it stops only after the
+next branch that is taken, if the processor can do that: this says as much about the way, and is
+faster.
 """
 
+import array
 import ctypes
 import multiprocessing
 import os
@@ -16,10 +21,11 @@ import struct
 import sys
 
 TRACEME, PEEKDATA, CONT, SINGLESTEP, GETREGS, SYSCALL, SETOPTIONS = 0, 2, 7, 9, 12, 24, 0x4200
-GETSIGINFO = 0x4202
+GETSIGINFO, SINGLEBLOCK = 0x4202, 33
 TRACESYSGOOD, TRACECLONE, EXITKILL = 1, 8, 0x100000
 NO_RANDOM_ADDRESSES = 0x0040000
 WALL = 0x40000000
+OFTEN = 100
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
@@ -41,7 +47,7 @@ def written(memory):
 
 
 def trace(program, secret):
-    """The addresses of the instructions between the two lines."""
+    """The addresses where it stopped between the two lines."""
     child = os.fork()
     if child == 0:
         libc.personality(NO_RANDOM_ADDRESSES)
@@ -54,7 +60,10 @@ def trace(program, secret):
     ptrace(SETOPTIONS, child, TRACESYSGOOD | TRACECLONE | EXITKILL)
     memory = os.open(f"/proc/{child}/mem", os.O_RDONLY)
     ptrace(SYSCALL, child)
-    steps, follows = [], None
+    steps, follows = array.array("Q"), None
+    # How often the program got from a place to the next branch without a system call, and the place
+    # where it is now. Code that makes system calls must not get to OFTEN, or the line `stop` is missed.
+    known, block, last = {}, None, 0
     while True:
         thread, status = os.waitpid(-1, WALL)
         if os.WIFEXITED(status) or os.WIFSIGNALED(status):
@@ -76,10 +85,23 @@ def trace(program, secret):
         elif stopped == signal.SIGTRAP:
             if thread == follows:
                 ptrace(GETREGS, thread, ctypes.addressof(regs))
-                steps.append(regs[16])
-                if os.pread(memory, 2, regs[16]) == b"\x0f\x05":
+                at = regs[16]
+                steps.append(at)
+                # No instruction is longer than 15 bytes, so this was a branch.
+                if block is not None and not last < at <= last + 15:
+                    known[block] = known.get(block, 0) + 1
+                    block = None
+                if known.get(at, 0) >= OFTEN:
+                    last = at
+                    ptrace(SINGLEBLOCK, thread)
+                    continue
+                if os.pread(memory, 2, at) == b"\x0f\x05":
+                    block = None
                     ptrace(SYSCALL, thread)
                     continue
+                if block is None:
+                    block = at
+                last = at
         elif stopped != signal.SIGSTOP:
             passed_on = stopped
         ptrace(SINGLESTEP if thread == follows else SYSCALL, thread, passed_on)
@@ -94,13 +116,13 @@ def main():
     with multiprocessing.Pool(min(4, os.cpu_count())) as pool:
         first, *others = pool.starmap(trace, [(program, s) for s in secrets], chunksize=1)
     if len(first) < 1000:
-        sys.exit(f"only {len(first)} instructions: the program doesn't do what it should")
+        sys.exit(f"only {len(first)} stops: the program doesn't do what it should")
     for s, other in zip(secrets[1:], others):
         if other != first:
             at = next((i for i, (a, b) in enumerate(zip(first, other)) if a != b), min(len(first), len(other)))
             place = first[max(at - 1, 0)]
-            sys.exit(f"the secret {s.hex()} takes another way after {at} instructions, at {place:#x}")
-    print(f"{len(secrets)} secrets, the same {len(first)} instructions")
+            sys.exit(f"the secret {s.hex()} takes another way after {at} stops, at {place:#x}")
+    print(f"{len(secrets)} secrets, the same way with {len(first)} stops")
 
 
 if __name__ == "__main__":

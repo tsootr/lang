@@ -1,0 +1,164 @@
+//! Signatures with Ed25519
+//! (`https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#signatures`).
+
+import std/crypto.{CryptoError, equal};
+import std/crypto/raw.{ed25519_public, ed25519_sign, ed25519_usable, ed25519_verify};
+import std/data.{Data, DecodeError, Decoder, Encoder};
+import std/encoding/base64;
+import std/encoding/pem;
+import std/encoding/pem.{Pem};
+
+/// The bytes of a key of either kind.
+val KEY_SIZE: Int = 32;
+
+/// What stands before the key in a file (RFC 8410).
+val SECRET_START: Bytes = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20";
+val PUBLIC_START: Bytes = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
+
+/// The signature of `data`: 64 bytes, always the same ones for the same key and data.
+export fn sign(key: SigningKey, data: Bytes) -> Bytes => ed25519_sign(key.seed, key.public, data);
+
+/// Whether the owner of the key signed `data`.
+export fn verify(key: PublicKey, data: Bytes, signature: Bytes) -> Bool => ed25519_verify(
+    key.bytes,
+    data,
+    signature,
+);
+
+/// A secret key that signs. It is hidden wherever it is shown.
+@derive(Copy)
+export opaque struct SigningKey {
+    seed: Bytes,
+    /// Always the key of this seed: with another one, a signature would give the secret away.
+    public: Bytes,
+}
+
+impl SigningKey {
+    /// A new key.
+    fn generate() -> SigningKey with Rand => of_seed(Rand.bytes(KEY_SIZE));
+
+    /// A key that is kept elsewhere. It has 32 bytes.
+    fn from_bytes(b: Bytes) -> SigningKey fails CryptoError {
+        try check_size(b);
+        of_seed(b.copy())
+    }
+
+    /// From a file, as `openssl genpkey -algorithm ed25519` writes it.
+    fn from_pem(text: Str) -> SigningKey fails CryptoError => try SigningKey.from_bytes(
+        try read_pem(text, "PRIVATE KEY", SECRET_START),
+    );
+
+    /// The key for those who check.
+    fn public_key(self) -> PublicKey => PublicKey { bytes: self.public.copy() };
+
+    /// The bytes, to store them.
+    fn reveal(self) -> Bytes => self.seed.copy();
+
+    /// The secret key for a file that other programs read.
+    fn to_pem(self) -> Str => write_pem("PRIVATE KEY", SECRET_START, self.seed);
+}
+
+/// From base64.
+impl Parse for SigningKey {
+    type Error = CryptoError;
+    fn parse(s: Str) -> SigningKey fails CryptoError => try SigningKey.from_bytes(try read_text(s));
+}
+
+impl Show for SigningKey {
+    fn show(self) -> Str => "***";
+}
+
+impl Debug for SigningKey {
+    fn debug(self) -> Str => "***";
+}
+
+/// The time says nothing about where the first difference is.
+impl Eq for SigningKey {
+    fn eq(self, other: Self) -> Bool => equal(self.seed, other.seed);
+}
+
+/// The key that checks signatures. It isn't secret.
+@derive(Copy, Eq, Hash)
+export opaque struct PublicKey { bytes: Bytes }
+
+impl PublicKey {
+    /// From 32 bytes. A few keys fit signatures of many messages and are refused.
+    fn from_bytes(b: Bytes) -> PublicKey fails CryptoError {
+        try check_size(b);
+        if !ed25519_usable(b) { fail .InvalidKey("it isn't a usable Ed25519 key"); }
+        PublicKey { bytes: b.copy() }
+    }
+
+    /// From a file, as `openssl pkey -pubout` writes it.
+    fn from_pem(text: Str) -> PublicKey fails CryptoError => try PublicKey.from_bytes(
+        try read_pem(text, "PUBLIC KEY", PUBLIC_START),
+    );
+
+    /// The 32 bytes.
+    fn to_bytes(self) -> Bytes => self.bytes.copy();
+
+    /// The key for a file that other programs read.
+    fn to_pem(self) -> Str => write_pem("PUBLIC KEY", PUBLIC_START, self.bytes);
+}
+
+/// In base64.
+impl Show for PublicKey {
+    fn show(self) -> Str => base64.encode(self.bytes);
+}
+
+impl Debug for PublicKey {
+    fn debug(self) -> Str => "PublicKey({self})";
+}
+
+/// From base64.
+impl Parse for PublicKey {
+    type Error = CryptoError;
+    fn parse(s: Str) -> PublicKey fails CryptoError => try PublicKey.from_bytes(try read_text(s));
+}
+
+/// As text in base64.
+impl Data for PublicKey {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str("{self}");
+    }
+    fn decode(mut from: Decoder) -> PublicKey fails DecodeError {
+        val text = try from.str();
+        text.parse<PublicKey>() catch {
+            _ => fail .WrongType(path: from.path(), expected: "public key", found: "{text:?}"),
+        }
+    }
+}
+
+fn of_seed(seed: Bytes) -> SigningKey {
+    val public = ed25519_public(seed);
+    SigningKey { seed, public }
+}
+
+fn check_size(b: Bytes) -> () fails CryptoError {
+    if b.len() != KEY_SIZE { fail .InvalidKey("it has {b.len()} bytes, but needs {KEY_SIZE}"); }
+}
+
+/// The error of `base64` would show a part of the key.
+fn read_text(s: Str) -> Bytes fails CryptoError => base64.decode(s) catch {
+    _ => fail .InvalidKey("it isn't base64"),
+};
+
+/// What follows `start` in the only block of the file.
+fn read_pem(text: Str, label: Str, start: Bytes) -> Bytes fails CryptoError {
+    val block = pem.decode(text) catch {
+        _ => fail .InvalidKey("it isn't a PEM file with one key"),
+    };
+    if block.label == "ENCRYPTED PRIVATE KEY" { fail .InvalidKey("it is protected by a password"); }
+    if block.label != label { fail .InvalidKey("the file has a {block.label}, and not a {label}"); }
+    if block.data.len() != start.len() + KEY_SIZE || block.data.slice(0..start.len()) != start {
+        fail .InvalidKey("it isn't an Ed25519 key");
+    }
+    block.data.slice(start.len()..block.data.len())
+}
+
+fn write_pem(label: Str, start: Bytes, key: Bytes) -> Str {
+    mut data = BytesBuilder.with_capacity(start.len() + key.len());
+    data.write(start);
+    data.write(key);
+    pem.encode(Pem { label: label.copy(), data: data.finish() })
+}

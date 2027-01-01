@@ -1,0 +1,352 @@
+// Numbers modulo 2^255 - 19, for X25519 and Ed25519. Ten parts of 26 and 25 bits in turn: their
+// products and sums fit into 64 bits, so there are no carries to look at on the way.
+//
+// A result of `times`, `square` and `reduced` has parts of their normal size. A sum is at most two
+// times and a difference three times as large. `times` needs factors whose sizes multiply to at most
+// 30, and `minus` a second number of normal size.
+
+/// The lowest 26 bits, and the lowest 25.
+val EVEN: UInt64 = 0x3FF_FFFF;
+val ODD: UInt64 = 0x1FF_FFFF;
+
+/// A number modulo 2^255 - 19. It can have more than one form until `to_words`.
+@derive(Plain)
+struct F25519 { n: [UInt64; 10] }
+
+val F_ZERO: F25519 = F25519 { n: [0; 10] };
+val F_ONE: F25519 = F25519 { n: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+/// A root of -1.
+val F_ROOT: F25519 = F25519 {
+    n: [
+        0x20ea0b0, 0x186c9d2, 0x8f189d, 0x35697f, 0xbd0c60, 0x1fbd7a7, 0x2804c9e, 0x1e16569,
+        0x4fc1d, 0xae0c92,
+    ],
+};
+
+impl F25519 {
+    /// From 32 bytes, the lowest first. The highest bit doesn't count.
+    fn from_bytes(b: Bytes) -> F25519 {
+        val (w0, w1, w2, w3) = (b.u64_le(0), b.u64_le(8), b.u64_le(16), b.u64_le(24));
+        F25519 {
+            n: [
+                w0 & EVEN,
+                w0 >> 26 & ODD,
+                (w0 >> 51 | w1 << 13) & EVEN,
+                w1 >> 13 & ODD,
+                w1 >> 38,
+                w2 & ODD,
+                w2 >> 25 & EVEN,
+                (w2 >> 51 | w3 << 13) & ODD,
+                w3 >> 12 & EVEN,
+                w3 >> 38 & ODD,
+            ],
+        }
+    }
+
+    /// The only form below the modulus, in words with the lowest first.
+    fn to_words(self) -> [UInt64; 4] {
+        mut h = self.reduced().reduced().n;
+        // Whether the number reaches the modulus: then adding 19 carries out of the highest part.
+        mut over = (h[0] +% 19) >> 26;
+        for i in 1..10 { over = (h[i] +% over) >> (26 - i % 2); }
+        h[0] = h[0] +% over *% 19;
+        for i in 0..9 {
+            h[i + 1] = h[i + 1] +% (h[i] >> (26 - i % 2));
+            h[i] = h[i] & (if i % 2 == 0 { EVEN } else { ODD });
+        }
+        h[9] = h[9] & ODD;
+        [
+            h[0] | h[1] << 26 | h[2] << 51,
+            h[2] >> 13 | h[3] << 13 | h[4] << 38,
+            h[5] | h[6] << 25 | h[7] << 51,
+            h[7] >> 13 | h[8] << 12 | h[9] << 38,
+        ]
+    }
+
+    /// The 32 bytes of `to_words`.
+    fn to_bytes(self) -> Bytes {
+        mut out = BytesBuilder.with_capacity(32);
+        out.write_words(self.to_words());
+        out.finish()
+    }
+
+    /// 1 for an odd number, otherwise 0.
+    fn sign(self) -> UInt64 => self.to_words()[0] & 1;
+
+    /// Ones if the number is 0, otherwise zeros.
+    fn zero_mask(self) -> UInt64 {
+        val w = self.to_words();
+        same_mask(w[0] | w[1] | w[2] | w[3], 0)
+    }
+
+    fn plus(self, o: F25519) -> F25519 => F25519 {
+        n: [
+            self.n[0] +% o.n[0],
+            self.n[1] +% o.n[1],
+            self.n[2] +% o.n[2],
+            self.n[3] +% o.n[3],
+            self.n[4] +% o.n[4],
+            self.n[5] +% o.n[5],
+            self.n[6] +% o.n[6],
+            self.n[7] +% o.n[7],
+            self.n[8] +% o.n[8],
+            self.n[9] +% o.n[9],
+        ],
+    };
+
+    /// Adds the modulus twice, so that no part gets below 0.
+    fn minus(self, o: F25519) -> F25519 => F25519 {
+        n: [
+            self.n[0] +% 0x7FF_FFDA -% o.n[0],
+            self.n[1] +% 0x3FF_FFFE -% o.n[1],
+            self.n[2] +% 0x7FF_FFFE -% o.n[2],
+            self.n[3] +% 0x3FF_FFFE -% o.n[3],
+            self.n[4] +% 0x7FF_FFFE -% o.n[4],
+            self.n[5] +% 0x3FF_FFFE -% o.n[5],
+            self.n[6] +% 0x7FF_FFFE -% o.n[6],
+            self.n[7] +% 0x3FF_FFFE -% o.n[7],
+            self.n[8] +% 0x7FF_FFFE -% o.n[8],
+            self.n[9] +% 0x3FF_FFFE -% o.n[9],
+        ],
+    };
+
+    fn negative(self) -> F25519 => F_ZERO.minus(self.reduced()).reduced();
+
+    /// The same number with parts of normal size.
+    fn reduced(self) -> F25519 => carried(self.n);
+
+    fn times(self, o: F25519) -> F25519 {
+        val (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) = (
+            self.n[0],
+            self.n[1],
+            self.n[2],
+            self.n[3],
+            self.n[4],
+            self.n[5],
+            self.n[6],
+            self.n[7],
+            self.n[8],
+            self.n[9],
+        );
+        val (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9) = (
+            o.n[0],
+            o.n[1],
+            o.n[2],
+            o.n[3],
+            o.n[4],
+            o.n[5],
+            o.n[6],
+            o.n[7],
+            o.n[8],
+            o.n[9],
+        );
+        val r0 = a0 *% b0
+            +% (
+                a2 *% b8
+                    +% a4 *% b6
+                    +% a6 *% b4
+                    +% a8 *% b2
+                    +% (a1 *% b9 +% a3 *% b7 +% a5 *% b5 +% a7 *% b3 +% a9 *% b1) *% 2
+            )
+                *% 19;
+        val r1 = a0 *% b1
+            +% a1 *% b0
+            +% (
+                a2 *% b9
+                    +% a3 *% b8
+                    +% a4 *% b7
+                    +% a5 *% b6
+                    +% a6 *% b5
+                    +% a7 *% b4
+                    +% a8 *% b3
+                    +% a9 *% b2
+            )
+                *% 19;
+        val r2 = a0 *% b2
+            +% a2 *% b0
+            +% (a1 *% b1) *% 2
+            +% (
+                a4 *% b8
+                    +% a6 *% b6
+                    +% a8 *% b4
+                    +% (a3 *% b9 +% a5 *% b7 +% a7 *% b5 +% a9 *% b3) *% 2
+            )
+                *% 19;
+        val r3 = a0 *% b3
+            +% a1 *% b2
+            +% a2 *% b1
+            +% a3 *% b0
+            +% (a4 *% b9 +% a5 *% b8 +% a6 *% b7 +% a7 *% b6 +% a8 *% b5 +% a9 *% b4) *% 19;
+        val r4 = a0 *% b4
+            +% a2 *% b2
+            +% a4 *% b0
+            +% (a1 *% b3 +% a3 *% b1) *% 2
+            +% (a6 *% b8 +% a8 *% b6 +% (a5 *% b9 +% a7 *% b7 +% a9 *% b5) *% 2) *% 19;
+        val r5 = a0 *% b5
+            +% a1 *% b4
+            +% a2 *% b3
+            +% a3 *% b2
+            +% a4 *% b1
+            +% a5 *% b0
+            +% (a6 *% b9 +% a7 *% b8 +% a8 *% b7 +% a9 *% b6) *% 19;
+        val r6 = a0 *% b6
+            +% a2 *% b4
+            +% a4 *% b2
+            +% a6 *% b0
+            +% (a1 *% b5 +% a3 *% b3 +% a5 *% b1) *% 2
+            +% (a8 *% b8 +% (a7 *% b9 +% a9 *% b7) *% 2) *% 19;
+        val r7 = a0 *% b7
+            +% a1 *% b6
+            +% a2 *% b5
+            +% a3 *% b4
+            +% a4 *% b3
+            +% a5 *% b2
+            +% a6 *% b1
+            +% a7 *% b0
+            +% (a8 *% b9 +% a9 *% b8) *% 19;
+        val r8 = a0 *% b8
+            +% a2 *% b6
+            +% a4 *% b4
+            +% a6 *% b2
+            +% a8 *% b0
+            +% (a1 *% b7 +% a3 *% b5 +% a5 *% b3 +% a7 *% b1) *% 2
+            +% ((a9 *% b9) *% 2) *% 19;
+        val r9 = a0 *% b9
+            +% a1 *% b8
+            +% a2 *% b7
+            +% a3 *% b6
+            +% a4 *% b5
+            +% a5 *% b4
+            +% a6 *% b3
+            +% a7 *% b2
+            +% a8 *% b1
+            +% a9 *% b0;
+        carried([r0, r1, r2, r3, r4, r5, r6, r7, r8, r9])
+    }
+
+    /// `self.times(self)`, with about half of the work.
+    fn square(self) -> F25519 {
+        val (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9) = (
+            self.n[0],
+            self.n[1],
+            self.n[2],
+            self.n[3],
+            self.n[4],
+            self.n[5],
+            self.n[6],
+            self.n[7],
+            self.n[8],
+            self.n[9],
+        );
+        val r0 = a0 *% a0
+            +% ((a2 *% a8 +% a4 *% a6 +% a5 *% a5) *% 2 +% (a1 *% a9 +% a3 *% a7) *% 4) *% 19;
+        val r1 = (a0 *% a1) *% 2 +% ((a2 *% a9 +% a3 *% a8 +% a4 *% a7 +% a5 *% a6) *% 2) *% 19;
+        val r2 = (a0 *% a2 +% a1 *% a1) *% 2
+            +% (a6 *% a6 +% (a4 *% a8) *% 2 +% (a3 *% a9 +% a5 *% a7) *% 4) *% 19;
+        val r3 = (a0 *% a3 +% a1 *% a2) *% 2 +% ((a4 *% a9 +% a5 *% a8 +% a6 *% a7) *% 2) *% 19;
+        val r4 = a2 *% a2
+            +% (a0 *% a4) *% 2
+            +% (a1 *% a3) *% 4
+            +% ((a6 *% a8 +% a7 *% a7) *% 2 +% (a5 *% a9) *% 4) *% 19;
+        val r5 = (a0 *% a5 +% a1 *% a4 +% a2 *% a3) *% 2 +% ((a6 *% a9 +% a7 *% a8) *% 2) *% 19;
+        val r6 = (a0 *% a6 +% a2 *% a4 +% a3 *% a3) *% 2
+            +% (a1 *% a5) *% 4
+            +% (a8 *% a8 +% (a7 *% a9) *% 4) *% 19;
+        val r7 = (a0 *% a7 +% a1 *% a6 +% a2 *% a5 +% a3 *% a4) *% 2 +% ((a8 *% a9) *% 2) *% 19;
+        val r8 = a4 *% a4
+            +% (a0 *% a8 +% a2 *% a6) *% 2
+            +% (a1 *% a7 +% a3 *% a5) *% 4
+            +% ((a9 *% a9) *% 2) *% 19;
+        val r9 = (a0 *% a9 +% a1 *% a8 +% a2 *% a7 +% a3 *% a6 +% a4 *% a5) *% 2;
+        carried([r0, r1, r2, r3, r4, r5, r6, r7, r8, r9])
+    }
+
+    /// Times a number of at most 20 bits.
+    fn small(self, by: UInt64) -> F25519 {
+        mut r: [UInt64; 10] = [0; 10];
+        for i in 0..10 { r[i] = self.n[i] *% by; }
+        carried(r)
+    }
+
+    /// Squared `count` times.
+    fn squares(self, count: Int) -> F25519 {
+        mut x = self;
+        for _ in 0..count { x = x.square(); }
+        x
+    }
+
+    /// To the power of 2^250 - 1, and of 11: both powers below begin with them.
+    fn long_power(self) -> (F25519, F25519) {
+        val x2 = self.square();
+        val x9 = x2.squares(2).times(self);
+        val x11 = x9.times(x2);
+        val p5 = x11.square().times(x9);
+        val p10 = p5.squares(5).times(p5);
+        val p20 = p10.squares(10).times(p10);
+        val p40 = p20.squares(20).times(p20);
+        val p50 = p40.squares(10).times(p10);
+        val p100 = p50.squares(50).times(p50);
+        val p200 = p100.squares(100).times(p100);
+        (p200.squares(50).times(p50), x11)
+    }
+
+    /// 1 divided by the number, and 0 for 0.
+    fn inverse(self) -> F25519 {
+        val (long, x11) = self.long_power();
+        long.squares(5).times(x11)
+    }
+
+    /// To the power of 2^252 - 3, for square roots.
+    fn root_power(self) -> F25519 => self.long_power().0.squares(2).times(self);
+
+    /// `self` where `mask` has ones, and `o` where it has zeros.
+    fn chosen(self, o: F25519, mask: UInt64) -> F25519 => F25519 {
+        n: [
+            o.n[0] ^ mask & (self.n[0] ^ o.n[0]),
+            o.n[1] ^ mask & (self.n[1] ^ o.n[1]),
+            o.n[2] ^ mask & (self.n[2] ^ o.n[2]),
+            o.n[3] ^ mask & (self.n[3] ^ o.n[3]),
+            o.n[4] ^ mask & (self.n[4] ^ o.n[4]),
+            o.n[5] ^ mask & (self.n[5] ^ o.n[5]),
+            o.n[6] ^ mask & (self.n[6] ^ o.n[6]),
+            o.n[7] ^ mask & (self.n[7] ^ o.n[7]),
+            o.n[8] ^ mask & (self.n[8] ^ o.n[8]),
+            o.n[9] ^ mask & (self.n[9] ^ o.n[9]),
+        ],
+    };
+}
+
+/// Carries what is too large for a part into the next one. 2^255 is 19.
+fn carried(r: [UInt64; 10]) -> F25519 {
+    val c0 = r[0];
+    val c1 = r[1] +% (c0 >> 26);
+    val c2 = r[2] +% (c1 >> 25);
+    val c3 = r[3] +% (c2 >> 26);
+    val c4 = r[4] +% (c3 >> 25);
+    val c5 = r[5] +% (c4 >> 26);
+    val c6 = r[6] +% (c5 >> 25);
+    val c7 = r[7] +% (c6 >> 26);
+    val c8 = r[8] +% (c7 >> 25);
+    val c9 = r[9] +% (c8 >> 26);
+    val first = (c0 & EVEN) +% (c9 >> 25) *% 19;
+    F25519 {
+        n: [
+            first & EVEN,
+            (c1 & ODD) +% (first >> 26),
+            c2 & EVEN,
+            c3 & ODD,
+            c4 & EVEN,
+            c5 & ODD,
+            c6 & EVEN,
+            c7 & ODD,
+            c8 & EVEN,
+            c9 & ODD,
+        ],
+    }
+}
+
+/// Ones if both are equal, otherwise zeros.
+fn same_mask(a: UInt64, b: UInt64) -> UInt64 {
+    val x = a ^ b;
+    ((x | x.wrapping_neg()) >> 63) -% 1
+}

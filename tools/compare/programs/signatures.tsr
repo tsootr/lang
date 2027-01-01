@@ -1,0 +1,129 @@
+//! Signatures, and the files of their keys.
+
+import std/crypto/signature;
+import std/crypto/signature.{PublicKey, SigningKey};
+import std/encoding/hex;
+import std/json;
+
+/// A test of RFC 8032, section 7.1: secret key, public key, message and signature.
+fn standard(secret: Str, public: Str, message: Str, signed: Str) -> () fails Error with Stdio {
+    val key = try SigningKey.from_bytes(try hex.decode(secret));
+    val check = try PublicKey.from_bytes(try hex.decode(public));
+    val data = try hex.decode(message);
+    val sig = signature.sign(key, data);
+    println(
+        "{key.public_key() == check} {sig.to_hex() == signed} {signature.verify(check, data, sig)}",
+    );
+}
+
+/// The bytes with one other bit.
+fn changed(b: Bytes, at: Int, bit: Byte = 1) -> Bytes {
+    mut all = b.to_list();
+    all[at] ^= bit;
+    Bytes.from(all)
+}
+
+fn secret_error(text: Str) -> Str {
+    val key = SigningKey.from_pem(text) catch { e => return "{e}" };
+    "{key}"
+}
+
+fn public_error(text: Str) -> Str {
+    val key = text.parse<PublicKey>() catch { e => return "{e}" };
+    "{key}"
+}
+
+fn main() -> () fails Error with Stdio, Rand {
+    try standard(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "",
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    );
+    try standard(
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        "72",
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    );
+    try standard(
+        "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        "af82",
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    );
+
+    val key = SigningKey.generate();
+    val public = key.public_key();
+    val data = b"release app 1.4.0";
+    val sig = signature.sign(key, data);
+    println("{key} {key:?} {sig.len()} {signature.sign(key, data) == sig}");
+    println(signature.verify(public, data, sig));
+    println(signature.verify(public, b"release app 1.4.1", signature: sig));
+    println(signature.verify(SigningKey.generate().public_key(), data, sig));
+    for at in [0, 31, 32, 63] {
+        println(signature.verify(public, data, signature: changed(sig, at)));
+    }
+    for bad in [b"", sig.slice(0..63)] { println(signature.verify(public, data, signature: bad)); }
+    // The same signature with the order of the curve added to its second half.
+    val order = try hex.decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    mut twin = sig.to_list();
+    mut carry = 0;
+    for i in 0..32 {
+        val sum = Int(twin[32 + i]) + Int(order[i]) + carry;
+        twin[32 + i] = Byte(sum % 256);
+        carry = sum / 256;
+    }
+    println("{carry} {signature.verify(public, data, signature: Bytes.from(twin))}");
+
+    println(try SigningKey.from_pem(key.to_pem()) == key);
+    println(try SigningKey.from_bytes(key.reveal()) == key);
+    println(key == SigningKey.generate());
+    println(try PublicKey.from_pem(public.to_pem()) == public);
+    println(try PublicKey.from_bytes(public.to_bytes()) == public);
+    println(try json.decode<PublicKey>(json.encode(public)) == public);
+
+    // Files that OpenSSL wrote.
+    val secret_file = """
+        -----BEGIN PRIVATE KEY-----
+        MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f
+        -----END PRIVATE KEY-----
+        """;
+    val public_file = """
+        -----BEGIN PUBLIC KEY-----
+        MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
+        -----END PUBLIC KEY-----
+        """;
+    val known = try SigningKey.from_pem(secret_file);
+    print(known.to_pem());
+    print(known.public_key().to_pem());
+    println(known.public_key() == try PublicKey.from_pem(public_file));
+    println("{known.public_key()} {known.public_key():?} {json.encode(known.public_key())}");
+    println(known == try "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".parse<SigningKey>());
+
+    for bad in [
+        "",
+        public_file,
+        secret_file.replace("PRIVATE", "ENCRYPTED PRIVATE"),
+        secret_file.replace("PRIVATE", "EC PRIVATE"),
+        secret_file.replace("K2Vw", "K2Vu"),
+        "{secret_file}\n{secret_file}",
+    ] { println(secret_error(bad)); }
+    for bad in [
+        "?",
+        "AAAA",
+        // The neutral point, the one of order 2, a number that isn't on the curve, and one above
+        // the modulus.
+        "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "7P///////////////////////////////////////38=",
+        "AgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "8P///////////////////////////////////////38=",
+    ] { println(public_error(bad)); }
+    val short = SigningKey.from_bytes(b"short") catch {
+        e => {
+            println(e);
+            return;
+        }
+    };
+    println(short);
+}

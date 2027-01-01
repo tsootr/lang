@@ -85,7 +85,7 @@ Padding, lengths and the incremental API are in [crypto](crypto.md#hashing), wri
 
 ## Field arithmetic for elliptic curves
 
-Key exchange and signatures in TLS (X25519, P-256, Ed25519) compute with integers of 255 or 256 bits modulo a prime. They are written in ordinary Tsootr with `UInt64` limbs and `mul_wide` ([math](math.md#integers)), and constant-time selections ([crypto](crypto.md#constant-time-operations)); no special instruction is needed. This module exposes the shared pieces so that packages implementing other curves reuse code that has already been reviewed:
+Key exchange and signatures in TLS (X25519, P-256, Ed25519) compute with integers of 255 or 256 bits modulo a prime. They are written in ordinary Tsootr with `UInt64` limbs and constant-time selections ([crypto](crypto.md#constant-time-operations)); no special instruction is needed. This module exposes the shared pieces so that packages implementing other curves reuse code that has already been reviewed:
 
 | Signature | Description |
 |---|---|

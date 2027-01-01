@@ -1,6 +1,6 @@
 # Cryptography: `std/crypto`
 
-Hashes, message authentication, encryption, passwords, secret tokens and JSON Web Tokens. The module offers **one recommended choice per task**, with safe defaults, so that the obvious code is also the secure code.
+Hashes, message authentication, encryption, signatures, passwords, secret tokens and JSON Web Tokens. The module offers **one recommended choice per task**, with safe defaults, so that the obvious code is also the secure code.
 
 ```tsootr
 import std/crypto;
@@ -48,6 +48,7 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | the same for very large data | `blake3` | faster than `sha256`, but fewer other programs know it |
 | compare secrets | `crypto.equal` | takes the same time whether or not they match |
 | store a password | `password.hash`, `password.verify` | argon2id; never a plain hash |
+| sign something that others check, such as a release | `signature.sign`, `signature.verify` | Ed25519; they need only the public key |
 | encrypt data that is stored | `aead.encrypt`, `aead.decrypt` | XChaCha20-Poly1305 |
 | signed tokens for other services | `jwt.sign`, `jwt.verify` (*planned*) | short-lived, with an expiry; HS256 between your own services, Ed25519 or ES256 when others verify |
 | two-factor codes from an authenticator app | `totp.new_secret`, `totp.verify` (*planned*) | 6 digits, 30 seconds |
@@ -272,6 +273,80 @@ A password isn't a key, because others can guess it: [`password`](#passwords) ch
 
 The memory of a key isn't erased when the program is done with it. Somebody who can read the memory of the process finds it there.
 
+## Signatures
+
+`signature.sign` makes a code that only the owner of a secret key can make, and that everybody can check with the public key. Use it when those who check must not be able to sign: for releases of a program, licences, or messages to many receivers.
+
+```tsootr
+import std/crypto.{sha256};
+import std/crypto/signature;
+import std/crypto/signature.{PublicKey, SigningKey};
+
+// Once, by the publisher. The program that installs updates contains the public key.
+val secret = SigningKey.generate();
+val public = secret.public_key();
+
+// For each release
+val file = b"the bytes of app-1.4.0.tar";
+val statement = "release app 1.4.0 {sha256(file)}".to_bytes();
+val sig = signature.sign(secret, statement);
+
+// In the program that installs it
+println(signature.verify(public, statement, signature: sig));
+println(signature.verify(public, b"release app 9.9.9", signature: sig));
+println(secret);
+// Output:
+// true
+// false
+// ***
+```
+
+| Signature | Description |
+|---|---|
+| `signature.sign(key: SigningKey, data: Bytes) -> Bytes` | an Ed25519 signature: 64 bytes. The same key and data always give the same one |
+| `signature.verify(key: PublicKey, data: Bytes, signature: Bytes) -> Bool` | `false` for a signature that doesn't fit, whatever the reason, also when it hasn't 64 bytes |
+
+**`hmac` or `signature`?** With [`hmac`](#message-authentication), both sides know the same key, so each of them could have made the code. That is enough between two services of your own, and much faster. With a signature, a stolen public key is worth nothing, because it isn't secret.
+
+**Say in the data what it is for,** as `release app 1.4.0` does above. A signature says only that the owner of the key signed these bytes. If one key signs both licences and releases, and the data doesn't say which, somebody can present one as the other. An old signature stays valid too, so add a version or a date if that matters.
+
+**All the data is in memory at once.** For a large file, sign its hash, as in the example.
+
+### Keys for signatures
+
+| Signature | Description |
+|---|---|
+| `SigningKey.generate() -> SigningKey with Rand` | a new secret key |
+| `SigningKey.from_bytes(b: Bytes) -> SigningKey fails CryptoError` | fails with `.InvalidKey` unless there are 32 bytes |
+| `SigningKey.from_pem(text: Str) -> SigningKey fails CryptoError` | from a file that `openssl genpkey -algorithm ed25519` wrote |
+| `fn public_key(self) -> PublicKey` | the key for those who check |
+| `fn reveal(self) -> Bytes` | the 32 bytes, to store them |
+| `fn to_pem(self) -> Str` | the secret key for a file that other programs read |
+| `PublicKey.from_bytes(b: Bytes) -> PublicKey fails CryptoError` | fails with `.InvalidKey` unless the 32 bytes are a usable key |
+| `PublicKey.from_pem(text: Str) -> PublicKey fails CryptoError` | from a file that `openssl pkey -pubout` wrote |
+| `fn to_bytes(self) -> Bytes`, `fn to_pem(self) -> Str` | the public key for other programs |
+
+Both types have `parse`, which reads base64. So a key can come from a variable of the environment or an option of [cli](cli.md). A `SigningKey` is shown as `***`, also by `Debug`, and can't be written as JSON. A `PublicKey` is shown in base64, and JSON and TOML have it in this form too.
+
+```tsootr
+import std/crypto/signature.{PublicKey};
+
+val public = try PublicKey.from_pem("""
+    -----BEGIN PUBLIC KEY-----
+    MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
+    -----END PUBLIC KEY-----
+    """);
+println(public);
+println(try PublicKey.parse("{public}") == public);
+// Output:
+// A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
+// true
+```
+
+- **Only Ed25519 keys can be read,** and only secret keys without a password. Keys of another kind give `.InvalidKey`, and the error never shows a part of the key.
+- **`verify` is strict.** A signature can't be changed into another valid one, and the few public keys for which one signature fits many messages are refused. Signatures of other programs that follow the standard ([RFC 8032](https://www.rfc-editor.org/rfc/rfc8032)) are accepted.
+- **Changing a key** takes a while, because the old public key is in programs that are already installed. Publish the new public key, signed with the old key, before you use it.
+
 ## JSON Web Tokens
 
 *Planned.*
@@ -474,8 +549,9 @@ test "tokens expire after their ttl" {
 
 ## Design rationale
 
-- **One recommended choice per task.** Most security failures come from choosing or combining primitives, not from the primitives themselves. Offering one safe default per task (argon2id, XChaCha20-Poly1305, HMAC-SHA-256) makes the short code the safe code.
+- **One recommended choice per task.** Most security failures come from choosing or combining primitives, not from the primitives themselves. Offering one safe default per task (argon2id, XChaCha20-Poly1305, HMAC-SHA-256, Ed25519) makes the short code the safe code.
 - **Secrets have their own types.** `SecretKey`, `PasswordHash` and `TotpSecret` are redacted when shown, and `ct.Choice` can't be used in an `if` without `reveal()`, so leaks through logs and timing are visible in the code.
 - **Each group is a module of its own.** `hmac.sign` and `token.url_safe` say what they are for where they are called, and a program contains only what it imports.
 - **Written in Tsootr.** The algorithms are ordinary code, checked like the rest of the program; only a handful of processor instructions come from [crypto-raw](crypto-raw.md).
+- **Key exchange isn't offered.** X25519 gives two sides a common secret, but doesn't say who the other side is. [TLS](tls.md) combines it with certificates, so the library uses it only there.
 - **Verification fixes the algorithm.** `jwt.verify` accepts only the algorithm of the key it is given, which closes a class of attacks where a token chooses its own algorithm.

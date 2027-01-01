@@ -1,0 +1,309 @@
+import std/crypto.{Sha512, sha512};
+
+// Ed25519 (RFC 8032). A point (x, y) of the curve is kept as (x : y : z : t) with x / z, y / z and
+// t = x * y / z. The additions are right for all points, also for equal ones and the neutral one
+// (Hisil, Wong, Carter and Dawson, 2008).
+
+/// The constant of the curve, and twice that.
+val CURVE_D: F25519 = F25519 {
+    n: [
+        0x35978a3, 0xd37284, 0x3156ebd, 0x6a0a0e, 0x1c029, 0x179e898, 0x3a03cbb, 0x1ce7198,
+        0x2e2b6ff, 0x1480db3,
+    ],
+};
+val CURVE_2D: F25519 = F25519 {
+    n: [
+        0x2b2f159, 0x1a6e509, 0x22add7a, 0xd4141d, 0x38052, 0xf3d130, 0x3407977, 0x19ce331,
+        0x1c56dff, 0x901b67,
+    ],
+};
+
+/// A point of the curve.
+@derive(Plain)
+struct Point { x: F25519, y: F25519, z: F25519, t: F25519 }
+
+/// A point as the second one of an addition: y + x, y - x, 2z and 2dt.
+@derive(Plain)
+struct Ready { sum: F25519, difference: F25519, z2: F25519, t2d: F25519 }
+
+val NEUTRAL: Point = Point { x: F_ZERO, y: F_ONE, z: F_ONE, t: F_ZERO };
+
+/// The point that every key is a multiple of.
+val BASE: Point = Point {
+    x: F25519 {
+        n: [
+            0x325d51a, 0x18b5823, 0xf6592a, 0x104a92d, 0x1a4b31d, 0x1d6dc5c, 0x27118fe, 0x7fd814,
+            0x13cd6e5, 0x85a4db,
+        ],
+    },
+    y: F25519 {
+        n: [
+            0x2666658, 0x1999999, 0xcccccc, 0x1333333, 0x1999999, 0x666666, 0x3333333, 0xcccccc,
+            0x2666666, 0x1999999,
+        ],
+    },
+    z: F_ONE,
+    t: F25519 {
+        n: [
+            0x1b7dda3, 0x1a2ace9, 0x25eadbb, 0x3ba8a, 0x83c27e, 0xabe37d, 0x1274732, 0xccacdd,
+            0xfd78b7, 0x19e1d7c,
+        ],
+    },
+};
+
+impl Point {
+    /// The point with this form in 32 bytes, or `none` if there is none, or its form isn't the only
+    /// right one. The bytes aren't secret.
+    fn from_bytes(b: Bytes) -> Option<Point> {
+        val sign = b.u64_le(24) >> 63;
+        val y = F25519.from_bytes(b);
+        val w = y.to_words();
+        val right = w[0] == b.u64_le(0)
+            && w[1] == b.u64_le(8)
+            && w[2] == b.u64_le(16)
+            && w[3] == b.u64_le(24) & 0x7FFF_FFFF_FFFF_FFFF;
+        if !right { return none; }
+        // x^2 = u / v
+        val yy = y.square();
+        val u = yy.minus(F_ONE).reduced();
+        val v = CURVE_D.times(yy).plus(F_ONE).reduced();
+        val v3 = v.square().times(v);
+        mut x = u.times(v3).times(u.times(v3.square()).times(v).root_power());
+        val vxx = v.times(x.square());
+        if vxx.minus(u).zero_mask() == 0 {
+            if vxx.plus(u).zero_mask() == 0 { return none; }
+            x = x.times(F_ROOT);
+        }
+        if x.zero_mask() != 0 && sign == 1 { return none; }
+        if x.sign() != sign { x = x.negative(); }
+        some(Point { x, y, z: F_ONE, t: x.times(y) })
+    }
+
+    fn to_bytes(self) -> Bytes {
+        val over = self.z.inverse();
+        mut w = self.y.times(over).to_words();
+        w[3] |= self.x.times(over).sign() << 63;
+        mut out = BytesBuilder.with_capacity(32);
+        out.write_words(w);
+        out.finish()
+    }
+
+    fn ready(self) -> Ready => Ready {
+        sum: self.y.plus(self.x),
+        difference: self.y.minus(self.x),
+        z2: self.z.plus(self.z),
+        t2d: self.t.times(CURVE_2D),
+    };
+
+    fn plus(self, o: Ready) -> Point {
+        val a = self.y.minus(self.x).times(o.difference);
+        val b = self.y.plus(self.x).times(o.sum);
+        val c = self.t.times(o.t2d);
+        val d = self.z.times(o.z2);
+        val (e, f, g, h) = (b.minus(a), d.minus(c), d.plus(c), b.plus(a));
+        Point { x: e.times(f), y: g.times(h), z: f.times(g), t: e.times(h) }
+    }
+
+    /// Twice the point. Only an addition needs `t`, so it may be left out before another doubling.
+    fn twice(self, with_t: Bool) -> Point {
+        val (a, b) = (self.x.square(), self.y.square());
+        val zz = self.z.square();
+        val h = a.plus(b);
+        val e = h.minus(self.x.plus(self.y).square());
+        val g = a.minus(b);
+        val f = zz.plus(zz).plus(g);
+        Point {
+            x: e.times(f),
+            y: g.times(h),
+            z: f.times(g),
+            t: if with_t { e.times(h) } else { F_ZERO },
+        }
+    }
+
+    /// Sixteen times the point.
+    fn times_16(self) -> Point => self.twice(with_t: false)
+        .twice(with_t: false)
+        .twice(with_t: false)
+        .twice(with_t: true);
+
+    fn negative(self) -> Point => Point {
+        x: self.x.negative(),
+        y: self.y,
+        z: self.z,
+        t: self.t.negative(),
+    };
+
+    /// Whether 8 times the point is the neutral one. Such a key fits signatures of many messages.
+    fn is_small(self) -> Bool {
+        val p = self.twice(with_t: false).twice(with_t: false).twice(with_t: false);
+        p.x.zero_mask() != 0
+    }
+
+    /// The point times 0 to 15.
+    fn multiples(self) -> [Ready; 16] {
+        val one = self.ready();
+        mut all: [Ready; 16] = [one; 16];
+        mut p = NEUTRAL;
+        for i in 0..16 {
+            all[i] = p.ready();
+            p = p.plus(one);
+        }
+        all
+    }
+}
+
+/// `table[digit]`, by reading every entry.
+fn entry(table: [Ready; 16], digit: UInt64) -> Ready {
+    mut out = table[0];
+    for i in 1..16 {
+        val mask = same_mask(digit, UInt64(i));
+        out = Ready {
+            sum: table[i].sum.chosen(out.sum, mask),
+            difference: table[i].difference.chosen(out.difference, mask),
+            z2: table[i].z2.chosen(out.z2, mask),
+            t2d: table[i].t2d.chosen(out.t2d, mask),
+        };
+    }
+    out
+}
+
+/// Four bits of a number.
+fn digit(k: [UInt64; 4], at: Int) -> UInt64 => k[at / 16] >> (at % 16 * 4) & 15;
+
+/// The base point times a secret number.
+fn base_times(k: [UInt64; 4]) -> Point {
+    val table = BASE.multiples();
+    mut p = NEUTRAL;
+    for down in 0..64 { p = p.times_16().plus(entry(table, digit(k, 63 - down))); }
+    p
+}
+
+/// `a * p + b * BASE` for numbers that aren't secret.
+fn both_times(a: [UInt64; 4], p: Point, b: [UInt64; 4]) -> Point {
+    val (first, second) = (p.multiples(), BASE.multiples());
+    mut sum = NEUTRAL;
+    for down in 0..64 {
+        val at = 63 - down;
+        sum = sum.times_16().plus(first[Int(digit(a, at))]).plus(second[Int(digit(b, at))]);
+    }
+    sum
+}
+
+/// The number of multiples of the base point, in words of 32 bits with the lowest first.
+val ORDER: [UInt64; 8] = [
+    0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de, 0x0, 0x0, 0x0, 0x10000000,
+];
+
+/// The rest of a number of 512 bits after a division by the order.
+fn rest(n: [UInt64; 16]) -> [UInt64; 8] {
+    // The highest 224 bits are below the order. Each further bit needs at most one subtraction.
+    mut r: [UInt64; 8] = [0; 8];
+    for i in 0..7 { r[i] = n[9 + i]; }
+    for down in 0..288 {
+        val at = 287 - down;
+        mut bit = n[at / 32] >> (at % 32) & 1;
+        mut less: [UInt64; 8] = [0; 8];
+        mut borrow: UInt64 = 0;
+        for i in 0..8 {
+            val doubled = r[i] << 1 | bit;
+            bit = doubled >> 32;
+            r[i] = doubled & 0xFFFF_FFFF;
+            val d = r[i] -% ORDER[i] -% borrow;
+            borrow = d >> 63;
+            less[i] = d & 0xFFFF_FFFF;
+        }
+        // Without a borrow, the order fits.
+        val fits = borrow -% 1;
+        for i in 0..8 { r[i] = r[i] ^ fits & (r[i] ^ less[i]); }
+    }
+    r
+}
+
+/// `a * b + c` modulo the order.
+fn order_sum(a: [UInt64; 8], b: [UInt64; 8], c: [UInt64; 8]) -> [UInt64; 8] {
+    mut all: [UInt64; 16] = [0; 16];
+    for i in 0..8 { all[i] = c[i]; }
+    for i in 0..8 {
+        mut carry: UInt64 = 0;
+        for j in 0..8 {
+            val t = all[i + j] +% a[i] *% b[j] +% carry;
+            all[i + j] = t & 0xFFFF_FFFF;
+            carry = t >> 32;
+        }
+        all[i + 8] = carry;
+    }
+    rest(all)
+}
+
+/// Words of 32 bits.
+fn words_32(w: [UInt64; 4]) -> [UInt64; 8] {
+    mut out: [UInt64; 8] = [0; 8];
+    for i in 0..8 { out[i] = w[i / 2] >> (i % 2 * 32) & 0xFFFF_FFFF; }
+    out
+}
+
+/// Words of 64 bits.
+fn words_64(h: [UInt64; 8]) -> [UInt64; 4] {
+    mut out: [UInt64; 4] = [0; 4];
+    for i in 0..4 { out[i] = h[2 * i] | h[2 * i + 1] << 32; }
+    out
+}
+
+/// SHA-512 of the parts modulo the order.
+fn hashed(parts: List<Bytes>) -> [UInt64; 8] {
+    mut h = Sha512.new();
+    for part in parts { h.update(part); }
+    val b = h.finish().to_bytes();
+    mut n: [UInt64; 16] = [0; 16];
+    for i in 0..16 { n[i] = UInt64(b.u32_le(4 * i)); }
+    rest(n)
+}
+
+/// The public key of a secret of 32 bytes.
+export(package) fn ed25519_public(seed: Bytes) -> Bytes => base_times(clamped(sha512(
+    seed,
+).to_bytes())).to_bytes();
+
+/// The signature of a message: 64 bytes. `public` has to be the key of this secret, otherwise the
+/// signature would give the secret away.
+export(package) fn ed25519_sign(seed: Bytes, public: Bytes, data: Bytes) -> Bytes {
+    val secret = sha512(seed).to_bytes();
+    val r = hashed([secret.slice(32..64), data.copy()]);
+    val first = base_times(words_64(r)).to_bytes();
+    val k = hashed([first.copy(), public.copy(), data.copy()]);
+    mut out = BytesBuilder.with_capacity(64);
+    out.write(first);
+    out.write_words(words_64(order_sum(k, words_32(clamped(secret)), r)));
+    out.finish()
+}
+
+/// Whether the signature is right. Nothing here is secret.
+export(package) fn ed25519_verify(public: Bytes, data: Bytes, signature: Bytes) -> Bool {
+    if public.len() != 32 || signature.len() != 64 { return false; }
+    val s: [UInt64; 4] = [
+        signature.u64_le(32),
+        signature.u64_le(40),
+        signature.u64_le(48),
+        signature.u64_le(56),
+    ];
+    if !below_order(words_32(s)) { return false; }
+    val key = Point.from_bytes(public) ?? return false;
+    val first = signature.slice(0..32);
+    val k = hashed([first.copy(), public.copy(), data.copy()]);
+    both_times(words_64(k), key.negative(), s).to_bytes() == first
+}
+
+/// Whether the 32 bytes are a public key that can be trusted to fit only its own signatures.
+export(package) fn ed25519_usable(public: Bytes) -> Bool {
+    val p = Point.from_bytes(public) ?? return false;
+    !p.is_small()
+}
+
+/// Otherwise, adding the order would make a second signature from a right one.
+fn below_order(s: [UInt64; 8]) -> Bool {
+    for down in 0..8 {
+        val i = 7 - down;
+        if s[i] != ORDER[i] { return s[i] < ORDER[i]; }
+    }
+    false
+}
