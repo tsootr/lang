@@ -40,6 +40,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Added
 
+- The support for editors is in [editors](editors/README.md): new for Neovim, Sublime Text and Zed, and moved here from a repository of its own for Visual Studio Code. Neovim and Zed use a new grammar for tree-sitter.
 - Each [rule](docs/rules/README.md), each [error](docs/errors/README.md), each part of the [reference](docs/reference/README.md) and each [optimisation](docs/optimizations/README.md) has a number and a page of its own, with its examples. The [conventions](docs/conventions.md) say what of a page is binding. `tsootr explain` prints them, as in `tsootr explain R0326`.
 - The [layout of `tsootr fmt`](docs/rules/README.md#layout) has rules.
 - `tsootr build --release` makes a [release build](docs/reference/L0114.md), which checks no [contract](docs/rules/README.md#contracts--checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.

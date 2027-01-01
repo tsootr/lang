@@ -13,6 +13,7 @@ The compiler is at its beginning. It reads every form of the language, and goes 
 | [docs/rules/](docs/rules/README.md) | every rule of the language, each on a page with examples |
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
 | [docs/reference/](docs/reference/README.md) | the explanation of the rules, with examples and tables |
+| [editors/](editors/README.md) | colours and more for Neovim, Sublime Text, Visual Studio Code and Zed |
 | [tools/docs/](tools/docs/) | the program that checks these documents |
 | [tools/compare/](tools/compare/) | the program that compares this compiler with `bootstrap` |
 
