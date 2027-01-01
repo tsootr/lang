@@ -27,7 +27,7 @@ The lines between the title and the first section, in this order. A field that s
 | `Name` | `Z` | a name for command lines, which never changes |
 | `Stability` | all | see [below](#stability) |
 | `Status` | all | `planned`: the compiler can't do it yet. A page without this field is built |
-| `Since` | all | the first version in which it holds |
+| `Since` | all | the first version in which it holds. A planned page has none |
 | `Errors` | `R` | the errors that report a program that breaks the rule |
 | `Lint` | `R` | the lint that reports it |
 | `Level` | `Z` | `debug`, `release` or `both`: the builds that do it |

@@ -4,7 +4,6 @@
 - Name: short-name
 - Stability: draft
 - Status: planned
-- Since: 0.0.2
 - Level: release
 - Guarantee: permitted
 - Targets: all
