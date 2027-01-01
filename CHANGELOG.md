@@ -1,8 +1,8 @@
 # Change log
 
-What changed in the language, the standard library and the compiler, for each [version](docs/rules/README.md#versions). The newest one is at the top. *Next version* has the changes that aren't published yet.
+What changed in the language, the standard library and the compiler, for each [version](docs/rules/README.md#versions). The newest one is at the top.
 
-## Next version
+## 0.0.2
 
 ### Broken
 
