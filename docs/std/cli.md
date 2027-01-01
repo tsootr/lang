@@ -99,7 +99,7 @@ Options:
 | a field with a default | optional; otherwise the option is required |
 | `/// doc comment` | the help text of the command or option |
 
-Values are parsed with the field type's `Parse` implementation, like configuration ([config](config.md#the-config-derive)): numbers, `Duration` (`--timeout 30s`), `Path`, `Uuid`. A variant without data needs no `Parse`: its values are the names of its cases in kebab case (`--format json`). The default of an option appears in the help text, so its type also implements `Show`, unless it is such a variant.
+Values are parsed with the field type's `Parse` implementation, like configuration ([config](config.md#the-config-derive)): numbers, `Duration` (`--timeout 30s`, `--timeout 1h30m`), `Time`, `Date`, `Path`, `Uuid`, [`Secret`](#secrets). A variant without data needs no `Parse`: its values are the names of its cases in kebab case (`--format json`). The default of an option appears in the help text, so its type also implements `Show`, unless it is such a variant.
 
 | Attribute | Effect |
 |---|---|
@@ -109,7 +109,6 @@ Values are parsed with the field type's `Parse` implementation, like configurati
 | `@cli(env: "NAME")` | read from the environment variable when the option is not given |
 | `@cli(hidden)` | not shown in help |
 | `@cli(flatten)` | the fields of another struct, such as global options or a `@derive(Config)` struct, as options of this command |
-| `@cli(secret)` | redacted in `Show`, `Debug` and logs, like `config: (secret)` |
 | on the type: `@cli(version: "…")` | adds `--version` |
 | on the type: `@cli(name: "…")` | the program name in help; by default, the name it was invoked with, without the directory. `help` and `parse_from`, which don't read the environment, use the name of the package |
 
@@ -127,9 +126,71 @@ A value can also follow a `=`: `--port=9000`. An option given twice has the last
 | `cli.parse_from<T: Cli>(args: List<Str>) -> T fails CliError` | parses the given arguments, without the program name; for tests. It doesn't read the environment, so options with `env` have only their defaults |
 | `cli.parse_or_exit<T: Cli>() -> T with Env, Stdio, Process` | the usual choice in `main`: on `--help` or `--version` prints to standard output and exits with code 0; on a usage error prints the error and a short usage line to standard error and exits with code 2 |
 | `cli.help<T: Cli>(command: List<Str> = []) -> Str` | the help text of a command: `cli.help<Command>(["user", "create"])` |
-| `cli.completions<T: Cli>(shell: Shell) -> Str` | a completion script for `.Bash`, `.Zsh`, `.Fish` or `.PowerShell`; print it from a hidden `completions` subcommand |
+| `cli.completions<T: Cli>(shell: Shell) -> Str` | the [completion script](#completions) of the program for `.Bash`, `.Zsh`, `.Fish` or `.Pwsh` (PowerShell) |
 
 An unknown subcommand or option gets a suggestion when a known one is close: `unknown command "creat"; did you mean "create"?`.
+
+## Completions
+
+With a completion script, the Tab key completes the commands and options of the program. `cli.completions` makes the script from the same type as the help text, so a new option needs no further work. Print it from a command:
+
+```tsootr
+import std/cli.{Shell};
+
+/// Shop: the web shop.
+@derive(Cli)
+@cli(name: "shop")
+variant Shop {
+    /// Run the HTTP server.
+    Serve,
+    /// Print the completion script of a shell.
+    @cli(hidden) Completions(@cli(positional) shell: Shell),
+}
+
+match try cli.parse_from<Shop>(["completions", "fish"]) {
+    .Serve => println("serving"),
+    .Completions(shell) => println(cli.completions<Shop>(shell).contains("Run the HTTP server.")),
+}
+// Output: true
+```
+
+The user installs it once:
+
+| Shell | Command |
+|---|---|
+| Bash, with the package `bash-completion` | `shop completions bash > ~/.local/share/bash-completion/completions/shop` |
+| Zsh, with a directory of `$fpath` that the user can write to | `shop completions zsh > ~/.zfunc/_shop` |
+| fish | `shop completions fish > ~/.config/fish/completions/shop.fish` |
+| PowerShell, in the file `$PROFILE` | `shop completions pwsh \| Out-String \| Invoke-Expression` |
+
+The script completes:
+
+- the commands below the one that is typed so far;
+- the options of that command and of the commands above it, in their long form (also `--no-color` for a flag that is on by default), and `--help`; `--version` where it exists;
+- the values of an option or argument whose type is a variant without data: `--format` offers `json` and `text`;
+- the names of files for every other value.
+
+Hidden commands, options and arguments are left out. PowerShell itself offers the names of files wherever the script has nothing to offer. Except in Bash, the first line of the doc comment stands next to each command and option. The script never starts the program, so it contains nothing that is only known while the program runs, such as the names of users. It is for the name in the help text: `@cli(name: "…")`, or the name of the package. If the program is installed with another name, set it there.
+
+## Secrets
+
+An option of the type [`Secret`](secret.md) is read like any text, and hidden in the help text, in `Debug` and in logs:
+
+```tsootr
+import std/secret.{Secret};
+
+@derive(Cli, Eq, Debug)
+struct Login {
+    user: Str,
+    /// The token of the account.
+    @cli(env: "SHOP_TOKEN") token: Secret,
+}
+
+println("{try cli.parse_from<Login>(["--user", "ada", "--token", "t0p-s3cret"]):?}");
+// Output: Login { user: "ada", token: *** }
+```
+
+Every user of the computer can see the arguments of a running program, and the shell keeps them in its history. Give such an option an `env`, as here, and use the variable outside of tests.
 
 ## Commands and configuration
 
@@ -222,6 +283,7 @@ The command functions themselves are tested like any other code, with fakes for 
 ## See also
 
 - [config](config.md) for settings from files and the environment.
+- [secret](secret.md) for values that must not be shown.
 - [term](term.md) for coloured output, tables and prompts.
 - [os](os.md) for `env.args()` and exit codes.
 - [21](https://github.com/tsootr/book/blob/main/21-project-log-analyzer.md) for a complete command-line tool, built step by step.
@@ -230,4 +292,5 @@ The command functions themselves are tested like any other code, with fakes for 
 
 - **The command line is a type.** Subcommands are variant cases and options are fields, so `match` checks that every command is handled, and a typo in an option name is a compile error in the program rather than an argument that is silently ignored.
 - **Doc comments become help.** The text a reader sees in the code is the text a user sees in `--help`, so the two can't drift apart.
+- **Completion scripts are complete in themselves.** A script that asks the program at each press of the Tab key is as slow as the start of the program, and runs it when the user only wanted to type.
 - **Admin commands in the service binary.** Maintenance commands share the service's types, configuration and database code, so they can't fall out of date with it.

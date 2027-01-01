@@ -51,6 +51,7 @@ The goal of the standard library is that a production web service (HTTP, JSON, a
 | `std/crypto` | [crypto](crypto.md) | `Rand` | hashing, passwords, tokens, encryption, JWT, one-time codes (TOTP), OpenID Connect sign-in |
 | `std/crypto/raw` | [crypto/raw](crypto-raw.md) | | AES, carry-less multiplication, SHA compression and field arithmetic: building blocks for cryptography libraries |
 | `std/hash` | [hash](hash.md) | | `Hasher`, fast non-cryptographic hashes (xxh3, FNV, CRC-32) |
+| `std/secret` | [secret](secret.md) | | `Secret`: a text that is hidden in messages, logs and debug output |
 | `std/uuid` | [uuid](uuid.md) | `Rand` | `Uuid`: versions 4, 5 and 7, parsing, storage |
 | `std/image` | [image](image.md) | | decode, resize, rotate, crop, metadata, encode to JPEG, PNG, WebP, AVIF |
 | `std/compress` | [compress](compress.md) | | gzip, zstd, brotli, deflate; xz and bzip2 to read |

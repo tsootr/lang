@@ -142,7 +142,7 @@ While a bar is visible, `term.println` and log lines written to standard error (
 | Signature | Description |
 |---|---|
 | `prompt.text(question: Str, default: Option<Str> = none, validate: fn(Str) -> Bool = fn(_) => true, hint: Str = "") -> Str fails PromptError with Stdio` | asks again with `hint` while `validate` returns `false` |
-| `prompt.password(question: Str, validate: fn(Str) -> Bool = fn(_) => true, hint: Str = "") -> Secret fails PromptError with Stdio` | the typed characters are not shown; `Secret` is redacted in `Show`/`Debug`, `fn reveal(self) -> Str` |
+| `prompt.password(question: Str, validate: fn(Str) -> Bool = fn(_) => true, hint: Str = "") -> Secret fails PromptError with Stdio` | the typed characters are not shown; [`Secret`](secret.md) hides itself in `Show` and `Debug`; `reveal()` gives the text |
 | `prompt.confirm(question: Str, default: Bool) -> Bool fails PromptError with Stdio` | `[y/N]` or `[Y/n]`; Enter takes the default |
 | `prompt.select<T: Show>(question: Str, options: List<T>, default: Int = 0) -> T fails PromptError with Stdio` | moved with the arrow keys, or chosen by typing to filter |
 | `prompt.multi_select<T: Show>(question: Str, options: List<T>, selected: List<Int> = []) -> List<T> fails PromptError with Stdio` | Space toggles, Enter accepts |
