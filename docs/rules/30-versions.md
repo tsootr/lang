@@ -49,7 +49,11 @@ These rules, except those of R3006. The prelude with the names of its capabiliti
 
 It is one that can't be corrected in another way, such as a hole in the safety of memory. A review decides about it first.
 
+Before 1.0.0, a name of the core can also change, if the change log has it under *Broken*.
+
 ### R3009 A new keyword or prelude name needs an edition
+
+Before 1.0.0, a prelude name can also change without one, if the change log has it under *Broken*.
 
 - See: R1248
 

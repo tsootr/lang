@@ -6,7 +6,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Broken
 
-- The types that own and share a value have names that say what they do ([std/sync](docs/std/sync.md)). To change a program, replace the names; nothing else is different.
+- The types that own and share a value have names that say what they do ([std/sync](docs/std/sync.md)). To change a program, replace the names; nothing else is different. Before 1.0.0, a name of the core can change in this way ([R3008](docs/rules/30-versions.md#r3008-the-core-is-broken-only-for-a-mistake-in-the-language)).
 
   | Before | Now |
   |---|---|
