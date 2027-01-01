@@ -26,8 +26,8 @@ A program asks the processor which instructions it has when it first needs to kn
 
 | Instructions | For | On x86-64 processors |
 |---|---|---|
-| AES-NI | `aes` | nearly all since 2010 |
-| PCLMULQDQ | `clmul` | nearly all since 2010 |
+| AES-NI | `aes`, AES-GCM | nearly all since 2010 |
+| PCLMULQDQ with SSSE3 | AES-GCM | nearly all since 2010 |
 | SSE 4.2 | `clmul.crc32c_step` | nearly all since 2008 |
 | SHA (later) | `sha` | AMD since 2017, Intel servers since 2021 |
 

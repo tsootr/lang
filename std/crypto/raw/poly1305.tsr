@@ -1,0 +1,105 @@
+// Poly1305 (RFC 8439): a number modulo 2^130 - 5, in five parts of 26 bits. Their products fit into
+// 64 bits, so there are no carries to look at on the way. The method is that of poly1305-donna
+// (A. Moon).
+
+/// The lowest 26 bits.
+val PART: UInt64 = 0x3FF_FFFF;
+
+/// The code for one message. Its key may be used only once.
+struct Poly1305 {
+    r: [UInt64; 5],
+    h: [UInt64; 5],
+    /// What is added at the end.
+    last: [UInt64; 2],
+}
+
+impl Poly1305 {
+    /// With a key of 32 bytes.
+    fn new(key: Bytes) -> Poly1305 {
+        val low = key.u64_le(0) & 0x0FFF_FFFC_0FFF_FFFF;
+        val high = key.u64_le(8) & 0x0FFF_FFFC_0FFF_FFFC;
+        Poly1305 { r: parts(low, high, top: 0), h: [0; 5], last: [key.u64_le(16), key.u64_le(24)] }
+    }
+
+    /// Adds data, filled up with zeros to a multiple of 16 bytes.
+    fn absorb(mut self, data: Bytes) -> () {
+        mut at = 0;
+        while at + 16 <= data.len() {
+            self.block(data.u64_le(at), data.u64_le(at + 8));
+            at += 16;
+        }
+        if at < data.len() {
+            val (low, high) = filled_block(data, at);
+            self.block(low, high);
+        }
+    }
+
+    /// Adds 16 bytes.
+    fn block(mut self, low: UInt64, high: UInt64) -> () {
+        val m = parts(low, high, top: 1 << 24);
+        val (h0, h1, h2) = (self.h[0] +% m[0], self.h[1] +% m[1], self.h[2] +% m[2]);
+        val (h3, h4) = (self.h[3] +% m[3], self.h[4] +% m[4]);
+        val (r0, r1, r2, r3, r4) = (self.r[0], self.r[1], self.r[2], self.r[3], self.r[4]);
+        // 2^130 is 5.
+        val (s1, s2, s3, s4) = (r1 *% 5, r2 *% 5, r3 *% 5, r4 *% 5);
+        val d0 = h0 *% r0 +% h1 *% s4 +% h2 *% s3 +% h3 *% s2 +% h4 *% s1;
+        val d1 = h0 *% r1 +% h1 *% r0 +% h2 *% s4 +% h3 *% s3 +% h4 *% s2 +% (d0 >> 26);
+        val d2 = h0 *% r2 +% h1 *% r1 +% h2 *% r0 +% h3 *% s4 +% h4 *% s3 +% (d1 >> 26);
+        val d3 = h0 *% r3 +% h1 *% r2 +% h2 *% r1 +% h3 *% r0 +% h4 *% s4 +% (d2 >> 26);
+        val d4 = h0 *% r4 +% h1 *% r3 +% h2 *% r2 +% h3 *% r1 +% h4 *% r0 +% (d3 >> 26);
+        val first = (d0 & PART) +% (d4 >> 26) *% 5;
+        self.h[0] = first & PART;
+        self.h[1] = (d1 & PART) +% (first >> 26);
+        self.h[2] = d2 & PART;
+        self.h[3] = d3 & PART;
+        self.h[4] = d4 & PART;
+    }
+
+    /// The code: its first and its last eight bytes.
+    fn finish(self) -> (UInt64, UInt64) {
+        mut h = self.h;
+        // Twice, because the first carry can arrive again at the start.
+        for _ in 0..2 {
+            for i in 0..4 {
+                h[i + 1] = h[i + 1] +% (h[i] >> 26);
+                h[i] = h[i] & PART;
+            }
+            h[0] = h[0] +% (h[4] >> 26) *% 5;
+            h[4] = h[4] & PART;
+        }
+        h[1] = h[1] +% (h[0] >> 26);
+        h[0] = h[0] & PART;
+        // `g` is `h` less the modulus. It counts unless it is below 0.
+        mut g: [UInt64; 5] = [0; 5];
+        mut carry: UInt64 = 5;
+        for i in 0..5 {
+            val sum = h[i] +% carry;
+            g[i] = sum & PART;
+            carry = sum >> 26;
+        }
+        val use_g = carry.wrapping_neg();
+        for i in 0..5 { h[i] = h[i] ^ use_g & (h[i] ^ g[i]); }
+        val low = h[0] | h[1] << 26 | h[2] << 52;
+        val high = h[2] >> 12 | h[3] << 14 | h[4] << 40;
+        val sum = low +% self.last[0];
+        // The carry of that addition, without a comparison.
+        val over = (low & self.last[0] | (low | self.last[0]) & ~sum) >> 63;
+        (sum, high +% self.last[1] +% over)
+    }
+}
+
+/// 16 bytes in parts of 26 bits. `top` is added to the last one.
+fn parts(low: UInt64, high: UInt64, top: UInt64) -> [UInt64; 5] => [
+    low & PART,
+    low >> 26 & PART,
+    (low >> 52 | high << 12) & PART,
+    high >> 14 & PART,
+    high >> 40 | top,
+];
+
+/// The last bytes of `data`, from `at` on, and zeros behind them.
+fn filled_block(data: Bytes, at: Int) -> (UInt64, UInt64) {
+    mut both: [UInt64; 2] = [0; 2];
+    for i in 0..data.len() - at { both[i / 8] |= UInt64(data[at + i]) << (i % 8 * 8); }
+    (both[0], both[1])
+}

@@ -48,7 +48,7 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | the same for very large data | `blake3` | faster than `sha256`, but fewer other programs know it |
 | compare secrets | `crypto.equal` | takes the same time whether or not they match |
 | store a password | `password.hash`, `password.verify` (*planned*) | argon2id; never a plain hash |
-| encrypt data at rest | `aead.encrypt`, `aead.decrypt` (*planned*) | XChaCha20-Poly1305 |
+| encrypt data that is stored | `aead.encrypt`, `aead.decrypt` | XChaCha20-Poly1305 |
 | signed tokens for other services | `jwt.sign`, `jwt.verify` (*planned*) | short-lived, with an expiry; HS256 between your own services, Ed25519 or ES256 when others verify |
 | two-factor codes from an authenticator app | `totp.new_secret`, `totp.verify` (*planned*) | 6 digits, 30 seconds |
 | "sign in with" an identity provider | `oidc.Client` (*planned*) | OpenID Connect, with PKCE |
@@ -180,27 +180,53 @@ println("{ada.password_hash}");                    // hashes are redacted when s
 
 ## Encryption
 
-*Planned.*
+`aead.encrypt` hides data and makes every change to it visible. Use it for what others must not read in a database, a file or a cookie.
 
-| Signature | Description |
-|---|---|
-| `SecretKey.generate() -> SecretKey with Rand` | 256 bits |
-| `SecretKey.from_bytes(b: Bytes) -> SecretKey fails CryptoError` | must be 32 bytes; redacted in `Show`/`Debug` |
-| `aead.encrypt(key: SecretKey, plain: Bytes, context: Bytes = b"") -> Bytes with Rand` | the result contains a random nonce; `context` is authenticated but not encrypted (a record id, for example) |
-| `aead.decrypt(key: SecretKey, sealed: Bytes, context: Bytes = b"") -> Bytes fails CryptoError` | fails if the data or context was changed |
-
-```tsootr fragment
-import std/crypto/aead;
+```tsootr
 import std/crypto.{SecretKey};
+import std/crypto/aead;
 
 val key = SecretKey.generate();
 val sealed = aead.encrypt(key, b"IBAN FR76 3000 6000", context: b"customer-42");
 println(try Str.from_utf8(try aead.decrypt(key, sealed, context: b"customer-42")));
-println(aead.decrypt(key, sealed, context: b"customer-43").is_err());   // moved to another record
+// Somebody moved it to another customer.
+val moved = aead.decrypt(key, sealed, context: b"customer-43") catch { e => { println(e); b"" } };
+println(moved.len());
 // Output:
 // IBAN FR76 3000 6000
-// true
+// decryption failed: the data or its context was changed, or the key is wrong
+// 0
 ```
+
+| Signature | Description |
+|---|---|
+| `aead.encrypt(key: SecretKey, plain: Bytes, context: Bytes = b"") -> Bytes with Rand` | the encrypted data, 40 bytes longer than `plain` |
+| `aead.decrypt(key: SecretKey, sealed: Bytes, context: Bytes = b"") -> Bytes fails CryptoError` | fails with `.DecryptFailed` when the data or the context was changed, or the key is another one. It doesn't say which |
+
+**The context** is not in the result and not secret, but `decrypt` needs the same one. Give it what the data belongs to, such as the id of the record. Otherwise, somebody who can write to the database could exchange the encrypted values of two customers.
+
+**What stays visible** is the length of the data, and when it was written. Two results of the same data differ, so nobody sees that it is the same.
+
+**All the data is in memory at once.** `decrypt` gives nothing before it has checked everything. For a large file, encrypt parts of it, and put the name of the file, the number of the part and whether it is the last one into the context.
+
+**The format** is that of XChaCha20-Poly1305 in other libraries, such as libsodium: a random nonce of 24 bytes, the encrypted data, and a tag of 16 bytes. The nonce is so long that two random ones are never the same in practice, so one key is enough for any number of messages.
+
+### Keys
+
+| Signature | Description |
+|---|---|
+| `SecretKey.generate() -> SecretKey with Rand` | 32 random bytes |
+| `SecretKey.from_bytes(b: Bytes) -> SecretKey fails CryptoError` | fails with `.InvalidKey` unless there are 32 bytes |
+| `SecretKey.parse(s: Str) -> SecretKey fails CryptoError` | from base64, such as the output of `openssl rand -base64 32`. So an option of [cli](cli.md) can be a `SecretKey` |
+| `fn reveal(self) -> Bytes` | the bytes, to store them |
+
+A key is shown as `***`, also by `Debug`, and can't be written as JSON. `==` takes the same time wherever the first difference is. Keep the key apart from the data: in a variable of the environment or in the secret store of the hosting provider, never in the source code.
+
+A password isn't a key, because others can guess it: [`password`](#passwords) checks passwords.
+
+**To change a key,** encrypt with the new one, and when `decrypt` fails with it, try the old one until everything is written again.
+
+The memory of a key isn't erased when the program is done with it. Somebody who can read the memory of the process finds it there.
 
 ## JSON Web Tokens
 
@@ -314,13 +340,13 @@ Everything in this module is written in Tsootr. The few processor instructions i
 
 ## Errors
 
-*Planned.*
+`CryptoError` has `DecryptFailed` and `InvalidKey`. The rest is *planned*.
 
 ```tsootr fragment
 // declared in std/crypto
 @derive(Error, Debug)
 variant CryptoError {
-    @{ msg: "decryption failed: the data was changed or the key is wrong" }
+    @{ msg: "decryption failed: the data or its context was changed, or the key is wrong" }
     DecryptFailed,
 
     @{ msg: "invalid key: {reason}" }

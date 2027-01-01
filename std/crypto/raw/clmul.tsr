@@ -1,14 +1,8 @@
-import std/runtime.{CARRYLESS, has_instructions};
-import std/sys.{address_of, carryless_to};
+import std/runtime.{CARRYLESS, has_instructions, text_of};
+import std/sys.{address_of, gcm_blocks};
 
 /// The product of `a` and `b` without carries: its high and its low half.
 export(package) fn carryless(a: UInt64, b: UInt64) -> (UInt64, UInt64) {
-    if has_instructions(CARRYLESS) {
-        mut to: [UInt64; 2] = [0; 2];
-        // Safety: there is room for both halves, and the processor has the instruction.
-        @system { carryless_to(a, b, address_of(&to)); }
-        return (to[1], to[0]);
-    }
     // The high half of a product is the low half of the product of the turned numbers.
     val high = low_half(a.reverse_bits(), b.reverse_bits()).reverse_bits() >> 1;
     (high, low_half(a, b))
@@ -31,7 +25,7 @@ fn low_half(a: UInt64, b: UInt64) -> UInt64 {
 }
 
 /// A number of the field of GCM, as the two halves of a block with the highest byte first.
-@derive(Copy)
+@derive(Plain, Copy)
 export(package) struct Element { high: UInt64, low: UInt64 }
 
 impl Element {
@@ -41,6 +35,7 @@ impl Element {
 
     /// The product in the field.
     fn multiply(self, o: Element) -> Element {
+        // Three multiplications, with the method of Karatsuba.
         val (l1, l0) = carryless(self.low, o.low);
         val (h1, h0) = carryless(self.high, o.high);
         val (x1, x0) = carryless(self.low ^ self.high, o.low ^ o.high);
@@ -55,5 +50,41 @@ impl Element {
             high: v3 ^ w1 ^ w1 >> 1 ^ w1 >> 2 ^ w1 >> 7,
             low: v2 ^ w1 << 63 ^ w1 << 62 ^ w1 << 57,
         }
+    }
+}
+
+/// The code of GCM for blocks of 16 bytes, which is a number of the field.
+struct GcmCode { sum: Element, by: Element }
+
+impl GcmCode {
+    /// Adds data, filled up with zeros to a multiple of 16 bytes.
+    fn absorb(mut self, data: Bytes) -> () {
+        val blocks = data.len() / 16;
+        val whole = blocks * 16;
+        if blocks > 0 && has_instructions(CARRYLESS) {
+            mut state: [UInt64; 6] = [
+                self.sum.low,
+                self.sum.high,
+                self.by.low,
+                self.by.high,
+                0x0809_0A0B_0C0D_0E0F,
+                0x0001_0203_0405_0607,
+            ];
+            // Safety: the state is right, `data` has that many blocks, and the processor has the
+            // instructions.
+            @system { gcm_blocks(address_of(&state), text_of(data).data, blocks); }
+            self.sum = Element { low: state[0], high: state[1] };
+        } else {
+            for i in 0..blocks { self.add(data.u64_be(16 * i), data.u64_be(16 * i + 8)); }
+        }
+        if whole < data.len() {
+            val (low, high) = filled_block(data, whole);
+            self.add(low.swap_bytes(), high.swap_bytes());
+        }
+    }
+
+    /// Adds one block.
+    fn add(mut self, high: UInt64, low: UInt64) -> () {
+        self.sum = self.sum.add(Element { high, low }).multiply(self.by);
     }
 }

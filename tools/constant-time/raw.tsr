@@ -5,7 +5,7 @@
 //! Only the library can use `std/crypto/raw`, so this needs a copy of it where
 //! `export(package)` is `export` in that module.
 
-import std/crypto/raw.{AesKey, carryless, Element};
+import std/crypto/raw.{AesKey, carryless, chacha_open, chacha_seal, chacha_subkey, Element, GcmKey};
 import std/encoding/hex;
 import std/hash.{crc32c};
 import std/os/env;
@@ -65,10 +65,59 @@ fn results() -> () fails Error with Stdio {
         val data = r.bytes(n * 7);
         println("crc {data.to_hex()}. {crc32c(data):08x}");
     }
+    for n in [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 200, 300] { sealed(&r, n); }
+    // Numbers near the modulus of Poly1305, where its last step matters.
+    for n in 0..8 {
+        val key = Bytes.from(List.from_fn(32, fn(_) => Byte(255 - n)));
+        val all = Bytes.from(List.from_fn(64 + n, fn(_) => Byte(255)));
+        val a = chacha_seal(key, key.slice(0..12), all, all);
+        println(
+            "chacha {key.to_hex()} {key.slice(0..12).to_hex()} {all.to_hex()}. {all.to_hex()}. {a.to_hex()}",
+        );
+    }
     for (a, b) in [(0, 0), (UInt64.MAX, UInt64.MAX), (1, UInt64.MAX), (1 << 63, 1 << 63)] {
         val (h, l) = carryless(a, b);
         println("mul {a:016x} {b:016x} {h:016x}{l:016x}");
     }
+}
+
+/// Encryption of data with this length. Changing any part of it shows.
+fn sealed(mut r: Numbers, n: Int) -> () with Stdio {
+    val (key, nonce) = (r.bytes(32), r.bytes(12));
+    val (context, plain) = (r.bytes(n * 7 % 37), r.bytes(n));
+    val a = chacha_seal(key, nonce, plain, context);
+    println(
+        "chacha {key.to_hex()} {nonce.to_hex()} {context.to_hex()}. {plain.to_hex()}. {a.to_hex()}",
+    );
+    assert(chacha_open(key, nonce, a, context) == some(plain));
+    val short = key.slice(0..16 + n % 2 * 16);
+    val g = GcmKey.new(short);
+    val b = g.seal(nonce, plain, context);
+    println(
+        "seal {short.to_hex()} {nonce.to_hex()} {context.to_hex()}. {plain.to_hex()}. {b.to_hex()}",
+    );
+    assert(g.open(nonce, b, context) == some(plain));
+    for at in [0, n / 2, n - 1, n, n + 15] {
+        if at < 0 { continue; }
+        assert(chacha_open(key, nonce, changed(a, at), context).is_none());
+        assert(g.open(nonce, changed(b, at), context).is_none());
+    }
+    val other = r.bytes(12);
+    for (n2, c2) in [(other, context), (nonce, other)] {
+        assert(chacha_open(key, n2, a, c2).is_none());
+        assert(g.open(n2, b, c2).is_none());
+    }
+    assert(chacha_open(key, nonce, a.slice(0..15), context).is_none());
+    assert(g.open(nonce, b.slice(0..15), context).is_none());
+    val start = a.slice(0..16);
+    println("subkey {key.to_hex()} {start.to_hex()} {chacha_subkey(key, start).to_hex()}");
+}
+
+/// The bytes with one other bit.
+fn changed(b: Bytes, at: Int) -> Bytes {
+    mut all = b.to_list();
+    all[at] ^= 16;
+    Bytes.from(all)
 }
 
 /// The operations of R3154.
@@ -108,6 +157,11 @@ fn main() -> () fails Error with Stdio, Env {
         low: blocks[1],
     });
     val p = plain(s.u64_le(0), s.u64_le(8));
+    val nonce = b"0123456789ab";
+    val a = chacha_seal(chacha_subkey(s, b"0123456789abcdef"), nonce, s, context: s);
+    val g = GcmKey.new(s);
+    val b = g.seal(nonce, s, context: s);
+    val opened = (chacha_open(s, nonce, a, s).is_some(), g.open(nonce, b, s).is_some());
     println("stop");
-    println("{e.high ^ e.low ^ p}");
+    println("{e.high ^ e.low ^ p} {a.len()} {opened}");
 }

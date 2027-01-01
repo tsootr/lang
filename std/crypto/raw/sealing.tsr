@@ -1,0 +1,137 @@
+import std/crypto.{equal};
+
+// Encryption that also shows every change (AEAD). What `seal` returns is the encrypted data and a
+// tag of 16 bytes. `open` returns nothing when the tag is wrong.
+
+/// The bytes of a tag.
+val TAG: Int = 16;
+
+/// ChaCha20-Poly1305 (RFC 8439) with a key of 32 bytes and a nonce of 12, which may be used only
+/// once with this key.
+export(package) fn chacha_seal(key: Bytes, nonce: Bytes, plain: Bytes, context: Bytes) -> Bytes {
+    mut stream = ChaCha.new(key, nonce);
+    val first = one_time_key(&stream);
+    mut out = BytesBuilder.with_capacity(plain.len() + TAG);
+    stream.apply(plain, &out);
+    val sealed = out.finish();
+    joined_bytes(sealed, chacha_tag(first, sealed, context))
+}
+
+/// The opposite of `chacha_seal`, or `none` if anything is wrong.
+export(package) fn chacha_open(key: Bytes, nonce: Bytes, sealed: Bytes, context: Bytes) -> Option<
+    Bytes,
+> {
+    if sealed.len() < TAG { return none; }
+    val data = sealed.slice(0..sealed.len() - TAG);
+    mut stream = ChaCha.new(key, nonce);
+    val tag = chacha_tag(one_time_key(&stream), data, context);
+    if !equal(tag, sealed.slice(data.len()..sealed.len())) { return none; }
+    mut out = BytesBuilder.with_capacity(data.len());
+    stream.apply(data, &out);
+    some(out.finish())
+}
+
+/// The key for Poly1305: the start of the first block of the stream.
+fn one_time_key(mut stream: ChaCha) -> Bytes {
+    val x = stream.next();
+    mut out = BytesBuilder.with_capacity(32);
+    for i in 0..4 { out.put_u64_le(x[i]); }
+    out.finish()
+}
+
+fn chacha_tag(key: Bytes, sealed: Bytes, context: Bytes) -> Bytes {
+    mut code = Poly1305.new(key);
+    code.absorb(context);
+    code.absorb(sealed);
+    code.block(UInt64(context.len()), UInt64(sealed.len()));
+    val (low, high) = code.finish();
+    mut out = BytesBuilder.with_capacity(TAG);
+    out.put_u64_le(low);
+    out.put_u64_le(high);
+    out.finish()
+}
+
+/// The bytes of both.
+export(package) fn joined_bytes(a: Bytes, b: Bytes) -> Bytes {
+    mut out = BytesBuilder.with_capacity(a.len() + b.len());
+    out.write(a);
+    out.write(b);
+    out.finish()
+}
+
+/// A key for AES-GCM (NIST SP 800-38D).
+export(package) struct GcmKey {
+    aes: AesKey,
+    /// The number that the code multiplies with.
+    by: Element,
+}
+
+impl GcmKey {
+    /// Of a key with 16 or 32 bytes.
+    fn new(key: Bytes) -> GcmKey {
+        val aes = AesKey.new(key);
+        mut blocks: [UInt64; 16] = [0; 16];
+        aes.encrypt(&blocks);
+        GcmKey { aes, by: Element { high: blocks[0].swap_bytes(), low: blocks[1].swap_bytes() } }
+    }
+
+    /// Encrypts with a nonce of 12 bytes, which may be used only once with this key.
+    fn seal(self, nonce: Bytes, plain: Bytes, context: Bytes) -> Bytes {
+        val sealed = self.apply(nonce, plain);
+        joined_bytes(sealed, self.tag(nonce, sealed, context))
+    }
+
+    /// The opposite, or `none` if anything is wrong.
+    fn open(self, nonce: Bytes, sealed: Bytes, context: Bytes) -> Option<Bytes> {
+        if sealed.len() < TAG { return none; }
+        val data = sealed.slice(0..sealed.len() - TAG);
+        val tag = self.tag(nonce, data, context);
+        if !equal(tag, sealed.slice(data.len()..sealed.len())) { return none; }
+        some(self.apply(nonce, data))
+    }
+
+    /// The stream for eight blocks, from the one with the number `n` on.
+    fn stream(self, nonce: Bytes, n: UInt32) -> [UInt64; 16] {
+        val (low, high) = (nonce.u64_le(0), UInt64(nonce.u32_le(8)));
+        mut blocks: [UInt64; 16] = [0; 16];
+        for i in 0..8 {
+            blocks[2 * i] = low;
+            blocks[2 * i + 1] = high | UInt64((n +% UInt32(i)).swap_bytes()) << 32;
+        }
+        self.aes.encrypt(&blocks);
+        blocks
+    }
+
+    /// Encrypts or decrypts all of `data`. The first block of the stream is for the tag.
+    fn apply(self, nonce: Bytes, data: Bytes) -> Bytes {
+        assert(data.len() <= 0xF_FFFF_FFE0, "AES-GCM encrypts at most 64 GB at once");
+        mut out = BytesBuilder.with_capacity(data.len() + TAG);
+        mut n: UInt32 = 2;
+        mut at = 0;
+        while at + 128 <= data.len() {
+            mut x = self.stream(nonce, n);
+            for i in 0..16 { x[i] ^= data.u64_le(at + 8 * i); }
+            out.write_words(x);
+            at += 128;
+            n = n +% 8;
+        }
+        if at < data.len() { mix_rest(data, at, self.stream(nonce, n), &out); }
+        out.finish()
+    }
+
+    fn tag(self, nonce: Bytes, sealed: Bytes, context: Bytes) -> Bytes {
+        mut code = GcmCode { sum: Element { high: 0, low: 0 }, by: self.by };
+        code.absorb(context);
+        code.absorb(sealed);
+        code.add(UInt64(context.len()) * 8, UInt64(sealed.len()) * 8);
+        val first = self.stream(nonce, 1);
+        mut out = BytesBuilder.with_capacity(TAG);
+        out.put_u64_le(code.sum.high.swap_bytes() ^ first[0]);
+        out.put_u64_le(code.sum.low.swap_bytes() ^ first[1]);
+        out.finish()
+    }
+}
+
+impl Debug for GcmKey {
+    fn debug(self) -> Str => "GcmKey(***)";
+}
