@@ -49,9 +49,9 @@ Ordinary `+ - *` panic when the result doesn't fit the type ([02](https://github
 |---|---|
 | `fn checked_add(self, b: T) -> Option<T>` | `none` on overflow; also `checked_sub`, `checked_mul`, `checked_div` (`none` when dividing by zero), `checked_pow` |
 | `fn saturating_add(self, b: T) -> T` | stops at `T.MAX` or `T.MIN`; also `saturating_sub`, `saturating_mul` |
-| `fn wrapping_add(self, b: T) -> T` | wraps around, like `+%`; also `wrapping_sub` (`-%`), `wrapping_mul` (`*%`), `wrapping_neg`, `wrapping_shl` |
-| `fn mul_wide(self, b: T) -> (T, T)` | the full product, twice as wide, as `(high, low)` halves; never overflows. On `Int64`/`UInt64`, `Int128(a) * Int128(b)` gives the same value |
-| `fn abs(self) -> T` | panics on `T.MIN` for signed types; `unsigned_abs()` returns the unsigned type and never panics |
+| `fn wrapping_add(self, b: T) -> T` | wraps around, like `+%`; also `wrapping_sub` (`-%`), `wrapping_mul` (`*%`), `wrapping_neg`, and `wrapping_shl`, which is `<<` but gives 0 instead of a panic when it moves by more bits than there are |
+| `fn mul_wide(self, b: T) -> (T, T)` | the full product, twice as wide, as `(high, low)` halves; never overflows. Only on `UInt8` to `UInt64`: for signed numbers, `Int128(a) * Int128(b)` gives the product |
+| `fn abs(self) -> T` | panics on `T.MIN`; `unsigned_abs()` returns the unsigned type and never panics. Only on signed types |
 | `fn signum(self) -> T` | `-1`, `0` or `1` |
 | `fn pow(self, exp: Int) -> T` | panics on overflow |
 | `fn min(self, b: T) -> T`, `fn max(self, b: T) -> T`, `fn clamp(self, lo: T, hi: T) -> T` | the smaller; the larger; `self` limited to `lo..=hi` (panics if `lo > hi`) |

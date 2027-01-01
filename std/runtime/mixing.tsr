@@ -1,0 +1,198 @@
+//! SipHash, which `Hasher` computes. The words that it is fed are those of the message, so the
+//! result is that of SipHash for their bytes, the lowest one first.
+
+import std/sys.{PtrMut, read_at, static_of};
+
+/// The state of a hash that is being computed.
+@derive(Plain, Copy)
+export struct Mixer {
+    a: UInt,
+    b: UInt,
+    c: UInt,
+    d: UInt,
+    /// How many words it was fed.
+    count: UInt,
+}
+
+/// A hash with the key `low` and `high`.
+export fn mixer(low: UInt, high: UInt) -> Mixer => Mixer {
+    a: low ^ 0x736f_6d65_7073_6575,
+    b: high ^ 0x646f_7261_6e64_6f6d,
+    c: low ^ 0x6c79_6765_6e65_7261,
+    d: high ^ 0x7465_6462_7974_6573,
+    count: 0,
+};
+
+/// One round.
+export fn stir(mut m: Mixer) -> () {
+    mut a = m.a;
+    mut b = m.b;
+    mut c = m.c;
+    mut d = m.d;
+    a = a.wrapping_add(b);
+    b = b.rotate_left(13) ^ a;
+    c = c.wrapping_add(d);
+    d = d.rotate_left(16) ^ c;
+    a = a.rotate_left(32).wrapping_add(d);
+    d = d.rotate_left(21) ^ a;
+    c = c.wrapping_add(b);
+    b = b.rotate_left(17) ^ c;
+    c = c.rotate_left(32);
+    m.a = a;
+    m.b = b;
+    m.c = c;
+    m.d = d;
+}
+
+/// Mixes a word into the state of a hasher.
+export fn feed_word(mut m: Mixer, word: UInt) -> () {
+    mut a = m.a;
+    mut b = m.b;
+    mut c = m.c;
+    mut d = m.d ^ word;
+    a = a.wrapping_add(b);
+    b = b.rotate_left(13) ^ a;
+    c = c.wrapping_add(d);
+    d = d.rotate_left(16) ^ c;
+    a = a.rotate_left(32).wrapping_add(d);
+    d = d.rotate_left(21) ^ a;
+    c = c.wrapping_add(b);
+    b = b.rotate_left(17) ^ c;
+    c = c.rotate_left(32);
+    m.a = a ^ word;
+    m.b = b;
+    m.c = c;
+    m.d = d;
+    m.count = m.count.wrapping_add(1);
+}
+
+/// Mixes in a number of 128 bits.
+export fn feed_number(mut m: Mixer, low: UInt, high: UInt) -> () {
+    feed_word(&m, low);
+    feed_word(&m, high);
+}
+
+/// Mixes in the bytes of a text, eight at a time, and their number.
+///
+/// The state is in variables of its own, which is much faster than in memory.
+///
+/// Safety: `t` is valid.
+@system
+export fn feed_text(mut m: Mixer, t: Text) -> () {
+    mut a = m.a;
+    mut b = m.b;
+    mut c = m.c;
+    mut d = m.d;
+    mut at = 0;
+    while at + 8 <= t.len {
+        // Safety: eight bytes from `at` on are in the text.
+        val word = @system { read_at<UInt>(t.data + UInt(at)) };
+        d ^= word;
+        a = a.wrapping_add(b);
+        b = b.rotate_left(13) ^ a;
+        c = c.wrapping_add(d);
+        d = d.rotate_left(16) ^ c;
+        a = a.rotate_left(32).wrapping_add(d);
+        d = d.rotate_left(21) ^ a;
+        c = c.wrapping_add(b);
+        b = b.rotate_left(17) ^ c;
+        c = c.rotate_left(32);
+        a ^= word;
+        at += 8;
+    }
+    m.a = a;
+    m.b = b;
+    m.c = c;
+    m.d = d;
+    m.count = m.count.wrapping_add(UInt(at / 8));
+    // Safety: `at` is in the text.
+    if at < t.len { feed_word(&m, @system { last_word(t, at) }); }
+    feed_word(&m, UInt(t.len));
+}
+
+/// The bytes from `at` on, which are fewer than eight, as the lowest ones of a number.
+///
+/// Safety: `t` is valid, and `at` is in it.
+@system
+export fn last_word(t: Text, at: Int) -> UInt {
+    // Safety: the places are between `at` and the end.
+    @system {
+        mut word: UInt = 0;
+        mut i = t.len;
+        while i > at {
+            i -= 1;
+            word = word << 8 | UInt(read_at<Byte>(t.data + UInt(i)));
+        }
+        word
+    }
+}
+
+/// The hash of everything fed so far.
+export fn mixed(m: Mixer) -> UInt {
+    mut a = m.a;
+    mut b = m.b;
+    mut c = m.c;
+    mut d = m.d;
+    // The last word of the message: the number of its bytes.
+    val last = m.count << 59;
+    d ^= last;
+    a = a.wrapping_add(b);
+    b = b.rotate_left(13) ^ a;
+    c = c.wrapping_add(d);
+    d = d.rotate_left(16) ^ c;
+    a = a.rotate_left(32).wrapping_add(d);
+    d = d.rotate_left(21) ^ a;
+    c = c.wrapping_add(b);
+    b = b.rotate_left(17) ^ c;
+    c = c.rotate_left(32);
+    a ^= last;
+    c ^= 255;
+    for _ in 0..3 {
+        a = a.wrapping_add(b);
+        b = b.rotate_left(13) ^ a;
+        c = c.wrapping_add(d);
+        d = d.rotate_left(16) ^ c;
+        a = a.rotate_left(32).wrapping_add(d);
+        d = d.rotate_left(21) ^ a;
+        c = c.wrapping_add(b);
+        b = b.rotate_left(17) ^ c;
+        c = c.rotate_left(32);
+    }
+    a ^ b ^ c ^ d
+}
+
+/// The key of the maps, two numbers that are chosen when the program starts.
+struct MapKey { numbers: [UInt; 2] }
+
+/// Takes 16 random bytes as the key of the maps.
+///
+/// Safety: there are 16 bytes at `from`, and no other thread yet.
+@system
+export fn set_map_key(from: UInt) -> () {
+    // Safety: the caller answers for the bytes.
+    @system {
+        val key = number_at(static_of<MapKey>());
+        key.write(read_at<UInt>(from));
+        key.offset(1).write(read_at<UInt>(from + 8));
+    }
+}
+
+fn map_key() -> (UInt, UInt) {
+    // Safety: nothing changes the key after the start.
+    @system {
+        val key: PtrMut<UInt> = PtrMut.at(static_of<MapKey>());
+        (key.read(), key.offset(1).read())
+    }
+}
+
+/// A hash with the key of the maps.
+export fn map_mixer() -> Mixer {
+    val (low, high) = map_key();
+    mixer(low, high)
+}
+
+/// Whether the maps have a key. Without a system, and during compilation, it is 0.
+export fn has_map_key() -> Bool {
+    val (low, high) = map_key();
+    low | high != 0
+}

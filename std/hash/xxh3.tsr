@@ -1,0 +1,264 @@
+//! XXH3 of xxHash 0.8 with 64 and 128 bits, without a seed. The names follow its description
+//! (`https://github.com/Cyan4973/xxHash/blob/dev/doc/xxhash_spec.md`).
+
+val P32_1: UInt = 0x9e37_79b1;
+val P32_2: UInt = 0x85eb_ca77;
+val P32_3: UInt = 0xc2b2_ae3d;
+val P64_1: UInt = 0x9e37_79b1_85eb_ca87;
+val P64_2: UInt = 0xc2b2_ae3d_27d4_eb4f;
+val P64_3: UInt = 0x1656_67b1_9e37_79f9;
+val P64_4: UInt = 0x85eb_ca77_c2b2_ae63;
+val P64_5: UInt = 0x27d4_eb2f_1656_67c5;
+val MX1: UInt = 0x1656_6791_9e37_79f9;
+val MX2: UInt = 0x9fb2_1c65_1e98_df25;
+
+val SECRET: Bytes = b"\xb8\xfe\x6c\x39\x23\xa4\x4b\xbe\x7c\x01\x81\x2c\xf7\x21\xad\x1c\xde\xd4\x6d\xe9\x83\x90\x97\xdb\x72\x40\xa4\xa4\xb7\xb3\x67\x1f\xcb\x79\xe6\x4e\xcc\xc0\xe5\x78\x82\x5a\xd0\x7d\xcc\xff\x72\x21\xb8\x08\x46\x74\xf7\x43\x24\x8e\xe0\x35\x90\xe6\x81\x3a\x26\x4c\x3c\x28\x52\xbb\x91\xc3\x00\xcb\x88\xd0\x65\x8b\x1b\x53\x2e\xa3\x71\x64\x48\x97\xa2\x0d\xf9\x4e\x38\x19\xef\x46\xa9\xde\xac\xd8\xa8\xfa\x76\x3f\xe3\x9c\x34\x3f\xf9\xdc\xbb\xc7\xc7\x0b\x4f\x1d\x8a\x51\xe0\x4b\xcd\xb4\x59\x31\xc8\x9f\x7e\xc9\xd9\x78\x73\x64\xea\xc5\xac\x83\x34\xd3\xeb\xc3\xc5\x81\xa0\xff\xfa\x13\x63\xeb\x17\x0d\xdd\x51\xb7\xf0\xda\x49\xd3\x16\x55\x26\x29\xd4\x68\x9e\x2b\x16\xbe\x58\x7d\x47\xa1\xfc\x8f\xf8\xb8\xd1\x7a\xd0\x31\xce\x45\xcb\x3a\x8f\x95\x16\x04\x28\xaf\xd7\xfb\xca\xbb\x4b\x40\x7e";
+
+/// The bytes that one step takes, and those after which the sums are scrambled.
+val STRIPE: Int = 64;
+val BLOCK: Int = 1024;
+
+/// Up to here, the whole input is read at once.
+val SHORT: Int = 240;
+
+/// A hash of 128 bits, or its parts on the way there.
+struct Both { low: UInt, high: UInt }
+
+fn secret(at: Int) -> UInt => SECRET.u64_le(at);
+
+/// Both halves of the product as one number.
+fn fold(a: UInt, b: UInt) -> UInt {
+    val (high, low) = a.mul_wide(b);
+    high ^ low
+}
+
+fn finish_64(x: UInt) -> UInt {
+    val a = (x ^ x >> 33) *% P64_2;
+    val b = (a ^ a >> 29) *% P64_3;
+    b ^ b >> 32
+}
+
+fn finish_3(x: UInt) -> UInt {
+    val a = (x ^ x >> 37) *% MX1;
+    a ^ a >> 32
+}
+
+fn mix_16(data: Bytes, at: Int, key: Int) -> UInt => fold(
+    data.u64_le(at) ^ secret(key),
+    data.u64_le(at + 8) ^ secret(key + 8),
+);
+
+/// One to three bytes and their number as one number.
+fn tiny(data: Bytes) -> UInt {
+    val n = data.len();
+    UInt(data[0]) << 16 | UInt(data[n / 2]) << 24 | UInt(data[n - 1]) | UInt(n) << 8
+}
+
+fn half(data: Bytes, at: Int) -> UInt => UInt(data.u32_le(at));
+
+/// The hash of at most `SHORT` bytes.
+fn short_64(data: Bytes) -> UInt {
+    val n = data.len();
+    val len = UInt(n);
+    if n == 0 { return finish_64(secret(56) ^ secret(64)); }
+    if n <= 3 { return finish_64(tiny(data) ^ (half(SECRET, 0) ^ half(SECRET, 4))); }
+    if n <= 8 {
+        val x = half(data, n - 4) + (half(data, 0) << 32) ^ (secret(8) ^ secret(16));
+        val y = (x ^ x.rotate_left(49) ^ x.rotate_left(24)) *% MX2;
+        val z = (y ^ (y >> 35) +% len) *% MX2;
+        return z ^ z >> 28;
+    }
+    if n <= 16 {
+        val low = data.u64_le(0) ^ (secret(24) ^ secret(32));
+        val high = data.u64_le(n - 8) ^ (secret(40) ^ secret(48));
+        return finish_3(len +% low.swap_bytes() +% high +% fold(low, high));
+    }
+    mut sum = len *% P64_1;
+    if n <= 128 {
+        for i in 0..(n - 1) / 32 + 1 {
+            sum = sum
+                +% mix_16(data, 16 * i, 32 * i)
+                +% mix_16(data, n - 16 * (i + 1), 32 * i + 16);
+        }
+        return finish_3(sum);
+    }
+    for i in 0..8 { sum = sum +% mix_16(data, 16 * i, 16 * i); }
+    sum = finish_3(sum);
+    for i in 8..n / 16 { sum = sum +% mix_16(data, 16 * i, 16 * (i - 8) + 3); }
+    finish_3(sum +% mix_16(data, n - 16, key: 119))
+}
+
+fn mix_32(mut b: Both, data: Bytes, first: Int, second: Int, key: Int) -> () {
+    b.low = b.low +% mix_16(data, first, key) ^ data.u64_le(second) +% data.u64_le(second + 8);
+    b.high = b.high +% mix_16(data, second, key + 16)
+        ^ data.u64_le(first) +% data.u64_le(first + 8);
+}
+
+/// The hash with 128 bits of at most `SHORT` bytes.
+fn short_128(data: Bytes) -> Both {
+    val n = data.len();
+    val len = UInt(n);
+    if n == 0 {
+        return Both {
+            low: finish_64(secret(64) ^ secret(72)),
+            high: finish_64(secret(80) ^ secret(88)),
+        };
+    }
+    if n <= 3 {
+        val x = tiny(data);
+        val y = UInt(UInt32(x).swap_bytes().rotate_left(13));
+        return Both {
+            low: finish_64(x ^ (half(SECRET, 0) ^ half(SECRET, 4))),
+            high: finish_64(y ^ (half(SECRET, 8) ^ half(SECRET, 12))),
+        };
+    }
+    if n <= 8 {
+        val x = half(data, 0) + (half(data, n - 4) << 32) ^ (secret(16) ^ secret(24));
+        mut (high, low) = x.mul_wide(P64_1 +% (len << 2));
+        high = high +% (low << 1);
+        low ^= high >> 3;
+        low = (low ^ low >> 35) *% MX2;
+        return Both { low: low ^ low >> 28, high: finish_3(high) };
+    }
+    if n <= 16 {
+        val (a, b) = (data.u64_le(0), data.u64_le(n - 8));
+        mut (high, low) = (a ^ b ^ (secret(32) ^ secret(40))).mul_wide(P64_1);
+        low = low +% (len - 1 << 54);
+        val c = b ^ (secret(48) ^ secret(56));
+        high = high +% c +% (c & 0xffff_ffff) * (P32_2 - 1);
+        low ^= high.swap_bytes();
+        val (top, bottom) = low.mul_wide(P64_2);
+        return Both { low: finish_3(bottom), high: finish_3(top +% high *% P64_2) };
+    }
+    mut b = Both { low: len *% P64_1, high: 0 };
+    if n <= 128 {
+        val last = (n - 1) / 32;
+        for k in 0..=last {
+            val i = last - k;
+            mix_32(&b, data, 16 * i, n - 16 * (i + 1), 32 * i);
+        }
+    } else {
+        for i in 0..4 { mix_32(&b, data, 32 * i, 32 * i + 16, 32 * i); }
+        b = Both { low: finish_3(b.low), high: finish_3(b.high) };
+        for i in 4..n / 32 { mix_32(&b, data, 32 * i, 32 * i + 16, 32 * (i - 4) + 3); }
+        mix_32(&b, data, n - 16, n - 32, key: 103);
+    }
+    Both {
+        low: finish_3(b.low +% b.high),
+        high: 0 -% finish_3(b.low *% P64_1 +% b.high *% P64_4 +% len *% P64_2),
+    }
+}
+
+// ---- Long inputs --------------------------------------------------------------
+
+val START: [UInt; 8] = [P32_3, P64_1, P64_2, P64_3, P64_4, P32_2, P64_5, P32_1];
+
+fn add_stripe(mut sums: [UInt; 8], data: Bytes, at: Int, key: Int) -> () {
+    for i in 0..8 {
+        val x = data.u64_le(at + 8 * i);
+        val y = x ^ secret(key + 8 * i);
+        sums[i ^ 1] = sums[i ^ 1] +% x;
+        sums[i] = sums[i] +% (y & 0xffff_ffff) * (y >> 32);
+    }
+}
+
+/// `BLOCK` bytes from `at` on.
+fn add_block(mut sums: [UInt; 8], data: Bytes, at: Int) -> () {
+    for i in 0..BLOCK / STRIPE { add_stripe(&sums, data, at + STRIPE * i, 8 * i); }
+    for i in 0..8 { sums[i] = (sums[i] ^ sums[i] >> 47 ^ secret(128 + 8 * i)) *% P32_1; }
+}
+
+/// What follows the last whole block: `rest` has 1 to `BLOCK` bytes, and `last` is the last
+/// stripe of the input.
+fn add_rest(mut sums: [UInt; 8], rest: Bytes, last: Bytes) -> () {
+    for i in 0..(rest.len() - 1) / STRIPE { add_stripe(&sums, rest, STRIPE * i, 8 * i); }
+    add_stripe(&sums, last, at: 0, key: 121);
+}
+
+fn merged(sums: [UInt; 8], start: UInt, key: Int) -> UInt {
+    mut out = start;
+    for i in 0..4 {
+        out = out
+            +% fold(sums[2 * i] ^ secret(key + 16 * i), sums[2 * i + 1] ^ secret(key + 16 * i + 8));
+    }
+    finish_3(out)
+}
+
+fn long(data: Bytes) -> [UInt; 8] {
+    mut sums = START;
+    mut at = 0;
+    while data.len() - at > BLOCK {
+        add_block(&sums, data, at);
+        at += BLOCK;
+    }
+    add_rest(&sums, data.slice(at..data.len()), data.slice(data.len() - STRIPE..data.len()));
+    sums
+}
+
+fn result_64(sums: [UInt; 8], len: UInt) -> UInt => merged(sums, len *% P64_1, key: 11);
+
+/// XXH3 with 64 bits: very fast on short and on long inputs.
+export fn xxh3(data: Bytes) -> UInt64 => if data.len() <= SHORT {
+    short_64(data)
+} else {
+    result_64(long(data), UInt(data.len()))
+};
+
+/// XXH3 with 128 bits, for large sets of ids.
+export fn xxh3_128(data: Bytes) -> UInt128 {
+    val len = UInt(data.len());
+    val b = if data.len() <= SHORT {
+        short_128(data)
+    } else {
+        val sums = long(data);
+        Both { low: result_64(sums, len), high: merged(sums, ~(len *% P64_2), key: 117) }
+    };
+    UInt128(b.high) << 64 | UInt128(b.low)
+}
+
+/// `xxh3` of data that comes in parts.
+@derive(Copy)
+export opaque struct Xxh3 {
+    sums: [UInt; 8],
+    /// What isn't in `sums` yet: at most `BLOCK` bytes, and at least one after the first.
+    rest: Bytes,
+    /// The last stripe of what is in `sums`.
+    before: Bytes,
+    len: UInt,
+}
+
+impl Xxh3 {
+    /// Of no data yet.
+    fn new() -> Xxh3 => Xxh3 { sums: START, rest: b"", before: b"", len: 0 };
+
+    /// Adds the next part.
+    fn update(mut self, data: Bytes) -> () {
+        self.len += UInt(data.len());
+        mut at = min(BLOCK - self.rest.len(), data.len());
+        self.rest.append(data.slice(0..at));
+        if at == data.len() { return; }
+        // More comes, so this block isn't the last one.
+        add_block(&self.sums, self.rest, at: 0);
+        self.before = self.rest.slice(BLOCK - STRIPE..BLOCK);
+        while data.len() - at > BLOCK {
+            add_block(&self.sums, data, at);
+            at += BLOCK;
+            self.before = data.slice(at - STRIPE..at);
+        }
+        self.rest = data.slice(at..data.len());
+    }
+
+    /// The hash of all parts so far.
+    fn finish(self) -> UInt64 {
+        if self.len <= UInt(SHORT) { return short_64(self.rest); }
+        mut sums = self.sums;
+        val n = self.rest.len();
+        val last = if n >= STRIPE {
+            self.rest.slice(n - STRIPE..n)
+        } else {
+            self.before.slice(n..STRIPE) + self.rest
+        };
+        add_rest(&sums, self.rest, last);
+        result_64(sums, self.len)
+    }
+}

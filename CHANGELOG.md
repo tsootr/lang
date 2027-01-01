@@ -10,6 +10,12 @@ What changed in the language, the standard library and the compiler, for each [v
 - An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`. One of `Env` needs `hostname`, and one of `Process` needs `pid` and `cpus`.
 - `{t:?}` writes a `Time` as `2026-03-01T09:00:00Z`, and not with the fields of the struct. Snapshots that contain one change.
 
+- `Hasher.fixed()` gives other results than before, because a `Hasher` computes SipHash-1-3 now. From this version on, they stay the same.
+
+### Security
+
+- `Map` and `Set` hash their keys with a random key that is new for each run ([std/hash](docs/std/hash.md#hasher-and-the-hash-trait)). Before, somebody who chose the keys, such as a client of a web service, could make a map very slow. A lookup takes longer now: about 25 ns with a number as the key.
+
 ### Standard library
 
 - <code>shell"…"</code> of [std/process](docs/std/process.md) writes a `Command` as in a shell, without one: it is split into arguments during compilation, and a value is never split.
@@ -23,6 +29,8 @@ What changed in the language, the standard library and the compiler, for each [v
 - [std/sync](docs/std/sync.md) has `RwLock`, `Semaphore`, `Once`, `Lazy`, `WorkQueue` and `broadcast`. The documents had `broadcast` in `channel`, and a function `spawn_blocking`: functions of C with `@blocking` do its work ([R2522](docs/rules/R2522.md)).
 - [std/encoding](docs/std/encoding.md) has `base64`, `hex`, `base32`, `base58`, `base85` and `pem`, each in a module of its own. They read only what they would write.
 - <code>url"…"</code> and `Url` of the new module [std/net/url](docs/std/url.md): a value in an address is always encoded, `Url.parse` accepts only the schemes that it is given, and a password is never shown. The documents had them in `std/encoding`.
+- [std/hash](docs/std/hash.md) has `xxh3`, `xxh3_128`, `siphash`, `fnv1a`, `crc32` and `crc32c`, also for data that comes in parts, and `hash.of` for values.
+- The integers have the rest of the methods of [std/math](docs/std/math.md#integers): `to_be_bytes`, `to_le_bytes` and back, `mul_wide`, `swap_bytes`, `reverse_bits`, `count_zeros`, `isqrt`, `ilog2`, `ilog10`, `next_power_of_two`, `unsigned_abs`, `wrapping_neg` and `wrapping_shl`. Counting bits is much faster.
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 
