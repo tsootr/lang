@@ -111,14 +111,16 @@
 //! says how to add a rule or a form of the language.
 
 import std/fs;
-import std/fs.{Fs, Path};
+import std/fs.{Fs, FsError, Path};
 import std/json;
 import std/os;
 import std/os.{Command, Env, Process, Programs};
 
+import ~/audit.{before_audit, list_capabilities, list_library, list_reaching, list_system_code};
 import ~/base.{Id, Source, Sources};
 import ~/check.{Bodies, check_bodies};
-import ~/collect.{Checked, Collected, Contracts, Started};
+import ~/collect.{Checked, Collected, Contracts, NONE_X64, Runtime, Started, supplied_by};
+import ~/commands.{explain, new_package};
 import ~/diag.{all_placed, Diagnostic, has_errors};
 import ~/docs.{
     check_in_parts,
@@ -136,6 +138,7 @@ import ~/fmt.{format_files};
 import ~/link.{Emit, link};
 import ~/lir.{
     check_no_alloc,
+    check_target,
     collect_program,
     collect_tests_of,
     compute_all,
@@ -152,12 +155,12 @@ import ~/names.{collect_names, DeclaredFunction, Names};
 import ~/opt.{optimised, Pass};
 import ~/own.{check_ownership};
 import ~/package.{LibraryUse, load, Packages};
-import ~/rules.{check_lints, check_rules, imports_without_use};
+import ~/rules.{check_lints, check_rules, imports_without_use, needs_of_bare_main};
 import ~/syntax.{parse, parse_example, show_tokens};
 import ~/testing.{Arguments, read_arguments, Runner, tests_of};
-import ~/traits.{check_traits};
+import ~/traits.{check_traits, measured_lengths};
 import ~/types.{declare_types_with, Inserted, Program, Type, Value};
-import ~/x64.{compile, compile_fast, fixed, limit, Piece, start_of, Symbol};
+import ~/x64.{bare_start_of, compile, compile_fast, fixed, limit, Piece, start_of, Symbol};
 
 /// What the compiler writes for a command that it doesn't know.
 val USAGE: Str = """
@@ -166,6 +169,10 @@ val USAGE: Str = """
            tsootr test [filter]
            tsootr test --docs [paths]
            tsootr fmt [--check] [paths]
+           tsootr new <name> [--lib]
+           tsootr explain <code>
+           tsootr parse <files> [--tree] [--doc]
+           tsootr audit --system|--caps [path]
 
     The path is a package, a workspace, or a file outside of packages. Without one, it
     is the package that the current directory is in.
@@ -176,6 +183,14 @@ val USAGE: Str = """
       run         build one of them and start it (R2923)
       test        run the tests of a package, or those with `filter` in their name (R2446)
       expand      print the code that the derives of a file give (R1334)
+      new         make a package in a new directory, or a library with --lib
+      explain     explain an error, such as E0302
+      parse       report the errors of the grammar in files; --tree shows the forms, and --doc
+                  reads an example of the documentation
+      audit       --system lists the system code of a package and what it needs, or with --std that
+                  of the standard library (R2931); --caps lists what a program can do (R2937)
+      help        show this text
+      version     show the version
       dump sir    print the steps of its functions
       dump lir    print them as words and memory
       dump tokens print the tokens of a file, for working on the compiler
@@ -190,6 +205,8 @@ val USAGE: Str = """
                       which contracts are checked: all, pub or none (R1737)
       --release       `build`, `dump lir`: a faster program that checks no contract (R2912)
       --strip         `build`: leave out what only a debugger needs (R2909)
+      --sys-check, --no-sys-check
+                      `run`, `test`: look at each access of system code first, or don't (R1961)
       --emit=obj      `build`: write an object file for another linker (R2908)
       --without=<pass>
                       with `--release`: leave out this pass of the optimiser, for working on
@@ -206,6 +223,27 @@ val USAGE: Str = """
     TSOOTR_STD is the directory with the sources of the standard library (R2929).
     """;
 
+/// The commands that `Request` describes.
+val KNOWN: List<Str> = [
+    "check",
+    "build",
+    "run",
+    "expand",
+    "dump sir",
+    "dump lir",
+    "dump tokens",
+    "dump tree",
+    "dump example",
+];
+
+/// The version of this compiler, as `tsootr.toml` says it.
+fn version() -> Str {
+    val line = comptime.embed_file("tsootr.toml").lines().find(
+        fn(l) => l.starts_with("version = "),
+    );
+    (line ?? panic("the package has a version")).split("\"")[1]
+}
+
 /// What is written behind `tsootr`.
 struct Request {
     /// One or two words.
@@ -221,6 +259,10 @@ struct Request {
     is_release: Bool,
     /// Whether the program has nothing for debuggers.
     is_stripped: Bool,
+    /// The target after `--target`. Without one, `tsootr.toml` can name it.
+    target: Option<Str>,
+    /// Whether the program looks at each access of system code before it happens (R1961).
+    checks_memory: Bool,
     /// The kind of file that `build` writes.
     emit: Emit,
     /// A pass of the optimiser that doesn't run.
@@ -230,11 +272,16 @@ struct Request {
 }
 
 impl Request {
+    /// Whether the program is for a computer without a system: `--target` says it, or the package
+    /// names no other target (R2601).
+    fn is_bare(self, p: Program) -> Bool => match self.target {
+        some(name) => name == NONE_X64,
+        none => is_only_bare(p),
+    };
+
     /// How much of the standard library the command needs.
     fn library_use(self) -> LibraryUse => if self.with_library {
         .Checked
-    } else if self.command == "dump sir" {
-        .Declared
     } else {
         // Code of the library can run during compilation.
         .Run
@@ -244,8 +291,27 @@ impl Request {
 /// Runs the command. With an error, the exit code is 1, and 2 if the command itself
 /// can't run (R2922).
 fn main(args: List<Str>) -> () fails Error {
+    match args.first() ?? "help" {
+        "help" | "--help" | "-h" => {
+            print(USAGE);
+            return;
+        }
+        "version" | "--version" | "-V" => {
+            println("tsootr {version()}");
+            return;
+        }
+        "audit" => return try audit_command(args.slice(1..args.len())),
+        "explain" => return explain_command(args.slice(1..args.len())),
+        "new" => return new_command(args.slice(1..args.len())),
+        "parse" => return parse_command(args.slice(1..args.len())),
+        _ => {}
+    }
     if args.first() == some("fmt") { return try format_command(args.slice(1..args.len())); }
     if args.first() == some("test") { return try test_command(args.slice(1..args.len())); }
+    val word = args.first() ?? "";
+    if !KNOWN.any(fn(c) => c.split(" ").first() == some(word)) {
+        stop("error: unknown command `{word}`\n\n{USAGE}");
+    }
     val request = read_request(args) ?? stop(USAGE);
     match request.command {
         "dump tokens" | "dump tree" | "dump example" => return try dump_file(request),
@@ -281,7 +347,7 @@ fn main(args: List<Str>) -> () fails Error {
     val (bodies, functions) = checked ?? os.exit(1);
     match request.command {
         "expand" => {}
-        "check" => { if !request.as_json { println("no errors"); } }
+        "check" => { if !request.as_json && found.is_empty() { eprintln("no errors"); } }
         "dump sir" => { for of in functions.codes() { println(functions[of].show(program)); } }
         "dump lir" => {
             val mains = programs(program, request.program);
@@ -296,44 +362,99 @@ fn main(args: List<Str>) -> () fails Error {
             val first = program.packages.packages.ids()[0];
             val is_file = request.path.ends_with(".tsr")
                 && program.packages.packages[first].manifest.package.is_none();
+            val is_bare = request.is_bare(program);
+            if is_bare && request.command == "run" {
+                stop(
+                    "error: this package is for `{NONE_X64}`, where no operating system starts it\n  help: build it with `tsootr build`, and start it in an emulator or on a computer",
+                );
+            }
+            if is_bare && request.emit == .Object {
+                stop("error: `--emit=obj` can't be used with `{NONE_X64}`");
+            }
             val root = if is_file {
                 env.cwd()
             } else {
                 program.packages.packages[first].directory.copy()
             };
-            val folder = root
-                / (if request.is_release { "target/release" } else { "target/debug" });
+            // A program that is only run leaves nothing beside its file.
+            val is_kept = !is_file || request.command != "run";
+            val folder = if !is_kept {
+                try new_folder()
+            } else {
+                root
+                    / (if is_bare { "target/none-x64" } else { "target" })
+                    / (if request.is_release { "release" } else { "debug" })
+            };
             try fs.create_dir_all(folder);
             val mains = programs(program, request.program);
             if request.command == "run" && mains.len() > 1 {
-                stop("error: the package has several binaries\n  help: choose one with `--bin`");
+                val names = mains.map(fn(m) => "`{m.0}`").join(", ");
+                stop(
+                    "error: the package has several binaries\n  help: choose one with `--bin`: {names}",
+                );
             }
             mut known = Checked { program, bodies, functions };
             for (name, main) in mains {
                 val (all, lir) = lowered(known, main, request);
                 val is_object = request.emit == .Object;
-                val file = folder / (if is_object { "{name}.o" } else { name.copy() });
+                // A program with checks isn't the one that `build` gives (R1961).
+                val written = if is_object {
+                    "{name}.o"
+                } else if request.checks_memory {
+                    "{name}-sys-check"
+                } else {
+                    name.copy()
+                };
+                val file = folder / written;
                 // The old one may be running, and then it can't be written.
                 if fs.exists(file) { try fs.remove(file); }
-                try fs.write(
-                    file,
-                    build(
-                        all,
-                        lir,
-                        is_release: request.is_release,
-                        for_debugger: !request.is_stripped,
-                        emit: request.emit,
-                    ),
+                val linked = build(
+                    all,
+                    lir,
+                    is_release: request.is_release,
+                    for_debugger: !request.is_stripped,
+                    emit: request.emit,
                 );
+                val bytes = linked
+                    ?? {
+                        val at = all.program.functions[main].name.at;
+                        val message = "the program doesn't fit between its address and the end of the 2 GiB";
+                        val wrong = Diagnostic.error("E1204", "R2603", at, message).with_help(
+                            "choose a lower `address` in the section `[image]` of `tsootr.toml`",
+                        );
+                        report(all.program.packages.sources, [wrong], request.as_json);
+                        os.exit(1)
+                    };
+                try fs.write(file, bytes);
                 known = all.checked();
                 if !is_object { try fs.set_executable(file, true); }
                 if request.command == "run" {
                     val started = Command.new(file.to_str()).args(request.given);
-                    os.exit(started.status() catch e { stop("error: cannot run `{name}`: {e}") });
+                    val code = started.status() catch e { stop("error: cannot run `{name}`: {e}") };
+                    if !is_kept {
+                        try fs.remove(file);
+                        try fs.remove(folder);
+                    }
+                    os.exit(code);
                 }
-                println("built {file}");
+                eprintln("built {file}");
             }
         }
+    }
+}
+
+/// A new directory for files that nobody keeps.
+fn new_folder() -> Path fails FsError with Env, Fs {
+    val around = Path.new(env.var("TMPDIR") ?? "/tmp");
+    mut n = 0;
+    loop {
+        val folder = around / "tsootr-run-{n}";
+        n += 1;
+        fs.create_dir(folder) catch e {
+            if e is .AlreadyExists(_) { continue; }
+            fail e;
+        };
+        return folder;
     }
 }
 
@@ -363,6 +484,8 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
         contracts: .All,
         is_release: false,
         is_stripped: false,
+        target: none,
+        checks_memory: false,
         emit: .Program,
         without: none,
         given: [],
@@ -382,6 +505,12 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
             "--std" => request.with_library = true,
             "--release" => request.is_release = true,
             "--strip" => request.is_stripped = true,
+            "--sys-check" => request.checks_memory = true,
+            "--no-sys-check" => request.checks_memory = false,
+            "--target" => {
+                request.target = some(target_named(args.get(next + 1)));
+                next += 1;
+            }
             "--emit" => {
                 request.emit = match try args.get(next + 1) {
                     "exe" => .Program,
@@ -422,8 +551,10 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
     if words.len() < count || words.len() > count + 1 { return none; }
     request.command = words.slice(0..count).join(" ");
     if request.without.is_some() && !request.is_release { return none; }
+    if request.target.is_some() && !["build", "dump lir"].contains(request.command) { return none; }
     val is_special = request.is_stripped || request.emit == .Object;
     if is_special && request.command != "build" { return none; }
+    if request.checks_memory && !["run", "dump lir"].contains(request.command) { return none; }
     if request.is_release {
         if !["build", "dump lir"].contains(request.command) { return none; }
         if has_mode {
@@ -438,18 +569,7 @@ fn read_request(written: List<Str>) -> Option<Request> with Process, Stdio {
         request.given = written.slice(end + 1..written.len());
     }
     if words.get(count) is some(path) { request.path = path; }
-    val known = [
-        "check",
-        "build",
-        "run",
-        "expand",
-        "dump sir",
-        "dump lir",
-        "dump tokens",
-        "dump tree",
-        "dump example",
-    ];
-    if known.contains(request.command) { some(request) } else { none }
+    if KNOWN.contains(request.command) { some(request) } else { none }
 }
 
 /// Writes errors and warnings: as text for people, or as JSON (R2921).
@@ -457,6 +577,232 @@ fn report(sources: Sources, problems: List<Diagnostic>, as_json: Bool) -> () wit
     for d in all_placed(problems, sources) {
         if as_json { println(d.to_json(sources)); } else { eprintln(d.render(sources)); }
     }
+    if as_json || problems.is_empty() { return; }
+    val errors = problems.map(fn(d) => if d.level == .Warning { 0 } else { 1 }).sum();
+    val counts = [(errors, "error"), (problems.len() - errors, "warning")].filter_map(
+        fn((n, what)) => match n {
+            0 => none,
+            1 => some("1 {what}"),
+            _ => some("{n} {what}s"),
+        },
+    );
+    eprintln(counts.join(", "));
+}
+
+/// `tsootr explain <code>`
+fn explain_command(args: List<Str>) -> () with Process, Stdio {
+    if args.len() != 1 { stop("error: `tsootr explain` needs an error code, such as E0302"); }
+    match explain(args[0]) {
+        ok(text) => print(text),
+        err(message) => {
+            eprintln(message);
+            os.exit(1);
+        }
+    }
+}
+
+/// `tsootr new <name> [--lib]`
+fn new_command(args: List<Str>) -> () with Fs, Process, Stdio {
+    val (flags, names) = args.partition(fn(a) => a.starts_with("-"));
+    for f in flags {
+        if f == "--service" { stop("error: `tsootr new --service` isn't built yet"); }
+        if f != "--lib" { stop("error: unknown flag `{f}` for `tsootr new`"); }
+    }
+    if names.len() != 1 { stop("error: `tsootr new` needs one name, such as `tsootr new scores`"); }
+    match new_package(names[0], is_library: !flags.is_empty()) {
+        ok(text) => println(text),
+        err((message, code)) => {
+            eprintln(message);
+            os.exit(code);
+        }
+    }
+}
+
+/// The value behind `--format`: whether it is JSON.
+fn format_named(name: Option<Str>) -> Bool with Process, Stdio => match name {
+    some("json") => true,
+    some("text") => false,
+    _ => stop("error: `--format` takes `text` or `json`"),
+};
+
+/// `tsootr parse <files> [--tree] [--doc] [--format json]`: only the grammar (R0101).
+fn parse_command(args: List<Str>) -> () with Fs, Process, Stdio {
+    mut (paths, shows, is_example, as_json): (List<Str>, Bool, Bool, Bool) = (
+        [],
+        false,
+        false,
+        false,
+    );
+    mut next = 0;
+    while next < args.len() {
+        match args[next] {
+            "--tree" => shows = true,
+            "--doc" => is_example = true,
+            "--format" => {
+                as_json = format_named(args.get(next + 1));
+                next += 1;
+            }
+            flag if flag.starts_with("-") => {
+                stop("error: unknown flag `{flag}` for `tsootr parse`");
+            }
+            path => paths.push(path.copy()),
+        }
+        next += 1;
+    }
+    if paths.is_empty() { stop("error: `tsootr parse` needs a file"); }
+    mut sources = Sources.new();
+    mut is_wrong = false;
+    for path in paths {
+        val text = fs.read_to_str(Path.new(path)) catch e {
+            stop("error: cannot read `{path}`: {e}")
+        };
+        val file = sources.add(Source.new(path, text));
+        val (tree, problems) = if is_example {
+            parse_example(sources, file)
+        } else {
+            parse(sources, file)
+        };
+        if shows { println(tree.show_all()); }
+        report(sources, problems, as_json);
+        if !problems.is_empty() { is_wrong = true; }
+    }
+    if is_wrong { os.exit(1); }
+}
+
+/// What is written behind `tsootr audit`.
+struct AuditRequest {
+    path: Option<Str>,
+    /// `--caps` instead of `--system`.
+    of_capabilities: Bool,
+    of_library: Bool,
+    as_json: Bool,
+    program: Option<Str>,
+    target: Option<Str>,
+}
+
+/// Reads the arguments of `tsootr audit`.
+fn read_audit(written: List<Str>) -> AuditRequest with Process, Stdio {
+    val args = written.flat_map(
+        fn(a) => match a.split_once("=") {
+            some((flag, value)) if flag.starts_with("--") => [flag, value],
+            _ => [a.copy()],
+        },
+    );
+    val (system, caps) = (args.contains("--system"), args.contains("--caps"));
+    if system && caps { stop("error: `tsootr audit` lists either `--system` or `--caps`"); }
+    if !system && !caps { stop("error: write `tsootr audit --system` or `tsootr audit --caps`"); }
+    mut request = AuditRequest {
+        path: none,
+        of_capabilities: caps,
+        of_library: false,
+        as_json: false,
+        program: none,
+        target: none,
+    };
+    val shown = if caps { "tsootr audit --caps" } else { "tsootr audit" };
+    mut next = 0;
+    while next < args.len() {
+        match args[next] {
+            "--system" | "--caps" => {}
+            "--std" if system => request.of_library = true,
+            "--format" => {
+                request.as_json = format_named(args.get(next + 1));
+                next += 1;
+            }
+            "--bin" if caps => {
+                request.program = some(
+                    args.get(next + 1) ?? stop("error: write `--bin` with the name of a binary"),
+                );
+                next += 1;
+            }
+            "--target" if caps => {
+                request.target = some(target_named(args.get(next + 1)));
+                next += 1;
+            }
+            flag if flag.starts_with("-") => stop("error: unknown flag `{flag}` for `{shown}`"),
+            _ if request.path.is_some() => stop("error: `tsootr audit` takes one path"),
+            path => request.path = some(path.copy()),
+        }
+        next += 1;
+    }
+    if request.of_library && request.path.is_some() {
+        stop("error: `--std` lists the standard library, so it takes no path");
+    }
+    request
+}
+
+/// `tsootr audit --system [path] [--std]` and `tsootr audit --caps [path]`
+fn audit_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process, Stdio {
+    val request = read_audit(args);
+    val library = env.var("TSOOTR_STD")
+        ?? stop("error: set `TSOOTR_STD` to the directory of the standard library");
+    if request.of_library {
+        mut files: List<(Str, Str)> = [];
+        for entry in try fs.walk(Path.new(library)) {
+            val name = "std/{entry.path.relative_to(Path.new(library)) ?? entry.path.copy()}";
+            if !name.ends_with(".tsr") || name.ends_with("_test.tsr") { continue; }
+            files.push((name, try fs.read_to_str(entry.path)));
+        }
+        files.sort();
+        val (list, sources, problems) = list_library(files, version(), request.as_json);
+        report(sources, problems, request.as_json);
+        if !problems.is_empty() { os.exit(1); }
+        print(list);
+        return;
+    }
+    val path = request.path.copy() ?? ".";
+    val use_of_it = if request.of_capabilities { LibraryUse.Run } else { .Declared };
+    val (packages, mistakes) = load(
+        Path.new(path),
+        env.cwd(),
+        Path.new(library),
+        use_of_it,
+    ) catch e { stop("error: {e}") };
+    if !request.of_capabilities {
+        if packages.packages[packages.packages.ids()[0]].manifest.source.is_none() {
+            stop("error: `{path}` is in no package, so it can't contain system code");
+        }
+        val problems = before_audit(mistakes);
+        report(packages.sources, problems, request.as_json);
+        if !problems.is_empty() { os.exit(1); }
+        print(list_system_code(packages, request.as_json));
+        return;
+    }
+    if !packages.readable {
+        report(packages.sources, mistakes, request.as_json);
+        os.exit(1);
+    }
+    val (p, checked, found, _) = check(packages, mistakes, on_ci: env.var("CI").is_some());
+    report(p.packages.sources, found, request.as_json);
+    if has_errors(found) { os.exit(1); }
+    val (bodies, _) = checked ?? os.exit(1);
+    val is_bare = request.target.map_or(is_only_bare(p), fn(t) => t == NONE_X64);
+    mut list = "";
+    for (name, main) in programs(p, request.program) {
+        if is_bare {
+            mut wrong = match supplied_by(p, main) {
+                ok(_) => [],
+                err(problems) => problems,
+            };
+            if wrong.is_empty() { wrong = needs_of_bare_main(p, bodies, main); }
+            report(p.packages.sources, wrong, request.as_json);
+            if !wrong.is_empty() { os.exit(1); }
+        }
+        val target = if is_bare { NONE_X64 } else { "linux-x64" };
+        list.push_str(list_capabilities(p, bodies, name, main, target, request.as_json));
+    }
+    print("{list}{list_reaching(p, request.as_json)}");
+}
+
+/// The target with this name.
+fn target_named(written: Option<Str>) -> Str with Process, Stdio {
+    val name = written ?? stop("error: write `--target` with a target");
+    if name != "linux-x64" && name != NONE_X64 {
+        stop(
+            "error: `tsootr build` can't build for `{name}`\n  help: it knows `linux-x64` and `{NONE_X64}`",
+        );
+    }
+    name
 }
 
 /// `dump tokens`, `dump tree` and `dump example`, which look at one text only.
@@ -490,7 +836,7 @@ fn programs(p: Program, wanted: Option<Str>) -> List<(Str, Id<DeclaredFunction>)
     val those = all.filter(fn(a) => a.0 == name);
     if those.is_empty() {
         val names = all.map(fn(a) => "`{a.0}`").join(", ");
-        stop("error: no binary `{name}`; there is {names}");
+        stop("error: no binary `{name}`\n  help: there is {names}");
     }
     those
 }
@@ -555,7 +901,8 @@ impl Compiler for Stages {
         if missing.first() is some(d) { return err(d.render(all.program.packages.sources)); }
         val (lir, waiting) = translate(all);
         if waiting.first() is some(d) { return err(d.render(all.program.packages.sources)); }
-        val file = build(all, lir, is_release: false, for_debugger: true, emit: .Program);
+        val file = build(all, lir, is_release: false, for_debugger: true, emit: .Program)
+            ?? panic("a program for a system has room");
         val refused = refused_starts(all, lir, those);
         ok((all.program, file, refused))
     }
@@ -634,11 +981,14 @@ fn docs_command(
 fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process, Programs, Stdio {
     val on_ci = env.var("CI").is_some();
     val now = (Time.now() - Time.from_unix(0)).as_nanos();
-    val Arguments { options, as_json, contracts, pages, part } = match read_arguments(
-        args,
-        on_ci,
-        now,
-    ) {
+    val Arguments {
+        options,
+        as_json,
+        contracts,
+        checks_memory,
+        pages,
+        part,
+    } = match read_arguments(args, on_ci, now) {
         ok(read) => read,
         err(e) => stop("error: {e}"),
     };
@@ -664,6 +1014,7 @@ fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process,
     val (tests, only) = tests_of(program, fn(t) => bodies.has_made_up_inputs(t), options);
     val first = program.packages.packages.ids()[0];
     val directory = program.packages.packages[first].directory.copy();
+    val asks_for_system = program.packages.packages[first].manifest.system_code;
     val file = directory / "target/debug/tests-of-{program.packages.program_name(first)}";
     // The report names files as the errors do.
     val root = if directory == here { Path.new("") } else { here };
@@ -676,11 +1027,13 @@ fn test_command(args: List<Str>) -> () fails Error with Clock, Env, Fs, Process,
             Checked { program, bodies, functions },
             those,
             contracts,
+            if checks_memory ?? asks_for_system { .Checked } else { .Usual },
         );
         val (all, lir) = translated(found, missing, as_json);
         try fs.create_dir_all(directory / "target/debug");
         if fs.exists(file) { try fs.remove(file); }
-        try fs.write(file, build(all, lir, is_release: false, for_debugger: true, emit: .Program));
+        val made = build(all, lir, is_release: false, for_debugger: true, emit: .Program);
+        try fs.write(file, made ?? panic("a program for a system has room"));
         try fs.set_executable(file, true);
         runner.refused = refused_starts(all, lir, those);
         runner.run_all(all.program, tests, as_json)
@@ -748,7 +1101,11 @@ fn check(
             return (all.program, some((all.bodies, all.functions)), problems, made);
         }
         mut known = program.types.computed();
-        val (all, values, wrong) = compute_guessed(Checked { program, bodies, functions }, guessed);
+        val (all, values, mut wrong) = compute_guessed(
+            Checked { program, bodies, functions },
+            guessed,
+        );
+        if values.is_empty() && wrong.is_empty() { wrong = without_value(guessed); }
         if !wrong.is_empty() {
             problems.extend(wrong);
             return (all.program, none, problems, made);
@@ -762,16 +1119,41 @@ fn check(
     }
 }
 
+/// The errors for lengths that are the size of a type whose layout can't be found, such as one with
+/// more bytes than an address can count.
+fn without_value(those: List<Type>) -> List<Diagnostic> => those.filter_map(
+    fn(t) => match t {
+        .Measured(at) => some(Diagnostic.error(
+            "E1302",
+            "R1947",
+            at,
+            "the size of this type can't be found",
+        )),
+        _ => none,
+    },
+);
+
 /// The stages up to the one that checks ownership, where these lengths are computed already.
 fn check_code(
     own packages: Packages,
     own names: Names,
     before: List<Diagnostic>,
-    values: List<(Type, Value)>,
+    own values: List<(Type, Value)>,
     inserted: Inserted,
     is_ignored: fn(Diagnostic) -> Bool,
 ) -> (Program, Option<(Bodies, Functions)>, List<Diagnostic>) {
-    mut (program, declared) = declare_types_with(packages, names, values, inserted);
+    mut known = values;
+    mut (program, declared) = declare_types_with(packages, names, known, inserted);
+    // A length can be the size of a struct that has such a length itself.
+    loop {
+        val new = measured_lengths(program);
+        if new.is_empty() { break; }
+        known.extend(new);
+        val Program { packages: same, names: those, .. } = program;
+        val (again, wrong) = declare_types_with(same, those, known, inserted);
+        program = again;
+        declared = wrong;
+    }
     val (implementations, wrong_blocks) = check_traits(&program);
     val (bodies, types, typed) = check_bodies(program, implementations);
     program.types = types;
@@ -798,9 +1180,25 @@ fn lowered(own checked: Checked, main: Id<DeclaredFunction>, request: Request) -
 )
     with Process, Stdio
 {
-    val (all, missing) = collect_program(checked, main, request.contracts);
+    mut asking: List<Diagnostic> = [];
+    val runtime: Runtime = if request.is_bare(checked.program) {
+        asking = needs_of_bare_main(checked.program, checked.bodies, main);
+        match supplied_by(checked.program, main) {
+            ok(all) => .Bare(all),
+            err(wrong) => {
+                report(checked.program.packages.sources, wrong, request.as_json);
+                os.exit(1);
+            }
+        }
+    } else if request.checks_memory {
+        .Checked
+    } else {
+        .Usual
+    };
+    val (all, missing) = collect_program(checked, main, request.contracts, runtime);
     val (whole, lir) = translated(all, missing, request.as_json);
-    val asking = check_no_alloc(whole, lir);
+    asking.extend(check_target(whole, lir, without_capability: !asking.is_empty()));
+    asking.extend(check_no_alloc(whole, lir));
     if !asking.is_empty() {
         report(whole.program.packages.sources, asking, request.as_json);
         os.exit(1);
@@ -811,6 +1209,12 @@ fn lowered(own checked: Checked, main: Id<DeclaredFunction>, request: Request) -
     }
     val fast = optimised(whole, lir, request.without);
     (whole, fast)
+}
+
+/// Whether the package names only the target without a system.
+fn is_only_bare(p: Program) -> Bool {
+    val targets = p.packages.packages[p.packages.packages.ids()[0]].manifest.targets.copy();
+    !targets.is_empty() && targets.all(fn(t) => t == NONE_X64)
 }
 
 /// The LIR of what `collect` found, where `missing` is what it can't do yet.
@@ -830,13 +1234,22 @@ fn translated(own all: Collected, missing: List<Diagnostic>, as_json: Bool) -> (
 }
 
 /// The executable of a program without errors. It has only what `main` uses.
-fn build(all: Collected, lir: Lowered, is_release: Bool, for_debugger: Bool, emit: Emit) -> Bytes {
+fn build(all: Collected, lir: Lowered, is_release: Bool, for_debugger: Bool, emit: Emit) -> Option<
+    Bytes,
+> {
     val start = all.helpers.get(.StartProgram) ?? panic("every program has it");
     val at_limit = all.helpers.get(.AtLimit) ?? panic("every program has it");
-    mut pieces: List<(Symbol, Piece)> = [
-        (.Start, start_of(all.entry, start, all.helpers.get(.EndProcess))),
-        (.Limit, limit(at_limit)),
-    ];
+    val first = match (all.bare.copy(), lir.bare) {
+        (some(b), some(m)) => bare_start_of(all.entry, start, m.stack, size: b.image.stack),
+        _ => start_of(
+            all.entry,
+            start,
+            all.helpers.get(.EndProcess),
+            all.helpers.get(.CheckedStart),
+        ),
+    };
+    val locals = lir.bare.map(fn(m) => m.locals);
+    mut pieces: List<(Symbol, Piece)> = [(.Start, first), (.Limit, limit(at_limit))];
     // The code of a function doesn't depend on any other, so this happens on all processors.
     mut code: List<Option<Piece>> = List.from_fn(lir.functions.len(), fn(_) => none);
     parallel for n in 0..code.len() {
@@ -846,9 +1259,10 @@ fn build(all: Collected, lir: Lowered, is_release: Bool, for_debugger: Bool, emi
                     lir.functions[n].1,
                     has_tasks: lir.has_tasks,
                     has_threads: lir.has_threads,
+                    locals,
                 )
             } else {
-                compile(lir.functions[n].1, has_tasks: lir.has_tasks)
+                compile(lir.functions[n].1, has_tasks: lir.has_tasks, locals)
             },
         );
     }
@@ -857,7 +1271,7 @@ fn build(all: Collected, lir: Lowered, is_release: Bool, for_debugger: Bool, emi
         pieces.push((.Instance(lir.functions[n].0), piece ?? panic("each function has code")));
         n += 1;
     }
-    for which in lir.fixed() { pieces.push((.Fixed(which), fixed(which))); }
+    for which in lir.fixed() { pieces.push((.Fixed(which), fixed(which, locals))); }
     val types = if for_debugger {
         mut types = Described.new();
         for (_, f) in lir.functions { for v in f.variables { _ = types.add(all, v.ty); } }
@@ -882,5 +1296,6 @@ fn build(all: Collected, lir: Lowered, is_release: Bool, for_debugger: Bool, emi
         },
         types,
         emit,
+        image: all.bare.copy().map(fn(b) => b.image),
     )
 }

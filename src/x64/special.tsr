@@ -1,0 +1,155 @@
+import ~/base.{Id};
+import ~/collect.{Instance};
+import ~/lir.{CallSite, Data, Special};
+
+// The instructions for programs without a system (R2633), and how an interrupt enters a function
+// (R2645).
+
+/// All registers but `rsp` and `rbp`, `rax` first.
+val SAVED: List<Register> = [
+    .Rax,
+    .Rcx,
+    .Rdx,
+    .Rbx,
+    .Rsi,
+    .Rdi,
+    .R8,
+    .R9,
+    .R10,
+    .R11,
+    .R12,
+    .R13,
+    .R14,
+    .R15,
+];
+
+/// The rules for floats with which a program starts: no exceptions, and the nearest number.
+val USUAL_RULES: Int = 0x1F80;
+
+impl Assembler {
+    /// Such an instruction in the place of a call. The arguments are in `rdi`, `rsi` and `rdx`, and
+    /// the result comes into `rax`.
+    fn special(mut self, which: Special) -> () {
+        // What each part does stands behind it.
+        val bytes: List<List<Int>> = match which {
+            .ReadPort(size) => [
+                [0x89, 0xFA],  // mov edx, edi
+                match size {
+                    1 => [0xEC, 0x0F, 0xB6, 0xC0],  // in al, dx; movzx eax, al
+                    2 => [0x66, 0xED, 0x0F, 0xB7, 0xC0],
+                    _ => [0xED],
+                },
+            ],
+            .WritePort(size) => [
+                [0x89, 0xFA, 0x89, 0xF0],  // mov edx, edi; mov eax, esi
+                match size {
+                    1 => [0xEE],  // out dx, al
+                    2 => [0x66, 0xEF],
+                    _ => [0xEF],
+                },
+            ],
+            .ReadControl(n) => [control(0x20, n)],                       // mov rax, cr
+            .WriteControl(n) => [[0x48, 0x89, 0xF0], control(0x22, n)],  // mov rax, rsi; mov cr, rax
+            .ReadMsr => [
+                [0x89, 0xF9, 0x0F, 0x32],                    // mov ecx, edi; rdmsr
+                [0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0],  // shl rdx, 32; or rax, rdx
+            ],
+            .WriteMsr => [
+                [0x89, 0xF9, 0x48, 0x89, 0xF0, 0x48, 0x89, 0xC2],  // ecx, rax and rdx = the arguments
+                [0x48, 0xC1, 0xEA, 0x20, 0x0F, 0x30],              // shr rdx, 32; wrmsr
+            ],
+            .Cpuid => [
+                [0x49, 0x89, 0xD0, 0x89, 0xF8, 0x89, 0xF1],        // mov r8, rdx; mov eax, edi; mov ecx, esi
+                [0x53, 0x0F, 0xA2],                                // push rbx; cpuid
+                [0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04],        // mov [r8], eax; mov [r8 + 4], ebx
+                [0x41, 0x89, 0x48, 0x08, 0x41, 0x89, 0x50, 0x0C],  // ecx and edx behind them
+                [0x5B],                                            // pop rbx
+            ],
+            .LoadGdt => [[0x57, 0x56, 0x0F, 0x01, 0x54, 0x24, 0x06], TWO_BACK.copy()],
+            // push rdi; push rsi; lidt [rsp + 6]
+            .LoadIdt => [[0x57, 0x56, 0x0F, 0x01, 0x5C, 0x24, 0x06], TWO_BACK.copy()],
+            .LoadSegments => [
+                [0x0F, 0xB7, 0xC7, 0x89, 0xF2],        // movzx eax, di; mov edx, esi
+                [0x8E, 0xDA, 0x8E, 0xC2, 0x8E, 0xD2],  // ds, es and ss = edx
+                // A far return is what changes the segment of the code: push rax; lea rax, [rip + 3];
+                // push rax; lretq
+                [0x50, 0x48, 0x8D, 0x05, 0x03, 0x00, 0x00, 0x00, 0x50, 0x48, 0xCB],
+            ],
+            .LoadTask => [[0x89, 0xF8, 0x0F, 0x00, 0xD8]],          // mov eax, edi; ltr eax
+            .ForgetPage => [[0x48, 0x89, 0xF8, 0x0F, 0x01, 0x38]],  // mov rax, rdi; invlpg [rax]
+            // The bit 9 says whether interrupts were on: pushf; pop rax; cli; shr eax, 9; and eax, 1
+            .InterruptsOff => [[0x9C, 0x58, 0xFA, 0xC1, 0xE8, 0x09, 0x83, 0xE0, 0x01]],
+            .InterruptsOn => [[0xFB]],
+            .WaitForInterrupt => [[0xFB, 0xF4]],  // sti; hlt
+        };
+        for part in bytes { self.bytes(part); }
+    }
+
+    /// Loads or stores all 16 bytes of a register for floats.
+    fn whole_float(mut self, stores: Bool, n: Int, offset: Int) -> () {
+        self.bytes([0x40 | n / 8 * 4, 0x0F, if stores { 0x11 } else { 0x10 }]);
+        self.place_in(n, .Rbp, offset);
+    }
+
+    /// Loads or stores the rules for floats.
+    fn float_rules(mut self, stores: Bool, offset: Int) -> () {
+        self.bytes([0x40, 0x0F, 0xAE]);
+        self.place_in(if stores { 3 } else { 2 }, .Rbp, offset);
+    }
+}
+
+/// `add rsp, 16`
+val TWO_BACK: List<Int> = [0x48, 0x83, 0xC4, 0x10];
+
+/// Copies between `rax` and the control register with this number.
+fn control(opcode: Int, n: Int) -> List<Int> {
+    mut all = [0x0F, opcode, 0xC0 | n % 8 * 8];
+    if n >= 8 { all.insert(0x44, at: 0); }
+    all
+}
+
+/// Saves the registers for an interrupt, calls a function, and goes back. The frame starts as any
+/// other one, but the error code is where another one has the address to return to, or 0 if there is
+/// none. The processor has put `sys.Interrupted` above it.
+fn on_interrupt(mut a: Assembler, f: Id<Instance>, has_code: Bool, locals: Id<Data>) -> () {
+    if !has_code { a.bytes([0x6A, 0x00]); }
+    a.push(.Rbp);
+    a.move(to: .Rbp, from: .Rsp);
+    // The processor starts with a multiple of 16 and pushes five numbers. With the code, `rbp` and
+    // this, a call finds a multiple of 16 again.
+    val floats = 8 * SAVED.len();
+    val all = floats + 16 * 16;
+    a.address(to: .Rsp, base: .Rsp, offset: -(all + 24));
+    val (limit, rules, usual) = (-all - 8, -all - 12, -all - 16);
+    for n, r in SAVED.enumerate() { a.store(base: .Rbp, offset: -8 * (n + 1), from: r); }
+    for n in 0..16 { a.whole_float(stores: true, n, offset: -floats - 16 * (n + 1)); }
+    // The interrupted code can have another direction for copies, and other rules for floats.
+    a.bytes([0xFC]);
+    a.float_rules(stores: true, offset: rules);
+    a.number(.Rax, USUAL_RULES);
+    a.store_number(base: .Rbp, offset: usual, from: .Rax, width: .Four);
+    a.float_rules(stores: false, offset: usual);
+    // This may be another stack, so there is no limit until the end.
+    a.address_of(.Rax, .Data(locals));
+    a.load(.Rcx, base: .Rax, offset: 0);
+    a.store(base: .Rbp, offset: limit, from: .Rcx);
+    a.number(.Rcx, 0);
+    a.store(base: .Rax, offset: 0, from: .Rcx);
+    a.address(to: .Rdi, base: .Rbp, offset: 16);
+    a.load(.Rsi, base: .Rbp, offset: 8);
+    // The runtime knows by its mark that no function of the program is behind this one.
+    val site = CallSite { at: none, after: none, catches: false, guarded: true, inside: 0 };
+    a.call_from(.Instance(f), site, none);
+    a.address_of(.Rax, .Data(locals));
+    a.load(.Rcx, base: .Rbp, offset: limit);
+    a.store(base: .Rax, offset: 0, from: .Rcx);
+    a.float_rules(stores: false, offset: rules);
+    for n in 0..16 { a.whole_float(stores: false, n, offset: -floats - 16 * (n + 1)); }
+    // `rax` comes back last.
+    for n in 0..SAVED.len() {
+        val i = SAVED.len() - 1 - n;
+        a.load(SAVED[i], base: .Rbp, offset: -8 * (i + 1));
+    }
+    // leave; add rsp, 8; iretq
+    a.bytes([0xC9, 0x48, 0x83, 0xC4, 0x08, 0x48, 0xCF]);
+}

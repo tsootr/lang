@@ -108,3 +108,322 @@ fn main() -> () {
     }
     println(c.a); println(c.b); println(c.c); println(c.d);
 }
+
+== taken memory
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+fn main() -> () {
+    // Safety: each address is inside of its block, which is given back once.
+    @system {
+        val p = sys.allocate(40);
+        val q = sys.PtrMut<Int>.at(p.addr());
+        for i in 0..5 { q.offset(i).write(i * i); }
+        mut s = 0;
+        for i in 0..5 { s += q.offset(i).read(); }
+        println(s); println(p.addr() % 16);
+        sys.free(p, 40);
+    }
+}
+
+== a wrong alignment
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+/// Safety: none.
+@system
+fn at<T>(comptime n: Int) -> UInt {
+    // Safety: nothing uses it.
+    @system { sys.static_of<T>(align: n) }
+}
+fn main() -> () {
+    // Safety: nothing uses it.
+    @system { println(at<Int>(48) % 16); }
+}
+
+== no alignment
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+/// Safety: none.
+@system
+fn at<T>(comptime n: Int) -> UInt {
+    // Safety: nothing uses it.
+    @system { sys.static_of<T>(align: n) }
+}
+fn main() -> () {
+    // Safety: nothing uses it.
+    @system { println(at<Int>(0) % 16); }
+}
+
+== a layout that is chosen later
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+fn main() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<Loose>.at(8).volatile_read(); }
+}
+
+== sizes as lengths, and overlays inside other values
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+//! Sizes as lengths in every position, and overlays inside other values.
+
+import std/sys;
+
+@repr(C)
+@derive(Plain)
+struct H { a: Byte, b: UInt32 }
+@repr(C, overlay)
+@derive(Plain)
+struct R { whole: UInt32, bytes: [Byte; 4] }
+@repr(C, overlay)
+@derive(Copy)
+struct Q { whole: UInt32, bytes: [Byte; 8] }
+type Raw = [Byte; sys.size_of<H>()];
+enum Msg { Data(Raw), Pair(a: [Byte; sys.align_of<H>()]) }
+trait T1 {
+    val N: Int;
+    fn make() -> Raw;
+}
+impl T1 for H {
+    val N: Int = sys.offset_of<H>("b");
+    fn make() -> Raw => [3; 8];
+}
+fn take(x: [Byte; sys.size_of<H>()], y: Raw) -> [Int; sys.align_of<H>()] => [x.len() + y.len(); 4];
+val SZ: Int = sys.size_of<H>();
+fn len<comptime N: Int>() -> Int => N * 2;
+fn len2(comptime n: Int) -> Int => n * 2;
+fn sized<T>() -> Int => comptime sys.size_of<T>();
+fn lens<T>() -> Int => len2(comptime sys.size_of<T>() + 1);
+struct Holder { r: R, b: Box<R>, rs: List<R> }
+/// Too large for `Plain`, so its values are moved.
+@repr(C)
+struct Big { a: [Int; 10], n: Int }
+
+@repr(C, overlay)
+struct Moved { big: Big, bytes: [Byte; 88] }
+
+fn moves() -> () with Stdio {
+    mut v = Moved { bytes: [1; 88] };
+    // Safety: any bytes are right for numbers.
+    @system {
+        val b = v.big;
+        println("{b.n:x} {v.bytes[0]}");
+        v.big = b;
+    }
+    val all = v;
+    // Safety: as before.
+    println(@system { all.big.a[9] });
+}
+
+/// As large as a page of memory.
+@repr(C, overlay)
+struct Page { number: UInt16, bytes: [Byte; 4096], end: [Int; 512] }
+
+/// Where other values were before.
+fn page(n: UInt16) -> Page => Page { number: n };
+
+fn main() -> () with Stdio {
+    println("{take([1; 8], H.make())} {H.N} {len<SZ>()}");
+    println("{sized<H>()} {sized<Int32>()} {lens<H>()}");
+    val m = Msg.Data([1; 8]);
+    if m is .Data(x) { println(x.len()); }
+    mut h = Holder {
+        r: R { whole: 5 },
+        b: Box.new(R { bytes: [1, 0, 0, 0] }),
+        rs: [R { whole: 1 }, R { whole: 2 }],
+    };
+    h.r.bytes[1] = 1;
+    h.b.whole = 7;
+    h.rs[1].bytes[0] = 9;
+    // Safety: any bytes are right.
+    @system { println("{h.r.whole} {h.b.bytes[0]} {h.rs[1].whole}"); }
+    val q = Q { whole: 1 };
+    val q2 = q.copy();
+    // Safety: any bytes are right.
+    @system { println("{q2.bytes} {some(q)?.whole}"); }
+    val o: Option<Int128> = some(5);
+    println("{o:?} {(1, Int128(3)):?}");
+    moves();
+    for n in 1..=2 {
+        val p = page(n);
+        // Safety: any bytes are right for numbers.
+        println(@system { "{p.bytes[0]} {p.bytes[1]} {p.bytes[4095]} {p.end[511]}" });
+    }
+}
+
+== sizes of structs, and a register as an overlay
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+//! Structs with a fixed layout, and the numbers that `std/sys` gives.
+
+import std/sys;
+import std/sys.{size_of};
+
+@repr(C)
+@derive(Plain, Eq, Debug)
+struct H { a: Byte, b: UInt32, c: UInt16 }
+@repr(packed)
+@derive(Plain, Eq, Debug)
+struct P { a: Byte, b: UInt32, c: H, d: Float }
+@repr(C)
+struct W { a: Byte, w: Int128, p: P, z: [Int; 0], ptr: sys.Ptr<W> }
+/// A register: one number, or its four bytes.
+@repr(C, overlay)
+@derive(Plain)
+struct R { whole: UInt32, bytes: [Byte; 4], half: UInt16, h: Two }
+@repr(C)
+@derive(Plain, Debug)
+struct Two { low: UInt16, high: UInt16 }
+@repr(C)
+struct Block<comptime N: Int> { n: Byte, data: [UInt16; N] }
+/// As long as an `H`.
+struct K { x: [Byte; sys.size_of<H>()], y: [Byte; size_of<Block<5>>()] }
+
+val SIZE: Int = sys.size_of<H>();
+val AT: Int = sys.offset_of<P>("d");
+val WORD: R = R { whole: 0x01020304 };
+val HALF: R = R { half: 7 };
+
+fn bump(mut x: UInt32) -> () {
+    x += 1;
+}
+fn many<comptime N: Int>(x: [Byte; N]) -> Int => N;
+
+fn main() -> () with Stdio {
+    comptime assert(sys.size_of<H>() == 12, "size");
+    println("{sys.size_of<H>()} {SIZE} {AT} {sys.size_of<P>()} {sys.align_of<P>()}");
+    println(
+        "{sys.size_of<W>()} {sys.align_of<W>()} {sys.offset_of<W>("w")} {sys.offset_of<W>("p")} {sys.offset_of<W>("z")} {sys.offset_of<W>("ptr")}",
+    );
+    val k = K { x: [1; 12], y: [2; 12] };
+    println("{k.x.len()} {k.y.len()} {many([0; sys.size_of<P>()])}");
+    mut p = P { a: 1, b: 2, c: H { a: 3, b: 4, c: 5 }, d: 1.5 };
+    p.c.b += 10;
+    bump(&p.b);
+    println("{p:?}");
+    mut r = WORD;
+    // Safety: any bytes are right for numbers.
+    @system { println("{r.bytes[0]} {r.bytes[3]} {r.half} {r.h:?} {HALF.whole}"); }
+    r.half = 0;
+    // Safety: as before.
+    @system { println("{r.whole:x} {r.copy().whole:x}"); }
+    r.bytes[3] = 9;
+    r.h.low = 1;
+    // Safety: as before.
+    @system {
+        r.whole += 1;
+        bump(&r.whole);
+        println("{r.whole:x}");
+        val R { half, .. } = r;
+        println(half);
+    }
+    // The compiler chooses this one, so it is no constant.
+    println(sys.align_of<List<Int>>());
+}
+
+== two fields of an overlay in one call
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+@repr(C, overlay)
+@derive(Plain)
+struct Word { whole: UInt32, bytes: [Byte; 4] }
+fn put(mut a: UInt32, mut b: Byte) -> () { a = 1; b = 2; }
+fn main() -> () {
+    mut w = Word { whole: 1 };
+    // Safety: these are numbers.
+    @system { put(&w.whole, &w.bytes[0]); }
+}
+
+== a constant that needs its own size
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+@repr(C)
+struct A { x: [Byte; N] }
+val N: Int = sys.size_of<A>();
+fn main() -> () { println(N); }
+
+== sizes that need each other in the right order
+-- tsootr.toml
+[package]
+name = "myapp"
+version = "0.1.0"
+edition = "2026"
+
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+@repr(C)
+struct A { x: [Byte; N], y: Int32 }
+val N: Int = sys.size_of<B<3>>() + 1;
+@repr(C)
+struct B<comptime K: Int> { x: [UInt16; K], y: [Byte; 1] }
+@repr(C)
+struct D { x: [Byte; sys.size_of<A>()], y: Int16 }
+fn main() -> () {
+    println("{N} {sys.size_of<A>()} {sys.size_of<D>()}");
+    val d: [Byte; sys.size_of<D>()] = [1; 18];
+    println(d.len());
+}

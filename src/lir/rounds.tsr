@@ -8,6 +8,8 @@ import ~/collect.{
     collect_values,
     Collected,
     Contracts,
+    Instance,
+    Runtime,
     Started,
 };
 import ~/diag.{Diagnostic};
@@ -20,19 +22,23 @@ import ~/types.{Generics, Program, Type, Value};
 // values it needs. They are computed here, and it begins again, until nothing is missing.
 
 /// Everything that `main` can reach, with all lengths computed.
-pub fn collect_program(own checked: Checked, main: Id<DeclaredFunction>, contracts: Contracts) -> (
-    Collected,
-    List<Diagnostic>,
-) {
-    in_rounds(checked, fn(own now) => collect(now, main, contracts))
+pub fn collect_program(
+    own checked: Checked,
+    main: Id<DeclaredFunction>,
+    contracts: Contracts,
+    runtime: Runtime = .Usual,
+) -> (Collected, List<Diagnostic>) {
+    in_rounds(checked, fn(own now) => collect(now, main, contracts, runtime))
 }
 
 /// The same for a program that runs these tests.
-pub fn collect_tests_of(own checked: Checked, tests: List<Started>, contracts: Contracts) -> (
-    Collected,
-    List<Diagnostic>,
-) {
-    in_rounds(checked, fn(own now) => collect_tests(now, tests, contracts))
+pub fn collect_tests_of(
+    own checked: Checked,
+    tests: List<Started>,
+    contracts: Contracts,
+    runtime: Runtime = .Usual,
+) -> (Collected, List<Diagnostic>) {
+    in_rounds(checked, fn(own now) => collect_tests(now, tests, contracts, runtime))
 }
 
 /// Computes the values that the program has without its running: those of all its constants and
@@ -61,25 +67,54 @@ pub fn compute_guessed(own checked: Checked, guessed: List<Type>) -> (
     List<(Type, Value)>,
     List<Diagnostic>,
 ) {
-    val those = guessed.filter_map(
-        fn(t) => match t {
-            .Constant(d) => some(BodyOf.Constant(d)),
-            .Computed(place, at, _) => some(.Computed(place, at)),
-            _ => none,
-        },
-    );
+    mut lengths: List<Type> = [];
+    mut those: List<BodyOf> = [];
+    for t in guessed {
+        those.push(
+            match t {
+                .Constant(d) => .Constant(d),
+                .Computed(place, at, _) => .Computed(place, at),
+                _ => continue,
+            },
+        );
+        lengths.push(t.copy());
+    }
     val (all, missing) = in_rounds(checked, fn(own now) => collect_all(now, those));
     if !missing.is_empty() { return (all.checked(), [], missing); }
+    mut asked: List<(Type, Id<Instance>)> = [];
+    for i, of in those.enumerate() {
+        if all.computed_for(of) is some(id) { asked.push((lengths[i].copy(), id)); }
+    }
+    val (found, problems) = values_of(all, asked);
+    (all.checked(), found, problems)
+}
+
+/// Computes these lengths, as far as they need no other one that isn't computed yet. If all of them
+/// do, the first one is needed to find itself.
+fn values_of(all: Collected, asked: List<(Type, Id<Instance>)>) -> (
+    List<(Type, Value)>,
+    List<Diagnostic>,
+) {
     mut t = Translator.new(all);
     mut found: List<(Type, Value)> = [];
-    for i, of in those.enumerate() {
-        if all.computed_for(of) is some(id) && t.known_value(all, id) is some(v) {
-            found.push((guessed[i].copy(), v));
+    mut problems: List<Diagnostic> = [];
+    for (length, id) in asked {
+        if t.layouts.is_wrong {
+            // Code that it translated can have wrong sizes in it.
+            problems.extend(t.wrong);
+            problems.extend(t.later);
+            t = Translator.new(all);
         }
+        t.waits = false;
+        if t.known_value(all, id) is some(v) { found.push((length.copy(), v)); }
     }
-    mut problems = t.wrong;
+    problems.extend(t.wrong);
     problems.extend(t.later);
-    (all.checked(), found, problems)
+    if found.is_empty() && problems.is_empty() && asked.first() is some((_, id)) {
+        val message = "{all.what_is_computed(id)} depends on itself";
+        problems.push(Diagnostic.error("E1305", "R1314", all.place_of_value(id), message));
+    }
+    (found, problems)
 }
 
 /// Collects until all lengths are computed.
@@ -91,19 +126,7 @@ fn in_rounds(own checked: Checked, collect: fn(own Checked) -> (Collected, List<
     loop {
         val (all, missing) = collect(now);
         if all.lengths.is_empty() || !missing.is_empty() { return (all, missing); }
-        mut t = Translator.new(all);
-        mut found: List<(Type, Value)> = [];
-        for (length, id) in all.lengths {
-            t.waits = false;
-            if t.known_value(all, id) is some(v) { found.push((length.copy(), v)); }
-        }
-        mut problems = t.wrong;
-        problems.extend(t.later);
-        if found.is_empty() && problems.is_empty() {
-            val id = all.lengths[0].1;
-            val message = "{all.what_is_computed(id)} depends on itself";
-            problems.push(Diagnostic.error("E1305", "R1314", all.place_of_value(id), message));
-        }
+        val (found, problems) = values_of(all, all.lengths);
         if !problems.is_empty() { return (all, problems); }
         now = all.checked();
         now.program.types.compute(found);
@@ -114,18 +137,26 @@ fn in_rounds(own checked: Checked, collect: fn(own Checked) -> (Collected, List<
 /// no parameter changes. The second result has the functions that such code has to follow: a copy
 /// of them can have such values, or a length that is wrong.
 fn with_values(p: Program, bodies: Bodies) -> (List<BodyOf>, Set<BodyOf>) {
+    val library = checking_functions(p);
     // A function without parameters of types can call one with them, whose copy has such code.
     val has = with_calls(
         bodies,
         fn(b) => bodies.all[b].is_computed_value(p)
-            || bodies.all[b].exprs.ids().any(fn(e) => bodies.all[b].exprs[e].kind is .Compiled(_)),
+            || bodies.all[b].exprs.ids().any(
+                fn(e) => match bodies.all[b].exprs[e].kind {
+                    .Compiled(_) => true,
+                    .Call(f, _, _, _, _) => library.contains(f),
+                    _ => false,
+                },
+            ),
         fn(f) => p.depends_on_types(.Function(f)),
     );
-    val followed = with_calls(
+    mut followed = with_calls(
         bodies,
         fn(b) => has.contains(bodies.all[b].of) || has_length(p, bodies.all[b].of),
         fn(_) => true,
     );
+    for f in library { if p.functions[f].has_body { _ = followed.insert(.Function(f)); } }
     mut roots = bodies.all.ids().filter(fn(b) {
         val at = bodies.all[b].exprs[bodies.all[b].value].at;
         has.contains(bodies.all[b].of)
@@ -138,6 +169,21 @@ fn with_values(p: Program, bodies: Bodies) -> (List<BodyOf>, Set<BodyOf>) {
         (at.file.index(), at.start)
     });
     (roots.map(fn(b) => bodies.all[b].of), followed)
+}
+
+/// The functions of `std/sys` that look at their types or lengths during compilation (R1923, R1951).
+/// Their code isn't among that of the program.
+fn checking_functions(p: Program) -> Set<Id<DeclaredFunction>> {
+    val m = p.packages.module(p.packages.library, "sys");
+    p.names.functions
+        .ids()
+        .filter(
+            fn(f) => ["volatile_read", "volatile_write", "static_of"].contains(
+                p.functions[f].name.text,
+            )
+                && some(p.packages.files[p.names.functions[f].file].module) == m,
+        )
+        .to_set()
 }
 
 /// The code for which `holds` is true, and the code that uses such a function, if `counts` is true

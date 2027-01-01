@@ -4,6 +4,7 @@ import ~/lir.{
     Address,
     Block,
     Conversion,
+    Data,
     End,
     Function,
     Kind,
@@ -56,14 +57,16 @@ fn passed(kinds: List<Kind>) -> (List<Passed>, Int) {
 }
 
 /// The machine code of one function. In a program with tasks, its loops look at the limit too: a
-/// task that has to give way finds one that no stack reaches.
-pub fn compile(f: Function, has_tasks: Bool) -> Piece {
+/// task that has to give way finds one that no stack reaches. `locals` is the memory that takes the
+/// place of that of a thread, in a program without a system.
+pub fn compile(f: Function, has_tasks: Bool, locals: Option<Id<Data>> = none) -> Piece {
     mut below = f.words.len() * 8;
     val slots = Along.new(f.slots, fn(_, s) {
         below = round_up(below + s.size, s.align);
         -below
     });
     mut a = Assembler.new();
+    a.locals = locals;
     val blocks = Along.new(f.blocks, fn(_, _) => a.label());
     val kinds = Along.new(f.words, fn(_, w) => w.kind);
     // `rsp` is a multiple of 16 at each call.
@@ -90,7 +93,7 @@ pub fn compile(f: Function, has_tasks: Bool) -> Piece {
         if loops.contains(b) {
             val (full, again) = (c.a.label(), c.a.label());
             c.a.place(again);
-            c.a.compare_local(.Rsp, offset: 0);
+            c.a.compare_limit(.Rsp);
             c.a.jump_if(.Below, full);
             ways.push((full, again));
         }
@@ -161,7 +164,7 @@ impl Compiler {
         // Below the limit is room for a small frame.
         val end: Register = if size > UNASKED { .Rax } else { .Rsp };
         if size > UNASKED { self.a.address(to: .Rax, base: .Rsp, offset: -size); }
-        self.a.compare_local(end, offset: 0);
+        self.a.compare_limit(end);
         self.a.jump_if(.Below, full);
         (full, again)
     }
@@ -289,6 +292,7 @@ impl Compiler {
                 val cleanup = site.after.map(fn(b) => self.blocks[b]);
                 match callee {
                     .Instance(id) => self.a.call_from(.Instance(id), site, cleanup),
+                    .Fixed(.Special(which)) => self.a.special(which),
                     .Fixed(which) => self.a.call_from(.Fixed(which), site, cleanup),
                     .At(w) => {
                         self.get(.Rax, w);
@@ -322,9 +326,7 @@ impl Compiler {
             .Fence => self.a.fence(),
             .Frame(to) => self.set(to, .Rbp),
             .Local(to, offset) => {
-                // The second word there is its own address.
-                self.a.load_local(.Rax, offset: 8);
-                self.a.address(to: .Rax, base: .Rax, offset);
+                self.a.address_of_local(.Rax, offset);
                 self.set(to, .Rax);
             }
             .Land(frame, to) => {

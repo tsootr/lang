@@ -2,7 +2,9 @@ import ~/base.{Id, round_up, Span};
 import ~/check.{Arithmetic};
 import ~/collect.{Collected};
 import ~/names.{DeclaredFunction};
+import ~/rules.{wrong_register};
 import ~/sir;
+import ~/sir.{Op};
 import ~/traits.{without_layout};
 import ~/types.{Simple, Type};
 
@@ -23,6 +25,13 @@ val LOCALS: Int = 4096;
 /// What it begins with: the limit of the stack, its own address, and a number for programs without
 /// a system.
 val FIRST_LOCALS: Int = 24;
+
+/// What an access does, for `checked_access` of `std/runtime/check.tsr`.
+val READS: Int = 0;
+val WRITES: Int = 1;
+val CHANGES: Int = 2;
+/// Is added when the address has to be a multiple of the size.
+val ALIGNED: Int = 4;
 
 impl Translator {
     /// The call of a function that the compiler implements, which gives a value of the type `ty`.
@@ -64,6 +73,23 @@ impl Translator {
                 );
             }
             return self.refuse(at, "`{name}` of a `{all.program.show(t)}`");
+        }
+        if name == "offset_of" {
+            // `rules` knows that the type has this field.
+            val field = match try origin_of(f, values[0]) {
+                .Literal(.Text(text)) => text,
+                _ => return self.refuse(at, "`{name}`"),
+            };
+            val t = b.types[0];
+            val n = try (try all.program.fields(t)).position(fn(x) => x.name.text == field);
+            return some(.Word(self.number(self.layouts.of(all, t).fields[n])));
+        }
+        if name == "interrupt_entry" {
+            val g = function_named_by(f, values[0]) ?? return self.refuse(at, "`{name}`");
+            val id = code_of(all, g) ?? return self.refuse(at, "`{name}`");
+            val has_code = all.program.functions[g].params.len() == 2;
+            val base: Base = .Fixed(.Interrupt(id, has_code));
+            return some(.Word(self.address_word(Address { base, offset: 0 })));
         }
         self.of_system(all, name, b.types, held, ty, at)
     }
@@ -238,7 +264,7 @@ impl Translator {
         for t in types {
             match all.program.types[t] {
                 .Length(n) => lengths.push(n),
-                .Constant(_) | .Computed(_, _, _) | .Later => {}
+                .Constant(_) | .Computed(_, _, _) | .Measured(_) => {}
                 _ => of.push(t),
             }
         }
@@ -246,9 +272,12 @@ impl Translator {
         val missing = "the built-in function `{name}`";
         // Those about a type, whatever it is.
         if first is some((t, layout)) {
+            if held.first() is some(.Word(to)) {
+                try self.check_one(all, name, to, layout.size, at);
+            }
             // The library isn't told to do without these sizes.
             if name is "size_of" | "align_of"
-                && self.now.is_shown
+                && (self.now.is_shown || self.now.asks_for_layout)
                 && without_layout(all.program, t) is some(part) {
                 self.now.unfixed.push((self.now.current, all.program.show(part), at));
             }
@@ -269,7 +298,15 @@ impl Translator {
                 }
                 ("static_of", _) => {
                     val align = layout.align.max(lengths.first() ?? 1);
-                    return some(.Word(self.static_of(t, layout.size, align)));
+                    if !all.checks_memory() {
+                        return some(.Word(self.static_of(t, layout.size, align)));
+                    }
+                    // The bytes behind it belong to nobody.
+                    val room = round_up(layout.size, 8) + 32;
+                    val place = self.static_of(t, room, align.max(8));
+                    val size = self.number(layout.size);
+                    try self.run(all, .CheckedStatic, [place, size], some(at));
+                    return some(.Word(place));
                 }
                 ("local_of", _) => return some(.Word(self.local_of(t, layout))),
                 ("read_at" | "volatile_read_at", [.Word(from)]) => {
@@ -291,6 +328,10 @@ impl Translator {
                 ("address_of", [.Word(place)]) => return some(.Word(place)),
                 // No access uses the address of a value without bytes.
                 ("address_of", [_]) => return some(.Word(self.number(0))),
+                ("place_of", [value]) => {
+                    val there = self.in_memory(all, value, t);
+                    return some(.Word(self.address_word(there)));
+                }
                 ("bits_of", [value]) => {
                     val from = self.in_memory(all, value, t);
                     return some(self.read_at(all, from, ty));
@@ -327,7 +368,30 @@ impl Translator {
         }
         match (name, held.copy()) {
             ("copy_bytes", [.Word(to), .Word(from), .Word(count)]) => {
+                try self.check_access(all, from, count, READS, at);
+                try self.check_access(all, to, count, WRITES, at);
                 self.push(.Move(to, from, count));
+                some(.Nothing)
+            }
+            ("halt", _) => {
+                self.push(
+                    .Call(to: none, callee: .Fixed(.Halt), arguments: [], site: quiet_site()),
+                );
+                some(self.no_value(all, ty))
+            }
+            ("code_start", _) if all.bare is some(b) => {
+                some(.Word(self.number(b.image.code_start().truncate<Int>())))
+            }
+            ("first_stack", _) if self.bare is some(b) => {
+                some(.Word(self.address_word(Address { base: .Data(b.stack), offset: 0 })))
+            }
+            // Without a function that supplies them, such a program is refused.
+            ("more_pages", _) => some(self.no_value(all, ty)),
+            ("take_memory", [.Word(size)]) => {
+                some(.Word(try self.help(all, .Allocate, [size], .Whole, at)))
+            }
+            ("return_memory", [.Word(from), .Word(size)]) => {
+                try self.run(all, .Free, [from, size], some(at));
                 some(.Nothing)
             }
             ("ident", [.At(a)]) => {
@@ -415,6 +479,18 @@ impl Translator {
                 try self.run(all, .StartPanic, [text], some(at));
                 some(.Nothing)
             }
+            _ if name is "read_control" | "write_control" => {
+                val n = lengths.first() ?? return self.refuse(at, missing);
+                if wrong_register(name, n, at) is some(d) {
+                    self.wrong.push(d);
+                    return some(self.no_value(all, ty));
+                }
+                some(self.special(all, name, n, held, ty))
+            }
+            _ if Special.named(name, 0) is some(_) => {
+                val size = first.map_or(0, fn((_, layout)) => layout.size);
+                some(self.special(all, name, size, held, ty))
+            }
             ("syscall", [.., arguments]) => self.system_call(lengths, arguments, at),
             // The processor keeps the order, except for a read after a write. The strongest
             // order is always right.
@@ -426,6 +502,60 @@ impl Translator {
             ("compiler_fence", _) => some(.Nothing),
             _ => self.refuse(at, missing),
         }
+    }
+
+    /// An instruction of the processor. Nothing before it comes after it, and nothing after it
+    /// before it (R2637).
+    fn special(
+        mut self,
+        all: Collected,
+        name: Str,
+        n: Int,
+        held: List<Held>,
+        ty: Id<Type>,
+    ) -> Held {
+        val which = Special.named(name, n) ?? panic("it has this instruction");
+        val arguments = held.filter_map(
+            fn(h) => match h {
+                .Word(w) => some(w),
+                _ => none,
+            },
+        );
+        val gives = self.layouts.of(all, ty).size > 0;
+        val to = if gives { some(self.new_word(.Whole)) } else { none };
+        self.push(.Call(to, callee: .Fixed(.Special(which)), arguments, site: quiet_site()));
+        to.map_or(.Nothing, fn(w) => .Word(w))
+    }
+
+    /// With `--sys-check`, looks at an access to a value of so many bytes, if it is one.
+    fn check_one(mut self, all: Collected, name: Str, to: Id<Word>, size: Int, at: Span) -> Option<
+        (),
+    > {
+        if !self.now.is_checked { return some(()); }
+        val how = match name {
+            "read_at" => READS,
+            "write_at" => WRITES,
+            "volatile_read_at" | "atomic_load" => READS + ALIGNED,
+            "volatile_write_at" | "atomic_store" => WRITES + ALIGNED,
+            _ if name.starts_with("atomic_") => CHANGES + ALIGNED,
+            _ => return some(()),
+        };
+        val count = self.number(size);
+        self.check_access(all, to, count, how, at)
+    }
+
+    /// The same for an access to `size` bytes.
+    fn check_access(
+        mut self,
+        all: Collected,
+        to: Id<Word>,
+        size: Id<Word>,
+        how: Int,
+        at: Span,
+    ) -> Option<()> {
+        if !self.now.is_checked { return some(()); }
+        val what = self.number(how);
+        self.run(all, .CheckedAccess, [to, size, what], some(at))
     }
 
     /// Runs code that changes the stack, and gives its result.
@@ -491,6 +621,8 @@ impl Translator {
     fn static_of(mut self, t: Id<Type>, size: Int, align: Int) -> Id<Word> {
         val data = self.statics[t] ?? self.data.add(Data { align, content: .Zeros(size) });
         self.statics[t] = data;
+        // Of several calls, the largest counts (R1923).
+        if self.data[data].align < align { self.data[data].align = align; }
         self.address_word(Address { base: .Data(data), offset: 0 })
     }
 
@@ -600,6 +732,37 @@ impl Translator {
         val to = self.new_word(.Whole);
         self.push(.System(to, arguments: words));
         some(.Word(to))
+    }
+}
+
+/// The step that makes a value, or for one that waits in a variable of its own, the step that makes
+/// what is there.
+fn origin_of(f: sir.Function, v: Id<sir.Value>) -> Option<Op> {
+    val steps = f.blocks.ids().flat_map(fn(b) => f.blocks[b].steps.map(fn(s) => s.kind.copy()));
+    val op = try steps.filter_map(
+        fn(k) => match k {
+            .Let(w, op) if w == v => some(op.copy()),
+            _ => none,
+        },
+    ).first();
+    val from = match op {
+        .AsFunction(x) => x,
+        .Borrow(place) | .Use(place) => try steps.filter_map(
+            fn(k) => match k {
+                .Store(to, x) if to.local == place.local && to.parts.is_empty() => some(x),
+                _ => none,
+            },
+        ).first(),
+        other => return some(other.copy()),
+    };
+    origin_of(f, from)
+}
+
+/// The function whose name a value is.
+fn function_named_by(f: sir.Function, v: Id<sir.Value>) -> Option<Id<DeclaredFunction>> {
+    match try origin_of(f, v) {
+        .Function(.Declared(g, _)) => some(g),
+        _ => none,
     }
 }
 

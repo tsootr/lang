@@ -2,13 +2,14 @@ import ~/base.{Id, Span};
 import ~/check.{Bodies, Body, BodyOf, conditions_named, Expr};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared, DeclaredFunction, Known};
+import ~/package.{Package};
 import ~/types.{Program, Type};
 
 /// R1006, R1007: a function has only the capabilities that its `with` names, and
 /// can't do what requires others. A value outside of functions has none (R1303).
 fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
     val system = implementations_of_the_system(p);
-    mut out: List<Diagnostic> = [];
+    mut out: List<Needed> = [];
     for b in bodies.all.ids() {
         val f = match bodies.all[b].of {
             .Function(f) | .Default(f, _) => some(f),
@@ -26,6 +27,71 @@ fn missing_capabilities(p: Program, bodies: Bodies) -> List<Diagnostic> {
             _ => held_by(p, f),
         };
         h.look(p, system, bodies.all[b], bodies.all[b].value, held, &out);
+    }
+    out.map(fn(n) => n.error.copy())
+}
+
+/// The capabilities that the `main` of a program without a system names or needs. It has none.
+pub fn needs_of_bare_main(p: Program, bodies: Bodies, main: Id<DeclaredFunction>) -> List<
+    Diagnostic,
+> {
+    if p.functions[main].needs.first() is some(c) {
+        val name = p.names.declared[c].name.text;
+        val message = "`none-x64` has no `{name}` that `main` could hold";
+        return [
+            Diagnostic.error("E1001", "R2613", p.functions[main].name.at, message).with_help(
+                "leave out the `with` clause, and provide what the program needs with `using`",
+            ),
+        ];
+    }
+    needs_of_main(p, bodies, main, is_bare: true).map(fn(n) => n.error.copy())
+}
+
+/// A capability that some code needs and doesn't hold.
+struct Needed {
+    capability: Id<Declared>,
+    at: Span,
+    /// The function that is called there.
+    by: Option<Id<DeclaredFunction>>,
+    error: Diagnostic,
+}
+
+/// All that `main` needs from outside.
+fn needs_of_main(p: Program, bodies: Bodies, main: Id<DeclaredFunction>, is_bare: Bool) -> List<
+    Needed,
+> {
+    val h = Holder { name: "`main`", is_condition: false, function: some(main), real: [], is_bare };
+    mut out: List<Needed> = [];
+    for b in bodies.all.ids() {
+        if bodies.all[b].of != .Function(main) { continue; }
+        h.look(p, implementations_of_the_system(p), bodies.all[b], bodies.all[b].value, [], &out);
+    }
+    out
+}
+
+/// A capability that a program uses (R2937).
+@derive(Copy)
+pub struct CapabilityUse {
+    pub capability: Id<Declared>,
+    /// The first place in `main` that needs it.
+    pub at: Span,
+    /// The package whose function needs it there, if it is another one than that of the program.
+    pub through: Option<Id<Package>>,
+}
+
+/// The capabilities that a program without errors uses, each once.
+pub fn uses_of_main(p: Program, bodies: Bodies, main: Id<DeclaredFunction>) -> List<CapabilityUse> {
+    val home = p.packages.package_of(p.functions[main].file);
+    mut out: List<CapabilityUse> = [];
+    for n in needs_of_main(p, bodies, main, is_bare: false) {
+        // What calls `main` again needs nothing new.
+        if n.by == some(main) || out.any(fn(u) => u.capability == n.capability) { continue; }
+        val from = n.by.map(fn(f) => p.packages.package_of(p.functions[f].file));
+        val through = match from {
+            some(other) if other != home && other != p.packages.library => some(other),
+            _ => none,
+        };
+        out.push(CapabilityUse { capability: n.capability, at: n.at, through });
     }
     out
 }
@@ -88,6 +154,8 @@ struct Holder {
     function: Option<Id<DeclaredFunction>>,
     /// Those that are the ones of the system.
     real: List<Id<Declared>>,
+    /// Whether the program has no system (R2613).
+    is_bare: Bool = false,
 }
 
 impl Holder {
@@ -99,28 +167,52 @@ impl Holder {
         body: Body,
         e: Id<Expr>,
         held: List<Id<Declared>>,
-        mut out: List<Diagnostic>,
+        mut out: List<Needed>,
     ) -> () {
         val at = body.exprs[e].at;
         match body.exprs[e].kind {
             .Call(f, _, place, receiver, _) => {
                 if receiver is some(r) && body.exprs[r].kind is .Implementation(d) {
-                    self.requires(p, held, [d], p.functions[f].name.text, place, &out);
+                    self.requires(p, held, [d], p.functions[f].name.text, some(f), place, &out);
                 }
-                self.requires(p, held, required_by(p, f), p.functions[f].name.text, place, &out);
+                self.requires(
+                    p,
+                    held,
+                    required_by(p, f),
+                    p.functions[f].name.text,
+                    some(f),
+                    place,
+                    &out,
+                );
             }
             // R1035: a function as a value works like a closure.
             .Function(f, _) => {
-                self.requires(p, held, required_by(p, f), p.functions[f].name.text, at, &out);
+                self.requires(
+                    p,
+                    held,
+                    required_by(p, f),
+                    p.functions[f].name.text,
+                    some(f),
+                    at,
+                    &out,
+                );
             }
             .Provided(f, _) => {
                 if p.names.functions[f].owner is .Trait(d) {
-                    self.requires(p, held, [d], p.functions[f].name.text, at, &out);
+                    self.requires(p, held, [d], p.functions[f].name.text, some(f), at, &out);
                 }
-                self.requires(p, held, required_by(p, f), p.functions[f].name.text, at, &out);
+                self.requires(
+                    p,
+                    held,
+                    required_by(p, f),
+                    p.functions[f].name.text,
+                    some(f),
+                    at,
+                    &out,
+                );
             }
             .CallKnown(k, place, _) => {
-                self.requires(p, held, needs_of(p, k), "println", place, &out);
+                self.requires(p, held, needs_of(p, k), "println", none, place, &out);
             }
             // R0952, R0966
             .Timeout(_, _, _) => self.requires(
@@ -128,6 +220,7 @@ impl Holder {
                 held,
                 clock(p),
                 "timeout",
+                none,
                 at,
                 &out,
                 rule: "R0952",
@@ -135,7 +228,7 @@ impl Holder {
             .Select(arms) => {
                 for a in arms {
                     if a.waits is .After(_) {
-                        self.requires(p, held, clock(p), "after", a.at, &out, rule: "R0966");
+                        self.requires(p, held, clock(p), "after", none, a.at, &out, rule: "R0966");
                     }
                 }
             }
@@ -172,8 +265,9 @@ impl Holder {
         held: List<Id<Declared>>,
         needs: List<Id<Declared>>,
         callee: Str,
+        by: Option<Id<DeclaredFunction>>,
         at: Span,
-        mut out: List<Diagnostic>,
+        mut out: List<Needed>,
         rule: Str = "R1006",
     ) -> () {
         val missing = needs.filter(fn(n) => !held.contains(n));
@@ -181,24 +275,51 @@ impl Holder {
         if callee == "main" && missing.len() > 1 {
             val names = missing.map(fn(n) => "`{p.names.declared[n].name.text}`").join(", ");
             val message = "`main` requires all it holds";
-            out.push(Diagnostic.error("E1001", "R1039", at, message).note(
+            out.push(Needed {
+                capability: missing[0],
                 at,
-                "missing here: {names}",
-            ).with_help("move what both need into a function with a smaller `with` clause"));
+                by: by,
+                error: Diagnostic.error("E1001", "R1039", at, message).note(
+                    at,
+                    "missing here: {names}",
+                ).with_help("move what both need into a function with a smaller `with` clause"),
+            });
             return;
         }
         for n in missing {
             val name = p.names.declared[n].name.text.copy();
+            if self.is_bare {
+                val message = "nothing provides `{name}` here: `none-x64` has no system";
+                out.push(Needed {
+                    capability: n,
+                    at,
+                    by: by,
+                    error: Diagnostic.error("E1001", "R2613", at, message).with_help(
+                        "call it inside a `using {name} = …` with an implementation of the program",
+                    ),
+                });
+                continue;
+            }
             if self.is_condition {
                 val message = "{self.name} calls `{callee}`, which requires capability `{name}`";
-                out.push(Diagnostic.error("E1701", "R1709", at, message));
+                out.push(Needed {
+                    capability: n,
+                    at,
+                    by: by,
+                    error: Diagnostic.error("E1701", "R1709", at, message),
+                });
                 continue;
             }
             val message = "{self.name} requires capability `{name}`";
-            out.push(Diagnostic.error("E1001", rule, at, message).note(
+            out.push(Needed {
+                capability: n,
                 at,
-                "`{callee}` uses `{name}`",
-            ).with_help(self.help(p, n)));
+                by: by,
+                error: Diagnostic.error("E1001", rule, at, message).note(
+                    at,
+                    "`{callee}` uses `{name}`",
+                ).with_help(self.help(p, n)),
+            });
         }
     }
 
@@ -211,7 +332,7 @@ impl Holder {
         made: Id<Type>,
         held: List<Id<Declared>>,
         at: Span,
-        mut out: List<Diagnostic>,
+        mut out: List<Needed>,
     ) -> () {
         val ty = match p.types[made] {
             .Function(f) => f.result,
@@ -228,7 +349,12 @@ impl Holder {
             val needed = p.names.declared[c].name.text.copy();
             if self.is_condition {
                 val message = "{self.name} creates `{name}`, which requires capability `{needed}`";
-                out.push(Diagnostic.error("E1701", "R1709", at, message));
+                out.push(Needed {
+                    capability: c,
+                    at,
+                    by: none,
+                    error: Diagnostic.error("E1701", "R1709", at, message),
+                });
                 continue;
             }
             val message = "creating `{name}` requires capability `{needed}`";
@@ -243,7 +369,12 @@ impl Holder {
                     break;
                 }
             }
-            out.push(problem.with_help(self.help(p, c)));
+            out.push(Needed {
+                capability: c,
+                at,
+                by: none,
+                error: problem.with_help(self.help(p, c)),
+            });
         }
     }
 
@@ -255,7 +386,7 @@ impl Holder {
         name: Str,
         c: Id<Declared>,
         at: Span,
-        mut out: List<Diagnostic>,
+        mut out: List<Needed>,
     ) -> () {
         val needed = p.names.declared[c].name.text.copy();
         // The library is where the system is.
@@ -272,7 +403,12 @@ impl Holder {
             ("only `main` and `@integration` tests hold the real `{needed}`", help)
         };
         val message = "{self.name} can't use `{name}`: {why}";
-        out.push(Diagnostic.error("E1001", "R1040", at, message).with_help(help));
+        out.push(Needed {
+            capability: c,
+            at,
+            by: none,
+            error: Diagnostic.error("E1001", "R1040", at, message).with_help(help),
+        });
     }
 
     /// Where the code can get a capability from.

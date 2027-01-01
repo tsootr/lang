@@ -1,0 +1,146 @@
+import std/json;
+
+import ~/base.{Id};
+import ~/check.{Bodies};
+import ~/names.{DeclaredFunction};
+import ~/rules.{CapabilityUse, uses_of_main};
+import ~/types.{Program};
+
+/// The order of the list.
+val ORDER: List<Str> = [
+    "Clock",
+    "Net",
+    "Fs",
+    "Env",
+    "Rand",
+    "Log",
+    "Stdio",
+    "Process",
+    "Programs",
+    "Metrics",
+    "Gpu",
+];
+
+/// A capability in JSON (R2941).
+@derive(Data)
+struct CapabilityLine {
+    kind: Str,
+    program: Str,
+    target: Str,
+    name: Str,
+    declared: Bool,
+    used: Bool,
+    file: Option<Str>,
+    line: Option<Int>,
+    through: Option<Str>,
+}
+
+/// A package that can reach the system, in JSON.
+@derive(Data)
+struct ReachingLine { kind: Str, package: Str, version: Str, system_code: Bool, c: Bool }
+
+/// The capabilities of a program without errors, which begins with `main` (R2937, R2938).
+pub fn list_capabilities(
+    p: Program,
+    bodies: Bodies,
+    name: Str,
+    main: Id<DeclaredFunction>,
+    target: Str,
+    as_json: Bool,
+) -> Str {
+    val declared = p.functions[main].needs.map(fn(d) => p.names.declared[d].name.text.copy());
+    val uses = uses_of_main(p, bodies, main).map(
+        fn(u) => (p.names.declared[u.capability].name.text.copy(), u.copy()),
+    );
+    val all = ORDER.filter(fn(c) => declared.contains(c) || uses.any(fn(u) => u.0 == c));
+    if as_json {
+        val lines = all.map(fn(c) {
+            val u = uses.find(fn(x) => x.0 == c).map(fn(x) => x.1.copy());
+            val place = u.copy().map(fn(x) => place_of(p, x));
+            json.encode(CapabilityLine {
+                kind: "capability",
+                program: name.copy(),
+                target: target.copy(),
+                name: c.copy(),
+                declared: declared.contains(c),
+                used: u.is_some(),
+                file: place.copy().map(fn(x) => x.0.copy()),
+                line: place.map(fn(x) => x.1),
+                through: u.and_then(fn(x) => package_named(p, x)),
+            })
+        });
+        return lines.map(fn(l) => "{l}\n").join("");
+    }
+    val (package, version) = title(p.packages, p.packages.package_of(p.functions[main].file));
+    val before = if package.is_empty() { "" } else { "{package} {version}, " };
+    mut out = "{before}program {name} for {target}\n";
+    val width = all.map(fn(c) => c.len()).max() ?? 0;
+    for c in all {
+        val how = match uses.find(fn(x) => x.0 == c) {
+            none => "declared, not used",
+            some((_, u)) => {
+                val (file, line) = place_of(p, u);
+                val through = package_named(p, u).map_or("", fn(n) => ", through {n}");
+                "{file}:{line}{through}"
+            }
+        };
+        out.push_str("  {c.pad_end(width)}  {how}\n");
+    }
+    if all.is_empty() { out.push_str("  uses no capability\n"); }
+    if declared.is_empty() && !uses.is_empty() {
+        val clause = "with {all.join(", ")}";
+        out.push_str("  `main` has no `with` clause; this one is enough: `{clause}`\n");
+    }
+    "{out}\n"
+}
+
+/// The file and the line of a use.
+fn place_of(p: Program, u: CapabilityUse) -> (Str, Int) {
+    val line = p.packages.sources[u.at.file].position(u.at.start).line;
+    (p.packages.sources[u.at.file].name.copy(), line)
+}
+
+/// The package through which a capability is used.
+fn package_named(p: Program, u: CapabilityUse) -> Option<Str> {
+    some(title(p.packages, try u.through).0)
+}
+
+/// The packages of a program that can reach the system without a capability (R2939).
+pub fn list_reaching(p: Program, as_json: Bool) -> Str {
+    val those = needed(p.packages).filter(
+        fn(id) => p.packages.packages[id].manifest.package.is_some()
+            && (
+                p.packages.packages[id].manifest.system_code
+                    || p.packages.packages[id].manifest.calls_c
+            ),
+    );
+    if as_json {
+        val lines = those.map(fn(id) {
+            val (package, version) = title(p.packages, id);
+            json.encode(ReachingLine {
+                kind: "package",
+                package,
+                version,
+                system_code: p.packages.packages[id].manifest.system_code,
+                c: p.packages.packages[id].manifest.calls_c,
+            })
+        });
+        return lines.map(fn(l) => "{l}\n").join("");
+    }
+    if those.is_empty() { return "no package can reach the system without a capability\n"; }
+    val rows = those.map(fn(id) {
+        val (package, version) = title(p.packages, id);
+        val has = match (
+            p.packages.packages[id].manifest.system_code,
+            p.packages.packages[id].manifest.calls_c,
+        ) {
+            (true, true) => "system code, functions of C",
+            (true, false) => "system code",
+            _ => "functions of C",
+        };
+        ("{package} {version}", has)
+    });
+    val width = rows.map(fn(r) => r.0.len()).max() ?? 0;
+    val lines = rows.map(fn(r) => "  {r.0.pad_end(width)}  {r.1}\n").join("");
+    "packages that can reach the system without a capability:\n{lines}"
+}

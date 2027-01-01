@@ -64,6 +64,8 @@ struct Translator {
     in_tables: List<Id<Instance>>,
     /// The memory of `static_of` for each type.
     statics: Map<Id<Type>, Id<Data>>,
+    /// The memory that a program without a system brings along.
+    bare: Option<BareMemory>,
     /// Where the memory of `local_of` begins for each type, and where the last one ends.
     locals: Map<Id<Type>, Int>,
     locals_end: Int,
@@ -84,6 +86,10 @@ struct Now {
     blocks: Table<Block>,
     /// The block that gets the next step.
     current: Id<Block>,
+    /// Whether each access of system code is looked at before it happens.
+    is_checked: Bool,
+    /// Whether it is `one_step` of `std/sys`, which looks at the size of a type of the program.
+    asks_for_layout: Bool,
     homes: Along<sir.Local, Home>,
     /// `none` for a value that isn't made yet.
     values: Along<sir.Value, Option<Held>>,
@@ -125,6 +131,7 @@ struct Now {
     method: Option<Id<DeclaredFunction>>,
     /// What `Function.unknown` becomes.
     unknown: List<(Id<Word>, Id<DeclaredFunction>)>,
+    of_values: List<(Id<Word>, Id<Type>)>,
     /// Where the address for the result is, if the function writes it into memory.
     result: Option<Id<Slot>>,
     /// Where the text of a report lies, for code that can find a broken contract.
@@ -158,6 +165,8 @@ impl Now {
             words: Table.new(),
             blocks,
             current,
+            is_checked: false,
+            asks_for_layout: false,
             homes: Along.new(f.locals, fn(_, _) => Home.Nowhere),
             values: Along.new(f.values, fn(_, _) => none),
             starts: [:],
@@ -180,6 +189,7 @@ impl Now {
             reports: [],
             method: none,
             unknown: [],
+            of_values: [],
             result: none,
             report: .Nowhere,
             asked: [:],
@@ -198,7 +208,7 @@ impl Now {
 impl Translator {
     /// Nothing is translated yet.
     fn new(all: Collected) -> Translator => Translator {
-        layouts: Layouts { known: [:] },
+        layouts: Layouts { known: [:], is_wrong: false },
         data: Table.new(),
         texts: [:],
         values: [:],
@@ -218,6 +228,7 @@ impl Translator {
         statics: [:],
         locals: [:],
         locals_end: FIRST_LOCALS,
+        bare: none,
         later: [],
         imports: [],
         names: none,
@@ -233,6 +244,17 @@ impl Translator {
         val of = all.instances[id].of;
         val from = if of is .Rest(first) { first } else { id };
         self.now = Now.new(all.copies[from].function);
+        self.now.asks_for_layout = module == some("sys")
+            && all.copies[from].function.name.ends_with("one_step");
+        if all.bare is some(b) && self.bare.is_none() {
+            // They are aligned like pages.
+            val zeros = fn(size: Int) => Data { align: 4096, content: .Zeros(size) };
+            self.bare = some(BareMemory {
+                stack: self.data.add(zeros(b.image.stack)),
+                locals: self.data.add(zeros(LOCALS)),
+            });
+        }
+        self.now.is_checked = all.checks_memory() && !all.belongs_to_check(id);
         // A stack trace shows only what the program itself has written. The report of a contract
         // can name a call in a clause of the library.
         val is_hidden = all.around(id).is_clauses();
@@ -274,6 +296,7 @@ impl Translator {
             named: self.now.named.copy(),
             reports: self.now.reports.copy(),
             unknown: self.now.unknown.copy(),
+            of_values: self.now.of_values.copy(),
         };
         if !self.later.is_empty() { return made; }
         match of {
@@ -835,6 +858,9 @@ impl Translator {
             .Variant(n, values) => {
                 val layout = self.layouts.of(all, ty);
                 if layout.same_as.is_some() { return some(self.held(values[0])); }
+                if layout.variants.is_empty() {
+                    return some(self.sharing(all, layout, all.facts_of(ty).fields[n], values[0]));
+                }
                 val held = self.made(
                     all,
                     layout,
@@ -993,8 +1019,9 @@ impl Translator {
                 try self.report(all, code, n, text, at);
                 some(.Nothing)
             }
-            .IsReported => {
-                val w = self.number(if code.report.is_some() { 1 } else { 0 });
+            .IsReported(n) => {
+                self.first_line(all, code, n);
+                val w = self.reports_values(all, code.report.is_some());
                 self.now.reports.push(w);
                 some(.Word(w))
             }
@@ -1041,6 +1068,7 @@ impl Translator {
                     _ => panic("a function lies in memory"),
                 };
                 val to = self.load(from, .Eight, signed: false, kind: .Whole);
+                self.now.of_values.push((to, code.function.values[g].ty));
                 val captured = self.load(from.plus(8), .Eight, signed: false, kind: .Whole);
                 mut arguments = [captured];
                 arguments.extend(values.filter_map(fn(x) => self.argument(x)));
@@ -1108,7 +1136,16 @@ impl Translator {
         .InTable(n, takes) => some(self.call_in_table(all, n, takes, values, ty, at)),
         .OfValue | .Current(_, _, _) => panic("a call has a function"),
         .Later(what) => self.refuse(at, what),
+        .Nothing => some(self.no_value(all, ty)),
     };
+
+    /// What stands for the result of something that never happens.
+    fn no_value(mut self, all: Collected, ty: Id<Type>) -> Held {
+        val layout = self.layouts.of(all, ty);
+        if layout.size == 0 { return .Nothing; }
+        val at = self.new_slot(layout);
+        self.read_at(all, at, ty)
+    }
 
     /// The value of a literal.
     fn literal(mut self, all: Collected, l: Literal, ty: Id<Type>, at: Span) -> Option<Held> {

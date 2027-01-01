@@ -67,6 +67,7 @@ import ~/check.{Comparison};
 import ~/collect.{Collected, Helper, Instance};
 import ~/diag.{Diagnostic};
 import ~/names.{DeclaredFunction};
+import ~/types.{Type};
 
 /// Everything that a program is made of.
 pub struct Lowered {
@@ -82,9 +83,15 @@ pub struct Lowered {
     pub libraries: List<Str>,
     /// The table with the names of these functions, if the program calls C.
     pub names: Option<Id<Data>>,
+    /// The memory that a program without a system brings along. `none` for all others.
+    pub bare: Option<BareMemory>,
     /// The copies of functions in others, for the stack traces. Only the optimiser makes them.
     pub inlined: List<Inlined>,
 }
+
+/// The first stack of a program without a system, and what others have for each thread.
+@derive(Plain, Eq)
+pub struct BareMemory { pub stack: Id<Data>, pub locals: Id<Data> }
 
 impl Lowered {
     /// The code that isn't a function in Tsootr, as far as the program uses it.
@@ -94,6 +101,7 @@ impl Lowered {
             for b in f.blocks.ids() {
                 for s in f.blocks[b].steps {
                     val which = match s {
+                        .Call(_, .Fixed(.Special(_)), _, _) => continue,
                         .Call(_, .Fixed(which), _, _) => which,
                         .AddressOf(_, Address { base: .Fixed(which), .. }) => which,
                         _ => continue,
@@ -135,6 +143,8 @@ pub struct Function {
     pub reports: List<Id<Word>>,
     /// The addresses of methods whose code isn't known, with their declaration in the trait.
     pub unknown: List<(Id<Word>, Id<DeclaredFunction>)>,
+    /// The words that are the code of a function value, and the type of the value.
+    pub of_values: List<(Id<Word>, Id<Type>)>,
 }
 
 /// Memory with a size and an alignment, in the frame of a function.
@@ -333,8 +343,61 @@ pub enum Fixed {
     CallC,
     /// Where a thread begins that the C library starts.
     CThread,
+    /// Stops the processor for ever.
+    Halt,
+    /// An instruction, which stands in the place of the call.
+    Special(Special),
+    /// What an interrupt enters: it saves the registers and calls this function, which can take the
+    /// error code.
+    Interrupt(Id<Instance>, has_code: Bool),
     /// Only during compilation: the question with this number, which the machine answers.
     Ask(Int),
+}
+
+/// An instruction for a program that runs with all rights (R2633). It takes its arguments and gives
+/// its result as a function does.
+@derive(Plain, Eq, Hash, Debug)
+pub enum Special {
+    /// Of so many bytes.
+    ReadPort(Int),
+    WritePort(Int),
+    /// The register with this number.
+    ReadControl(Int),
+    WriteControl(Int),
+    ReadMsr,
+    WriteMsr,
+    Cpuid,
+    LoadGdt,
+    LoadIdt,
+    LoadSegments,
+    LoadTask,
+    ForgetPage,
+    InterruptsOff,
+    InterruptsOn,
+    WaitForInterrupt,
+}
+
+impl Special {
+    /// The one that a function of `std/sys` is. `n` is the number that it knows during compilation,
+    /// or how many bytes its type has.
+    fn named(name: Str, n: Int) -> Option<Special> => match name {
+        "read_port" => some(.ReadPort(n)),
+        "write_port" => some(.WritePort(n)),
+        "read_control" => some(.ReadControl(n)),
+        "write_control" => some(.WriteControl(n)),
+        "read_msr" => some(.ReadMsr),
+        "write_msr" => some(.WriteMsr),
+        "cpuid_to" => some(.Cpuid),
+        "load_gdt_at" => some(.LoadGdt),
+        "load_idt_at" => some(.LoadIdt),
+        "load_segments" => some(.LoadSegments),
+        "load_task" => some(.LoadTask),
+        "forget_page" => some(.ForgetPage),
+        "interrupts_off" => some(.InterruptsOff),
+        "interrupts_on" => some(.InterruptsOn),
+        "wait_for_interrupt" => some(.WaitForInterrupt),
+        _ => none,
+    };
 }
 
 /// Where a block leads.
@@ -379,6 +442,14 @@ pub enum Base {
     Calls,
     /// The word is an address.
     Word(Id<Word>),
+}
+
+impl Base {
+    /// The function whose code it leads to.
+    pub fn function(self) -> Option<Id<Instance>> => match self {
+        .Code(id) | .Fixed(.Interrupt(id, _)) => some(id),
+        _ => none,
+    };
 }
 
 impl Address {
@@ -446,7 +517,7 @@ impl Function {
             for s in self.blocks[b].steps {
                 match s {
                     .Call(_, .Instance(id), _, _) => found.push(id),
-                    .AddressOf(_, Address { base: .Code(id), .. }) => found.push(id),
+                    .AddressOf(_, a) => found.extend(a.base.function().map_or([], fn(id) => [id])),
                     _ => {}
                 }
             }
@@ -551,8 +622,14 @@ pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
     mut t = Translator.new(all);
     // The program itself calls `main`, and these two.
     mut called = [all.entry];
-    for h in [Helper.StartProgram, .AtLimit, .EndProcess] {
+    for h in [Helper.StartProgram, .AtLimit, .EndProcess, .CheckedStart] {
         if all.helpers.get(h) is some(id) { called.push(id); }
+    }
+    // What is wrong with the functions that it supplies is reported even if nothing calls them.
+    if all.bare is some(b) {
+        for f in [some(b.panic), b.pages] {
+            if code_of(all, f ?? continue) is some(id) && !called.contains(id) { called.push(id); }
+        }
     }
     mut seen = Set.of(called.copy());
     mut functions: List<(Id<Instance>, Function)> = [];
@@ -564,6 +641,7 @@ pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
         t.in_tables = [];
         functions.push((id, f));
     }
+    if t.layouts.is_wrong { panic("the length of an array is known"); }
     t.write_names();
     find_small(&functions);
     val has_tasks = all.helpers.get(.StartTask).map_or(false, fn(id) => seen.contains(id));
@@ -586,6 +664,7 @@ pub fn translate(all: Collected) -> (Lowered, List<Diagnostic>) {
             has_threads,
             imports: t.imports,
             names: t.names,
+            bare: t.bare,
             libraries,
             inlined: [],
         },

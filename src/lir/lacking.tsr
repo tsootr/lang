@@ -1,0 +1,330 @@
+// What a program can't do for its target (R2612 to R2614, E1906). Only code that the program can
+// reach counts, so this follows its LIR.
+
+import ~/base.{Id, Span};
+import ~/collect.{Collected, Instance, NONE_X64};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/package.{Module};
+import ~/sir.{Value};
+
+/// What something does that the target lacks.
+@derive(Plain, Eq)
+enum Lack { Tasks, System, C, Memory }
+
+/// The functions of `std/sys` that are instructions which a system refuses.
+val PRIVILEGED: List<Str> = [
+    "forget_page",
+    "halt",
+    "interrupts_off",
+    "interrupts_on",
+    "load_gdt_at",
+    "load_idt_at",
+    "load_segments",
+    "load_task",
+    "read_control",
+    "read_msr",
+    "read_port",
+    "wait_for_interrupt",
+    "write_control",
+    "write_msr",
+    "write_port",
+];
+
+/// The code that some functions reach.
+struct Reach {
+    /// From which function each one was reached first, and the place there.
+    ways: Map<Id<Instance>, Option<Edge>>,
+    /// The nearest first.
+    order: List<Id<Instance>>,
+}
+
+/// The errors of a finished program that its target causes.
+pub fn check_target(all: Collected, lir: Lowered, without_capability: Bool) -> List<Diagnostic> {
+    val b = all.bare.copy() ?? return needs_no_system(all, lir);
+    val numbers = (0..lir.functions.len()).to_list();
+    val functions = numbers.map(fn(n) => (lir.functions[n].0, n)).to_map();
+    mut roots = [all.entry];
+    if all.helpers.get(.AtLimit) is some(id) { roots.push(id); }
+    val reach = reach_of(all, lir, functions, roots, none);
+    mut out: List<Diagnostic> = [];
+    mut known: List<Span> = [];
+    mut scopes: List<Span> = [];
+    val own_main = all.instances.ids().find(
+        fn(id) => all.instances[id].of.function().map_or(
+            false,
+            fn(f) => all.program.names.is_main(f),
+        ),
+    );
+    val main = own_main.map_or(none, fn(id) => start_of(all, id)) ?? panic("`main` has a name");
+    for id in reach.order {
+        val lack = lacks(all, lir, functions, id) ?? continue;
+        val (place, called, calls) = explained(all, reach, id);
+        // What prints without `Stdio` calls the system for it, but one error says enough.
+        if without_capability && called == some("write_out") { continue; }
+        // The code of a task has no place, but its scope has one.
+        if place.is_none() && !scopes.is_empty() { continue; }
+        mut at = place ?? main;
+        // The runtime can't say where its own code stands.
+        if called.is_none() && lack == .System && is_own(all, id) {
+            at = place_of_call(all, id, "syscall") ?? at;
+        }
+        // One cause has many functions of the runtime behind it, and a scope has those of its
+        // tasks.
+        val is_known = known.contains(at)
+            || scopes.any(fn(s) => s.file == at.file && s.start <= at.start && at.end <= s.end);
+        if is_known { continue; }
+        if lack == .Tasks { scopes.push(at); }
+        known.push(at);
+        val message = match (lack, called) {
+            (.Tasks, _) => "`{NONE_X64}` has no tasks",
+            (.C, _) => "`{NONE_X64}` has no C functions",
+            (.Memory, _) => "this allocates memory, and the program supplies none",
+            (.System, some(f)) => "`{f}` needs an operating system, and `{NONE_X64}` has none",
+            (.System, none) => "`{NONE_X64}` has no system calls",
+        };
+        mut d = Diagnostic.error(
+            "E1906",
+            if lack == .Memory { "R2618" } else { "R2612" },
+            at,
+            message,
+        );
+        if calls is some(text) { d = d.note(at, text); }
+        if lack == .Memory {
+            d = d.with_help("supply pages with a function that has `@supplies(pages)`");
+        }
+        out.push(d);
+    }
+    // What supplies the memory or reports a panic can't allocate.
+    val shows = code_of(all, b.panic);
+    mut without: List<(Id<Instance>, Option<Id<Instance>>, Str, Str)> = [];
+    if b.pages is some(f) && code_of(all, f) is some(id) {
+        without.push((id, shows, "R2620", "supplies the memory, so it can't allocate any"));
+    }
+    if shows is some(id) {
+        val why = "reports panics, so it can't allocate memory: there may be none left";
+        without.push((id, none, "R2626", why));
+    }
+    for (id, end, rule, why) in without {
+        val r = reach_of(all, lir, functions, [id], end);
+        val found = r.order.find(fn(x) => is_of_runtime_named(all, x, "allocate")) ?? continue;
+        val start = start_of(all, id) ?? main;
+        val (place, _, calls) = explained(all, r, found);
+        val at = place ?? start;
+        mut d = Diagnostic.error("E1907", rule, at, "`{short(all, id)}` {why}");
+        if calls is some(text) { d = d.note(start, text); }
+        out.push(d);
+    }
+    // Without memory, an allocation is an error everywhere.
+    if all.has_heap() { out.extend(wrong_in_interrupts(all, lir)); }
+    out
+}
+
+/// What a program with a system can't use.
+fn needs_no_system(all: Collected, lir: Lowered) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    mut known: List<Span> = [];
+    for (id, _) in lir.functions {
+        if !is_own(all, id) { continue; }
+        for (name, at) in calls_of_sys(all, id) {
+            val message = if name == "start_value" {
+                "only a program without an operating system has a start value"
+            } else if name == "interrupt_entry" {
+                "in a program with an operating system, no interrupt enters a function"
+            } else if PRIVILEGED.contains(name) {
+                "a program with an operating system can't use this instruction of the processor"
+            } else {
+                continue;
+            };
+            if known.contains(at) { continue; }
+            known.push(at);
+            val help = "build it with `--target {NONE_X64}`";
+            val rule = if name == "start_value" { "R2605" } else { "R2634" };
+            out.push(Diagnostic.error("E1906", rule, at, message).with_help(help));
+        }
+    }
+    out
+}
+
+/// The module `std/sys`.
+fn sys_of(all: Collected) -> Id<Module> {
+    all.program.packages.module(all.program.packages.library, "sys") ?? panic("the library has it")
+}
+
+/// The function of `std/sys` that gives a value in some code.
+fn called_of_sys(all: Collected, id: Id<Instance>, v: Id<Value>) -> Option<Id<DeclaredFunction>> {
+    val g = match try all.copies[id].targets.get(v) {
+        .Builtin(g, _, _) => g,
+        .Instance(to) => try all.instances[to].of.function(),
+        _ => return none,
+    };
+    val module = all.program.packages.files[all.program.functions[g].file].module;
+    if module == sys_of(all) { some(g) } else { none }
+}
+
+/// The functions of `std/sys` that some code calls, and where.
+fn calls_of_sys(all: Collected, id: Id<Instance>) -> List<(Str, Span)> {
+    all.copies[id].function.blocks.ids().flat_map(
+        fn(b) => all.copies[id].function.blocks[b].steps.filter_map(fn(s) {
+            val v = match s.kind {
+                .Let(v, _) => v,
+                _ => return none,
+            };
+            val g = try called_of_sys(all, id, v);
+            some((all.program.functions[g].name.text.copy(), s.at))
+        }),
+    )
+}
+
+/// Where some code calls a function of `std/sys`.
+fn place_of_call(all: Collected, id: Id<Instance>, name: Str) -> Option<Span> {
+    calls_of_sys(all, id).find(fn(c) => c.0 == name).map(fn(c) => c.1)
+}
+
+/// The code of a function without type parameters.
+fn code_of(all: Collected, f: Id<DeclaredFunction>) -> Option<Id<Instance>> {
+    all.instances.ids().find(fn(id) => all.instances[id].of == .Body(.Function(f)))
+}
+
+/// Whether some code is this function of the runtime.
+fn is_of_runtime_named(all: Collected, id: Id<Instance>, name: Str) -> Bool {
+    val f = all.instances[id].of.function() ?? return false;
+    all.library_module(id) == some("runtime") && all.program.functions[f].name.text == name
+}
+
+/// What a function does that the target lacks.
+fn lacks(
+    all: Collected,
+    lir: Lowered,
+    functions: Map<Id<Instance>, Int>,
+    id: Id<Instance>,
+) -> Option<Lack> {
+    // Every task has a scope.
+    if is_of_runtime_named(all, id, "open_scope") { return some(.Tasks); }
+    if !all.has_heap() && is_of_runtime_named(all, id, "allocate") { return some(.Memory); }
+    if all.of_c(id).is_some() { return some(.C); }
+    val n = try functions.get(id);
+    for b in reached_blocks(lir.functions[n].1, false) {
+        for s in lir.functions[n].1.blocks[b].steps {
+            if s is .System(_, _) { return some(.System); }
+            if s is .Call(_, .Fixed(.CallC), _, _) { return some(.C); }
+            for a in s.addresses() { if a.base is .Import(_) { return some(.C); } }
+        }
+    }
+    none
+}
+
+/// The blocks that run, with those that a panic runs. Without `has_values`, no report shows any.
+fn reached_blocks(f: Function, has_values: Bool) -> List<Id<Block>> {
+    mut all = [f.blocks.ids()[0]];
+    mut seen = all.to_set();
+    mut next = 0;
+    while next < all.len() {
+        val b = all[next];
+        next += 1;
+        mut after = match f.blocks[b].end {
+            .If(w, _, other) if !has_values && f.reports.contains(w) => [other],
+            end => end.next(),
+        };
+        for s in f.blocks[b].steps { if s.after() is some(to) { after.push(to); } }
+        for to in after { if seen.insert(to) { all.push(to); } }
+    }
+    all
+}
+
+/// Follows calls from `roots`, without going into `end`.
+fn reach_of(
+    all: Collected,
+    lir: Lowered,
+    functions: Map<Id<Instance>, Int>,
+    roots: List<Id<Instance>>,
+    end: Option<Id<Instance>>,
+) -> Reach {
+    mut r = Reach { ways: roots.map(fn(id) => (id, none)).to_map(), order: roots.copy() };
+    mut seen: Set<Id<Data>> = Set.new();
+    mut next = 0;
+    while next < r.order.len() {
+        val id = r.order[next];
+        next += 1;
+        val n = functions.get(id) ?? continue;
+        mut found: List<Edge> = [];
+        for b in reached_blocks(lir.functions[n].1, all.has_heap()) {
+            for s in lir.functions[n].1.blocks[b].steps {
+                if s is .Call(_, .Instance(to), _, site) { found.push((to, site.at)); }
+                for a in s.addresses() {
+                    match a.base {
+                        .Fixed(.Interrupt(to, _)) => found.push((to, none)),
+                        .Code(to) => {
+                            val named = lir.functions[n].1.named.find(fn(x) => x.0 == to);
+                            found.push((to, named.map(fn(x) => x.1)));
+                        }
+                        .Data(d) => {
+                            for to in code_in_data(lir, d, &seen) { found.push((to, none)); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (to, at) in found {
+            // A list of values to destroy is on the heap, and only there.
+            val is_list = is_of_runtime_named(all, to, "push_step")
+                || is_of_runtime_named(all, to, "destroy_from");
+            if is_list || some(to) == end || r.ways.contains_key(to) { continue; }
+            r.ways[to] = some((id, at));
+            r.order.push(to);
+        }
+    }
+    r
+}
+
+/// The code that some memory leads to which wasn't seen before.
+fn code_in_data(lir: Lowered, first: Id<Data>, mut seen: Set<Id<Data>>) -> List<Id<Instance>> {
+    mut found: List<Id<Instance>> = [];
+    mut waiting = [first];
+    while waiting.pop() is some(d) {
+        if !seen.insert(d) { continue; }
+        if lir.data[d].content is .Bytes(_, links) {
+            for (_, to) in links {
+                match to {
+                    .Data(other) => waiting.push(other),
+                    .Code(id) => found.push(id),
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A name such as `sync.Mutex<T>.lock` without its first part.
+fn without_module(name: Str) -> Str {
+    name.split_once(".").map_or(name.copy(), fn((_, rest)) => rest.to_str())
+}
+
+/// The last call out of the code of the program itself, the name of what it calls, and how the
+/// program got there.
+fn explained(all: Collected, r: Reach, id: Id<Instance>) -> (
+    Option<Span>,
+    Option<Str>,
+    Option<Str>,
+) {
+    mut path: List<(Id<Instance>, Option<Span>)> = [(id, none)];
+    mut now = id;
+    while r.ways.get(now) is some(some((by, at))) {
+        path.push((by, at));
+        now = by;
+    }
+    path = path.reversed();
+    val last = path.reversed().position(
+        fn(x) => is_own(all, x.0) && all.of_c(x.0).is_none(),
+    ).map_or(0, fn(n) => path.len() - 1 - n);
+    mut names: List<Str> = [];
+    for (f, _) in path.slice(0..last + 1) {
+        val name = "`{short(all, f)}`";
+        // A function with a contract has two parts.
+        if is_own(all, f) && names.last() != some(name) { names.push(name); }
+    }
+    val calls = if names.len() < 2 { none } else { some("the calls: {names.join(", ")}") };
+    val called = path.get(last + 1).map(fn(x) => without_module(short(all, x.0)));
+    (path[last].1, called, calls)
+}

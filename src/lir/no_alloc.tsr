@@ -6,7 +6,7 @@ import ~/collect.{Collected, Instance, Origin, Started};
 import ~/diag.{Diagnostic};
 import ~/names.{DeclaredFunction};
 import ~/traits.{has_attribute};
-import ~/types.{Program};
+import ~/types.{Program, Type};
 
 /// The attribute.
 val NAME: Str = "no_alloc";
@@ -29,6 +29,8 @@ struct Found {
 
 /// Follows the calls of a program.
 struct Follower {
+    /// Whether it follows functions that an interrupt enters, instead of marked ones.
+    of_interrupts: Bool,
     functions: Map<Id<Instance>, Int>,
     /// The functions in the tables of trait types. They count where they are called.
     in_tables: Set<Id<Instance>>,
@@ -101,12 +103,7 @@ fn wrong_call(name: Str, start: Span, found: Found) -> Diagnostic {
         none => "`{name}` can't allocate, and this does",
         some(u) => "`{name}` can't allocate, and {u.what} may",
     };
-    mut d = Diagnostic.error("E0312", "R2041", found.at, message);
-    if found.names.len() > 1 {
-        d = d.note(start, "the calls: {found.names.map(fn(n) => "`{n}`").join(", ")}");
-    }
-    if found.unknown is some(Unknown { help: some(help), .. }) { d = d.with_help(help); }
-    d
+    with_way(Diagnostic.error("E0312", "R2041", found.at, message), start, found)
 }
 
 /// The name of some code for an error: without its module, and without the part that checks a
@@ -129,6 +126,13 @@ fn is_own(all: Collected, id: Id<Instance>) -> Bool {
 /// Whether what some code does isn't counted: from the moment when a panic begins (R2047), and for
 /// the end of a very long chain of values (R2045).
 fn is_left_out(all: Collected, id: Id<Instance>) -> Bool {
+    if all.belongs_to_check(id) {
+        // The answer is the same without `--sys-check`, so the memory of the checks doesn't count.
+        return all.instances[id].of.function().map_or(
+            true,
+            fn(f) => !allocating(all.program).contains(f),
+        );
+    }
     if all.library_module(id) != some("runtime") { return false; }
     if all.copies[id].function.result == all.program.types.known.never { return true; }
     val f = all.instances[id].of.function() ?? return false;
@@ -165,7 +169,7 @@ impl Function {
 }
 
 impl Follower {
-    fn new(all: Collected, lir: Lowered) -> Follower {
+    fn new(all: Collected, lir: Lowered, of_interrupts: Bool = false) -> Follower {
         mut in_tables: Set<Id<Instance>> = Set.new();
         for (_, table) in all.tables {
             for m in table.methods { if m is some(id) { _ = in_tables.insert(id); } }
@@ -173,6 +177,7 @@ impl Follower {
         }
         val numbers = (0..lir.functions.len()).to_list();
         Follower {
+            of_interrupts,
             functions: numbers.map(fn(n) => (lir.functions[n].0, n)).to_map(),
             in_tables,
             allocate: allocating(all.program),
@@ -296,7 +301,9 @@ impl Follower {
             next += 1;
             for (to, at) in self.edges_of(all, lir, id) {
                 val g = all.instances[to].of.function();
-                if to != root && g.map_or(false, fn(f) => has_mark(all.program, f)) { continue; }
+                // For an interrupt, a stored function value counts, also with the mark.
+                val is_marked = g.map_or(false, fn(f) => has_mark(all.program, f));
+                if to != root && is_marked && !self.of_interrupts { continue; }
                 if all.of_c(to) is some(_) {
                     val name = all.program.functions[g ?? continue].name.text;
                     wrong.push(
@@ -315,8 +322,39 @@ impl Follower {
                 }
             }
         }
-        for id in order { wrong.extend(self.unknown_in(all, lir, id)); }
+        val stored = if self.of_interrupts { stored_values(all, order) } else { [] };
+        for id in order {
+            wrong.extend(self.unknown_in(all, lir, id));
+            if !stored.is_empty() { wrong.extend(self.values_in(all, lir, id, stored)); }
+        }
         wrong.map(fn((id, at, unknown)) => place_of(all, ways, root, id, at, unknown))
+    }
+
+    /// The calls of function values that could be one of these types.
+    fn values_in(
+        self,
+        all: Collected,
+        lir: Lowered,
+        id: Id<Instance>,
+        stored: List<Id<Type>>,
+    ) -> List<(Id<Instance>, Option<Span>, Option<Unknown>)> {
+        val n = self.functions.get(id) ?? return [];
+        if !is_own(all, id) { return []; }
+        mut found: List<(Id<Instance>, Option<Span>, Option<Unknown>)> = [];
+        for b in lir.functions[n].1.usual_blocks() {
+            for s in lir.functions[n].1.blocks[b].steps {
+                val (w, at) = match s {
+                    .Call(_, .At(w), _, site) => (w, site.at),
+                    _ => continue,
+                };
+                val (_, t) = lir.functions[n].1.of_values.find(fn(x) => x.0 == w) ?? continue;
+                if !stored.any(fn(other) => is_same_form(all.program, t, other)) { continue; }
+                val help = some("call the function by its name");
+                val what = "this function value, which was stored elsewhere,";
+                found.push((id, at, some(Unknown { what, help })));
+            }
+        }
+        found
     }
 
     /// The calls of methods without the mark for which the code isn't known (R2051).
@@ -351,6 +389,103 @@ impl Follower {
         }
         found
     }
+}
+
+/// Whether two function types differ only in their errors. A value can become one of a type with
+/// more of them.
+fn is_same_form(p: Program, a: Id<Type>, b: Id<Type>) -> Bool {
+    val x = match p.types[a] {
+        .Function(x) => x.copy(),
+        _ => return false,
+    };
+    p.types[b] is .Function(y) && x.params == y.params && x.result == y.result
+}
+
+/// The types of the function values that this code reads from an address.
+fn stored_values(all: Collected, those: List<Id<Instance>>) -> List<Id<Type>> {
+    mut (seen, found): (Set<Id<Type>>, List<Id<Type>>) = (Set.new(), []);
+    for id in those {
+        if !is_own(all, id) { continue; }
+        for b in all.copies[id].function.blocks.ids() {
+            for s in all.copies[id].function.blocks[b].steps {
+                val v = match s.kind {
+                    .Let(v, _) => v,
+                    _ => continue,
+                };
+                if called_of_sys(all, id, v) is some(_) {
+                    functions_in(all, all.copies[id].function.values[v].ty, &seen, &found);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Adds the function types in a type.
+fn functions_in(
+    all: Collected,
+    t: Id<Type>,
+    mut seen: Set<Id<Type>>,
+    mut found: List<Id<Type>>,
+) -> () {
+    if !seen.insert(t) { return; }
+    match all.program.types[t] {
+        .Function(_) => {
+            found.push(t);
+            return;
+        }
+        // An address isn't what is there.
+        .Declared(d, _) if all.program.names.module_of(all.program.packages, d) == sys_of(all) => {
+            return;
+        }
+        _ => {}
+    }
+    val facts = all.facts_if_used(t) ?? return;
+    mut parts = facts.fields.copy();
+    for v in facts.variants { parts.extend(v.copy()); }
+    if facts.inside is some(x) { parts.push(x); }
+    if facts.key is some(x) { parts.push(x); }
+    for x in parts { functions_in(all, x, &seen, &found); }
+}
+
+/// The errors of the functions that an interrupt enters (R2649).
+fn wrong_in_interrupts(all: Collected, lir: Lowered) -> List<Diagnostic> {
+    mut roots: List<Id<Instance>> = [];
+    for (_, f) in lir.functions {
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                for a in s.addresses() {
+                    if a.base is .Fixed(.Interrupt(id, _)) && !roots.contains(id) {
+                        roots.push(id);
+                    }
+                }
+            }
+        }
+    }
+    mut f = Follower.new(all, lir, of_interrupts: true);
+    mut out: List<Diagnostic> = [];
+    for id in roots {
+        val start = start_of(all, id) ?? continue;
+        val because = "`{short(all, id)}` can't allocate, because an interrupt enters it";
+        for x in inner_ones(f.from_root(all, lir, id)) {
+            val message = match x.unknown {
+                none => because.copy(),
+                some(u) => "{because}, and {u.what} may",
+            };
+            out.push(with_way(Diagnostic.error("E1908", "R2649", x.at, message), start, x));
+        }
+    }
+    out
+}
+
+/// The error with the calls that lead there, and what helps.
+fn with_way(own d: Diagnostic, start: Span, found: Found) -> Diagnostic {
+    mut all = d;
+    if found.names.len() > 1 {
+        all = all.note(start, "the calls: {found.names.map(fn(n) => "`{n}`").join(", ")}");
+    }
+    if found.unknown is some(Unknown { help: some(help), .. }) { all = all.with_help(help); }
+    all
 }
 
 /// These without the ones around another one, which often ask for the same reason. They are in the

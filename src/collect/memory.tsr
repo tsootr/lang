@@ -1,0 +1,146 @@
+import ~/base.{Id, Table};
+import ~/names.{DeclaredFunction};
+import ~/types.{Parameter, Program};
+
+// `--sys-check` (R1961): other functions of `std/runtime` take the place of those that give and take
+// memory. Their names begin with `checked_`, and what they do themselves isn't checked.
+
+/// How the names of these functions begin.
+val CHECKED: Str = "checked_";
+
+/// The functions that get another one, by their module of the library.
+val REPLACED: List<(Str, List<Str>)> = [
+    ("runtime", ["allocate", "free", "move_pages"]),
+    ("sys", ["with_ptr", "lend_at", "mark_free", "mark_used"]),
+];
+
+/// The function that takes the place of another one, and its type parameter for each of the other.
+@derive(Copy)
+struct StandIn { f: Id<DeclaredFunction>, parameters: Map<Id<Parameter>, Id<Parameter>> }
+
+/// A function that the library has.
+fn function_of_library(p: Program, module: Str, name: Str) -> Id<DeclaredFunction> {
+    val m = p.packages.module(p.packages.library, module)
+        ?? panic("the library has the module `std/{module}`");
+    p.names.function_in(m, name) ?? panic("`std/{module}` has `{name}`")
+}
+
+/// All of them.
+fn checked_ones(p: Program) -> Map<Id<DeclaredFunction>, StandIn> => REPLACED.flat_map(
+    fn((module, names)) => names.map(fn(name) => stand_in(p, module, name, "{CHECKED}{name}")),
+).to_map();
+
+/// That a function of `std/runtime` takes the place of this one.
+fn stand_in(p: Program, module: Str, name: Str, by: Str) -> (Id<DeclaredFunction>, StandIn) {
+    val from = function_of_library(p, module, name);
+    val to = function_of_library(p, "runtime", by);
+    val those = named(p.functions[from].generics).zip(named(p.functions[to].generics));
+    (from, StandIn { f: to, parameters: those.to_map() })
+}
+
+/// What the runtime of a program is.
+@derive(Copy)
+pub enum Runtime {
+    Usual,
+    /// It looks at each access of system code before it happens (R1961).
+    Checked,
+    /// There is no system (R2601).
+    Bare(Supplied),
+}
+
+impl Runtime {
+    /// The functions that others take the place of.
+    fn stand_ins(self, p: Program) -> Map<Id<DeclaredFunction>, StandIn> => match self {
+        .Usual => [:],
+        .Checked => checked_ones(p),
+        .Bare(supplied) => bare_ones(p, supplied),
+    };
+}
+
+/// What happens during compilation instead of a function of the runtime.
+@derive(Plain)
+pub enum Instead {
+    Nothing,
+    Call(Id<Instance>),
+    /// It gives new memory of the size that is its argument.
+    NewMemory,
+    /// It prepares the memory of the thread.
+    Start,
+    /// It ends the program because of a panic.
+    End,
+}
+
+impl Collector {
+    /// The instance that a program with checks uses instead of this one.
+    fn with_check(self, own i: Instance) -> Instance {
+        if self.is_in_check { return i; }
+        val f = match i.of {
+            .Body(.Function(f)) => f,
+            _ => return i,
+        };
+        val to = self.stand_ins.get(f) ?? return i;
+        Instance {
+            of: .Body(.Function(to.f)),
+            types: i.types.map(fn((q, t)) => (to.parameters.get(q) ?? q, t)),
+            ..i,
+        }
+    }
+
+    /// Whether some code belongs to the checks themselves.
+    fn belongs_to_check(self, p: Program, id: Id<Instance>) -> Bool {
+        if self.stand_ins.is_empty() { return false; }
+        match self.instances[id].of {
+            .Closure(around, _) | .Compiled(around, _) => self.belongs_to_check(p, around),
+            of => of.function().map_or(false, fn(f) => is_check(p, f)),
+        }
+    }
+}
+
+/// Whether this function belongs to the checks.
+fn is_check(p: Program, f: Id<DeclaredFunction>) -> Bool {
+    if !p.functions[f].name.text.starts_with(CHECKED) { return false; }
+    val m = p.packages.files[p.names.functions[f].file].module;
+    p.packages.module(p.packages.library, "runtime") == some(m)
+}
+
+/// What runs during compilation instead of each function of the checks: the one that it stands for,
+/// or nothing. There are no notes then, and the compiler looks at each address itself.
+fn without_checks(p: Program, instances: Table<Instance>) -> Map<Id<Instance>, Instead> {
+    mut plain: Map<Str, Id<Instance>> = [:];
+    mut checks: List<(Id<Instance>, Str)> = [];
+    for id in instances.ids() {
+        val f = match instances[id].of {
+            .Body(.Function(f)) => f,
+            _ => continue,
+        };
+        val name = p.functions[f].name.text.copy();
+        val m = p.packages.files[p.names.functions[f].file].module;
+        if p.packages.module(p.packages.library, "runtime") != some(m) { continue; }
+        if name.starts_with(CHECKED) {
+            checks.push((id, name.slice(CHECKED.len()..name.len()).to_str()));
+        } else if name is "allocate" | "free" {
+            plain[name] = id;
+        }
+    }
+    mut all: Map<Id<Instance>, Instead> = [:];
+    for (id, name) in checks {
+        // The others are for these, or do the same as without checks.
+        if ["allocate", "free", "access", "static", "retire", "mark_free", "mark_used"].contains(
+            name,
+        ) {
+            all[id] = plain.get(name).map_or(Instead.Nothing, fn(other) => .Call(other));
+        }
+    }
+    all
+}
+
+impl Collected {
+    /// Whether the program looks at each access of system code before it happens.
+    pub fn checks_memory(self) -> Bool => self.helpers.contains_key(.CheckedAccess);
+
+    /// Whether some code belongs to these checks.
+    pub fn belongs_to_check(self, id: Id<Instance>) -> Bool {
+        self.checks_memory()
+            && self.around(id).function().map_or(false, fn(f) => is_check(self.program, f))
+    }
+}

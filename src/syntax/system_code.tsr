@@ -1,0 +1,242 @@
+import ~/base.{Id, Span};
+
+/// What a mark of system code stands on.
+@derive(Plain, Eq, Debug)
+pub enum MarkedKind { Function, Block, Impl }
+
+/// A mark of system code, for a list that somebody reviews (R2931).
+@derive(Copy)
+pub struct SystemMark {
+    pub kind: MarkedKind,
+    /// Its line, from 1.
+    pub line: Int,
+    /// The function, the one around a block, or the text of an `impl`.
+    pub name: Option<Str>,
+    /// What stands behind `Safety:`, in one line.
+    pub safety: Option<Str>,
+}
+
+/// The system code of a file, without its tests (R2934).
+pub struct SystemCode {
+    /// In the order of the file.
+    pub marks: List<SystemMark>,
+    /// How many lines have code, and how many of those have a part of a `@system` block (R2933).
+    pub lines: Int,
+    pub system_lines: Int,
+}
+
+impl Tree {
+    /// All marks of system code in the file, also those in the code of a `quote`.
+    pub fn system_code(self) -> SystemCode {
+        val tests = self.nodes.ids().filter(
+            fn(n) => [NodeKind.Test, .TestGroup].contains(self.nodes[n].kind),
+        );
+        val code = self.tokens
+            .ids()
+            .map(fn(t) => self.tokens[t])
+            .filter(fn(t) => !t.kind.is_space() && t.kind != .End)
+            .filter(fn(t) => !tests.any(fn(n) => self.nodes[n].at.contains(t.at)));
+        mut (lines, system): (Set<Int>, Set<Int>) = (Set.new(), Set.new());
+        for t in code {
+            val first = self.line(t.at.start);
+            for i, part in self.text(t.at).split("\n").enumerate() {
+                // A text can have empty lines.
+                if !part.trim().is_empty() { _ = lines.insert(first + i); }
+            }
+        }
+        mut found: List<(Int, SystemMark)> = [];
+        for i in 0..code.len() {
+            if !self.is_mark(code, i) { continue; }
+            val at = code[i].at;
+            if code.get(i + 2).map_or(false, fn(t) => t.kind == .OpenBrace) {
+                val end = self.end_of_block(code, i);
+                for l in self.line(at.start)..=self.line(end - 1) { _ = system.insert(l); }
+                found.push((at.start, self.mark_of_block(at)));
+            } else if self.mark_of_declaration(code, i) is some(m) {
+                found.push((at.start, m));
+            }
+        }
+        // Behind another attribute it looks like a pattern, and in `@{ system, … }` it has no `@` of
+        // its own.
+        for n in self.nodes.ids() {
+            if self.nodes[n].kind != .Function { continue; }
+            val a = self.attributes_of(n).find(fn(x) => x.name.text == "system") ?? continue;
+            val start = a.at.start;
+            val is_new = !found.any(fn(m) => m.0 == start)
+                && code.any(fn(t) => t.at.start == start);
+            if !is_new { continue; }
+            found.push((start, self.mark_of_function(start, n)));
+        }
+        SystemCode {
+            marks: found.sorted_by_key(fn(m) => m.0).map(fn(m) => m.1.copy()),
+            lines: lines.len(),
+            system_lines: lines.iter().filter(fn(l) => system.contains(l)).count(),
+        }
+    }
+
+    /// Whether the word `system` behind an `@` begins here. `n @ system` is a pattern.
+    fn is_mark(self, code: List<Token>, i: Int) -> Bool {
+        code[i].kind == .At
+            && code.get(i + 1).map_or(false, fn(t) => self.text(t.at) == "system")
+            && !(i > 0 && code[i - 1].kind == .Name)
+    }
+
+    /// The line of a byte.
+    fn line(self, at: Int) -> Int => self.source.position(at).line;
+
+    /// Where the block behind a mark ends.
+    fn end_of_block(self, code: List<Token>, i: Int) -> Int {
+        val start = code[i].at.start;
+        val block = self.nodes.ids().find(
+            fn(n) => self.nodes[n].kind == .System && self.nodes[n].at.start == start,
+        );
+        if block is some(n) { return self.nodes[n].at.end; }
+        // In a `quote`, there are only tokens.
+        mut depth = 0;
+        for t in code.slice(i + 2..code.len()) {
+            if t.kind == .OpenBrace { depth += 1; }
+            if t.kind == .CloseBrace { depth -= 1; }
+            if depth == 0 { return t.at.end; }
+        }
+        self.source.text.len()
+    }
+
+    /// The mark of a block.
+    fn mark_of_block(self, at: Span) -> SystemMark => SystemMark {
+        kind: .Block,
+        line: self.line(at.start),
+        name: self.innermost(at, [.Function, .Contract, .Derive]).map(fn(n) => self.full_name(n)),
+        safety: self.comment_before(at),
+    };
+
+    /// The mark of a function or an `impl`, behind other attributes and `pub`.
+    fn mark_of_declaration(self, code: List<Token>, i: Int) -> Option<SystemMark> {
+        val at = code[i].at;
+        val rest = code.slice(i + 2..code.len());
+        val n = try rest.position(
+            fn(t) => [TokenKind.Fn, .Impl, .Struct, .Enum, .Trait, .Semicolon].contains(t.kind),
+        );
+        val word = rest[n];
+        if word.kind == .Impl {
+            val open = rest.slice(n..rest.len()).find(fn(t) => t.kind == .OpenBrace);
+            val end = open.map_or(word.at.end, fn(t) => t.at.start);
+            val name = in_one_line(self.text(Span { end, ..word.at }));
+            val safety = self.comment_before(at);
+            return some(SystemMark {
+                kind: .Impl,
+                line: self.line(at.start),
+                name: some(name),
+                safety,
+            });
+        }
+        if word.kind != .Fn { return none; }
+        val function = self.nodes.ids().find(
+            fn(f) => self.nodes[f].kind == .Function
+                && self.tokens_of(f).any(fn(t) => t.at.start == word.at.start),
+        );
+        if function is some(f) { return some(self.mark_of_function(at.start, f)); }
+        // The code of a `quote` has no functions, only tokens.
+        some(SystemMark {
+            kind: .Function,
+            line: self.line(at.start),
+            name: rest.get(n + 1).map(fn(t) => self.text(t.at)),
+            safety: safety_in(self.documentation_before(at.start)),
+        })
+    }
+
+    /// The mark of a function, which stands at the byte `start`.
+    fn mark_of_function(self, start: Int, f: Id<Node>) -> SystemMark {
+        val whole = self.innermost(self.nodes[f].at, [.Declaration]).map_or(
+            self.nodes[f].at,
+            fn(n) => self.nodes[n].at,
+        );
+        mut lines = self.documentation_before(whole.start);
+        // It can stand behind an attribute too.
+        for t in self.between(whole.start, self.nodes[f].at.start) {
+            if t.kind == .DocComment { lines.push(self.text(t.at).skip(3).to_str()); }
+        }
+        SystemMark {
+            kind: .Function,
+            line: self.line(start),
+            name: some(self.full_name(f)),
+            safety: safety_in(lines),
+        }
+    }
+
+    /// The attributes of a function, which stand in the declaration around it.
+    fn attributes_of(self, f: Id<Node>) -> List<Attribute> => match self.innermost(
+        self.nodes[f].at,
+        [.Declaration],
+    ) {
+        some(n) => self.attributes(n),
+        none => [],
+    };
+
+    /// The smallest node of these kinds with a place in it.
+    fn innermost(self, at: Span, kinds: List<NodeKind>) -> Option<Id<Node>> {
+        self.nodes
+            .ids()
+            .filter(fn(n) => kinds.contains(self.nodes[n].kind) && self.nodes[n].at.contains(at))
+            .min_by_key(fn(n) => self.nodes[n].at.end - self.nodes[n].at.start)
+    }
+
+    /// `Slot.get` for a method, and otherwise the name alone.
+    fn full_name(self, n: Id<Node>) -> Str {
+        val name = self.name(n).text;
+        val at = self.nodes[n].at;
+        val around = self.nodes
+            .ids()
+            .filter(
+                fn(x) => x != n
+                    && [NodeKind.Impl, .Trait, .Function, .Derive].contains(self.nodes[x].kind)
+                    && self.nodes[x].at.contains(at),
+            )
+            .min_by_key(fn(x) => self.nodes[x].at.end - self.nodes[x].at.start)
+            ?? return name;
+        match self.nodes[around].kind {
+            .Trait => "{self.name(around).text}.{name}",
+            .Impl => match self.type_form(self.implementation(around).form) {
+                .Named(path, _) => "{path[path.len() - 1].text}.{name}",
+                _ => name,
+            }
+            _ => name,
+        }
+    }
+
+    /// The text behind `Safety:` in the comment before a block or an `impl`.
+    fn comment_before(self, mark: Span) -> Option<Str> {
+        val first = try self.explanation(mark);
+        mut lines: List<Str> = [];
+        for t in self.between(first.start, mark.start) {
+            val text = self.text(t.at);
+            match t.kind {
+                .Comment if text.starts_with("/*") => {
+                    val inner = text.strip_prefix("/*") ?? text;
+                    for l in (inner.strip_suffix("*/") ?? inner).lines() {
+                        val line = l.trim_start();
+                        lines.push((line.strip_prefix("*") ?? line).to_str());
+                    }
+                }
+                .Comment => lines.push(text[start_of_words(text)..].to_str()),
+                .Space if text.split("\n").len() < 3 => {}
+                _ => break,
+            }
+        }
+        safety_in(lines)
+    }
+}
+
+/// The text from `Safety:` on, up to an empty line.
+fn safety_in(lines: List<Str>) -> Option<Str> {
+    val first = try lines.position(fn(l) => says_why(l));
+    val rest = lines.slice(first..lines.len());
+    val end = rest.position(fn(l) => l.trim().is_empty()) ?? rest.len();
+    val text = in_one_line(rest.slice(0..end).join(" "));
+    some((text.strip_prefix("Safety:") ?? text).trim().to_str())
+}
+
+/// The words of a text with one space between two of them.
+fn in_one_line(text: Str) -> Str => text.split_whitespace().join(" ");
+
+/// How many `/` a comment begins with.
+fn start_of_words(comment: Str) -> Int => comment.chars().take_while(fn(c) => c == '/').count();

@@ -1,0 +1,88 @@
+import ~/base.{Id};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction};
+import ~/package.{Package};
+import ~/types.{Program};
+
+/// The name of the target without a system.
+pub val NONE_X64: Str = "none-x64";
+
+/// What a program without a system supplies that begins with `main`, or why it can't be one (E1901,
+/// E0125, E1907).
+pub fn supplied_by(p: Program, main: Id<DeclaredFunction>) -> Result<Supplied, List<Diagnostic>> {
+    val at = p.functions[main].name.at;
+    val package = p.packages.package_of(p.functions[main].file);
+    if !p.packages.packages[package].manifest.system_code {
+        val message = "a program for `{NONE_X64}` needs a package with system code";
+        return err([
+            Diagnostic.error("E1901", "R2602", at, message).with_help(
+                "add `code = true` to the section `[system]` of `tsootr.toml`",
+            ),
+        ]);
+    }
+    val never = p.types.known.never;
+    val errors = p.functions[main].errors;
+    if !p.functions[main].params.is_empty()
+        || p.functions[main].result != never
+        || errors != never {
+        val message = "the `main` of a program for `{NONE_X64}` takes nothing and never ends";
+        return err([
+            Diagnostic.error("E0125", "R2604", at, message).with_help("write `fn main() -> Never`"),
+        ]);
+    }
+    val packages = used_by(p, package);
+    mut wrong: List<Diagnostic> = [];
+    val pages = the_one(p, packages, "pages", &wrong);
+    val panic_shown = the_one(p, packages, "panic", &wrong);
+    val f = panic_shown
+        ?? {
+            val message = "the program has no function that reports a panic";
+            wrong.push(Diagnostic.error("E1907", "R2623", at, message).with_help(
+                "write `@supplies(panic) fn show_panic(report: sys.PanicReport) -> Never`",
+            ));
+            return err(wrong);
+        };
+    if !wrong.is_empty() { return err(wrong); }
+    ok(Supplied { pages, panic: f, image: p.packages.packages[package].manifest.image })
+}
+
+/// A package and the ones that it needs for more than its tests.
+fn used_by(p: Program, first: Id<Package>) -> List<Id<Package>> {
+    mut all = [first];
+    mut next = 0;
+    while next < all.len() {
+        for link in p.packages.packages[all[next]].links {
+            if !link.for_tests && !all.contains(link.to) { all.push(link.to); }
+        }
+        next += 1;
+    }
+    all
+}
+
+/// The function of these packages that supplies this. A second one is a mistake (R2631).
+fn the_one(
+    p: Program,
+    packages: List<Id<Package>>,
+    word: Str,
+    mut wrong: List<Diagnostic>,
+) -> Option<Id<DeclaredFunction>> {
+    val those = p.names.functions.ids().filter(
+        fn(f) => p.names.functions[f].owner == .Module
+            && !p.packages.files[p.names.functions[f].file].for_tests
+            && packages.contains(p.packages.package_of(p.names.functions[f].file))
+            && p.names.functions[f].attributes.any(
+                fn(a) => a.name.text == "supplies"
+                    && a.arguments.len() == 1
+                    && p.text(p[p.names.functions[f].file].at(a.arguments[0].value)) == word,
+            ),
+    );
+    val first = try those.first();
+    for f in those.slice(1..those.len()) {
+        val message = "the program has two functions that supply `{word}`";
+        wrong.push(Diagnostic.error("E1907", "R2631", p.functions[f].name.at, message).note(
+            p.functions[first].name.at,
+            "the other one is here",
+        ));
+    }
+    some(first)
+}

@@ -58,13 +58,17 @@ struct Small {
 /// Not to a function that asks for its own frame or calls the system, nor to a call that stops a
 /// panic or can be cut off, because the runtime looks for these frames. Nor to a function whose
 /// calls only the reports of contracts show: they count the frames. A function of the runtime, which
-/// doesn't look at the limit of the stack, gets no code of one that does.
+/// doesn't look at the limit of the stack, gets no code of one that does. Without a system, a
+/// function that reads or writes at an address stays a call too: the report of a page fault shows
+/// the calls that lead to it.
 ///
 /// No program notices it. After a panic, a call in the copy goes to the block where the caller cleans
 /// up, or first to that of the copy, which then goes on there. In a stack trace, a call in the
 /// copy stands for both calls: `Inlined` knows them.
 struct Copying {
     small: Map<Id<Instance>, Small>,
+    /// Whether the program has no system. Then a read can matter to a device, or cause a page fault.
+    is_bare: Bool,
     go_on: Option<Id<Instance>>,
     /// The functions that count the frames around them.
     counting: List<Id<Instance>>,
@@ -93,6 +97,7 @@ impl Copying {
     /// Before the first function.
     fn new(all: Collected) -> Copying => Copying {
         small: [:],
+        is_bare: all.bare.is_some(),
         go_on: all.helpers.get(.GoOn),
         counting: [all.helpers.get(.BrokenContract), all.helpers.get(.ClausePanicked)].filter_map(
             fn(h) => h,
@@ -183,11 +188,15 @@ impl Copying {
         .Call(_, callee, _, site) => {
             val counts = match callee {
                 .Instance(id) => self.counting.contains(id),
+                .Fixed(.Special(_)) => true,
                 .At(_) | .Fixed(_) => false,
             };
             counts || site.catches || site.guarded
         }
-        _ => false,
+        .Move(_, _, _) | .Shared(_, _, _, _) => self.is_bare,
+        // The address of something isn't an access.
+        .AddressOf(_, _) => false,
+        _ => self.is_bare && s.addresses().any(fn(a) => a.base is .Word(_)),
     };
 }
 
@@ -466,12 +475,7 @@ fn calls_of(f: Function) -> List<Id<Instance>> => f.blocks.ids().flat_map(
 /// The functions whose address a function needs.
 fn addresses_of(f: Function) -> List<Id<Instance>> => f.blocks.ids().flat_map(
     fn(b) => f.blocks[b].steps.flat_map(
-        fn(s) => s.addresses().filter_map(
-            fn(a) => match a.base {
-                .Code(id) => some(id),
-                _ => none,
-            },
-        ),
+        fn(s) => s.addresses().filter_map(fn(a) => a.base.function()),
     ),
 );
 
@@ -492,7 +496,7 @@ fn in_data(p: Lowered) -> List<Id<Instance>> => p.data.ids().flat_map(
 fn roots(all: Collected, p: Lowered) -> List<Id<Instance>> {
     mut those = in_data(p);
     those.push(all.entry);
-    for h in [Helper.StartProgram, .AtLimit, .EndProcess] {
+    for h in [Helper.StartProgram, .AtLimit, .EndProcess, .CheckedStart] {
         if all.helpers.get(h) is some(id) { those.push(id); }
     }
     those

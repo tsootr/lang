@@ -1,0 +1,196 @@
+import std/json;
+
+import ~/base.{Id, Source, Sources};
+import ~/diag.{Diagnostic};
+import ~/package.{Package, Packages};
+import ~/syntax.{MarkedKind, parse, SystemCode, SystemMark};
+
+/// A package, and the system code of its files.
+struct Audited {
+    name: Str,
+    version: Str,
+    /// Whether each package that needs it allows its system code (R1902).
+    is_allowed: Bool,
+    /// Whether its `tsootr.toml` asks for system code.
+    asks: Bool,
+    /// Sorted by their names.
+    files: List<(Str, SystemCode)>,
+}
+
+/// A mark in JSON (R2936).
+@derive(Data)
+struct MarkLine {
+    kind: Str,
+    package: Str,
+    file: Str,
+    line: Int,
+    name: Option<Str>,
+    safety: Option<Str>,
+}
+
+/// A package in JSON.
+@derive(Data)
+struct PackageLine {
+    kind: Str,
+    package: Str,
+    version: Str,
+    allowed: Bool,
+    functions: Int,
+    blocks: Int,
+    impls: Int,
+    lines: Int,
+    system_lines: Int,
+}
+
+/// The list for the packages of a command (R2931 to R2936).
+pub fn list_system_code(p: Packages, as_json: Bool) -> Str {
+    val all = needed(p).map(fn(id) => look_at(p, id));
+    val shown = all.map(fn(a) => a.show(as_json)).join("");
+    if as_json { return shown; }
+    val with_code = all.map(fn(a) => if a.has_any() { 1 } else { 0 }).sum();
+    val verb = if with_code == 1 || all.len() == 1 { "has" } else { "have" };
+    "{shown}{with_code} of {counted(all.len(), "package")} {verb} system code\n"
+}
+
+/// The list for the standard library, whose files have these names and texts (R2934), or the errors
+/// of its grammar.
+pub fn list_library(own files: List<(Str, Str)>, version: Str, as_json: Bool) -> (
+    Str,
+    Sources,
+    List<Diagnostic>,
+) {
+    mut sources = Sources.new();
+    mut (looked_at, problems): (List<(Str, SystemCode)>, List<Diagnostic>) = ([], []);
+    for (name, text) in files {
+        val file = sources.add(Source.new(name, text));
+        val (tree, wrong) = parse(sources, file);
+        problems.extend(wrong);
+        looked_at.push((name.copy(), tree.system_code()));
+    }
+    val a = Audited {
+        name: "std",
+        version: version.copy(),
+        is_allowed: true,
+        asks: true,
+        files: looked_at,
+    };
+    (a.show(as_json), sources, problems)
+}
+
+/// The errors without which the list would be complete (R2935). Whether system code is allowed is
+/// what the list says itself.
+pub fn before_audit(problems: List<Diagnostic>) -> List<Diagnostic> => problems.filter(
+    fn(d) => d.code == "E0002" || d.code == "E1204" && !["R1902", "R1903"].contains(d.rule),
+).map(fn(d) => d.copy());
+
+/// Finds the system code of a package.
+fn look_at(p: Packages, id: Id<Package>) -> Audited {
+    mut files: List<(Str, SystemCode)> = [];
+    for m in p.packages[id].modules {
+        if p.modules[m].place == .Tests { continue; }
+        for f in p.modules[m].files {
+            if p.files[f].for_tests { continue; }
+            files.push((p.sources[p.files[f].source].name.copy(), p.files[f].tree.system_code()));
+        }
+    }
+    files.sort_by_key(fn(f) => f.0.copy());
+    val (name, version) = title(p, id);
+    Audited {
+        is_allowed: is_allowed(p, id, name),
+        asks: p.packages[id].manifest.system_code,
+        name,
+        version,
+        files,
+    }
+}
+
+/// Whether a built package asks for system code, and every one that needs another package names it
+/// in `allow`.
+fn is_allowed(p: Packages, id: Id<Package>, name: Str) -> Bool => p.packages.ids().all(
+    fn(b) => p.packages[b].origin != .Built
+        || if b == id {
+            p.packages[id].manifest.system_code
+        } else {
+            p.way(b, id).is_none() || p.packages[b].manifest.allowed.any(fn(a) => a.0 == name)
+        },
+);
+
+impl Audited {
+    /// Whether it has system code, or could have.
+    fn has_any(self) -> Bool => self.asks || self.files.any(fn(f) => !f.1.marks.is_empty());
+
+    /// How many marks of a kind it has.
+    fn count(self, kind: MarkedKind) -> Int => self.files.map(
+        fn(f) => f.1.marks.filter(fn(m) => m.kind == kind).len(),
+    ).sum();
+
+    /// Its part of the list.
+    fn show(self, as_json: Bool) -> Str {
+        val lines = self.files.map(fn(f) => f.1.lines).sum();
+        val system = self.files.map(fn(f) => f.1.system_lines).sum();
+        val (functions, blocks, impls) = (
+            self.count(.Function),
+            self.count(.Block),
+            self.count(.Impl),
+        );
+        mut out = "";
+        if as_json {
+            for (file, code) in self.files {
+                for m in code.marks {
+                    val line = MarkLine {
+                        kind: match m.kind {
+                            .Function => "function",
+                            .Block => "block",
+                            .Impl => "impl",
+                        },
+                        package: self.name.copy(),
+                        file: file.copy(),
+                        line: m.line,
+                        name: m.name.copy(),
+                        safety: m.safety.copy(),
+                    };
+                    out.push_str("{json.encode(line)}\n");
+                }
+            }
+            val last = PackageLine {
+                kind: "package",
+                package: self.name.copy(),
+                version: self.version.copy(),
+                allowed: self.is_allowed,
+                functions,
+                blocks,
+                impls,
+                lines,
+                system_lines: system,
+            };
+            out.push_str("{json.encode(last)}\n");
+            return out;
+        }
+        if !self.has_any() { return out; }
+        val note = if self.is_allowed { "" } else { ", not allowed" };
+        out.push_str("{self.name} {self.version}{note}\n");
+        for (file, code) in self.files {
+            for m in code.marks {
+                out.push_str("  {file}:{m.line}  {describe(m)}\n");
+                val safety = m.safety.copy() ?? "no `Safety:` text";
+                out.push_str("      {safety}\n");
+            }
+        }
+        // Rounded, but only 0 lines are 0 %.
+        val share = if system == 0 { 0 } else { ((system * 100 + lines / 2) / lines).max(1) };
+        val counts = "{counted(functions, "function")}, {counted(blocks, "block")}, {counted(impls, "impl")}";
+        out.push_str("  {counts}; {system} of {lines} lines are system code ({share}%)\n\n");
+        out
+    }
+}
+
+/// `1 block`, `2 blocks`
+fn counted(n: Int, what: Str) -> Str => if n == 1 { "1 {what}" } else { "{n} {what}s" };
+
+/// What a mark stands on, for a reader.
+fn describe(m: SystemMark) -> Str => match (m.kind, m.name) {
+    (.Function, name) => "@system fn {name.copy() ?? "?"}",
+    (.Impl, name) => "@system {name.copy() ?? "impl"}",
+    (.Block, some(name)) => "block in {name}",
+    (.Block, none) => "block",
+};

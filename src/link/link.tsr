@@ -16,7 +16,7 @@
 //! Behind this, in memory only, are the bytes that the program can change. They are 0 at
 //! first, so the file doesn't have them.
 //!
-//! The whole file is loaded to one address, `BASE`, so a distance inside the
+//! The whole file is loaded to one address, `Bases.at`, so a distance inside the
 //! file is also the distance in memory. Every address in the code is such a
 //! distance. So nothing in the program has to be changed when it is loaded.
 //!
@@ -38,10 +38,41 @@
 
 import ~/base.{Id, round_up, Sources, Table};
 import ~/lir.{Data, Described, Inlined};
+import ~/package.{Image};
 import ~/x64.{Piece, Symbol, with_distances};
 
 /// Where the program is loaded. This is the usual address on x86-64.
-val BASE: Int = 0x400000;
+val USUAL_BASE: Int = 0x400000;
+
+/// Where the bytes of the file are when the program runs.
+@derive(Copy)
+struct Base {
+    at: Int,
+    /// Where the loader puts them.
+    loaded: Int,
+    /// What the table of sites counts from: a program in the highest 2 GiB has short addresses
+    /// there, too.
+    short: Int,
+    /// What each line of a stack trace begins with. A report without a system copies no line.
+    before_line: Str,
+}
+
+impl Base {
+    fn usual() -> Base => Base {
+        at: USUAL_BASE,
+        loaded: USUAL_BASE,
+        short: USUAL_BASE,
+        before_line: "",
+    };
+
+    /// That of a program without a system (R2603).
+    fn of(image: Image) -> Base => Base {
+        at: image.address.truncate<Int>(),
+        loaded: image.load_address.truncate<Int>(),
+        short: Int(image.address - image.code_start()),
+        before_line: "  ",
+    };
+}
 
 /// The sizes of the header of the file, and of an entry after it.
 val HEADER: Int = 64;
@@ -58,6 +89,7 @@ pub enum Emit { Program, Object }
 /// Links a program. The first piece is where it starts. `name_of` gives the name
 /// that a panic shows for a piece. `c` has the functions of C that it calls, their libraries, and
 /// the table of their names.
+/// It gives nothing if a program without a system doesn't fit behind its address (R2603).
 /// `whole_name` is what a debugger shows. `types` describes those of the variables. Without it, the file has neither the names of functions nor anything about lines.
 pub fn link(
     pieces: List<(Symbol, Piece)>,
@@ -69,7 +101,9 @@ pub fn link(
     whole_name: fn(Symbol) -> Str,
     types: Option<Described>,
     emit: Emit,
-) -> Bytes {
+    image: Option<Image> = none,
+) -> Option<Bytes> {
+    val base = image.map_or(Base.usual(), Base.of);
     val (functions, libraries, names) = c;
     val is_object = emit == .Object;
     // Another linker finds the functions of C.
@@ -96,16 +130,24 @@ pub fn link(
             end = start + all.len();
         }
     }
+    if image is some(i) {
+        // The distances to what is behind them would have too many bits.
+        mut last = end;
+        for d in data.ids() {
+            if data[d].content is .Zeros(count) { last = round_up(last, data[d].align) + count; }
+        }
+        if last > i.room() { return none; }
+    }
     val before_table = round_up(end, 8) - end;
     end += before_table;
     starts[.Sites] = end;
-    val (table, short) = sites(pieces, starts, end, sources, inlined, name_of);
+    val (table, short) = sites(pieces, starts, end, base, sources, inlined, name_of);
 
     mut out = BytesBuilder.new();
     val size = end + table.len();
     val loaded_at = round_up(size, PAGE);
     val loaded = if with_c {
-        some(Loaded.new(functions, libraries, BASE + loaded_at))
+        some(Loaded.new(functions, libraries, base.at + loaded_at))
     } else {
         none
     };
@@ -123,11 +165,13 @@ pub fn link(
             last += count;
         }
     }
+    // The table of sites can be too much, too.
+    if image is some(i) && last > i.room() { return none; }
     mut uses: List<Use> = [];
     if is_object {
         out.write(header_of_object());
     } else {
-        out.write(headers(size, start: first, changing, zeros: last - changing, loaded));
+        out.write(headers(size, start: first, changing, zeros: last - changing, loaded, base));
     }
     for (symbol, piece) in pieces {
         val here = start_of(starts, symbol);
@@ -172,7 +216,7 @@ pub fn link(
                 };
                 val there = start_of(starts, symbol);
                 if is_object { uses.push(Use { at: out.len(), to: .Whole(there) }); }
-                out.put_i64_le(BASE + there);
+                out.put_i64_le(base.at + there);
                 written = at + 8;
             }
             out.write(all.slice(written..all.len()));
@@ -189,7 +233,7 @@ pub fn link(
         for _ in size..loaded_at { out.write_byte(0); }
         out.write(l.bytes);
     }
-    if types.is_none() && !is_object { return out.finish(); }
+    if types.is_none() && !is_object { return some(out.finish()); }
     mut named = pieces.map(
         fn((symbol, piece)) => Named {
             name: shown_name(symbol, whole_name),
@@ -209,9 +253,12 @@ pub fn link(
     };
     if is_object {
         val parts = Parts { code: first, constants: end_of_code, size, changing, last };
-        object(out, named, debug, functions, parts, uses)
+        some(object(out, named, debug, functions, parts, uses))
     } else {
-        with_sections(out, named, debug, (first, end_of_code, size))
+        val by = base.at - USUAL_BASE;
+        mut there: List<Debug> = [];
+        for d in own debug { there.push(if by == 0 { d } else { d.moved(by) }); }
+        some(with_sections(out, named, there, (first, end_of_code, size), base))
     }
 }
 
@@ -225,6 +272,7 @@ fn with_sections(
     named: List<Named>,
     own debug: List<Debug>,
     ends: (Int, Int, Int),
+    base: Base,
 ) -> Bytes {
     mut out = file;
     val (first, end_of_code, size) = ends;
@@ -232,18 +280,18 @@ fn with_sections(
         Section { kind: 0, align: 0, ..plain_section("", offset: 0, size: 0) },
         Section {
             flags: 6,
-            at: BASE + first,
+            at: base.at + first,
             align: 16,
             ..plain_section(".text", first, end_of_code - first),
         },
         Section {
             flags: 2,
-            at: BASE + end_of_code,
+            at: base.at + end_of_code,
             ..plain_section(".rodata", end_of_code, size - end_of_code),
         },
     ];
     write_debug(&out, &sections, debug);
-    write_symbols(&out, &sections, named, BASE, [], []);
+    write_symbols(&out, &sections, named, base.at, [], []);
     finished(out, sections)
 }
 
@@ -276,6 +324,9 @@ fn shown_name(symbol: Symbol, whole_name: fn(Symbol) -> Str) -> Str => match sym
         .Signal => "\{signal\}",
         .CallC => "\{call_c\}",
         .CThread => "\{c_thread\}",
+        .Halt => "\{halt\}",
+        .Special(_) => "",
+        .Interrupt(id, _) => "\{interrupt {whole_name(.Instance(id))}\}",
         .Ask(_) => "\{ask\}",
     }
     _ => whole_name(symbol),
@@ -302,6 +353,7 @@ fn sites(
     pieces: List<(Symbol, Piece)>,
     starts: Map<Symbol, Int>,
     start: Int,
+    base: Base,
     sources: Sources,
     inlined: List<Inlined>,
     name_of: fn(Symbol) -> Str,
@@ -310,7 +362,7 @@ fn sites(
     // The lines of a call, and whether only the reports of contracts show it.
     mut entries: List<(Int, (Int, Int), List<Str>, Bool, Bool)> = [];
     for (symbol, piece) in pieces {
-        val here = BASE + start_of(starts, symbol);
+        val here = base.short + start_of(starts, symbol);
         for s in piece.sites {
             // A call in the copy of a function stands for more than one.
             mut lines: List<Str> = [];
@@ -325,7 +377,7 @@ fn sites(
                     val written = sources.origin(there);
                     val at = sources.start(written);
                     val place = "{sources[written.file].name}:{at.line}:{at.column}";
-                    lines.push("at {place} in `{name_of(function)}`");
+                    lines.push("{base.before_line}at {place} in `{name_of(function)}`");
                 }
                 if inside == 0 { break; }
                 source = inlined[inside - 1].at;
@@ -338,7 +390,7 @@ fn sites(
     }
     mut (table, texts) = (BytesBuilder.new(), BytesBuilder.new());
     table.put_i64_le(entries.len());
-    val first_text = BASE + start + 8 + 12 * entries.len();
+    val first_text = base.short + start + 8 + 12 * entries.len();
     // Calls at the same place share their line.
     mut known: Map<(List<Str>, Bool), Int> = [:];
     for (after, cleanup, lines, is_hidden, catches) in entries.sorted_by_key(fn(e) => e.0) {
@@ -367,7 +419,7 @@ fn sites(
         };
         for (at, mark) in [(after, 0), cleanup, (text, if catches { MARK } else { 0 })] {
             // There is nothing to clean up, or no line.
-            if at != 0 { short.push((table.len(), at - BASE, mark)); }
+            if at != 0 { short.push((table.len(), at - base.short, mark)); }
             table.put_i32_le(Int32(at + mark));
         }
     }
@@ -380,7 +432,14 @@ val ELF: Bytes = b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0";
 
 /// What the system reads before it starts the program: the header of an ELF
 /// file, and the entries that say how to load it.
-fn headers(size: Int, start: Int, changing: Int, zeros: Int, loaded: Option<Loaded>) -> Bytes {
+fn headers(
+    size: Int,
+    start: Int,
+    changing: Int,
+    zeros: Int,
+    loaded: Option<Loaded>,
+    base: Base,
+) -> Bytes {
     mut entries: List<Entry> = [];
     val loaded_at = round_up(size, PAGE);
     if loaded is some(_) {
@@ -422,13 +481,13 @@ fn headers(size: Int, start: Int, changing: Int, zeros: Int, loaded: Option<Load
 
     mut h = BytesBuilder.new();
     h.write(ELF);
-    h.put_u16_le(2);             // a program with a fixed address
-    h.put_u16_le(62);            // x86-64
-    h.put_u32_le(1);             // version
-    h.put_i64_le(BASE + start);  // where it starts
-    h.put_i64_le(HEADER);        // where the entries are
-    h.put_i64_le(0);             // there are no sections
-    h.put_u32_le(0);             // flags
+    h.put_u16_le(2);                // a program with a fixed address
+    h.put_u16_le(62);               // x86-64
+    h.put_u32_le(1);                // version
+    h.put_i64_le(base.at + start);  // where it starts
+    h.put_i64_le(HEADER);           // where the entries are
+    h.put_i64_le(0);                // there are no sections
+    h.put_u32_le(0);                // flags
     h.put_i16_le(Int16(HEADER));
     h.put_i16_le(Int16(ENTRY));
     h.put_i16_le(Int16(entries.len() + 1));
@@ -440,8 +499,8 @@ fn headers(size: Int, start: Int, changing: Int, zeros: Int, loaded: Option<Load
         h.put_u32_le(e.kind);
         h.put_u32_le(e.flags);
         h.put_i64_le(if e.size == 0 { 0 } else { e.at });
-        h.put_i64_le(BASE + e.at);
-        h.put_i64_le(BASE + e.at);
+        h.put_i64_le(base.at + e.at);
+        h.put_i64_le(base.loaded + e.at);
         h.put_i64_le(e.size);
         h.put_i64_le(e.size + e.zeros);
         h.put_i64_le(e.align);
@@ -461,7 +520,7 @@ struct Entry {
     /// 1 is a part of the memory, 2 is `dynamic`, and 3 the path of the loader.
     kind: UInt32,
     flags: UInt32,
-    /// Where the bytes are in the file, and in memory behind `BASE`.
+    /// Where the bytes are in the file, and in memory behind the first one.
     at: Int,
     size: Int,
     /// How many zeros follow them, which the file doesn't have.

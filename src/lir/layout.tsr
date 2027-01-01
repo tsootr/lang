@@ -1,6 +1,6 @@
 import ~/base.{Id, round_up};
 import ~/collect.{Collected};
-import ~/traits.{fixed_by};
+import ~/traits.{fixed_by, places_of};
 import ~/types.{Simple, Type};
 
 /// How the values of a type lie in memory. All numbers are bytes.
@@ -28,7 +28,12 @@ pub struct Layout {
 ///
 /// The compiler chooses the order of the fields: those with the largest alignment come first, so
 /// that few bytes are lost between them. `@repr` keeps the order that is written.
-struct Layouts { known: Map<Id<Type>, Arc<Layout>> }
+struct Layouts {
+    known: Map<Id<Type>, Arc<Layout>>,
+    /// Whether a layout was asked for that has a length whose value isn't computed yet. Its numbers
+    /// are wrong, and nobody may use them.
+    is_wrong: Bool,
+}
 
 /// The largest number of variants that a number of one byte, or of two, can tell apart.
 val IN_ONE: Int = 256;
@@ -60,6 +65,7 @@ impl Layouts {
     fn of(mut self, all: Collected, t: Id<Type>) -> Arc<Layout> {
         if self.known[t] is some(found) { return found.copy(); }
         val found = Arc.new(with_kept(self.find(all, t), all.kept_in(t).len()));
+        if self.is_wrong { return found; }
         self.known[t] = found.copy();
         found
     }
@@ -75,7 +81,14 @@ impl Layouts {
             .Any(_) | .Function(_) => return Layout.plain(size: 16, align: 8),
             .Array(item, n) => {
                 val one = self.of(all, item);
-                return Layout.plain(size: one.size * length_of(all, n), align: one.align);
+                val count = match all.program.types[n] {
+                    .Length(known) => known,
+                    _ => {
+                        self.is_wrong = true;
+                        0
+                    }
+                };
+                return Layout.plain(size: one.size * count, align: one.align);
             }
             .Declared(d, arguments) => {
                 match all.program.names.known_as(d) {
@@ -167,17 +180,12 @@ impl Layouts {
 
     /// A struct with `@repr`: its fields in their order (R0541).
     fn fixed(mut self, all: Collected, t: Id<Type>, words: Str) -> Layout {
-        mut fields: List<Int> = [];
-        mut (end, align) = (0, 1);
-        for part in all.facts_of(t).fields {
+        val parts = all.facts_of(t).fields.map(fn(part) {
             val one = self.of(all, part);
-            val needed = if words == "packed" { 1 } else { one.align };
-            val at = if words == "C, overlay" { 0 } else { round_up(end, needed) };
-            fields.push(at);
-            end = end.max(at + one.size);
-            align = align.max(needed);
-        }
-        Layout { fields, ..Layout.plain(size: round_up(end, align), align) }
+            (one.size, one.align)
+        });
+        val (fields, size, align) = places_of(words, parts);
+        Layout { fields, ..Layout.plain(size, align) }
     }
 }
 

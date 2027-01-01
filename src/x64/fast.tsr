@@ -4,6 +4,7 @@ import ~/lir.{
     Address,
     Block,
     Conversion,
+    Data,
     End,
     Function,
     Kind,
@@ -62,9 +63,14 @@ struct Fast {
     has_frame: Bool,
 }
 
-/// The machine code of one function in a release build. `has_tasks` is that of `compile`. Without
+/// The machine code of one function in a release build. `has_tasks` and `locals` are those of `compile`. Without
 /// `has_threads`, no other one can change the memory.
-pub fn compile_fast(f: Function, has_tasks: Bool, has_threads: Bool) -> Piece {
+pub fn compile_fast(
+    f: Function,
+    has_tasks: Bool,
+    has_threads: Bool,
+    locals: Option<Id<Data>> = none,
+) -> Piece {
     val p = plan(f);
     val asks_in_loops = has_tasks && f.is_checked;
     val loops = if asks_in_loops { loops_in(f, p.order) } else { Set.new() };
@@ -87,6 +93,7 @@ pub fn compile_fast(f: Function, has_tasks: Bool, has_threads: Bool) -> Piece {
     });
     mut a = Assembler.new();
     a.is_short = true;
+    a.locals = locals;
     a.is_alone = !has_threads;
     val blocks = Along.new(f.blocks, fn(_, _) => a.label());
     val size = round_up(below + most_on_stack(f) * 8, 16);
@@ -172,10 +179,10 @@ impl Fast {
         self.a.place(again);
         // Below the limit is room for a small frame. In a loop, the frame is there already.
         if self.has_frame || self.size <= UNASKED {
-            self.a.compare_local(.Rsp, offset: 0);
+            self.a.compare_limit(.Rsp);
         } else {
             self.a.address(to: .Rax, base: .Rsp, offset: -self.size);
-            self.a.compare_local(.Rax, offset: 0);
+            self.a.compare_limit(.Rax);
         }
         self.a.jump_if(.Below, full);
         AskAgain { full, again, inside }
@@ -439,6 +446,7 @@ impl Fast {
                 val cleanup = site.after.map(fn(b) => self.blocks[b]);
                 match callee {
                     .Instance(id) => self.a.call_from(.Instance(id), site, cleanup),
+                    .Fixed(.Special(which)) => self.a.special(which),
                     .Fixed(which) => self.a.call_from(.Fixed(which), site, cleanup),
                     .At(_) => self.a.call_at(CALLEE, site, cleanup),
                 }
@@ -487,9 +495,7 @@ impl Fast {
             .Frame(to) => self.made(to, .In(.Rbp)),
             .Local(to, offset) => {
                 val r = self.target(to, .Rax);
-                // The second word there is its own address.
-                self.a.load_local(r, offset: 8);
-                self.a.address(to: r, base: r, offset);
+                self.a.address_of_local(r, offset);
                 self.made(to, .In(r));
             }
             .Land(frame, to) => {

@@ -392,7 +392,8 @@ pub enum Op {
     Lend(Place),
     /// A struct or a tuple: the values of all fields, in the order of the declaration.
     Make(List<Id<Value>>),
-    /// The variant with this position, with the values of its fields.
+    /// The variant with this position, with the values of its fields. For a struct whose fields
+    /// share their place, the field with this position and its value.
     Variant(Int, List<Id<Value>>),
     /// The value that stands in a declaration for what is left out.
     LeftOut(LeftOut),
@@ -416,7 +417,7 @@ pub enum Op {
     Run(BodyOf, List<Id<Value>>),
     /// Whether a report is made about the condition that is computed. Only then are its texts
     /// needed.
-    IsReported,
+    IsReported(Int),
     /// Adds the clause with this number to the report, with its text, which is lent.
     Report(Int, Option<Id<Value>>),
     Function(FunctionValue),
@@ -626,6 +627,8 @@ pub struct Place { pub local: Id<Local>, pub parts: List<Part> }
 pub enum Part {
     /// The field of a struct or a tuple, by its position. After a `Variant`, it is one of that.
     Field(Int),
+    /// The same for a struct whose fields share their place.
+    Shared(Int),
     /// The fields of this variant.
     Variant(Int),
     /// What is in a `Box`, an `Rc` or an `Arc`.
@@ -651,7 +654,7 @@ impl Part {
     /// The value that says which part it is.
     pub fn value(self) -> Option<Id<Value>> => match self {
         .Element(v) | .At(v) | .Key(v) | .Entry(v) => some(v),
-        .Field(_) | .Variant(_) | .Inside | .First(_) | .Last(_) | .Lent(_) => none,
+        .Field(_) | .Shared(_) | .Variant(_) | .Inside | .First(_) | .Last(_) | .Lent(_) => none,
     };
 
     /// Whether it is an element of a list or an array.
@@ -712,10 +715,19 @@ impl Place {
     }
 
     /// Whether changing one of them can change the other.
-    pub fn overlaps(self, other: Place) -> Bool {
+    pub fn overlaps(self, other: Place) -> Bool => self.meets(other, shared: true);
+
+    /// Whether one of them is empty after the other was moved. Fields that share their place
+    /// aren't: their bytes stay.
+    pub fn empties(self, other: Place) -> Bool => self.meets(other, shared: false);
+
+    /// The same, where `shared` says what two fields count as that share their place.
+    fn meets(self, other: Place, shared: Bool) -> Bool {
         if self.local != other.local { return false; }
         for (a, b) in self.parts.iter().zip(other.parts.iter()) {
             if a is .Lent(_) || b is .Lent(_) { return true; }
+            // Whatever follows, both are in the same bytes (R1944).
+            if a is .Shared(m) && b is .Shared(n) && m != n { return shared; }
             if !a.can_be(b) { return false; }
         }
         true
@@ -772,7 +784,7 @@ impl Function {
     pub fn type_of_part(self, t: Id<Type>, variant: Option<Int>, part: Part) -> Id<Type> {
         val facts = self.facts_of(t);
         val found = match part {
-            .Field(position) => match variant {
+            .Field(position) | .Shared(position) => match variant {
                 some(n) => facts.variants.get(n).and_then(fn(fields) => fields.get(position)),
                 none => facts.fields.get(position),
             }
@@ -852,7 +864,7 @@ impl Op {
         .Quote(_, _, values) => values.copy(),
         .Find(_, key) => [key],
         .Collection(_, values) | .Tasks(_, values) | .Closure(_, values) => values.copy(),
-        .Function(_) | .IsReported => [],
+        .Function(_) | .IsReported(_) => [],
         .Report(_, text) => text.map_or([], fn(v) => [v]),
         .CallValue(f, values) => {
             mut all = [f];
@@ -906,7 +918,7 @@ impl Op {
             | .LentAsTrait(_)
             | .LentAsOption(_)
             | .Explain(_, _) => false,
-        .Closure(_, _) | .Function(_) | .AsFunction(_) | .IsReported | .Report(_, _) => false,
+        .Closure(_, _) | .Function(_) | .AsFunction(_) | .IsReported(_) | .Report(_, _) => false,
         .Single(operator, _) => operator == .Negate || operator == .Convert,
         .Arithmetic(_, operator, _) => match operator {
             .WrapAdd | .WrapSubtract | .WrapMultiply | .And | .Or | .Xor => false,

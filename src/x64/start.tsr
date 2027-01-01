@@ -1,6 +1,6 @@
 import ~/base.{Id};
 import ~/collect.{Instance};
-import ~/lir.{Fixed, quiet_site};
+import ~/lir.{Data, Fixed, quiet_site};
 
 // The code that can't be a function in Tsootr: where the system starts the program, and what a
 // function calls before it has a frame.
@@ -10,15 +10,26 @@ val EXIT: Int = 231;
 
 /// The first code that runs. `start` is `start_program` of the runtime, which gets the address of
 /// this frame. It finds the arguments of the program behind it.
+/// `before` is called first of all, if there is something.
 /// `end` is what ends a program that calls C, where the C library has something to do then.
-pub fn start_of(main: Id<Instance>, start: Id<Instance>, end: Option<Id<Instance>>) -> Piece {
+pub fn start_of(
+    main: Id<Instance>,
+    start: Id<Instance>,
+    end: Option<Id<Instance>>,
+    before: Option<Id<Instance>> = none,
+) -> Piece {
     mut a = Assembler.new();
     // What a library wants to be called at the end.
     a.move(to: .Rsi, from: .Rdx);
     // A frame like any other has an address to return to. The 0 ends every walk through the frames.
     a.number(.Rbp, 0);
     a.push(.Rbp);
-    a.enter(size: 0);
+    a.enter(size: if before.is_some() { 16 } else { 0 });
+    if before is some(f) {
+        a.store(base: .Rbp, offset: -8, from: .Rsi);
+        a.call(.Instance(f));
+        a.load(.Rsi, base: .Rbp, offset: -8);
+    }
     a.move(to: .Rdi, from: .Rbp);
     a.call(.Instance(start));
     a.call(.Instance(main));
@@ -26,6 +37,23 @@ pub fn start_of(main: Id<Instance>, start: Id<Instance>, end: Option<Id<Instance
     if end is some(f) { a.call(.Instance(f)); }
     a.number(.Rax, EXIT);
     a.system_call();
+    a.finish()
+}
+
+/// The first code of a program without a system. The loader leaves a number for the program in the
+/// first register of arguments. The stack is that of the program, and `main` never comes back.
+pub fn bare_start_of(main: Id<Instance>, start: Id<Instance>, stack: Id<Data>, size: Int) -> Piece {
+    mut a = Assembler.new();
+    a.move(to: .Rsi, from: .Rdi);
+    a.address_of(.Rax, .Data(stack));
+    a.address(to: .Rsp, base: .Rax, offset: size);
+    a.number(.Rbp, 0);
+    a.push(.Rbp);
+    a.enter(size: 0);
+    a.move(to: .Rdi, from: .Rbp);
+    a.call(.Instance(start));
+    a.call(.Instance(main));
+    a.trap();
     a.finish()
 }
 
@@ -115,7 +143,8 @@ fn begin_c_thread(mut a: Assembler) -> () {
 
 /// Code that changes the stack it runs on. A frame that waits is known by its address: there lie
 /// the frame around it and where it goes on.
-pub fn fixed(which: Fixed) -> Piece {
+/// `locals` is that of `compile`.
+pub fn fixed(which: Fixed, locals: Option<Id<Data>> = none) -> Piece {
     mut a = Assembler.new();
     match which {
         .Signal => {
@@ -126,11 +155,22 @@ pub fn fixed(which: Fixed) -> Piece {
             begin_c_thread(&a);
             return a.finish();
         }
+        // `cli`, `hlt`, and back to `hlt`.
+        .Halt => {
+            a.bytes([0xFA, 0xF4, 0xEB, 0xFD]);
+            return a.finish();
+        }
+        .Interrupt(f, has_code) => {
+            val d = locals ?? panic("a program with a system has no interrupts");
+            on_interrupt(&a, f, has_code, d);
+            return a.finish();
+        }
         _ => {}
     }
     a.enter(size: 0);
     match which {
-        .Signal | .CThread => panic("it has no frame"),
+        .Signal | .CThread | .Halt | .Interrupt(_, _) => panic("it has no frame"),
+        .Special(_) => panic("it stands in the place of the call"),
         .Ask(_) => panic("a program can't ask about types"),
         .CallC => call_c(&a),
         .SwitchStack => {

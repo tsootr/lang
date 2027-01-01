@@ -1,7 +1,7 @@
-import ~/base.{Id, Span};
+import ~/base.{Id, round_up, Span};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
-import ~/types.{Field, Program, Type};
+import ~/types.{Field, Parameter, Program, Type, Value};
 
 /// How `@repr` fixes the layout of a struct (R0541): the words of the attribute, and where its
 /// name is.
@@ -133,3 +133,96 @@ pub fn without_layout(p: Program, t: Id<Type>) -> Option<Id<Type>> => match p.ty
     }
     _ => some(t),
 };
+
+/// A layout that `@repr` fixes, or that of a number. All numbers are bytes.
+struct Fixed {
+    size: Int,
+    align: Int,
+    /// Where each field begins.
+    fields: List<Int>,
+}
+
+/// The lengths of a program that are the size of a type or the like (R1947), as far as they can be
+/// found now and weren't before.
+pub fn measured_lengths(p: Program) -> List<(Type, Value)> => p.measured.filter_map(fn(m) {
+    val length: Type = .Measured(m.at);
+    if p.types.is_known(length) { return none; }
+    val layout = try fixed_layout(p, m.ty, [], []);
+    val n = match m.what {
+        .Size => layout.size,
+        .Align => layout.align,
+        .Offset(_, _) => {
+            val name = try m.field_name(p);
+            val fields = try p.fields(m.ty);
+            layout.fields[
+                try fields.enumerate().find(fn((_, f)) => f.name.text == name).map(fn(x) => x.0),
+            ]
+        }
+    };
+    some((length, .Number(n)))
+});
+
+/// The layout of a type, if the language says what it is and it has no unknown length. `lengths`
+/// has the parameters of the struct around it, and `around` the structs that it is needed for.
+fn fixed_layout(
+    p: Program,
+    t: Id<Type>,
+    lengths: List<(Id<Parameter>, Int)>,
+    around: List<Id<Type>>,
+) -> Option<Fixed> {
+    if around.contains(t) || without_layout(p, t).is_some() { return none; }
+    match p.types[t] {
+        .Simple(s) => some(Fixed { size: s.size(), align: s.size(), fields: [] }),
+        .Array(item, length) => {
+            val n = try known_length(p, length, lengths);
+            val one = try fixed_layout(p, item, lengths, around);
+            some(Fixed { size: try one.size.checked_mul(n), align: one.align, fields: [] })
+        }
+        .Declared(d, arguments) => {
+            // An address has no `@repr`.
+            val (words, _) = fixed_by(p, d) ?? return some(Fixed { size: 8, align: 8, fields: [] });
+            val (generics, fields) = match p.items[d] {
+                .Struct(g, those) => (g.copy(), those.copy()),
+                _ => return none,
+            };
+            mut given: List<(Id<Parameter>, Int)> = [];
+            for (q, a) in generics.params.zip(arguments) {
+                given.push((q.0, try known_length(p, a, lengths)));
+            }
+            mut inside = around.copy();
+            inside.push(t);
+            mut parts: List<(Int, Int)> = [];
+            for f in fields {
+                val one = try fixed_layout(p, f.ty, given, inside);
+                parts.push((one.size, one.align));
+            }
+            val (places, size, align) = places_of(words, parts);
+            some(Fixed { size, align, fields: places })
+        }
+        _ => none,
+    }
+}
+
+/// The value of a length, where these parameters are known.
+fn known_length(p: Program, t: Id<Type>, those: List<(Id<Parameter>, Int)>) -> Option<Int> {
+    match p.types[t] {
+        .Length(n) => some(n),
+        .Param(q) => those.find(fn(x) => x.0 == q).map(fn(x) => x.1),
+        _ => none,
+    }
+}
+
+/// Where the fields of a struct with `@repr(words)` begin, in their order (R0541), and then its size
+/// and its alignment. Of each field, its size and its alignment are given.
+pub fn places_of(words: Str, parts: List<(Int, Int)>) -> (List<Int>, Int, Int) {
+    mut fields: List<Int> = [];
+    mut (end, align) = (0, 1);
+    for (size, own_align) in parts {
+        val needed = if words == "packed" { 1 } else { own_align };
+        val at = if words == "C, overlay" { 0 } else { round_up(end, needed) };
+        fields.push(at);
+        end = end.max(at + size);
+        align = align.max(needed);
+    }
+    (fields, round_up(end, align), align)
+}

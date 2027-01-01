@@ -1,0 +1,77 @@
+import ~/base.{Id, Span};
+import ~/check.{Bodies};
+import ~/diag.{Diagnostic};
+import ~/names.{DeclaredFunction, Known};
+import ~/types.{Program};
+
+/// The orders that an operation can't have: a load can't write, a store can't read (R1956), and a
+/// fence without an order is nothing (R1958, R1959).
+val WRONG: List<(Known, List<Str>, Str)> = [
+    (.AtomicLoad, ["Release", "AcquireRelease"], "R1956"),
+    (.AtomicStore, ["Acquire", "AcquireRelease"], "R1956"),
+    (.Fence, ["Relaxed"], "R1958"),
+    (.CompilerFence, ["Relaxed"], "R1959"),
+];
+
+/// Atomic operations and fences with an order that they can't have.
+fn wrong_orders(p: Program, bodies: Bodies) -> List<Diagnostic> {
+    mut out: List<Diagnostic> = [];
+    for (known, wrong, rule) in WRONG {
+        val d = p.names.known.get(known) ?? continue;
+        val f = match p.names.declared[d].item {
+            .Function(f) => f,
+            _ => continue,
+        };
+        val last = p.functions[f].params.len() - 1;
+        val name = p.functions[f].name.text.copy();
+        for (order, at) in arguments_for(p, bodies, f, last, []) {
+            if !wrong.contains(order) || !p.packages.is_checked_at(at) { continue; }
+            val message = "`{name}` can't have the order `.{order}`";
+            out.push(Diagnostic.error("E1302", rule, at, message));
+        }
+    }
+    out
+}
+
+/// The variants that calls give parameter `n` of a function, and where. A function can pass on a
+/// parameter of its own: then those of its calls count. `followed` are the parameters before.
+fn arguments_for(
+    p: Program,
+    bodies: Bodies,
+    f: Id<DeclaredFunction>,
+    n: Int,
+    followed: List<(Id<DeclaredFunction>, Int)>,
+) -> List<(Str, Span)> {
+    if followed.contains((f, n)) { return []; }
+    mut seen = followed.copy();
+    seen.push((f, n));
+    mut out: List<(Str, Span)> = [];
+    for b in bodies.all.ids() {
+        for e in bodies.all[b].exprs.ids() {
+            val given = match bodies.all[b].exprs[e].kind {
+                .Call(g, _, _, _, arguments) if g == f => arguments.find(fn(a) => a.0 == n),
+                _ => continue,
+            };
+            val value = (given ?? continue).1;
+            match bodies.all[b].exprs[value].kind {
+                .Variant(v, _) => {
+                    val name = variants_of(p, bodies.all[b].exprs[value].ty)[v].0.copy();
+                    out.push((name, bodies.all[b].exprs[value].at));
+                }
+                .Local(l) => {
+                    val around = match bodies.all[b].of {
+                        .Function(g) => g,
+                        _ => continue,
+                    };
+                    val name = bodies.all[b].locals[l].name.copy();
+                    val position = p.functions[around].params.position(
+                        fn(q) => q.name.text == name,
+                    );
+                    out.extend(arguments_for(p, bodies, around, position ?? continue, seen));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}

@@ -1,4 +1,4 @@
-import ~/base.{Id, Table};
+import ~/base.{Id, Span, Table};
 import ~/check.{Bodies, Body, BodyOf, Comparison, Expr, Format};
 import ~/diag.{Diagnostic};
 import ~/names.{Declared};
@@ -41,6 +41,7 @@ impl Collector {
                     .Let(v, op) => {
                         if self.target(p, f, bodies.all[f.body], v, op, i) is some(target) {
                             val it = self.prepared(p, target);
+                            self.refuse_alignment(p, f, i, it, s.at);
                             targets[v] = self.with_report(p, it, bodies, f, s.of, v, &report);
                         }
                         if op is .Call(g, given, values)
@@ -65,7 +66,7 @@ impl Collector {
                         if op is .Constant(_) && targets.get(v) is some(.Instance(id)) {
                             targets[v] = .Instance(self.computed(id));
                         }
-                        if op is .IsReported { _ = asks.insert(v); }
+                        if op is .IsReported(_) { _ = asks.insert(v); }
                         if op is .Run(.Function(g), _) {
                             targets[v] = self.unchecked(p, g, i.copy());
                         }
@@ -203,8 +204,13 @@ impl Collector {
             }
             val end: sir.End = match f.blocks[b].end {
                 .If(_, _, _) if chosen.get(b) is some(next) => .Goto(next),
+                // In an interrupt, a report can't take memory. That is known only when it runs.
+                .If(v, _, _) if asks.contains(v)
+                    && report.is_some()
+                    && self.has_heap
+                    && !self.has_system => f.blocks[b].end.copy(),
                 .If(v, then, other) if asks.contains(v) => {
-                    .Goto(if report.is_some() { then } else { other })
+                    .Goto(if report.is_some() && self.has_heap { then } else { other })
                 }
                 .Broken(_) => {
                     _ = self.help(p, .BrokenContract);
@@ -265,6 +271,8 @@ impl Collector {
                 _ = self.help(p, .FeedWord);
                 _ = self.help(p, .FeedNumber);
             }
+            if p.functions[g].name.text == "take_memory" { _ = self.help(p, .Allocate); }
+            if p.functions[g].name.text == "return_memory" { _ = self.help(p, .Free); }
             if p.functions[g].name.text == "format_text" {
                 _ = self.help(p, self.formats(arguments[0]));
             }
@@ -328,6 +336,40 @@ impl Collector {
             };
             if !self.later.any(fn(d) => d.at == problem.at) { self.later.push(problem); }
         }
+    }
+
+    /// R1923: `static_of` takes only some alignments, and a parameter can give this one.
+    fn refuse_alignment(
+        mut self,
+        p: Program,
+        f: sir.Function,
+        i: Instance,
+        target: Target,
+        at: Span,
+    ) -> () {
+        val arguments = match target {
+            .Builtin(g, arguments, _) if p.functions[g].name.text
+                == "static_of" => arguments.copy(),
+            _ => return,
+        };
+        val numbers = arguments.filter_map(
+            fn(t) => match self.learned.solver.types[t] {
+                .Length(n) => some(n),
+                _ => none,
+            },
+        );
+        val n = numbers.first() ?? return;
+        if n >= 1 && n <= 4096 && n & (n - 1) == 0 { return; }
+        val here = self.numbers[i] ?? panic("the instance has a number");
+        val message = "`static_of` can't align memory to {n}: it takes a power of two up to 4096";
+        val problem = match place_of_need(self.instances, self.asked_by, here) {
+            some(call) => Diagnostic.error("E1302", "R1923", call, message).note(
+                at,
+                "checked here, in `{f.name}`",
+            ),
+            none => Diagnostic.error("E1302", "R1923", at, message),
+        };
+        if !self.later.any(fn(d) => d.at == problem.at) { self.later.push(problem); }
     }
 
     /// Notes the lengths in a type that have to be computed.

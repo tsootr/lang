@@ -40,6 +40,10 @@ pub struct Checked { pub program: Program, pub bodies: Bodies, pub functions: Fu
 
 /// A program in which each type is known.
 pub struct Collected {
+    /// What some functions of the runtime do during compilation, if that is something else.
+    pub during_compilation: Map<Id<Instance>, Instead>,
+    /// What a program without a system supplies. `none` for all others.
+    pub bare: Option<Supplied>,
     pub program: Program,
     /// The lengths that have to be computed before all of it is known, with the code that gives
     /// them.
@@ -457,6 +461,8 @@ pub enum Target {
     Current(Int, Int, Box<Target>),
     /// Something that can't become machine code yet, and what it is.
     Later(Str),
+    /// What only a system has. Nothing calls it.
+    Nothing,
 }
 
 /// A function of `std/runtime` that no program calls itself. `lir` does it where a step needs
@@ -552,6 +558,10 @@ pub enum Helper {
     OwnBytes,
     CText,
     EndProcess,
+    // Those for `--sys-check`.
+    CheckedAccess,
+    CheckedStart,
+    CheckedStatic,
 }
 
 /// Those that every program needs.
@@ -590,6 +600,9 @@ impl Helper {
         .ScaleFloat => "scale_float",
         .WriteOut => "write_out",
         .StartProgram => "start_program",
+        .CheckedAccess => "checked_access",
+        .CheckedStart => "checked_start",
+        .CheckedStatic => "checked_static",
         .StartPanic => "start_panic",
         .PanicInt => "panic_int",
         .PanicUInt => "panic_uint",
@@ -638,6 +651,13 @@ impl Helper {
 /// What is found so far.
 struct Collector {
     contracts: Contracts,
+    /// The functions that others take the place of.
+    stand_ins: Map<Id<DeclaredFunction>, StandIn>,
+    /// Whether the code that is looked at belongs to these checks.
+    is_in_check: Bool,
+    has_system: Bool,
+    /// Whether the program can take memory.
+    has_heap: Bool,
     instances: Table<Instance>,
     numbers: Map<Instance, Id<Instance>>,
     constants: Map<Id<Declared>, Id<Instance>>,
@@ -681,20 +701,24 @@ struct Collector {
 
 /// Everything that `main` can reach. If a function of the library can't go through all stages
 /// yet, this says so.
-pub fn collect(own checked: Checked, main: Id<DeclaredFunction>, contracts: Contracts) -> (
-    Collected,
-    List<Diagnostic>,
-) {
-    collect_with(checked, .Main(main), ALWAYS, contracts)
+pub fn collect(
+    own checked: Checked,
+    main: Id<DeclaredFunction>,
+    contracts: Contracts,
+    runtime: Runtime = .Usual,
+) -> (Collected, List<Diagnostic>) {
+    collect_with(checked, .Main(main), ALWAYS, contracts, runtime)
 }
 
 /// Everything that a program for these tests can reach, and there is at least one. It asks
 /// `tsootr test` which of them it runs.
-pub fn collect_tests(own checked: Checked, tests: List<Started>, contracts: Contracts) -> (
-    Collected,
-    List<Diagnostic>,
-) {
-    collect_with(checked, .Tests(tests.copy()), ALWAYS, contracts)
+pub fn collect_tests(
+    own checked: Checked,
+    tests: List<Started>,
+    contracts: Contracts,
+    runtime: Runtime = .Usual,
+) -> (Collected, List<Diagnostic>) {
+    collect_with(checked, .Tests(tests.copy()), ALWAYS, contracts, runtime)
 }
 
 /// Everything that the code of these declarations can reach.
@@ -754,11 +778,19 @@ fn collect_with(
     own roots: Roots,
     needed: List<Helper>,
     contracts: Contracts,
+    runtime: Runtime = .Usual,
 ) -> (Collected, List<Diagnostic>) {
     val Checked { program, bodies: known, functions: lowered } = checked;
     mut (p, bodies, functions) = (program, known, lowered);
     mut c = Collector {
         contracts,
+        stand_ins: runtime.stand_ins(p),
+        has_system: !(runtime is .Bare(_)),
+        has_heap: match runtime {
+            .Bare(supplied) => supplied.pages.is_some(),
+            _ => true,
+        },
+        is_in_check: false,
         instances: Table.new(),
         numbers: [:],
         constants: [:],
@@ -821,6 +853,16 @@ fn collect_with(
         }
     };
     for h in needed { _ = c.help(p, h); }
+    if runtime is .Bare(supplied) {
+        // What is wrong with them is reported even if nothing calls them.
+        for f in [some(supplied.panic), supplied.pages] {
+            val of: Origin = .Body(.Function(f ?? continue));
+            _ = c.checked(p, Instance { of, types: [], of_trait: none });
+        }
+    }
+    if runtime is .Checked {
+        for h in [Helper.CheckedAccess, .CheckedStart, .CheckedStatic] { _ = c.help(p, h); }
+    }
     mut (copies, problems): (Along<Instance, Code>, List<Diagnostic>) = (
         Along.new(Table.new(), fn(_, _) => panic("there is no instance yet")),
         [],
@@ -835,6 +877,7 @@ fn collect_with(
         }
         val id = c.instances.id(copies.len());
         val i = c.instances[id].copy();
+        c.is_in_check = c.belongs_to_check(p, id);
         if i.types.any(fn(a) => c.learned.solver.types.contents(a.1).computed) {
             // It gets its code when its types are known.
             copies.push(c.waiting_code(p));
@@ -956,8 +999,16 @@ fn collect_with(
         ..,
     } = c;
     p.types = learned.solver.types.copy();
+    val during_compilation = match runtime {
+        .Usual => [:],
+        .Checked => without_checks(p, instances),
+        .Bare(supplied) => with_system(p, supplied, instances),
+    };
+    val bare = if runtime is .Bare(supplied) { some(supplied.copy()) } else { none };
     (
         Collected {
+            during_compilation,
+            bare,
             program: p,
             bodies,
             functions,
@@ -990,9 +1041,10 @@ fn collect_with(
 impl Collector {
     /// The number of an instance, a new one if it wasn't used yet.
     fn instance(mut self, own i: Instance) -> Id<Instance> {
-        if self.numbers.get(i) is some(id) { return id; }
-        val id = self.instances.add(i.copy());
-        self.numbers[i] = id;
+        val it = self.with_check(i);
+        if self.numbers.get(it) is some(id) { return id; }
+        val id = self.instances.add(it.copy());
+        self.numbers[it] = id;
         id
     }
 
@@ -1002,7 +1054,11 @@ impl Collector {
         val m = p.packages.module(p.packages.library, "runtime")
             ?? panic("the library has the module `std/runtime`");
         val f = p.names.function_in(m, h.name()) ?? panic("`std/runtime` has `{h.name()}`");
+        // The checks themselves also use the usual functions of the runtime here.
+        val before = self.is_in_check;
+        self.is_in_check = false;
         val id = self.instance(Instance { of: .Body(.Function(f)), types: [], of_trait: none });
+        self.is_in_check = before;
         self.helpers[h] = id;
         id
     }
