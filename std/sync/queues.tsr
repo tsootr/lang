@@ -1,0 +1,190 @@
+//! `WorkQueue` and `broadcast`.
+
+/// Both ends of a channel. Several handles share them.
+struct Ends<T> { sender: Sender<T>, receiver: Receiver<T> }
+
+impl<T> Ends<T> {
+    fn new(capacity: Int) -> Ends<T> {
+        val (sender, receiver) = channel<T>(capacity);
+        Ends { sender, receiver }
+    }
+}
+
+/// A queue that many tasks fill and many tasks empty. Each item goes to one of them.
+export opaque struct WorkQueue<T> { ends: SyncSharedPtr<Ends<T>> }
+
+impl<T> WorkQueue<T> {
+    /// An empty queue for at most `capacity` items.
+    fn new(capacity: Int) -> WorkQueue<T> => WorkQueue {
+        ends: SyncSharedPtr.new(Ends.new(capacity)),
+    };
+
+    /// Adds `x`. Waits while the queue is full.
+    fn push(self, own x: T) -> () fails Closed => try self.ends.sender.send(x);
+
+    /// Adds `x` if that is possible without waiting.
+    fn try_push(self, own x: T) -> () fails Closed, Full => try self.ends.sender.try_send(x);
+
+    /// The next item. Waits for one, and gives `none` when the queue is closed and empty.
+    fn pop(self) -> Option<T> => self.ends.receiver.recv();
+
+    /// Ends the queue. The items in it can still be taken.
+    fn close(self) -> () => self.ends.sender.close();
+
+    /// The number of items that wait in the queue.
+    fn len(self) -> Int => self.ends.receiver.len();
+}
+
+/// Another handle to the same queue.
+impl<T> Copy for WorkQueue<T> {
+    fn copy(self) -> Self => WorkQueue { ends: self.ends };
+}
+
+/// The items of a queue, until it is closed and empty.
+struct WorkQueueIter<T> { queue: WorkQueue<T> }
+
+impl<T> Iterator for WorkQueueIter<T> {
+    type Item = T;
+    fn next(mut self) -> Option<T> => self.queue.pop();
+}
+
+impl<T> Iterable for WorkQueue<T> {
+    type Iter = WorkQueueIter<T>;
+    fn iter(self) -> WorkQueueIter<T> => WorkQueueIter { queue: self.copy() };
+}
+
+/// What a subscriber has: the values that wait for it, and how many it has missed.
+struct Inbox<T> { ends: Ends<T>, missed: Atomic<Int> }
+
+impl<T: Copy> Inbox<T> {
+    /// Adds `x`. When there is no room, the oldest values go.
+    fn accept(self, x: T) -> () {
+        loop {
+            self.ends.sender.try_send(x.copy()) catch {
+                Full => {
+                    // The subscriber may have taken one in the meantime.
+                    if self.ends.receiver.try_recv() is some(_) { _ = self.missed.add(1); }
+                    continue;
+                }
+                Closed => {}
+            };
+            return;
+        }
+    }
+}
+
+/// The subscribers, each with a number.
+struct Audience<T> { inboxes: Map<Int, SyncSharedPtr<Inbox<T>>>, next: Int, is_closed: Bool }
+
+/// What all ends of a broadcast share.
+struct Hub<T> { audience: Mutex<Audience<T>>, publishers: Atomic<Int>, capacity: Int }
+
+impl<T> Hub<T> {
+    fn close(self) -> () {
+        self.audience.lock(fn(mut a) {
+            a.is_closed = true;
+            for inbox in a.inboxes.values() { inbox.ends.sender.close(); }
+        });
+    }
+}
+
+/// Every value that goes in comes out at each subscriber, which keeps up to `capacity`
+/// of them.
+export fn broadcast<T: Copy>(capacity: Int = 64) -> (Publisher<T>, Subscriber<T>) {
+    assert(capacity > 0, "a broadcast needs room for at least one value");
+    val hub = SyncSharedPtr.new(Hub {
+        audience: Mutex.new(Audience<T> { inboxes: [:], next: 0, is_closed: false }),
+        publishers: Atomic.new(1),
+        capacity,
+    });
+    val first = Subscriber { seat: SyncSharedPtr.new(Seat.new(hub)) };
+    (Publisher { hub }, first)
+}
+
+/// The end of a broadcast that values go into.
+export opaque struct Publisher<T> { hub: SyncSharedPtr<Hub<T>> }
+
+impl<T: Copy> Publisher<T> {
+    /// Gives `x` to every subscriber. Never waits for one.
+    fn send(self, x: T) -> () {
+        self.hub.audience.lock(fn(mut a) { for inbox in a.inboxes.values() { inbox.accept(x); } });
+    }
+}
+
+impl<T> Publisher<T> {
+    /// Ends the broadcast. Subscribers still receive what waits for them.
+    fn close(self) -> () => self.hub.close();
+}
+
+impl<T> Copy for Publisher<T> {
+    fn copy(self) -> Self {
+        _ = self.hub.publishers.add(1);
+        Publisher { hub: self.hub }
+    }
+}
+
+impl<T> Drop for Publisher<T> {
+    fn drop(mut self) -> () {
+        if self.hub.publishers.sub(1) == 1 { self.hub.close(); }
+    }
+}
+
+/// The place of a subscriber. It is given up when the subscriber and its iterators are
+/// gone.
+struct Seat<T> { hub: SyncSharedPtr<Hub<T>>, inbox: SyncSharedPtr<Inbox<T>>, number: Int }
+
+impl<T> Seat<T> {
+    fn new(hub: SyncSharedPtr<Hub<T>>) -> Seat<T> {
+        val inbox = SyncSharedPtr.new(Inbox {
+            ends: Ends<T>.new(hub.capacity),
+            missed: Atomic.new(0),
+        });
+        val number = hub.audience.lock(fn(mut a) {
+            if a.is_closed { inbox.ends.sender.close(); }
+            val n = a.next;
+            a.next += 1;
+            a.inboxes[n] = inbox;
+            n
+        });
+        Seat { hub: hub, inbox, number }
+    }
+}
+
+impl<T> Drop for Seat<T> {
+    fn drop(mut self) -> () {
+        self.hub.audience.lock(fn(mut a) { _ = a.inboxes.remove(self.number); });
+    }
+}
+
+/// An end of a broadcast that values come out of. A copy is a new subscriber, which
+/// receives what is sent from then on.
+export opaque struct Subscriber<T> { seat: SyncSharedPtr<Seat<T>> }
+
+impl<T> Subscriber<T> {
+    /// The next value. Waits for one, and gives `none` when the broadcast is closed and
+    /// nothing is left.
+    fn recv(self) -> Option<T> => self.seat.inbox.ends.receiver.recv();
+
+    /// The next value, if there is one already.
+    fn try_recv(self) -> Option<T> => self.seat.inbox.ends.receiver.try_recv();
+
+    /// How many values this subscriber has skipped, because it was too slow.
+    fn missed(self) -> Int => self.seat.inbox.missed.load();
+}
+
+impl<T> Copy for Subscriber<T> {
+    fn copy(self) -> Self => Subscriber { seat: SyncSharedPtr.new(Seat.new(self.seat.hub)) };
+}
+
+/// The values of a subscriber, until the broadcast is closed.
+struct SubscriberIter<T> { seat: SyncSharedPtr<Seat<T>> }
+
+impl<T> Iterator for SubscriberIter<T> {
+    type Item = T;
+    fn next(mut self) -> Option<T> => self.seat.inbox.ends.receiver.recv();
+}
+
+impl<T> Iterable for Subscriber<T> {
+    type Iter = SubscriberIter<T>;
+    fn iter(self) -> SubscriberIter<T> => SubscriberIter { seat: self.seat };
+}

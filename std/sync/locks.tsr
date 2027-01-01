@@ -1,0 +1,120 @@
+//! `RwLock` and `Semaphore`.
+
+/// Permits that tasks take and give back. Each one is a value in a channel, so a
+/// task that finds none waits there.
+struct Permits { sender: Sender<()>, receiver: Receiver<()> }
+
+impl Permits {
+    fn new(count: Int) -> Permits {
+        val (sender, receiver) = channel<()>(capacity: count);
+        for _ in 0..count { sender.try_send(()) catch {}; }
+        Permits { sender, receiver }
+    }
+
+    /// Waits for a permit.
+    fn wait(self) -> () {
+        _ = self.receiver.recv();
+    }
+
+    /// Gives one back. There is always room for it, so the task doesn't wait.
+    fn put_back(self) -> () {
+        self.sender.try_send(()) catch {};
+    }
+}
+
+/// Many readers at once, or one writer.
+export opaque struct RwLock<T> {
+    /// A writer has it until it is done, and a reader only while it enters. So new
+    /// readers wait behind a writer that waits.
+    turn: Mutex<()>,
+    /// The number of readers.
+    readers: Mutex<Int>,
+    /// The one permit to use the value: a writer has it, or all readers together.
+    room: Permits,
+    /// Always there, until `into_inner`.
+    value: SyncSharedPtr<Option<T>>,
+}
+
+impl<T> RwLock<T> {
+    /// A lock that protects `x`.
+    fn new(own x: T) -> RwLock<T> => RwLock {
+        turn: Mutex.new(()),
+        readers: Mutex.new(0),
+        room: Permits.new(1),
+        value: SyncSharedPtr.new(some(x)),
+    };
+
+    /// Runs `f` with read access. Other readers may run at the same time.
+    fn read<R, E>(self, f: fn(T) -> R fails E) -> R fails E {
+        self.turn.lock(
+            fn(_) => self.readers.lock(fn(mut n) {
+                if n == 0 { self.room.wait(); }
+                n += 1;
+            }),
+        );
+        defer self.readers.lock(fn(mut n) {
+            n -= 1;
+            if n == 0 { self.room.put_back(); }
+        });
+        match self.value {
+            some(x) => try f(x),
+            none => no_value(),
+        }
+    }
+
+    /// Runs `f` with exclusive access, once every reader and writer is done.
+    fn write<R, E>(self, f: fn(mut T) -> R fails E) -> R fails E => try self.turn.lock(fn(_) {
+        self.room.wait();
+        defer self.room.put_back();
+        mut place = self.value;
+        // Safety: this task has the permit, so no other one uses the value. It is put
+        // back before the permit is.
+        mut x = @system { place.take() } ?? no_value();
+        // Safety: as above.
+        defer @system { place.put(some(x)) };
+        try f(&x)
+    });
+
+    /// Takes the value out.
+    fn into_inner(own self) -> T {
+        mut place = self.value;
+        // Safety: nobody else has the lock any more.
+        @system {
+            val x = place.take();
+            place.put(none);
+            x ?? no_value()
+        }
+    }
+}
+
+fn no_value() -> Never => panic("the lock has lost its value");
+
+/// Limits how many tasks do something at the same time. Copies share the permits.
+@derive(Copy)
+export opaque struct Semaphore { permits: SyncSharedPtr<Permits> }
+
+impl Semaphore {
+    /// A semaphore that lets `permits` callers in at once.
+    fn new(permits: Int) -> Semaphore {
+        assert(permits > 0, "a semaphore needs at least one permit");
+        Semaphore { permits: SyncSharedPtr.new(Permits.new(permits)) }
+    }
+
+    /// Waits for a permit, runs `f` and gives the permit back, also when `f` fails or
+    /// panics.
+    fn acquire<R, E>(self, f: fn() -> R fails E) -> R fails E {
+        self.permits.wait();
+        defer self.permits.put_back();
+        try f()
+    }
+
+    /// Like `acquire`, but `none` when no permit is free.
+    fn try_acquire<R, E>(self, f: fn() -> R fails E) -> Option<R> fails E {
+        guard self.permits.receiver.try_recv() is some(_) else { return none; }
+        defer self.permits.put_back();
+        some(try f())
+    }
+
+    /// The number of permits that are free now.
+    fn available(self) -> Int => self.permits.receiver.len();
+}

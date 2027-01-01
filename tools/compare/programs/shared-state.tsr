@@ -1,0 +1,202 @@
+//! The types of `std/sync` that tasks share. A pause of the clock here ends when all
+//! other tasks wait, so the order is the same in every run.
+
+import std/sync.{Atomic, broadcast, Lazy, Once, RwLock, Semaphore, WorkQueue};
+import std/testing.{FakeClock};
+
+@derive(Error, Debug)
+@{ msg: "no luck" }
+struct NoLuck {}
+
+/// Destroys a value.
+fn end<T>(own _x: T) -> () {}
+
+fn fail_with() -> Int fails NoLuck {
+    fail NoLuck {}
+}
+
+fn locks() -> () with Clock, Stdio {
+    val lock = RwLock.new([1, 2]);
+    // Three readers are inside together: each waits for the others.
+    val (here, all) = channel<()>(capacity: 3);
+    val inside = Atomic.new(0);
+    scope {
+        for _ in 0..3 {
+            spawn lock.read(fn(xs) {
+                _ = inside.add(xs.len());
+                here.send(()) catch { _ => {} };
+                while inside.load() < 6 { sleep(1ms); }
+            });
+        }
+        for _ in 0..3 { _ = all.recv(); }
+    }
+    println("read together: {inside.load()}");
+    // A writer that waits goes before a reader that comes later.
+    val (began, has_begun) = channel<()>(capacity: 1);
+    val (order, seen) = channel<Str>(capacity: 3);
+    scope {
+        spawn lock.read(fn(_) {
+            began.send(()) catch { _ => {} };
+            sleep(60ms);
+            order.send("first reader") catch { _ => {} };
+        });
+        _ = has_begun.recv();
+        spawn lock.write(fn(mut xs) {
+            xs.push(3);
+            order.send("writer") catch { _ => {} };
+        });
+        sleep(20ms);
+        spawn lock.read(fn(xs) { order.send("reader of {xs}") catch { _ => {} }; });
+    }
+    order.close();
+    println(seen.iter().collect());
+    // No change is lost, and a failure or a panic gives the lock back.
+    val sum = RwLock.new(0);
+    scope { for _ in 0..8 { spawn { for _ in 0..50 { sum.write(fn(mut n) { n += 1; }); } } } }
+    println(
+        sum.write(fn(mut n) -> Int fails NoLuck {
+            n += 1;
+            try fail_with()
+        }) catch { _ => -1 },
+    );
+    println(isolate(fn() => sum.read(fn(_) -> Int { panic("in a reader") })).is_err());
+    println(isolate(
+        fn() => sum.write(fn(mut n) {
+            n += 1;
+            panic("in a writer");
+        }),
+    ).is_err());
+    // So does a task that is stopped, inside and while it waits.
+    scope {
+        val holds = spawn sum.write(fn(mut _) { sleep(1h); });
+        sleep(5ms);
+        val waits = spawn sum.write(fn(mut n) { n = 0; });
+        val reads = spawn sum.read(fn(n) => n);
+        sleep(5ms);
+        waits.cancel();
+        holds.cancel();
+        println(reads.join());
+    }
+    println(sum.into_inner());
+}
+
+fn semaphores() -> () with Clock, Stdio {
+    val s = Semaphore.new(2);
+    val (now, peak) = (Atomic.new(0), Atomic.new(0));
+    scope {
+        for _ in 0..6 {
+            val mine = s.copy();
+            spawn mine.acquire(fn() {
+                val n = now.add(1) + 1;
+                while peak.load() < n { _ = peak.compare_swap(peak.load(), n); }
+                sleep(5ms);
+                _ = now.sub(1);
+            });
+        }
+    }
+    println("at most {peak.load()}, {s.available()} free");
+    println(s.acquire(fail_with) catch { _ => -1 });
+    println(isolate(fn() => s.acquire(fn() -> Int { panic("with a permit") })).is_err());
+    val inner = s.acquire(fn() => s.acquire(fn() => (s.available(), s.try_acquire(fn() => 1))));
+    println("{inner:?} {s.try_acquire(fn() => 1):?} {s.available()}");
+    scope {
+        val t = spawn s.acquire(fn() { sleep(1h); });
+        sleep(5ms);
+        t.cancel();
+    }
+    println(s.available());
+    println(isolate(fn() => Semaphore.new(0)).is_err());
+}
+
+fn once() -> () with Clock, Stdio {
+    val calls = Atomic.new(0);
+    val lazy = Lazy.new(fn() {
+        println("computed");
+        [7]
+    });
+    println("{lazy.get()} {lazy.get()}");
+    val place = Once<Str>.new();
+    println("{place.get():?}");
+    println(place.get_or_init(fn() -> Str fails NoLuck { fail NoLuck {} }) catch { e => "{e}" });
+    println(isolate(fn() => place.get_or_init(fn() -> Str { panic("no value") })).is_err());
+    scope {
+        for i in 0..4 {
+            spawn {
+                val got = place.get_or_init(fn() {
+                    _ = calls.add(1);
+                    sleep(10ms);
+                    "made once"
+                });
+                assert(got == "made once", "task {i} has another value");
+            };
+        }
+        sleep(3ms);
+        println("while it is made: {place.get():?}");
+    }
+    println("{place.get():?}, {calls.load()} call");
+}
+
+fn queues() -> () fails Closed, Full with Stdio {
+    val queue = WorkQueue<Int>.new(2);
+    try queue.try_push(1);
+    try queue.push(2);
+    println("{queue.len()} {queue.try_push(3) catch { e => println(e) }:?}");
+    val sum = Atomic.new(0);
+    scope {
+        for _ in 0..3 {
+            val q = queue.copy();
+            spawn { for n in q { _ = sum.add(n); } };
+        }
+        for n in 3..=100 { try queue.push(n); }
+        queue.close();
+    }
+    println("{sum.load()} {queue.pop():?}");
+    queue.push(1) catch { e => println(e) };
+    queue.try_push(1) catch { e => println(e) };
+}
+
+fn broadcasts() -> () with Stdio {
+    val (news, a) = broadcast<Int>(capacity: 3);
+    val b = a.copy();
+    news.send(1);
+    println("{a.recv():?} {b.try_recv():?} {b.try_recv():?}");
+    for n in 2..=7 { news.send(n); }
+    val late = a.copy();
+    val other = news.copy();
+    other.send(8);
+    other.close();
+    news.send(9);
+    println("{a.iter().collect()} missed {a.missed()}");
+    println("{late.iter().collect()} missed {late.missed()}");
+    println("{a.copy().iter().collect()}");
+    // Each of the tasks gets everything, in the same order.
+    val (numbers, first) = broadcast<Int>(capacity: 1000);
+    val same = Atomic.new(0);
+    scope {
+        for _ in 0..3 {
+            val mine = first.copy();
+            spawn { if mine.iter().collect().sorted() == (0..200).collect() { _ = same.add(1); } };
+        }
+        for part in 0..2 {
+            val to = numbers.copy();
+            spawn { for n in 0..100 { to.send(part * 100 + n); } };
+        }
+        // The last publisher is gone when these tasks are.
+        end(numbers);
+    }
+    println("{same.load()} {first.missed()}");
+    // Subscribers can go at any time, also all of them.
+    val (alone, gone) = broadcast<Str>(capacity: 1);
+    end(gone);
+    alone.send("nobody hears this");
+}
+
+fn main() -> () fails Error {
+    using Clock = FakeClock.at("2027-01-01T00:00:00Z") {
+        locks();
+        semaphores();
+        once();
+    }
+    try queues();
+    broadcasts();
+}

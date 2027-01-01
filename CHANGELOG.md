@@ -20,6 +20,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - [std/time](docs/std/time.md) has dates (`Date`, `Month`, `Weekday`), time zones (`TimeZone`, with the data of the IANA), times of day in a zone (`DateTime`) and patterns for them. `Time` and `Duration` are read from a text and written as one, also by `Data`: `Time.parse`, `to_rfc3339`, `Duration.parse`. New are `Time.unix`, `unix_millis`, `date`, `in_zone` and `truncate`, and `Duration.from_secs_f`, `as_secs_f`, `ZERO` and `MAX`.
 - [std/cli](docs/std/cli.md#completions) makes completion scripts for Bash, Zsh, fish and PowerShell: `cli.completions`. Options can have the types `Duration`, `Time` and `Date`.
 - `Secret` of the new module [std/secret](docs/std/secret.md) is a text that is hidden wherever it is shown.
+- [std/sync](docs/std/sync.md) has `RwLock`, `Semaphore`, `Once`, `Lazy`, `WorkQueue` and `broadcast`. The documents had `broadcast` in `channel`, and a function `spawn_blocking`: functions of C with `@blocking` do its work ([R2522](docs/rules/R2522.md)).
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 

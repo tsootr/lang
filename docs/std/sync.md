@@ -3,10 +3,8 @@
 Types for sharing a value between several owners and between tasks. `SinglePtr`, `SharedPtr`, `SyncSharedPtr`, `WeakPtr` and `CheckedPtr` are in the prelude; the others come from `std/sync`:
 
 ```tsootr
-import std/sync.{Mutex, RwLock, Atomic, Semaphore, Once, Lazy, WorkQueue};
+import std/sync.{Mutex, RwLock, Atomic, Semaphore, Once, Lazy, WorkQueue, broadcast};
 ```
-
-`Mutex` and `Atomic` exist today. The other types of `std/sync` on this page are *planned*.
 
 ```tsootr
 val hits = SyncSharedPtr.new(Atomic<Int>.new(0));
@@ -33,6 +31,15 @@ Most code needs none of these: values are owned by one variable and passed by bo
 | shared, modifiable | `SharedPtr<CheckedPtr<T>>` | `SyncSharedPtr<Mutex<T>>`, `SyncSharedPtr<RwLock<T>>` |
 | a shared counter or flag | `SharedPtr<CheckedPtr<Int>>` | `SyncSharedPtr<Atomic<Int>>` |
 | a non-owning handle | `WeakPtr<T>` | none yet |
+
+Across tasks, there are also types for work that isn't about one value:
+
+| Need | Type |
+|---|---|
+| a limit on how many tasks do something at once | [`Semaphore`](#semaphore) |
+| a value that is computed once, when it is first needed | [`Lazy<T>` and `Once<T>`](#oncet-and-lazyt) |
+| work that several tasks share | [`WorkQueue<T>`](#workqueuet) |
+| news that every task should hear | [`broadcast`](#broadcast) |
 
 All of them are safe: the compiler or the running program stops every wrong use. They have nothing to do with `Ptr` and `PtrMut` of [std/sys](../rules/README.md#system-layer), which are plain addresses for system code.
 
@@ -123,21 +130,36 @@ Exclusive access across tasks: one task at a time runs its closure.
 | Signature | Description |
 |---|---|
 | `Mutex.new(own x: T) -> Mutex<T>` | a mutex protecting `x` |
-| `fn lock<R>(self, f: fn(mut T) -> R) -> R` | waits for the lock, runs `f`, releases |
-| `fn try_lock<R>(self, f: fn(mut T) -> R) -> Option<R>` | `none` if the lock is taken |
+| `fn lock<R, E>(self, f: fn(mut T) -> R fails E) -> R fails E` | waits for the lock, runs `f`, releases |
+| `fn try_lock<R, E>(self, f: fn(mut T) -> R fails E) -> Option<R> fails E` | `none` if the lock is taken |
 | `fn into_inner(own self) -> T` | takes the value out, consuming the wrapper |
 
-Doing I/O inside `lock` is reported by the lint `lock-across-io`: it blocks every other task waiting for the lock.
+The lock is released when `f` ends, also if it fails, panics or is cancelled. Calling `lock` again inside `f` waits for itself, without end. To wait for a limited time, put the call into a `timeout` ([task](task.md#functions)).
+
+Don't do I/O inside `lock`: every other task that needs the lock waits for it. *Planned:* the lint `lock-across-io` reports it.
 
 ## `RwLock<T>`
 
-Many readers at once, or one writer.
+Many readers at once, or one writer. It is worth it when reading is frequent and takes a while. For short access, a `Mutex` is faster.
 
 | Signature | Description |
 |---|---|
 | `RwLock.new(own x: T) -> RwLock<T>` | a lock protecting `x` |
-| `fn read<R>(self, f: fn(T) -> R) -> R` | shared access |
-| `fn write<R>(self, f: fn(mut T) -> R) -> R` | exclusive access |
+| `fn read<R, E>(self, f: fn(T) -> R fails E) -> R fails E` | shared access: other readers may run at the same time |
+| `fn write<R, E>(self, f: fn(mut T) -> R fails E) -> R fails E` | exclusive access: waits until every reader and writer is done |
+| `fn into_inner(own self) -> T` | takes the value out, consuming the wrapper |
+
+```tsootr
+val prices = RwLock.new(["tea": 300]);
+scope {
+    for _ in 0..3 { spawn { _ = prices.read(fn(p) => p["tea"]); } }
+    spawn prices.write(fn(mut p) { p["coffee"] = 450; });
+}
+println(prices.read(fn(p) => p.len()));
+// Output: 2
+```
+
+**A waiting writer goes first:** readers that come after it wait, so frequent reading can't keep a writer out for ever. For this reason, don't call `read` or `write` of the same lock inside `read` or `write`. The task could wait for itself.
 
 ## `Atomic<T>`
 
@@ -168,8 +190,9 @@ Limits how many tasks do something at the same time, such as calls to a rate-lim
 
 | Signature | Description |
 |---|---|
-| `Semaphore.new(permits: Int) -> Semaphore` | a semaphore that lets `permits` callers in at once |
-| `fn acquire<R>(self, f: fn() -> R) -> R` | waits for a permit, runs `f`, returns the permit; `f` may fail, and `acquire` then fails the same way |
+| `Semaphore.new(permits: Int) -> Semaphore` | a semaphore that lets `permits` callers in at once. Fewer than 1 panics |
+| `fn acquire<R, E>(self, f: fn() -> R fails E) -> R fails E` | waits for a permit, runs `f`, returns the permit, also if `f` fails or panics |
+| `fn try_acquire<R, E>(self, f: fn() -> R fails E) -> Option<R> fails E` | `none` if no permit is free, for example to answer "try again later" |
 | `fn available(self) -> Int` | the number of permits free now |
 
 `Semaphore` is `Copy`: copies share the same permits, so one semaphore created in `main` can be handed to every request handler.
@@ -198,11 +221,17 @@ One-time initialisation, safe across tasks.
 
 | Signature | Description |
 |---|---|
-| `Lazy.new(f: fn() -> T) -> Lazy<T>` | `f` runs on first access |
-| `fn get(self) -> T` | the value, computing it if needed (other tasks wait) |
-| `Once.new() -> Once<T>` | an empty place, set at most once |
-| `fn get_or_init(self, f: fn() -> T) -> T` | the value, running `f` to set it if this is the first call (concurrent callers wait) |
-| `fn get(self) -> Option<T>` | `none` before initialisation |
+| **`Lazy<T>`** | knows from the start how to compute its value |
+| `Lazy.new(own f: fn() -> T) -> Lazy<T>` | `f` runs on first access |
+| `fn get(self) -> T where T: Copy` | the value, computing it if needed (other tasks wait) |
+| **`Once<T>`** | an empty place, set at most once |
+| `Once<T>.new() -> Once<T>` | nothing in it yet |
+| `fn get_or_init<E>(self, f: fn() -> T fails E) -> T fails E where T: Copy` | the value, running `f` to set it if there is none (concurrent callers wait) |
+| `fn get(self) -> Option<T> where T: Copy` | `none` before initialisation; doesn't wait |
+
+`get` gives a copy. If the value is large, or has no copy, put it into a `SyncSharedPtr`, whose copy is only another handle.
+
+If `f` fails or panics, nothing is set, and the next caller runs its `f` again. So a failed connection, for example, is tried again. `f` can't ask for the same value: it would wait for itself.
 
 ```tsootr
 val settings = Lazy.new(fn() => { println("loading"); ["mode": "fast"] });
@@ -220,16 +249,18 @@ A queue that many producers fill and many workers drain; each item goes to exact
 
 | Signature | Description |
 |---|---|
-| `WorkQueue.new(capacity: Int) -> WorkQueue<T>` | an empty queue that holds at most `capacity` items |
+| `WorkQueue<T>.new(capacity: Int) -> WorkQueue<T>` | an empty queue that holds at most `capacity` items |
 | `fn push(self, own x: T) -> () fails Closed` | waits while full |
+| `fn try_push(self, own x: T) -> () fails Closed, Full` | doesn't wait |
 | `fn pop(self) -> Option<T>` | waits for an item; `none` once closed and empty |
 | `fn close(self) -> ()` | stops new pushes; workers finish the items already queued |
+| `fn len(self) -> Int` | the items that wait in the queue |
 | `fn copy(self) -> WorkQueue<T>` | another handle to the same queue |
 
-`WorkQueue<T>` is iterable: `for job in queue { … }` ends when the queue is closed and drained. Channels, the other way to pass values between tasks, are on the [task](task.md#channels) page.
+`WorkQueue<T>` is iterable: `for job in queue { … }` ends when the queue is closed and drained. Close it yourself: the workers have handles too, so the queue can't tell when the last producer is gone. Channels, the other way to pass values between tasks, are on the [task](task.md#channels) page.
 
 ```tsootr
-val queue: WorkQueue<Int> = WorkQueue.new(10);
+val queue = WorkQueue<Int>.new(10);
 val done = SyncSharedPtr.new(Atomic<Int>.new(0));
 scope {
     for _ in 0..3 {
@@ -242,6 +273,44 @@ scope {
 println(done.load());
 // Output: 10
 ```
+
+## `broadcast`
+
+Passes every value to every subscriber, such as the messages of a chat to all open connections.
+
+| Signature | Description |
+|---|---|
+| `broadcast<T: Copy>(capacity: Int = 64) -> (Publisher<T>, Subscriber<T>)` | the two ends. Each subscriber keeps up to `capacity` values that it hasn't received yet. Fewer than 1 panics |
+| **`Publisher<T>`** | the sending end; `Copy`, so several tasks can publish |
+| `fn send(self, x: T) -> ()` | gives `x` to every subscriber, and never waits. Without subscribers, nothing happens |
+| `fn close(self) -> ()` | ends it for every subscriber; dropping the last publisher does the same. What is sent later is ignored |
+| **`Subscriber<T>`** | a receiving end |
+| `fn recv(self) -> Option<T>` | waits for the next value; `none` once closed and empty |
+| `fn try_recv(self) -> Option<T>` | doesn't wait |
+| `fn missed(self) -> Int` | how many values this subscriber has skipped so far |
+| `fn copy(self) -> Subscriber<T>` | a new subscriber, which receives what is sent from now on |
+
+`Subscriber<T>` is iterable: `for x in sub { … }` ends when the broadcast is closed.
+
+```tsootr
+val (news, first) = broadcast<Str>(capacity: 2);
+val second = first.copy();
+news.send("open");
+println("{first.recv():?} {second.recv():?}");
+for n in 1..=3 { news.send("order {n}"); }        // `first` has room for two
+news.close();
+for x in first { println(x); }
+println("missed: {first.missed()}");
+// Output:
+// some("open") some("open")
+// order 2
+// order 3
+// missed: 1
+```
+
+**A slow subscriber doesn't slow down the others.** When it has `capacity` values waiting, the oldest one is skipped for each new one. If every value counts, give each receiver a [channel](task.md#channels) of its own: there the sender waits.
+
+An arm of `select` can't wait for a `Subscriber`. Let a small task pass the values on to a channel.
 
 ## Testing
 
@@ -257,5 +326,6 @@ Code that shares state between tasks is tested with `@deterministic` tests, whic
 
 - **Locks take a closure.** A lock guard that can be stored can also be kept by mistake across a long operation or never released. Passing the critical section as a closure ends the lock with the closure, always.
 - **Shared values are read-only unless wrapped.** Shared ownership would otherwise let two owners see each other's changes, which value semantics rule out ([06](https://github.com/tsootr/book/blob/main/06-memory.md#shared-ownership)). The wrapper type says how concurrent changes are kept apart.
+- **A broadcast never waits.** One client with a bad connection would otherwise hold up everyone else. Skipping its oldest values keeps the newest ones, and `missed` shows that it happened.
 - **One type per need.** `SharedPtr`/`SyncSharedPtr`, `CheckedPtr`/`Mutex` and the rest differ in cost and in whether they cross tasks; the compiler's `Send` check stops the single-task version from being used across tasks by accident.
 - **Sequentially consistent atomics only.** Weaker memory orderings are faster on some processors but are a common source of subtle bugs; services rarely need them.

@@ -336,7 +336,7 @@ The closure runs **in the request's task**, and the connection stays open as lon
 | `fn data(self) -> Str`, `fn event_name(self) -> Option<Str>`, `fn event_id(self) -> Option<Str>` | read an event, on the client side and in tests |
 
 - The per-request deadline (`request_timeout`) doesn't apply to SSE responses. Graceful shutdown ends every stream, and browsers then reconnect to another instance.
-- To send the same events to many clients, give each stream a subscriber of a `channel.broadcast` ([task](task.md#channels)).
+- To send the same events to many clients, give each stream a subscriber of a `broadcast` ([sync](sync.md#broadcast)).
 
 ## WebSockets
 
@@ -414,26 +414,28 @@ variant Message { Text(Str), Binary(Bytes) }
 
 ### Broadcasting to many clients
 
-Each connection is its own task, so sending to everyone means giving each task a way to receive what others publish. A `channel.broadcast` does exactly that:
+Each connection is its own task, so sending to everyone means giving each task a way to receive what others publish. A [`broadcast`](sync.md#broadcast) does exactly that:
 
 ```tsootr
-fn broadcast_routes(publish: Sender<ChatMessage>, subscribers: Subscriber<ChatMessage>) -> Router =>
+import std/sync.{Publisher, Subscriber};
+
+fn broadcast_routes(publish: Publisher<ChatMessage>, subscribers: Subscriber<ChatMessage>) -> Router =>
     Router.new().ws("/chat", fn[publish, subscribers](_, ws) =>
         broadcast_chat(ws, publish.copy(), subscribers.copy()));   // a new subscription per connection
 
-fn broadcast_chat(ws: WebSocket, publish: Sender<ChatMessage>, inbox: Subscriber<ChatMessage>) -> () fails WsError {
+fn broadcast_chat(ws: WebSocket, publish: Publisher<ChatMessage>, inbox: Subscriber<ChatMessage>) -> () fails WsError {
     val (rx, tx) = ws.split();
     scope {
         spawn { for msg in inbox { try tx.send_json(msg); } }
         for msg in rx {
             val m = try msg.json<ChatMessage>();
-            publish.send(m) catch { _ => () };          // closed only during shutdown
+            publish.send(m);                            // never waits
         }
     }
 }
 ```
 
-`main` creates the pair once with `channel.broadcast<ChatMessage>()` and passes it to `broadcast_routes`. A subscriber that falls behind skips the oldest messages instead of slowing everyone down ([task](task.md#channels)).
+`main` creates the pair once with `broadcast<ChatMessage>()` and passes it to `broadcast_routes`. A subscriber that falls behind skips the oldest messages instead of slowing everyone down.
 
 ## Server-Sent Events or WebSockets?
 

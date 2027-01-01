@@ -18,7 +18,7 @@ The goal of the standard library is that a production web service (HTTP, JSON, a
 | [iter](iter.md) | `Iterator`, `Iterable`, adapters and consumers |
 | [option-result](option-result.md) | `Option<T>`, `Result<T, E>` |
 | [task](task.md) | `Task`, `Spawner`, `sleep`, `timeout`, `race`, `isolate`, channels, `select` |
-| [sync](sync.md) | `SinglePtr`, `SharedPtr`, `SyncSharedPtr`, `WeakPtr`, `CheckedPtr`; and from `std/sync`: `Mutex`, `RwLock`, `Atomic`, `Semaphore`, `Once`, `Lazy`, `WorkQueue` |
+| [sync](sync.md) | `SinglePtr`, `SharedPtr`, `SyncSharedPtr`, `WeakPtr`, `CheckedPtr`; and from `std/sync`: `Mutex`, `RwLock`, `Atomic`, `Semaphore`, `Once`, `Lazy`, `WorkQueue`, `broadcast` |
 
 **Imported** with `import std/<module>;`:
 

@@ -48,7 +48,6 @@ The scope itself, named with `scope as s`, so that a helper function can start t
 | `check_cancel() -> ()` | a suspension point for long CPU loops |
 | `isolate<T, E>(f: fn() -> T fails E) -> Result<T, TaskPanicked> fails E` | runs `f` in its own task scope; a panic inside becomes `err(TaskPanicked)`, errors of `f` propagate ([16](https://github.com/tsootr/book/blob/main/16-contracts.md#handling-violations)) |
 | `after(d: Duration)` with `Clock` | a `select` arm that fires after `d` |
-| `spawn_blocking(f: fn() -> T) -> Task<T, Never>` | runs code that blocks its thread (a call into a foreign library) on a separate thread pool |
 
 ```tsootr
 val slow = timeout(50ms) { sleep(1s); "done" } catch { _ => "gave up" };
@@ -65,6 +64,8 @@ println(outcome.is_err());
 // replica b
 // true
 ```
+
+A function of a C library that takes long is declared with `@blocking` ([while C runs](../reference/L0119.md)). Another thread then runs it, and only the task that calls it waits. Start such a call with `spawn`, like any other work.
 
 ## Standard errors
 
@@ -110,7 +111,6 @@ scope {
 | Signature | Description |
 |---|---|
 | `channel<T>(capacity: Int) -> (Sender<T>, Receiver<T>)` | `capacity: 0` hands each value over directly; there is no channel without a limit |
-| `channel.broadcast<T>(capacity: Int = 64) -> (Sender<T>, Subscriber<T>)` | every subscriber receives every value; `sub.copy()` adds a subscriber. Senders never wait for slow subscribers: one that falls `capacity` values behind skips the oldest, and `fn missed(self) -> Int` on `Subscriber` counts them |
 | **`Sender<T>`** | the sending end; `Copy`, so several tasks can produce |
 | `fn send(self, own x: T) -> () fails Closed` | waits while full; fails if the receiver is gone |
 | `fn try_send(self, own x: T) -> () fails Closed, Full` | doesn't wait |
@@ -122,7 +122,7 @@ scope {
 | `fn len(self) -> Int` | values waiting in the buffer |
 | `for x in rx { … }` | `Receiver` is iterable |
 
-`Receiver` is not `Copy`: a channel has one consumer. For several consumers that share the work, use [`WorkQueue`](sync.md#workqueuet); for several consumers that each see everything, use `channel.broadcast`.
+`Receiver` is not `Copy`: a channel has one consumer. For several consumers that share the work, use [`WorkQueue`](sync.md#workqueuet); for several consumers that each see everything, use [`broadcast`](sync.md#broadcast).
 
 ```tsootr fragment
 // declared in the prelude
