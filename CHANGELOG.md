@@ -40,6 +40,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Added
 
+- Tsootr can be installed on Linux: `curl -fsSL https://tsootr.org/install.sh | sh`. The compiler finds the standard library beside itself, so `TSOOTR_STD` is only for working on the library ([R2949](docs/rules/R2949.md)).
 - The support for editors is in [editors](editors/README.md): new for Neovim, Sublime Text and Zed, and moved here from a repository of its own for Visual Studio Code. Neovim and Zed use a new grammar for tree-sitter.
 - Each [rule](docs/rules/README.md), each [error](docs/errors/README.md), each part of the [reference](docs/reference/README.md) and each [optimisation](docs/optimizations/README.md) has a number and a page of its own, with its examples. The [conventions](docs/conventions.md) say what of a page is binding. `tsootr explain` prints them, as in `tsootr explain R0326`.
 - The [layout of `tsootr fmt`](docs/rules/README.md#layout) has rules.

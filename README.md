@@ -2,7 +2,14 @@
 
 A compiler of [Tsootr](https://github.com/tsootr/tsootr/blob/main/README.md) that is written in Tsootr itself, the standard library, and the documents that define the language.
 
-The compiler is at its beginning. It reads every form of the language, and goes the whole way from a text to an executable for Linux on x86-64, but it can compile only a small part: functions, structs, `Int`, `Bool`, variables, `if`, `while`, operators and `println`, in packages with any number of modules. The other parts come [step by step](https://github.com/tsootr/bootstrap/blob/main/docs/internals/plans/core-self-hosting-os.md#stage-h-the-compiler-in-tsootr). Until then, use [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust and also builds this one.
+It builds programs for Linux on x86-64, and it builds itself. To install it:
+
+```bash
+curl -fsSL https://tsootr.org/install.sh | sh
+tsootr new hello && cd hello && tsootr run
+```
+
+Large parts of the standard library are still planned. [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust, builds this compiler for the first time, and both are compared with each other.
 
 | Folder | What is in it |
 |---|---|
@@ -16,6 +23,7 @@ The compiler is at its beginning. It reads every form of the language, and goes 
 | [editors/](editors/README.md) | colours and more for Neovim, Sublime Text, Visual Studio Code and Zed |
 | [tools/docs/](tools/docs/) | the program that checks these documents |
 | [tools/compare/](tools/compare/) | the program that compares this compiler with `bootstrap` |
+| [tools/release/](tools/release/install.sh) | the installer, and the script that packs a release |
 
 ## Building and testing
 
