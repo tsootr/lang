@@ -13,7 +13,7 @@ import std/crypto.{PasswordHash};
 struct User { email: Str, password_hash: PasswordHash }
 
 @derive(Error, Debug)
-enum AuthError {
+variant AuthError {
     @{ msg: "wrong email or password" }
     WrongPassword,
 }
@@ -253,7 +253,7 @@ Everything in this module is written in Tsootr. The few processor instructions i
 ```tsootr fragment
 // declared in std/crypto
 @derive(Error, Debug)
-enum CryptoError {
+variant CryptoError {
     @{ msg: "decryption failed: the data was changed or the key is wrong" }
     DecryptFailed,
 
@@ -265,7 +265,7 @@ enum CryptoError {
 }
 
 @derive(Error, Problem, Debug)
-enum Error {                                   // oidc.Error
+variant Error {                                   // oidc.Error
     @{ status: 400, msg: "no sign-in in progress for this session" }
     NoPendingLogin,
 
@@ -283,7 +283,7 @@ enum Error {                                   // oidc.Error
 }
 
 @derive(Error, Problem, Debug)
-enum JwtError {
+variant JwtError {
     @{ status: 401, msg: "malformed token" }
     Malformed,
 

@@ -1,6 +1,6 @@
 # Glossary
 
-**Attribute.** A note on the line above a declaration that gives the compiler or a derive extra information: `@repr(Int)`, or several at once in a block, `@{ status: 404, msg: "…" }`. See [05](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#attributes-and-derive) and [15](https://github.com/tsootr/book/blob/main/15-metaprogramming.md#attributes).
+**Attribute.** A note on the line above a declaration that gives the compiler or a derive extra information: `@repr(Int)`, or several at once in a block, `@{ status: 404, msg: "…" }`. See [05](https://github.com/tsootr/book/blob/main/05-structs-and-variants.md#attributes-and-derive) and [15](https://github.com/tsootr/book/blob/main/15-metaprogramming.md#attributes).
 
 **Behavioural equivalence.** Two pieces of code are equivalent if nobody using them can tell them apart: the same inputs give the same results, errors and side effects. `tsootr equiv` and `expect_equivalent` search for inputs that show a difference. See [11](https://github.com/tsootr/book/blob/main/11-testing.md#checking-that-behaviour-did-not-change).
 

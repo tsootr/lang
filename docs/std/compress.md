@@ -60,7 +60,7 @@ Decompress-only modules (`xz`, `bzip2`) have `decompress` and `Decoder`.
 
 ```tsootr fragment
 // declared in each codec module
-enum Level { Fastest, Default, Smallest, Exact(n: Int) }
+variant Level { Fastest, Default, Smallest, Exact(n: Int) }
 ```
 
 `Exact` takes the format's own scale (1–9 for gzip, 1–22 for zstd, 0–11 for brotli); a value out of range is clamped.
@@ -93,7 +93,7 @@ val body = try gzip.Decoder.new(req.body_reader()).take(10_000_000).read_all();
 ```tsootr fragment
 // declared in std/compress
 @derive(Error, Debug)
-enum CompressError {
+variant CompressError {
     @{ msg: "corrupt compressed data: {reason}" }
     Corrupt(reason: Str),
 

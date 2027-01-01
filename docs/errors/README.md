@@ -26,12 +26,12 @@ The rules are in [names](../rules/README.md#names).
 
 ## Types and expressions
 
-Most of the rules are in [expressions](../rules/README.md#expressions), [functions](../rules/README.md#functions), [structs, enums and methods](../rules/README.md#types), [literals, numbers and operators](../rules/README.md#numbers-and-operators) and [generics](../rules/README.md#generics).
+Most of the rules are in [expressions](../rules/README.md#expressions), [functions](../rules/README.md#functions), [structs, variants and methods](../rules/README.md#types), [literals, numbers and operators](../rules/README.md#numbers-and-operators) and [generics](../rules/README.md#generics).
 
 - [E0201](E0201.md) A value has another type than expected
 - [E0202](E0202.md) A `match` doesn't cover every value
 - [E0203](E0203.md) The arguments don't fit the parameters
-- [E0204](E0204.md) The type has no such field, variant or method
+- [E0204](E0204.md) The type has no such field, case or method
 - [E0205](E0205.md) Something that isn't a function is called
 - [E0206](E0206.md) The `else` block of a `guard` reaches its end
 - [E0207](E0207.md) `break`, `continue` or `return` in a wrong place
@@ -90,7 +90,7 @@ The rules are in [errors](../rules/README.md#errors).
 
 - [E0701](E0701.md) A call that can fail isn't handled
 - [E0702](E0702.md) An error doesn't fit the error set
-- [E0703](E0703.md) No single error type has this variant
+- [E0703](E0703.md) No single error type has this case
 
 ## Tasks
 

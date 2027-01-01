@@ -128,7 +128,7 @@ A failed lookup is `DnsFailed`.
 ```tsootr fragment
 // declared in std/net
 @derive(Error, Eq, Debug)
-enum NetError {
+variant NetError {
     @{ msg: "connection refused by {addr}" }
     Refused(addr: Str),
 

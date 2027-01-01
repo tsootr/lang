@@ -12,7 +12,7 @@ Parsing reads the arguments through `Env`; printing help needs `Stdio`.
 /// Shop: the web shop and its admin commands.
 @derive(Cli, Eq, Debug)
 @cli(version: "1.4.0")
-enum Command {
+variant Command {
     /// Run the HTTP server.
     Serve(ServeArgs),
     /// Apply pending database migrations.
@@ -28,7 +28,7 @@ struct ServeArgs {
 }
 
 @derive(Cli, Eq, Debug)
-enum UserCommand {
+variant UserCommand {
     /// Create an account.
     Create(CreateUser),
     /// Disable an account; its data is kept.
@@ -89,9 +89,9 @@ Options:
 
 | Declared | Command line |
 |---|---|
-| an enum | one subcommand per variant, in kebab case: `Serve` is `serve`, `ResetPassword` is `reset-password` |
-| a variant with a `@derive(Cli)` struct or enum | its arguments, or a further level of subcommands (`shop user create`) |
-| a variant with no data | a subcommand without arguments (`shop migrate`) |
+| a variant | one subcommand per case, in kebab case: `Serve` is `serve`, `ResetPassword` is `reset-password` |
+| a case with a `@derive(Cli)` struct or variant | its arguments, or a further level of subcommands (`shop user create`) |
+| a case with no data | a subcommand without arguments (`shop migrate`) |
 | a struct field | an option named after the field in kebab case: `max_age` is `--max-age <value>` |
 | a `Bool` field | a flag without a value: `--admin`; `--no-admin` sets it to `false`. Without either, it has the field's default, or `false` |
 | an `Option<T>` field | an optional option |
@@ -99,7 +99,7 @@ Options:
 | a field with a default | optional; otherwise the option is required |
 | `/// doc comment` | the help text of the command or option |
 
-Values are parsed with the field type's `Parse` implementation, like configuration ([config](config.md#the-config-derive)): numbers, `Duration` (`--timeout 30s`), `Path`, `Uuid`. An enum without data needs no `Parse`: its values are the names of its variants in kebab case (`--format json`). The default of an option appears in the help text, so its type also implements `Show`, unless it is such an enum.
+Values are parsed with the field type's `Parse` implementation, like configuration ([config](config.md#the-config-derive)): numbers, `Duration` (`--timeout 30s`), `Path`, `Uuid`. A variant without data needs no `Parse`: its values are the names of its cases in kebab case (`--format json`). The default of an option appears in the help text, so its type also implements `Show`, unless it is such a variant.
 
 | Attribute | Effect |
 |---|---|
@@ -113,7 +113,7 @@ Values are parsed with the field type's `Parse` implementation, like configurati
 | on the type: `@cli(version: "…")` | adds `--version` |
 | on the type: `@cli(name: "…")` | the program name in help; by default, the name it was invoked with, without the directory. `help` and `parse_from`, which don't read the environment, use the name of the package |
 
-On a variant, `@cli(name: "…")` gives the subcommand another name, and `@cli(hidden)` leaves it out of the help text.
+On a case, `@cli(name: "…")` gives the subcommand another name, and `@cli(hidden)` leaves it out of the help text.
 
 A value can also follow a `=`: `--port=9000`. An option given twice has the last value, except a `List`, which keeps all. An argument that starts with `-` is a value only when it is a negative number, or `-` alone; otherwise write `--log=-draft.txt`. The options of a command can be given before a subcommand or after it: `shop --verbose serve` and `shop serve --verbose` do the same. The help text of the subcommand lists them as global options.
 
@@ -173,7 +173,7 @@ For prompts, tables and progress bars in admin commands, see [term](term.md). Fo
 ```tsootr fragment
 // declared in std/cli
 @derive(Error, Eq, Debug)
-enum CliError {
+variant CliError {
     @{ msg: "unknown command {name:?}{hint}" }
     UnknownCommand(name: Str, hint: Str),
 
@@ -228,6 +228,6 @@ The command functions themselves are tested like any other code, with fakes for 
 
 ## Design rationale
 
-- **The command line is a type.** Subcommands are enum variants and options are fields, so `match` checks that every command is handled, and a typo in an option name is a compile error in the program rather than an argument that is silently ignored.
+- **The command line is a type.** Subcommands are variant cases and options are fields, so `match` checks that every command is handled, and a typo in an option name is a compile error in the program rather than an argument that is silently ignored.
 - **Doc comments become help.** The text a reader sees in the code is the text a user sees in `--help`, so the two can't drift apart.
 - **Admin commands in the service binary.** Maintenance commands share the service's types, configuration and database code, so they can't fall out of date with it.

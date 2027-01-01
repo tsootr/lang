@@ -18,7 +18,7 @@ Guide: [10 — Import rules](https://github.com/tsootr/book/blob/main/10-modules
 | time | `Time`, `Instant`, `Duration` | [time](time.md) |
 | paths | `Path` | [fs](fs.md#path) |
 | hashing | `Hasher` (what `Hash` implementations write into) | [hash](hash.md#hasher-and-the-hash-trait) |
-| reflection and derives, only during compilation | `Type`, `TypeKind`, `Field`, `Variant`, `Code`, `Impl` | [attributes](../reference/L0074.md) |
+| reflection and derives, only during compilation | `Type`, `TypeKind`, `Field`, `Case`, `Code`, `Impl` | [attributes](../reference/L0074.md) |
 | errors | `Error` (the catch-all error type), `Utf8Error`, `ParseIntError`, `ParseFloatError`, `ParseBoolError` | [08](https://github.com/tsootr/book/blob/main/08-errors.md), [str](str.md#errors) |
 
 ## Traits

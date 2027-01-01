@@ -124,7 +124,7 @@ These are meant for `@integration` tests, which `tsootr test` runs only with `--
 
 ## Property-test generators
 
-`for (x: T) in any` uses the `Arbitrary` implementation of `T`. The types of the prelude have one, and `@derive(Arbitrary)` gives one to a struct or an enum whose parts have it. Generated floats are always finite. The rules of these tests are in the [reference](../rules/README.md#tests--property-tests).
+`for (x: T) in any` uses the `Arbitrary` implementation of `T`. The types of the prelude have one, and `@derive(Arbitrary)` gives one to a struct or a variant whose parts have it. Generated floats are always finite. The rules of these tests are in the [reference](../rules/README.md#tests--property-tests).
 
 A `Gen<T>` makes values of the type `T`. The module `std/testing/gen` has the usual ones:
 
@@ -154,7 +154,7 @@ The `Source` given to `make` has the choices:
 | `fn any<T: Arbitrary>(mut self) -> T` | any value of `T` |
 | `fn draw<T>(mut self, g: Gen<T>) -> T` | a value of `g` |
 | `fn one_of(mut self, n: Int) -> Int` | a number from 0 to `n - 1`, all equally often |
-| `fn variant(mut self, simplest: Int, all: Int) -> Int` | the number of a variant to build, from 0 to `all - 1`; deep inside other values one of the first `simplest`, so that a value that holds others of its type ends |
+| `fn case(mut self, simplest: Int, all: Int) -> Int` | the number of a case to build, from 0 to `all - 1`; deep inside other values one of the first `simplest`, so that a value that holds others of its type ends |
 | `fn up_to(mut self, max: Int) -> Int` | a number from 0 to `max`; 0, `max` and small numbers come more often |
 
 ```tsootr
@@ -235,7 +235,7 @@ bench "splitting a large bill" {
 ```tsootr fragment
 // declared in std/testing
 @derive(Error, Debug)
-enum TestingError {
+variant TestingError {
     @{ msg: "no container runtime found (install Docker or Podman, or set {env})" }
     NoContainerRuntime(env: Str),
 

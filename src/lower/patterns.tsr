@@ -11,7 +11,7 @@ struct Look { place: Place, pattern: Id<Pattern>, seen: Seen }
 
 /// What a pattern sees in a place.
 @derive(Plain, Eq, Debug)
-enum Seen {
+variant Seen {
     /// The value there.
     Value,
     /// For a pattern of `catch`: this error of the set there.
@@ -27,7 +27,7 @@ enum Seen {
 struct Row { arm: Int, looks: List<Look>, names: List<(Id<check.Local>, Place)> }
 
 /// What runs where a row matches.
-struct Case {
+struct Choosable {
     /// The variables of its pattern, in the order of the text.
     names: List<Id<check.Local>>,
     /// The name for an error of several types, which it gets as one `Error` (R0722), and where
@@ -38,10 +38,10 @@ struct Case {
     body: Option<Id<Expr>>,
 }
 
-/// Where the ways to a case meet, if its names stand for the same parts on all of them.
+/// Where the ways to an arm meet, if its names stand for the same parts on all of them.
 @derive(Copy)
 struct Landing {
-    case: Int,
+    arm: Int,
     /// The parts that its names stand for.
     parts: List<Place>,
     block: Id<Block>,
@@ -54,7 +54,7 @@ struct Landing {
 struct Choice {
     /// The expression that needs the value.
     of: Id<Expr>,
-    cases: List<Case>,
+    bodies: List<Choosable>,
     /// How many locals were in use before the value was computed.
     length: Int,
     /// Whether it can be that nothing matches. Then it goes on in the block `no`, which the
@@ -100,24 +100,24 @@ impl Builder {
                 names: [],
             },
         );
-        val cases = arms.map(
-            fn(a) => Case {
+        val bodies = arms.map(
+            fn(a) => Choosable {
                 names: self.names_in(p, body, a.pattern),
                 whole: none,
                 condition: a.condition,
                 body: some(a.body),
             },
         );
-        self.first_match(p, body, rows, cases, length, result, value, e)
+        self.first_match(p, body, rows, bodies, length, result, value, e)
     }
 
-    /// Runs the first case that one of its rows matches, and gives its value. One always does.
+    /// Runs the first arm that one of its rows matches, and gives its value. One always does.
     fn first_match(
         mut self,
         p: Program,
         body: Body,
         rows: List<Row>,
-        own cases: List<Case>,
+        own bodies: List<Choosable>,
         length: Int,
         result: Option<(Id<Local>, Id<Type>)>,
         value: Id<Expr>,
@@ -125,7 +125,7 @@ impl Builder {
     ) -> Option<Id<sir.Value>> {
         mut c = Choice {
             of: value,
-            cases,
+            bodies,
             length,
             can_fail: false,
             no: none,
@@ -137,7 +137,7 @@ impl Builder {
         self.choose(p, body, all, &c);
         for l in c.landings.copy() {
             self.land(l);
-            self.run_case(p, body, l.case, &c);
+            self.run_arm(p, body, l.arm, &c);
         }
         self.open(try c.join, length);
         some(self.result_of_ways(p, body, result, e))
@@ -226,7 +226,7 @@ impl Builder {
         }
         mut c = Choice {
             of: value,
-            cases: [Case { names, whole: none, condition: none, body: none }],
+            bodies: [Choosable { names, whole: none, condition: none, body: none }],
             length,
             can_fail,
             no,
@@ -273,16 +273,16 @@ impl Builder {
                 .Items(first, last) if self.fits_all(ty, first, last) => {
                     now.replace(i, self.items_at(p, place, ty, first, last, self.fixed_length(ty)));
                 }
-                .Variant(n, fields) if self.learned.of(p, ty).variants.len() == 1 => {
-                    val variant = self.part(p, place, ty, .Variant(n));
-                    now.replace(i, self.looks_at(p, variant, ty, fields));
+                .Case(n, fields) if self.learned.of(p, ty).cases.len() == 1 => {
+                    val case = self.part(p, place, ty, .Case(n));
+                    now.replace(i, self.looks_at(p, case, ty, fields));
                 }
                 .Either(all) => return all.flat_map(fn(one) {
                     mut next = now.copy();
                     next.looks[i] = Look { place: place.copy(), pattern: one, seen };
                     self.simple(p, body, next)
                 }),
-                .Variant(_, _) | .Literal(_) | .Range(_, _, _) => i += 1,
+                .Case(_, _) | .Literal(_) | .Range(_, _, _) => i += 1,
                 .Items(_, _) => i += 1,
                 .Wrong => panic("a program with errors isn't lowered"),
             }
@@ -304,7 +304,7 @@ impl Builder {
         })
     }
 
-    /// Tests the rows in their order, and runs or reaches the case of the first one that
+    /// Tests the rows in their order, and runs or reaches the arm of the first one that
     /// matches. Afterwards no block is open.
     fn choose(mut self, p: Program, body: Body, rows: List<Row>, mut c: Choice) -> () {
         val at = body.exprs[c.of].at;
@@ -330,7 +330,7 @@ impl Builder {
             }
         };
         val place = look.place.copy();
-        if look.variant(body).is_some() { return self.by_variant(p, body, rows, place, &c); }
+        if look.case(body).is_some() { return self.by_case(p, body, rows, place, &c); }
         match body.patterns[look.pattern].kind {
             .Literal(e) => match literal_of(body, e) {
                 .Bool(_) => self.by_truth(p, body, rows, place, &c),
@@ -342,8 +342,8 @@ impl Builder {
         }
     }
 
-    /// One way for each variant that a row names, and one for all others.
-    fn by_variant(
+    /// One way for each case that a row names, and one for all others.
+    fn by_case(
         mut self,
         p: Program,
         body: Body,
@@ -353,7 +353,7 @@ impl Builder {
     ) -> () {
         val length = self.now.in_use.len();
         val looks = rows.filter_map(fn(r) => r.at(place));
-        val named = looks.filter_map(fn(look) => look.variant(body)).unique();
+        val named = looks.filter_map(fn(look) => look.case(body)).unique();
         val ty = self.type_at(body, looks[0]);
         val (blocks, other) = if looks[0].seen == .Entry {
             val (yes, no) = self.if_entry(p, place, body, c.of);
@@ -370,7 +370,7 @@ impl Builder {
             mut left: List<Row> = [];
             for r in rows {
                 match r.at(place) {
-                    some(look) if look.variant(body) == some(n) => {
+                    some(look) if look.case(body) == some(n) => {
                         val inside = self.inside(p, body, look, ty, n);
                         left.extend(self.simple(p, body, r.after(place, inside)));
                     }
@@ -386,34 +386,34 @@ impl Builder {
         }
     }
 
-    /// The type of the enum or of the error set that a pattern looks at.
+    /// The type of the variant or of the error set that a pattern looks at.
     fn type_at(self, body: Body, look: Look) -> Id<Type> => match look.seen {
         .Error(_) => self.now.locals[look.place.local].ty,
         .Value | .Entry => body.patterns[look.pattern].ty,
     };
 
-    /// What is to be looked at in the variant that a pattern names.
+    /// What is to be looked at in the case that a pattern names.
     fn inside(mut self, p: Program, body: Body, look: Look, ty: Id<Type>, n: Int) -> List<Look> {
         if look.seen == .Entry {
             return match body.patterns[look.pattern].kind {
-                .Variant(_, fields) => fields.map(
+                .Case(_, fields) => fields.map(
                     fn(f) => Look { place: look.place.copy(), pattern: f.1, seen: .Value },
                 ),
-                _ => panic("the pattern names a variant"),
+                _ => panic("the pattern names a case"),
             };
         }
-        val variant = self.part(p, look.place, ty, .Variant(n));
+        val case = self.part(p, look.place, ty, .Case(n));
         if look.seen is .Error(_) {
-            val error = self.part(p, variant, ty, .Field(0));
+            val error = self.part(p, case, ty, .Field(0));
             return [Look { place: error, pattern: look.pattern, seen: .Value }];
         }
         match body.patterns[look.pattern].kind {
-            .Variant(_, fields) => self.looks_at(p, variant, ty, fields),
-            _ => panic("the pattern names a variant"),
+            .Case(_, fields) => self.looks_at(p, case, ty, fields),
+            _ => panic("the pattern names a case"),
         }
     }
 
-    /// Ends the block with a way for each of these variants of a place, and one for all others
+    /// Ends the block with a way for each of these cases of a place, and one for all others
     /// if there are any. Each of the blocks begins with what is known there.
     fn apart(
         mut self,
@@ -427,11 +427,11 @@ impl Builder {
         val at = body.exprs[e].at;
         val int = p.types.known.int;
         // The types of all parts have to be known.
-        _ = self.part(p, place, ty, .Variant(named[0]));
+        _ = self.part(p, place, ty, .Case(named[0]));
         self.learn(p, int);
         val which = self.make(.Which(place.copy()), int, at, e);
         val blocks = named.map(fn(_) => self.new_block());
-        val others = (0..self.learned.of(p, ty).variants.len()).to_list().filter(
+        val others = (0..self.learned.of(p, ty).cases.len()).to_list().filter(
             fn(n) => !named.contains(n),
         );
         val other = if others.is_empty() { none } else { some(self.new_block()) };
@@ -561,12 +561,12 @@ impl Builder {
 
     // ---- Names, and what runs ------------------------------------------------------
 
-    /// A row matches: its case runs, or this way leads to where it does. With a condition, the
+    /// A row matches: its arm runs, or this way leads to where it does. With a condition, the
     /// rows after it can still match; then the result is `true`, and a block for them is open.
     fn arrive(mut self, p: Program, body: Body, row: Row, mut c: Choice) -> Bool {
         val length = self.now.in_use.len();
-        val names = c.cases[row.arm].names.copy();
-        if c.cases[row.arm].condition is some(condition) {
+        val names = c.bodies[row.arm].names.copy();
+        if c.bodies[row.arm].condition is some(condition) {
             // R0335: the condition only borrows the names, because the next arm can need them.
             val real = names.map(fn(l) => self.new_name(l));
             val lent = names.map(fn(l) => self.lent_name(body, l, row.part_of(l), c.of));
@@ -578,14 +578,14 @@ impl Builder {
                 }
                 self.move_names(body, lent.zip(real), c.of);
                 self.close_unused(p, body, names, c.length, length, c.of);
-                self.run_case(p, body, row.arm, &c);
+                self.run_arm(p, body, row.arm, &c);
             }
             self.now.in_use = in_use;
             if no is some(b) { self.open(b, length); }
             return no.is_some();
         }
         val parts = names.filter(fn(l) => !self.is_own(p, body, l)).map(fn(l) => row.part_of(l));
-        val known = c.landings.find(fn(l) => l.case == row.arm && l.parts == parts).map(
+        val known = c.landings.find(fn(l) => l.arm == row.arm && l.parts == parts).map(
             fn(l) => l.copy(),
         );
         // The names have the same locals on each way.
@@ -595,7 +595,7 @@ impl Builder {
             val to = before.get(i) ?? none;
             bound.push((l, self.bind(p, body, l, row.part_of(l), c.of, to)));
         }
-        if c.cases[row.arm].whole.copy() is some((l, error)) {
+        if c.bodies[row.arm].whole.copy() is some((l, error)) {
             val to = before.get(names.len()) ?? none;
             bound.push((l, self.bind_error(p, body, l, error, c.of, to)));
         }
@@ -605,22 +605,22 @@ impl Builder {
         self.finish(.Goto(block));
         if is_new {
             val in_use = self.now.in_use.copy();
-            c.landings.push(Landing { case: row.arm, parts, block, names: bound, in_use });
+            c.landings.push(Landing { arm: row.arm, parts, block, names: bound, in_use });
         }
         self.now.in_use.truncate(length);
         false
     }
 
-    /// Opens the block where the ways to a case meet.
+    /// Opens the block where the ways to an arm meet.
     fn land(mut self, l: Landing) -> () {
         self.now.block = l.block;
         self.now.in_use = l.in_use.copy();
         for (variable, now) in l.names { self.now.variables[variable.index()] = some(now); }
     }
 
-    /// The body of a case, and the way to what comes after all of them.
-    fn run_case(mut self, p: Program, body: Body, case: Int, mut c: Choice) -> () {
-        val b = c.cases[case].body ?? return;
+    /// The body of an arm, and the way to what comes after all of them.
+    fn run_arm(mut self, p: Program, body: Body, arm: Int, mut c: Choice) -> () {
+        val b = c.bodies[arm].body ?? return;
         if self.branch(p, body, some(b), c.result).is_none() { return; }
         self.end_since(p, body, c.length, body.exprs[b].at, b);
         self.go_to(&c.join);
@@ -809,11 +809,11 @@ impl Row {
 }
 
 impl Look {
-    /// The variant that the pattern names, or the error of a set that it is for.
-    fn variant(self, body: Body) -> Option<Int> {
+    /// The case that the pattern names, or the error of a set that it is for.
+    fn case(self, body: Body) -> Option<Int> {
         if self.seen is .Error(n) { return some(n); }
         match body.patterns[self.pattern].kind {
-            .Variant(n, _) => some(n),
+            .Case(n, _) => some(n),
             _ => none,
         }
     }

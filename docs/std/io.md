@@ -155,7 +155,7 @@ Compression codecs (gzip, zstd, brotli, …) wrap any `Write` or `Read`; they ar
 ```tsootr fragment
 // declared in std/io
 @derive(Error, Eq, Debug, Copy)
-enum IoError {
+variant IoError {
     @{ msg: "unexpected end of input" }
     UnexpectedEof,
 

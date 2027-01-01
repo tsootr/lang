@@ -14,7 +14,7 @@ val ORDERS_PLACED = Counter.def("orders_placed_total", "Orders placed", labels: 
 val CHECKOUT_TIME = Histogram.def("checkout_seconds", "Time to place an order");
 
 @derive(Show)
-enum Plan { Free, Pro }
+variant Plan { Free, Pro }
 
 struct Cart { plan: Plan, items: List<Str> }
 

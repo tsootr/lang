@@ -6,6 +6,15 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Broken
 
+- `variant` takes the place of `enum`, and what such a type has are its *cases*: each of them can have data of its own, so there is more to it than an enumeration ([L0026](docs/reference/L0026.md)). Nothing else is different.
+
+  | Before | Now |
+  |---|---|
+  | `enum Shape { Dot, Circle(r: Int) }` | `variant Shape { Dot, Circle(r: Int) }` |
+  | `Type.variants()`, `Variant`, `Field.variant`, `TypeKind.Enum` in derives | `Type.cases()`, `Case`, `Field.case`, `TypeKind.Variant` ([R1318](docs/rules/R1318.md)) |
+  | `Gen.variant` of [std/testing](docs/std/testing.md), `TomlError.UnknownVariant` | `Gen.case`, `TomlError.UnknownCase` |
+
+  `variant` is a reserved word now, and `enum` is a name like any other ([R2735](docs/rules/R2735.md)).
 - `export` takes the place of `pub`, and mirrors `import`. A struct says once what other packages can do with its fields, so a field has no visibility of its own ([L0062](docs/reference/L0062.md)).
 
   | Before | Now |
@@ -80,7 +89,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - A use after a move is also found where the value is never needed, as in `[a.x, panic("b")]`.
 - Some patterns that had no meaning are errors:
   - an alternative or a range that never matches, as in `1 | 1` and `5..1` ([R0225](docs/rules/R0225.md));
-  - two `..` in a list, `Cash()` for a variant without fields, and `Coin.Cash` for a value of another enum ([R0230](docs/rules/R0230.md));
+  - two `..` in a list, `Cash()` for a case without fields, and `Coin.Cash` for a value of another variant ([R0230](docs/rules/R0230.md));
   - a field that a pattern names twice, and a `..` before other fields ([R0231](docs/rules/R0231.md)).
 - Two texts in a `match` that are written differently, such as `"a"` and `"\u{61}"`, are the same pattern.
 - A `match` with a range for every value of a type, such as `0..=99` and `100..=255` for `UInt8`, needs no `_`.
@@ -90,7 +99,7 @@ What changed in the language, the standard library and the compiler, for each [v
   - an error that leaves a default value ([R0716](docs/rules/R0716.md));
   - a type that stands twice in a `fails` ([R0707](docs/rules/R0707.md));
   - an alternative that never matches in an arm of a `catch` ([R0727](docs/rules/R0727.md));
-  - `msg` on a whole enum ([R0747](docs/rules/R0747.md));
+  - `msg` on a whole variant ([R0747](docs/rules/R0747.md));
   - a change through `?.` of a value that is shared, as in `m?.add()` for an `Option<Rc<T>>` ([R2027](docs/rules/R2027.md)).
 - An error whose `source` isn't its only field gets no `From` from it. Before, a program that used it was accepted and stopped. `source: 0` gives one, too ([R0741](docs/rules/R0741.md)).
 - `err(e) => fail e` works where a `Result` has several errors and the function fails with all of them.
@@ -101,7 +110,7 @@ What changed in the language, the standard library and the compiler, for each [v
   - the same capability twice in a `with` or a `using` ([R1006](docs/rules/R1006.md), [R1009](docs/rules/R1009.md));
   - a `with` on a function type ([R0457](docs/rules/R0457.md)), which was ignored;
   - a `Task` or a `Spawner` that is inside the type of a parameter, or becomes a trait type ([R0909](docs/rules/R0909.md)), and a `Task` from a function call that a task of an outer scope uses ([R0922](docs/rules/R0922.md)).
-- `@derive(Error)` writes no `From` for a type that is the `source` of two variants ([R0741](docs/rules/R0741.md)). It took one of them before.
+- `@derive(Error)` writes no `From` for a type that is the `source` of two cases ([R0741](docs/rules/R0741.md)). It took one of them before.
 - `_ = spawn f();` is accepted, and so is a `race` whose tasks give the same type where a trait type is wanted.
 - A `return` in a `parallel for` or a `timeout` doesn't leave the scope around it, so a `join` behind it still counts ([R0935](docs/rules/R0935.md)).
 - A function inside a function can have bounds of its own and default values, and its attributes are checked. It is there from its declaration to the end of the block ([R0406](docs/rules/R0406.md)), and it doesn't see the type parameters and the `Self` around it ([R0407](docs/rules/R0407.md)): a program that used them was accepted, but didn't work.

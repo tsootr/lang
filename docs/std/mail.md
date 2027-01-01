@@ -111,7 +111,7 @@ For mail that must not be lost when the server is down, send from a background w
 ```tsootr fragment
 // declared in std/mail
 @derive(Error, Debug)
-enum MailError {
+variant MailError {
     @{ msg: "invalid address {input:?}" }
     InvalidAddress(input: Str),
 

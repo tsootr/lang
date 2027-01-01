@@ -13,7 +13,7 @@ No capability is needed.
 struct Sku { family: Str, number: Int }
 
 @derive(Error, Debug)
-enum SkuError {
+variant SkuError {
     @{ msg: "malformed SKU {input:?}" }
     Malformed(input: Str),
 }
@@ -129,7 +129,7 @@ struct Signup {
 ```tsootr fragment
 // declared in std/regex
 @derive(Error, Eq, Debug)
-enum RegexError {
+variant RegexError {
     @{ msg: "invalid pattern at position {at}: {reason}" }
     Syntax(at: Int, reason: Str),
 

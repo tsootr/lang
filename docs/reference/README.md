@@ -48,7 +48,7 @@ How a program declares its own types.
 
 - [L0024](L0024.md) Structs
 - [L0025](L0025.md) Structs with fields by position, or without fields
-- [L0026](L0026.md) Enums
+- [L0026](L0026.md) Variants
 - [L0027](L0027.md) Methods
 - [L0028](L0028.md) The layout of a struct
 

@@ -62,8 +62,8 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | struct, `Map<Str, V>` | a mapping |
 | `List<T>`, `Set<T>` | a sequence |
 | `Option<T>` | the value, or `null`; a missing key decodes as `none` |
-| enum without data | its variant name as a string |
-| enum with data | a mapping with the tag key, as in JSON |
+| variant without data | its case name as a string |
+| variant with data | a mapping with the tag key, as in JSON |
 | `Time`, `Date`, `Duration` | ISO 8601 strings (`Duration` also accepts `"30s"`) |
 | `Bytes` | base64 string |
 
@@ -87,7 +87,7 @@ A field of type `Str` accepts any scalar as written: `version: 1.10` decodes as 
 
 ```tsootr fragment
 // declared in std/yaml
-enum Value { Null, Bool(Bool), Int(Int), Float(Float), Str(Str), Seq(List<Value>), Map(Map<Str, Value>) }
+variant Value { Null, Bool(Bool), Int(Int), Float(Float), Str(Str), Seq(List<Value>), Map(Map<Str, Value>) }
 ```
 
 | Signature | Description |
@@ -104,7 +104,7 @@ Mapping keys that aren't strings are converted to strings when parsed into a `Va
 ```tsootr fragment
 // declared in std/yaml
 @derive(Error, Debug)
-enum YamlError {                                     // yaml.YamlError
+variant YamlError {                                     // yaml.YamlError
     @{ msg: "invalid YAML at line {line}, column {column}: {reason}" }
     Syntax(line: Int, column: Int, reason: Str),
 

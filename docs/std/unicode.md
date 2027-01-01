@@ -10,7 +10,7 @@ import std/unicode;
 
 ```tsootr
 @derive(Error, Debug)
-enum NameError {
+variant NameError {
     @{ msg: "a name has at most {max} characters" }
     TooLong(max: Int),
 }

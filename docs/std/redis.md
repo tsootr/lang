@@ -137,7 +137,7 @@ A stream is an append-only log. With a **consumer group**, several workers share
 
 ```tsootr fragment
 // declared in std/redis
-enum Value { Nil, Int(Int), Float(Float), Bool(Bool), Str(Str), Bytes(Bytes), List(List<Value>), Map(Map<Str, Value>), Error(Str) }
+variant Value { Nil, Int(Int), Float(Float), Bool(Bool), Str(Str), Bytes(Bytes), List(List<Value>), Map(Map<Str, Value>), Error(Str) }
 ```
 
 ## Pipelines, atomic blocks and scripts
@@ -256,7 +256,7 @@ Every command is a span in [log](log.md) with the command name and the key, neve
 ```tsootr fragment
 // declared in std/redis
 @derive(Error, Debug)
-enum Error {                                         // redis.Error
+variant Error {                                         // redis.Error
     @{ msg: "cannot connect to Redis at {addr}: {cause}", source: cause }
     Connection(addr: Str, cause: NetError),
 

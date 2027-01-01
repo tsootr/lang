@@ -57,7 +57,7 @@ Guide: [19 — GPU programming](https://github.com/tsootr/book/blob/main/19-gpu-
 
 ```tsootr fragment
 // declared in std/gpu
-enum Feature {
+variant Feature {
     Threads,        // runs thread kernels (`@kernel`); every GPU, but not NPUs. Tile kernels run everywhere
     F16,            // Float16 arithmetic
     BF16,           // BFloat16 arithmetic
@@ -71,7 +71,7 @@ enum Feature {
 
 ## Buffers
 
-A buffer is an array in GPU memory. Its elements are `Plain` values: numbers, `Bool`, arrays and `@derive(Plain)` structs ([05](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md)).
+A buffer is an array in GPU memory. Its elements are `Plain` values: numbers, `Bool`, arrays and `@derive(Plain)` structs ([05](https://github.com/tsootr/book/blob/main/05-structs-and-variants.md)).
 
 | Signature | Description |
 |---|---|
@@ -83,7 +83,7 @@ A buffer is an array in GPU memory. Its elements are `Plain` values: numbers, `B
 | `fn download_range(self, r: Range<Int>) -> List<T> fails GpuError` | part of it |
 | `fn write(mut self, at: Int, data: List<T>) -> () fails GpuError` | queues a copy from the CPU into part of the buffer |
 | `fn copy_from(mut self, src: Buffer<T>) -> ()` | queues a copy between buffers of the same device |
-| `fn view<U>(self) -> Buffer<U>` | the same bytes seen as another `Plain` type (a byte buffer of weights seen as blocks of quantized values); `U` is a number type or a `@repr(C)` or `@repr(packed)` struct, so the bytes mean the same on every device ([05](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#memory-layout)). Panics if the sizes don't divide |
+| `fn view<U>(self) -> Buffer<U>` | the same bytes seen as another `Plain` type (a byte buffer of weights seen as blocks of quantized values); `U` is a number type or a `@repr(C)` or `@repr(packed)` struct, so the bytes mean the same on every device ([05](https://github.com/tsootr/book/blob/main/05-structs-and-variants.md#memory-layout)). Panics if the sizes don't divide |
 | `fn freeze(own self) -> ReadBuffer<T>` | makes it read-only and shareable |
 
 - `Buffer<T>` has one owner. It is freed when dropped, after any queued work that uses it.
@@ -161,7 +161,7 @@ The drivers are part of the operating system or the vendor's driver package, loa
 ```tsootr fragment
 // declared in std/gpu
 @derive(Error, Debug)
-enum GpuError {
+variant GpuError {
     @{ msg: "no GPU device found" }                                     NoDevice,
     @{ msg: "out of GPU memory: {wanted} bytes requested" }             OutOfMemory(wanted: Int),
     @{ msg: "{feature} is not supported by {device}" }                  Unsupported(feature: Str, device: Str),

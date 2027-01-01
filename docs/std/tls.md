@@ -53,7 +53,7 @@ Returned by `TcpStream.upgrade_tls` ([net](net.md)) and `TlsListener.accept`. It
 ```tsootr fragment
 // declared in std/tls
 @derive(Error, Debug)
-enum TlsError {
+variant TlsError {
     @{ msg: "certificate for {host} is not trusted: {reason}" }
     Untrusted(host: Str, reason: Str),
 

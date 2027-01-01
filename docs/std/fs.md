@@ -135,7 +135,7 @@ struct Metadata {
     read_only: Bool,
     executable: Bool = false,       // whether it can be started as a program
 }
-enum FileKind { File, Dir, Symlink }
+variant FileKind { File, Dir, Symlink }
 struct DirEntry { path: Path, kind: FileKind }
 ```
 
@@ -146,7 +146,7 @@ The size of a directory is 0. `created` is `none` where the system doesn't store
 ```tsootr fragment
 // declared in std/fs
 @derive(Error, Debug)
-enum FsError {
+variant FsError {
     @{ msg: "{path}: no such file or directory" }
     NotFound(path: Path),
 

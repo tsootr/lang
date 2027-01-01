@@ -107,7 +107,7 @@ Long work in response to a key (a database query, a retry of 10 000 jobs) belong
 
 ```tsootr fragment
 // declared in std/tui
-enum Event<M> {
+variant Event<M> {
     Key(Key),
     Mouse(MouseEvent),
     Resize(cols: Int, rows: Int),
@@ -116,7 +116,7 @@ enum Event<M> {
     Msg(M),
 }
 
-enum Key { Char(Char), Ctrl(Char), Alt(Char), Enter, Esc, Backspace, Delete, Tab, BackTab,
+variant Key { Char(Char), Ctrl(Char), Alt(Char), Enter, Esc, Backspace, Delete, Tab, BackTab,
            Up, Down, Left, Right, Home, End, PageUp, PageDown, Insert, F(Int) }
 ```
 
@@ -174,7 +174,7 @@ A custom widget implements `Widget`: `fn draw(self, area: Rect, mut buf: Buffer)
 ```tsootr fragment
 // declared in std/tui
 @derive(Error, Debug)
-enum TuiError {
+variant TuiError {
     @{ msg: "a full-screen interface needs a terminal: standard input or output is redirected" }
     NotATerminal,
 

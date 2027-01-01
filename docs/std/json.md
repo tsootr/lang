@@ -70,8 +70,8 @@ How each type is encoded in JSON:
 | `SinglePtr<T>` | as `T` |
 | struct | object with one key per field |
 | struct with one positional field, `UserId(Int)` | as that field; with several fields, an array |
-| enum whose variants carry no data | the variant name: `"Pro"` |
-| other enums | tagged object: `{"type": "Card", "last4": "4242"}`. A positional field has its number as key: `"0"` |
+| variant whose cases carry no data | the case name: `"Pro"` |
+| other variants | tagged object: `{"type": "Card", "last4": "4242"}`. A positional field has its number as key: `"0"` |
 | `Time`, `Date`, `Duration` | ISO 8601 strings |
 | `Bytes` | base64 string |
 | [`Uuid`](uuid.md), `IpAddr` | string |
@@ -80,13 +80,13 @@ How each type is encoded in JSON:
 
 | Attribute | On | Effect |
 |---|---|---|
-| `rename: "x"` | field, variant | use `"x"` as the key or tag value |
+| `rename: "x"` | field, case | use `"x"` as the key or tag value |
 | `rename_all: "camelCase"` | type | also `"snake_case"`, `"kebab-case"`, `"PascalCase"`, `"SCREAMING_SNAKE_CASE"` |
 | `skip` | field | never encoded or decoded; the field needs a default, which it has after decoding |
 | `default` | field | a missing key uses the field's default; the field needs one |
 | `flatten` | field | the fields of this struct appear at the outer level. Not together with `deny_unknown` |
-| `tag: "kind"` | enum | the tag key (default `"type"`) |
-| `untagged` | enum | no tag: a variant without fields is `null`, one with a positional field is its value, several are an array, and named fields are an object. Decoding tries each variant in order |
+| `tag: "kind"` | variant | the tag key (default `"type"`) |
+| `untagged` | variant | no tag: a case without fields is `null`, one with a positional field is its value, several are an array, and named fields are an object. Decoding tries each case in order |
 | `deny_unknown` | type | unknown keys are a decode error (by default they are ignored) |
 
 Written as `@data(rename: "x")` or in an attribute block: `@{ data: (rename: "x", default) }` ([15](https://github.com/tsootr/book/blob/main/15-metaprogramming.md#attributes)).
@@ -113,7 +113,7 @@ println("{settings.port} {settings.hosts}");
 
 ```tsootr fragment
 // declared in std/json
-enum Dialect { Strict, Json5 }
+variant Dialect { Strict, Json5 }
 ```
 
 `.Json5` also accepts comments (`//` and `/* */`), trailing commas, unquoted keys, single-quoted strings, hexadecimal numbers, a leading `+`, and `Infinity` and `NaN` (decoded only into `Float`). Encoding always writes strict JSON, which every JSON5 reader also accepts. Errors are the same `DecodeError`, with line and column. `config.load` reads `.json5` files this way ([config](config.md)).
@@ -126,7 +126,7 @@ For JSON whose shape isn't known in advance.
 
 ```tsootr fragment
 // declared in std/json
-enum Json { Null, Bool(Bool), Num(Float), Str(Str), Array(List<Json>), Object(Map<Str, Json>) }
+variant Json { Null, Bool(Bool), Num(Float), Str(Str), Array(List<Json>), Object(Map<Str, Json>) }
 ```
 
 `Num` holds a `Float`, so a number with more than about 16 significant digits loses precision in the dynamic value. Decode such data into a type with `Decimal` or `BigInt` fields instead, which reads the exact digits ([math](math.md#decimal)).
@@ -157,7 +157,7 @@ println(body["next"].is_null());
 ```tsootr fragment
 // declared in std/data; json.DecodeError is the same type
 @derive(Error, Eq, Debug)
-enum DecodeError {
+variant DecodeError {
     @{ msg: "invalid {format} at line {line}, column {column}: {reason}" }
     Syntax(format: Str, line: Int, column: Int, reason: Str),
 
@@ -170,8 +170,8 @@ enum DecodeError {
     @{ msg: "unknown key `{path}`" }
     UnknownKey(path: Str),
 
-    @{ msg: "unknown variant {value:?} at `{path}`" }
-    UnknownVariant(path: Str, value: Str),
+    @{ msg: "unknown case {value:?} at `{path}`" }
+    UnknownCase(path: Str, value: Str),
 }
 ```
 

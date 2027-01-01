@@ -129,7 +129,7 @@ println(try db.query<(Int, Int)>(sql"SELECT id, balance FROM accounts ORDER BY i
 | [`Uuid`](uuid.md) | `uuid` | `binary(16)` | `uuid` | `TEXT` |
 | `Json` (the dynamic value) or a `@derive(Data)` type with `sql: (json)` | `jsonb` | `json` | `json` (stored as text) | `TEXT` |
 | `Option<T>` | nullable column | nullable column | nullable column | nullable column |
-| `@repr(Int)` enum / enum without data | `integer` / `text` | `int` / `varchar(n)` | `int` / `varchar(n)` | `INTEGER` / `TEXT` |
+| `@repr(Int)` variant / variant without data | `integer` / `text` | `int` / `varchar(n)` | `int` / `varchar(n)` | `INTEGER` / `TEXT` |
 
 On MySQL and MariaDB, use `datetime(6)` for a `Time`, not `timestamp`: a MySQL `timestamp` can't hold dates after January 2038.
 
@@ -190,7 +190,7 @@ From the command line (*planned*): `tsootr db migrate`, `tsootr db new <name>`, 
 ```tsootr fragment
 // declared in std/sql
 @derive(Error, Debug)
-enum Error {                                     // sql.Error
+variant Error {                                     // sql.Error
     @{ msg: "no row found" }
     NotFound,
 
@@ -217,13 +217,13 @@ enum Error {                                     // sql.Error
 }
 ```
 
-The variants are the same for every database. `constraint` is the name of the constraint, or of the key on MySQL and MariaDB (`email`, without the table name that MySQL puts in front). `Database.code` is the server's own code: `"42601"` for a syntax error on PostgreSQL, `"1064"` on MySQL and MariaDB.
+The cases are the same for every database. `constraint` is the name of the constraint, or of the key on MySQL and MariaDB (`email`, without the table name that MySQL puts in front). `Database.code` is the server's own code: `"42601"` for a syntax error on PostgreSQL, `"1064"` on MySQL and MariaDB.
 
 `UniqueViolation` makes "already exists" easy to report without checking first:
 
 ```tsootr
 @derive(Error, Debug)
-enum UserError {
+variant UserError {
     @{ msg: "{email} is already registered" }
     Duplicate(email: Str),
 

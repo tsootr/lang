@@ -21,7 +21,7 @@ struct PaymentResponse {
 }
 
 @derive(Xml, Debug)
-enum PaymentStatus { Accepted, Declined, Pending }
+variant PaymentStatus { Accepted, Declined, Pending }
 
 val body = """
     <PaymentResponse id="p-81"><status>Accepted</status><Amount>12.50</Amount></PaymentResponse>
@@ -104,8 +104,8 @@ Template literals work as for HTML ([html](html.md)): the compiler parses the ma
 | `Str`, numbers, `Bool`, `Decimal` | text |
 | `Option<T>` | the element is left out for `none`; a missing element decodes as `none` |
 | `List<T>` | the element repeated once per item; `wrapper: "items"` puts them inside an `<items>` container |
-| enum without data | its variant name as text |
-| enum with data | an element named after the variant |
+| variant without data | its case name as text |
+| variant with data | an element named after the case |
 | `Time`, `Date`, `Duration` | ISO 8601 text |
 | `Bytes` | base64 text |
 
@@ -113,7 +113,7 @@ Template literals work as for HTML ([html](html.md)): the compiler parses the ma
 
 | Attribute | On | Effect |
 |---|---|---|
-| `rename: "x"` | type, field, variant | the element or attribute name |
+| `rename: "x"` | type, field, case | the element or attribute name |
 | `rename_all: "PascalCase"` | type | also `"camelCase"`, `"kebab-case"`, `"snake_case"` |
 | `attribute` | field | an XML attribute instead of a child element |
 | `text` | field | the element's text content (at most one field) |
@@ -165,7 +165,7 @@ Pass them as `options:` to any decoding function. DTDs (`<!DOCTYPE …>`) are re
 ```tsootr fragment
 // declared in std/xml
 @derive(Error, Debug)
-enum DecodeError {                                   // xml.DecodeError
+variant DecodeError {                                   // xml.DecodeError
     @{ msg: "invalid XML at line {line}, column {column}: {reason}" }
     Syntax(line: Int, column: Int, reason: Str),
 

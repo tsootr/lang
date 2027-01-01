@@ -124,7 +124,7 @@ An `Image` is a value: every operation returns a new image and leaves the origin
 
 ```tsootr fragment
 // declared in std/image
-enum Fit {
+variant Fit {
     Exact(width: Int, height: Int),                              // stretched to exactly this size
     Contain(width: Int, height: Int),                            // fits inside, keeping its proportions
     Cover(width: Int, height: Int, gravity: Gravity = .Center),  // fills the box, the excess is cropped
@@ -152,7 +152,7 @@ println([320, 640, 1280].map(fn(w) => img.resize(.Width(w)).height()));   // pro
 
 ```tsootr fragment
 // declared in std/image
-enum Output {
+variant Output {
     Jpeg(quality: Int = 85, progressive: Bool = true),
     Png(compression: Int = 6),                         // 0 (fastest) to 9 (smallest); always lossless
     WebP(quality: Int = 80, lossless: Bool = false),
@@ -217,7 +217,7 @@ fn variants(img: Image, widths: List<Int>) -> List<Bytes> {
 ```tsootr fragment
 // declared in std/image
 @derive(Error, Debug)
-enum ImageError {
+variant ImageError {
     @{ msg: "not a recognised image format" }
     UnknownFormat,
 

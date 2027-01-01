@@ -10,7 +10,7 @@ import std/wire/protobuf;          // only for Protocol Buffers
 
 No capability is needed: the module works on `Bytes` and streams ([io](io.md)).
 
-Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md) and [05](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md) for the types it encodes.
+Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/14-building-a-web-service.md) and [05](https://github.com/tsootr/book/blob/main/05-structs-and-variants.md) for the types it encodes.
 
 **When to use it instead of JSON:** JSON ([json](json.md)) is readable and accepted everywhere, which makes it right for public APIs. `std/wire` is smaller and much faster to read and write, keeps old data readable as types change (with a compatibility check in CI), and can read a single field of a large message without decoding the rest.
 
@@ -49,19 +49,19 @@ The data stores **numbers, not names**: each field is identified by its `@wire(n
 - Renaming a field or moving it in the declaration changes nothing in the data.
 - When a field is removed, its number goes into `reserved` on the type, so it can never be given to a new field that would misread old data. Using a reserved number is a compile error.
 
-Enum variants are numbered the same way:
+Variant cases are numbered the same way:
 
 ```tsootr
 @derive(Wire, Eq, Debug)
 @{ wire: (unknown: Unknown) }
-enum Payment {
+variant Payment {
     @wire(1) Card(last4: Str),
     @wire(2) Transfer(iban: Str),
-    @wire(3) Unknown,                       // receives variants added in newer versions
+    @wire(3) Unknown,                       // receives cases added in newer versions
 }
 ```
 
-The fields of a data-carrying variant are numbered in order from 1 unless they have their own `@wire(n)`.
+The fields of a data-carrying case are numbered in order from 1 unless they have their own `@wire(n)`.
 
 ## Functions
 
@@ -116,7 +116,7 @@ println(try revenue([wire.encode(event), wire.encode(event)]));
 | `List<T>`, `Set<T>` | length and items |
 | `Map<K, V>` | length and pairs |
 | struct with `@derive(Wire)` | a nested table |
-| enum with `@derive(Wire)` | the variant number, then its fields |
+| variant with `@derive(Wire)` | the case number, then its fields |
 | `Time`, `Duration` | nanoseconds as `Int` |
 | `Date` | days since 1970-01-01 |
 | [`Uuid`](uuid.md) | 16 bytes |
@@ -135,7 +135,7 @@ Data written by an old version must stay readable by a new one, and usually the 
 | widen an integer type: `Int8` → `Int16` → `Int32` → `Int`, and the same for unsigned types | yes |
 | any other type change | no |
 | add a required field (no default, not an `Option`) | no: old data can't provide it |
-| add an enum variant | yes, if old readers have an `unknown` variant to receive it; otherwise they fail with `UnknownVariant` |
+| add a variant case | yes, if old readers have an `unknown` case to receive it; otherwise they fail with `UnknownCase` |
 | reuse a number | never |
 
 ### The compatibility check
@@ -173,8 +173,8 @@ For systems written in other languages, `std/wire/protobuf` reads and writes the
 | `Option<T>` | `optional` |
 | `List<T>`, `Set<T>` | `repeated` |
 | `Map<K, V>` | `map` |
-| enum without data | `enum`; `unknown` receives unrecognised values |
-| enum with data | `oneof` |
+| variant without data | `enum`; `unknown` receives unrecognised values |
+| variant with data | `oneof` |
 | `Time`, `Duration` | `google.protobuf.Timestamp`, `google.protobuf.Duration` |
 
 - *Planned:* `tsootr gen proto api.proto` generates Tsootr types from a `.proto` file.
@@ -197,7 +197,7 @@ A message that claims a list of a billion items fails before any memory is alloc
 ```tsootr fragment
 // declared in std/wire
 @derive(Error, Debug)
-enum DecodeError {                                   // wire.DecodeError
+variant DecodeError {                                   // wire.DecodeError
     @{ msg: "message is truncated" }
     Truncated,
 
@@ -210,8 +210,8 @@ enum DecodeError {                                   // wire.DecodeError
     @{ msg: "missing required field `{path}`" }
     MissingField(path: Str),
 
-    @{ msg: "unknown variant {number} at `{path}`" }
-    UnknownVariant(path: Str, number: Int),
+    @{ msg: "unknown case {number} at `{path}`" }
+    UnknownCase(path: Str, number: Int),
 
     @{ msg: "invalid UTF-8 in `{path}`" }
     InvalidUtf8(path: Str),

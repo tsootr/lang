@@ -90,8 +90,8 @@ For application configuration that also reads environment variables and command-
 | `List<T>` | an array; a list of structs is an array of tables, `[[name]]` |
 | `Map<Str, V>` | a table |
 | `Option<T>` | the key is left out for `none`, and a missing key decodes as `none`: TOML has no `null` |
-| enum without data | its variant name as a string |
-| enum with data | a table with the tag key, as in JSON |
+| variant without data | its case name as a string |
+| variant with data | a table with the tag key, as in JSON |
 | `Duration` | a string: `"30s"`, `"1h30m"` |
 | dates and times, with or without a zone | decode into `Str`: `2026-03-01T09:00:00Z`. `Time` and `Date` follow with [`std/time`](time.md) |
 
@@ -101,7 +101,7 @@ All `data: (…)` attributes apply as described in [json](json.md#attributes).
 
 ```tsootr fragment
 // declared in std/toml
-enum Value {
+variant Value {
     Str(Str), Int(Int), Float(Float), Bool(Bool),
     // The text that is written: `2026-03-01T09:00:00Z`, `2026-03-01`.
     Time(Str), Date(Str), LocalDateTime(Str), LocalTime(Str),
@@ -141,13 +141,13 @@ struct Place { start: Int, end: Int }       // bytes of the text
 struct NotToml { at: Place, reason: Str }   // the error
 ```
 
-`Content` has the variants of `Value`, with `List<Placed>` for an array and `List<Entry>` for a table. The place of a `[table]` is its name, and that of a `[[table]]` its line.
+`Content` has the cases of `Value`, with `List<Placed>` for an array and `List<Entry>` for a table. The place of a `[table]` is its name, and that of a `[[table]]` its line.
 
 ## Errors
 
 ```tsootr fragment
 // declared in std/toml
-enum TomlError {                                     // toml.TomlError
+variant TomlError {                                     // toml.TomlError
     // invalid TOML at line 3, column 5: the key `pool` is defined twice
     Syntax(line: Int, column: Int, reason: Str),
 
@@ -160,8 +160,8 @@ enum TomlError {                                     // toml.TomlError
     // unknown key `pol`
     UnknownKey(path: Str),
 
-    // line 3: unknown variant "loud" for `level`
-    UnknownVariant(path: Str, line: Int, value: Str),
+    // line 3: unknown case "loud" for `level`
+    UnknownCase(path: Str, line: Int, value: Str),
 }
 ```
 

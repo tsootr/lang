@@ -200,7 +200,7 @@ Rounding throws away digits, and a rule must say which way to go. Laws, tax auth
 
 ```tsootr fragment
 // declared in std/math
-enum Rounding { HalfEven, HalfUp, HalfDown, Up, Down, Ceiling, Floor }
+variant Rounding { HalfEven, HalfUp, HalfDown, Up, Down, Ceiling, Floor }
 ```
 
 | Mode | Rule | 2.5 | 3.5 | -2.5 | 2.45 → 1 digit | 2.41 → 1 digit |
@@ -380,13 +380,13 @@ Integers and decimals are converted first: `stats.mean(orders.map(fn(o) => o.tot
 ```tsootr fragment
 // declared in std/math
 @derive(Error, Debug)
-enum ParseDecimalError {
+variant ParseDecimalError {
     @{ msg: "invalid decimal at position {pos}" }      Invalid(pos: Int),
     @{ msg: "decimal has more than {max} digits" }     TooLong(max: Int),
 }
 ```
 
-`ParseBigIntError` has the same variants, plus `BadRadix(radix: Int)`. `stats.EmptyInput` is a struct with no fields ("no values"). Overflow, division by zero and a `NAN` given to `stats` are bugs and panic ([08](https://github.com/tsootr/book/blob/main/08-errors.md)).
+`ParseBigIntError` has the same cases, plus `BadRadix(radix: Int)`. `stats.EmptyInput` is a struct with no fields ("no values"). Overflow, division by zero and a `NAN` given to `stats` are bugs and panic ([08](https://github.com/tsootr/book/blob/main/08-errors.md)).
 
 ## Testing
 

@@ -162,7 +162,7 @@ Ctrl-C during a prompt fails with `Cancelled`, which a command usually lets prop
 ```tsootr fragment
 // declared in std/term
 @derive(Error, Eq, Debug)
-enum PromptError {
+variant PromptError {
     @{ msg: "cannot ask {question:?}: standard input is not a terminal (pass the value as an option)" }
     NotInteractive(question: Str),
 

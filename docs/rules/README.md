@@ -30,7 +30,7 @@ How the text of a program is divided into statements, how things are named, and 
 - [R0112](R0112.md) An identifier has letters, digits and `_`
 - [R0113](R0113.md) The style of a name says what it names
 - [R0114](R0114.md) What a function declares is a variable
-- [R0115](R0115.md) Four variants and the tags of templates are in lower case
+- [R0115](R0115.md) Four cases and the tags of templates are in lower case
 - [R0116](R0116.md) A name that starts with `_` is unused on purpose
 - [R0117](R0117.md) `_` alone discards a value
 - [R0118](R0118.md) A reserved word isn't an identifier
@@ -126,7 +126,7 @@ What an expression gives, in which order its parts are computed, and how conditi
 - [R0224](R0224.md) An arm with a guard may not match
 - [R0225](R0225.md) An arm that can never run is an error
 - [R0226](R0226.md) The first arm that matches runs
-- [R0227](R0227.md) Variants in patterns need no enum name
+- [R0227](R0227.md) Cases in patterns need no variant name
 - [R0228](R0228.md) An arm has an expression or a block
 - [R0229](R0229.md) The arms of a `match` have one type
 
@@ -427,17 +427,17 @@ The types that a program declares, what they contain, and how methods belong to 
 - [R3149](R3149.md) `readonly`: other packages only read the fields
 - [R3150](R3150.md) `opaque`: other packages don't see the fields
 
-### Types / Enums
+### Types / Variants
 
-- [R0516](R0516.md) An enum has variants
-- [R0517](R0517.md) How a variant is written
-- [R0518](R0518.md) Only variants that exist can be named
-- [R0519](R0519.md) Variants have different names
-- [R0520](R0520.md) `@repr(Int)` stores each variant as a number
-- [R0521](R0521.md) The number of a variant
-- [R0522](R0522.md) Variants have different numbers
+- [R0516](R0516.md) A variant has cases
+- [R0517](R0517.md) How a case is written
+- [R0518](R0518.md) Only cases that exist can be named
+- [R0519](R0519.md) Cases have different names
+- [R0520](R0520.md) `@repr(Int)` stores each case as a number
+- [R0521](R0521.md) The number of a case
+- [R0522](R0522.md) Cases have different numbers
 - [R0523](R0523.md) Only `@repr(Int)` allows numbers
-- [R0524](R0524.md) A number can become a variant again
+- [R0524](R0524.md) A number can become a case again
 - [R0525](R0525.md) A type can't contain itself
 
 ### Types / Type aliases
@@ -457,8 +457,8 @@ The types that a program declares, what they contain, and how methods belong to 
 - [R0535](R0535.md) `Self` is the type of the block
 - [R0536](R0536.md) What the blocks of a type declare has different names
 - [R0537](R0537.md) Blocks for other type arguments are separate
-- [R0538](R0538.md) A variant's name isn't used again
-- [R0539](R0539.md) A method can have the name of a field or a variant
+- [R0538](R0538.md) A case's name isn't used again
+- [R0539](R0539.md) A method can have the name of a field or a case
 
 ### Types / Layout
 
@@ -470,7 +470,7 @@ The types that a program declares, what they contain, and how methods belong to 
 - [R0545](R0545.md) A packed field is used like every other
 - [R0546](R0546.md) The fields of a fixed layout have fixed layouts
 - [R0547](R0547.md) A struct with a fixed layout has no type parameters
-- [R0548](R0548.md) An enum has no fixed layout
+- [R0548](R0548.md) A variant has no fixed layout
 - [R0549](R0549.md) The size of a struct can't depend on itself
 - [R0550](R0550.md) The space between fields has no defined value
 - [R0551](R0551.md) Bytes can be viewed as values of a type
@@ -577,7 +577,7 @@ What a missing value is, how a function fails, and what its caller does about it
 - [R0709](R0709.md) `fail e` ends the function with an error
 - [R0710](R0710.md) An error is in the error set, or converts to one type of it
 - [R0711](R0711.md) The error set decides the open type arguments of an error
-- [R0712](R0712.md) `fail .Variant` finds the enum in the error set
+- [R0712](R0712.md) `fail .Case` finds the variant in the error set
 - [R0713](R0713.md) A function without `fails` can't fail
 - [R0714](R0714.md) A new type in `fails` of an `export` function breaks its users
 
@@ -625,7 +625,7 @@ What a missing value is, how a function fails, and what its caller does about it
 - [R0744](R0744.md) A field in `msg` can be shown
 - [R0745](R0745.md) `code` is a text without values
 - [R0746](R0746.md) The field of `source` is an error itself
-- [R0747](R0747.md) The attributes of an error stand on the struct or the variant
+- [R0747](R0747.md) The attributes of an error stand on the struct or the case
 - [R0748](R0748.md) The attributes of an error are checked
 - [R0749](R0749.md) `fails Error` accepts every error
 - [R0750](R0750.md) `context` says what the program was doing
@@ -930,7 +930,7 @@ What runs while a program is compiled: `comptime`, reflection, derives, attribut
 - [R1320](R1320.md) A `Type` can be compared and shown
 - [R1321](R1321.md) What a `Field` can tell
 - [R1322](R1322.md) `f.default()` gives the code of a default value
-- [R1323](R1323.md) What a `Variant` can tell
+- [R1323](R1323.md) What a `Case` can tell
 - [R1324](R1324.md) `doc()` gives the text of the documentation
 
 ### Compile time / Derives
@@ -1177,7 +1177,7 @@ When a value is destroyed, how a value can have several owners, and how a functi
 - [R2059](R2059.md) A pattern in a declaration counts as one variable
 - [R2004](R2004.md) `defer` takes part in the order
 - [R2005](R2005.md) A struct is destroyed before its fields
-- [R2060](R2060.md) A variant is destroyed before its fields
+- [R2060](R2060.md) A case is destroyed before its fields
 - [R2006](R2006.md) A list is destroyed from front to back
 - [R2061](R2061.md) Sets and maps are destroyed in the order of iteration
 - [R2007](R2007.md) A temporary value is destroyed after the call that uses it
@@ -1380,12 +1380,12 @@ The types and traits that the language itself knows, how their values are shown,
 
 - [R2222](R2222.md) `@derive` writes an implementation
 - [R2223](R2223.md) The derived `Debug` of a struct
-- [R2224](R2224.md) The derived `Debug` of an enum
+- [R2224](R2224.md) The derived `Debug` of a variant
 - [R2225](R2225.md) Values inside use their own `Debug`
-- [R2226](R2226.md) `Show` is derived only for an enum without data
+- [R2226](R2226.md) `Show` is derived only for a variant without data
 - [R2227](R2227.md) Every field implements the derived trait
 - [R2228](R2228.md) A derived `Default` uses the default of a field
-- [R2229](R2229.md) A derived `Default` of an enum
+- [R2229](R2229.md) A derived `Default` of a variant
 - [R2230](R2230.md) A derive doesn't bring the traits that it requires
 - [R2231](R2231.md) A generic type has a derived trait when its arguments have it
 - [R2232](R2232.md) A field of an associated type needs a bound
@@ -1884,7 +1884,7 @@ How `tsootr fmt` writes code ([R0102](R0102.md)). There are no options, and no c
 - [R3124](R3124.md) A blank line between two parts breaks a list
 - [R3125](R3125.md) The last argument can have the ends of the lines
 - [R3126](R3126.md) A tuple with one part keeps its comma
-- [R3127](R3127.md) Attributes and invariants break a struct or an enum
+- [R3127](R3127.md) Attributes and invariants break a struct or a variant
 - [R3128](R3128.md) The body of a declaration is always broken
 - [R3129](R3129.md) Another block is on one line if one statement is in it
 - [R3130](R3130.md) The branches of an `if` are all on one line, or none is

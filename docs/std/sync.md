@@ -42,7 +42,7 @@ Mutation always goes through a closure (`m.lock(fn(mut v) => …)`), so a lock c
 
 ## `SinglePtr<T>`
 
-A value stored on the heap with a single owner. Needed for recursive types (`enum Expr { Num(Int), Add(SinglePtr<Expr>, SinglePtr<Expr>) }`).
+A value stored on the heap with a single owner. Needed for recursive types (`variant Expr { Num(Int), Add(SinglePtr<Expr>, SinglePtr<Expr>) }`).
 
 | Signature | Description |
 |---|---|

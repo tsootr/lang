@@ -293,7 +293,7 @@ println(bytes.slice(0..3).to_hex());
 struct Utf8Error { at: Int }
 
 @derive(Error, Eq, Debug)
-enum ParseIntError {
+variant ParseIntError {
     @{ msg: "empty string" }
     Empty,
 
@@ -305,7 +305,7 @@ enum ParseIntError {
 }
 ```
 
-`ParseFloatError` and `ParseBoolError` have the variants `Empty` and `Invalid`.
+`ParseFloatError` and `ParseBoolError` have the cases `Empty` and `Invalid`.
 
 ## See also
 

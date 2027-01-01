@@ -109,7 +109,7 @@ A `Child` is a program that runs:
 |---|---|
 | `os.next_signal(kinds: List<Signal>) -> Signal with Process` | waits for the next of the listed signals |
 | `os.signals(kinds: List<Signal>) -> Receiver<Signal> with Process` | delivers the listed signals on a channel |
-| `enum Signal { Interrupt, Terminate, Hangup, User1, User2 }` | the signals a program can listen for: Ctrl-C, a request to stop, a lost terminal (often used for "reload"), two left to the program |
+| `variant Signal { Interrupt, Terminate, Hangup, User1, User2 }` | the signals a program can listen for: Ctrl-C, a request to stop, a lost terminal (often used for "reload"), two left to the program |
 
 ```tsootr no_run
 import std/os.{Signal};
@@ -148,7 +148,7 @@ The HTTP server already handles `Interrupt` and `Terminate` (graceful shutdown);
 ```tsootr fragment
 // declared in std/os
 @derive(Error, Debug)
-enum ProcessError {
+variant ProcessError {
     @{ msg: "program {program:?} not found" }
     NotFound(program: Str),
 

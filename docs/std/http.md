@@ -186,7 +186,7 @@ An error that a handler fails with becomes an `application/problem+json` body (R
 import std/http.{Problem, Request, Response, Router, TestClient};
 
 @derive(Error, Problem, Debug)
-enum OrderError {
+variant OrderError {
     @{ msg: "no order {id}", status: 404 } Missing(id: Int),
     @{ msg: "the disk is full" } NoSpace,
 }
@@ -208,7 +208,7 @@ println(app.get("/orders/1").text());
 
 ## `Status` and `Method`
 
-`Status` is an enum of every registered code (`Status.Ok`, `Status.Created`, `Status.NoContent`, `Status.BadRequest`, `Status.Unauthorized`, `Status.Forbidden`, `Status.NotFound`, `Status.Conflict`, `Status.UnprocessableEntity`, `Status.TooManyRequests`, `Status.InternalServerError`, `Status.ServiceUnavailable`, `Status.GatewayTimeout`, …) with `fn code(self) -> Int`, `Status.from_int(n: Int) -> Option<Status>`, `fn is_success(self) -> Bool`, `is_client_error`, `is_server_error`. `Method` is `Get`, `Head`, `Post`, `Put`, `Patch`, `Delete`, `Options`.
+`Status` is a variant of every registered code (`Status.Ok`, `Status.Created`, `Status.NoContent`, `Status.BadRequest`, `Status.Unauthorized`, `Status.Forbidden`, `Status.NotFound`, `Status.Conflict`, `Status.UnprocessableEntity`, `Status.TooManyRequests`, `Status.InternalServerError`, `Status.ServiceUnavailable`, `Status.GatewayTimeout`, …) with `fn code(self) -> Int`, `Status.from_int(n: Int) -> Option<Status>`, `fn is_success(self) -> Bool`, `is_client_error`, `is_server_error`. `Method` is `Get`, `Head`, `Post`, `Put`, `Patch`, `Delete`, `Options`.
 
 ## Middleware
 
@@ -395,7 +395,7 @@ The router performs the upgrade handshake. Middleware runs **before** it, so aut
 
 ```tsootr fragment
 // declared in std/http
-enum Message { Text(Str), Binary(Bytes) }
+variant Message { Text(Str), Binary(Bytes) }
 ```
 
 `fn text(self) -> Option<Str>` and `fn json<T: Data>(self) -> T fails WsError` read a message. Pings and pongs are answered automatically, and messages split into fragments are reassembled before `recv` returns them.
@@ -573,7 +573,7 @@ for r in net.requests() { println("{r.method} {r.url}"); }
 ```tsootr fragment
 // declared in std/http
 @derive(Error, Problem, Debug)
-enum BadRequest {
+variant BadRequest {
     @{ status: 400, msg: "missing path parameter {name}" }
     MissingParam(name: Str),
 
@@ -591,7 +591,7 @@ enum BadRequest {
 }
 
 @derive(Error, Debug)
-enum WsError {
+variant WsError {
     @{ msg: "connection closed ({code}): {reason}" }
     Closed(code: CloseCode, reason: Str),
 
@@ -609,7 +609,7 @@ enum WsError {
 }
 
 @derive(Error, Debug)
-enum Error {                                   // http.Error, for the client
+variant Error {                                   // http.Error, for the client
     @{ msg: "request to {url} failed: {cause}", source: cause }
     Connect(url: Str, cause: NetError),
 
@@ -678,7 +678,7 @@ For outgoing requests made by the code under test, use `FakeNet` ([net](net.md#t
 ## Design rationale
 
 - **A handler is a function.** No base class, no registration beyond the router: a handler takes a `Request` (or typed extractors) and returns a value or fails. Tests call it like any function, or call the whole router through `TestClient`.
-- **Errors become responses by derive.** Writing a status code by hand in every handler drifts from the error it describes. `@derive(Problem)` keeps the status next to the error variant, and `try` carries it to the router.
+- **Errors become responses by derive.** Writing a status code by hand in every handler drifts from the error it describes. `@derive(Problem)` keeps the status next to the error case, and `try` carries it to the router.
 - **One task per request, cancelled with the client.** Work the handler starts lives in the request's scope, so a client that disconnects or a deadline that passes stops the work instead of leaving it running.
 - **Safe defaults.** Body limits, timeouts, panic isolation, graceful shutdown and same-origin WebSockets are on without configuration; turning one off is a visible line of code.
 - **Each client has its own connections.** A pool that all clients share would be hidden global state: under `using Net = fake`, a request could get a connection that was opened with the real network.

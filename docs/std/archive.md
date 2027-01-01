@@ -128,7 +128,7 @@ fn export(req: Request) -> Response fails ApiError with Files {
 ```tsootr fragment
 // declared in std/archive
 @derive(Error, Debug)
-enum ArchiveError {
+variant ArchiveError {
     @{ msg: "not a recognised archive format" }
     UnknownFormat,
 

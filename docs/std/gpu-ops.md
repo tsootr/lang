@@ -87,7 +87,7 @@ The block layouts are byte-for-byte those of the GGUF model file format and of t
 | `ops.quantize(q: Queue, t: Tensor<Float32>, format: Quant) -> QTensor fails GpuError` | compresses a tensor: for tests and for converting models |
 | `fn dequantize(self, q: Queue) -> Tensor<Float32> fails GpuError` | the weights expanded to `Float32`, for checking or for operations without a compressed form |
 | `fn shape(self) -> List<Int>`, `fn format(self) -> Quant` | the shape of the weights it stands for; its compression format |
-| `fn blocks(self) -> Tensor<UInt8>` | the raw blocks as a byte tensor of shape `[rows, bytes per row]`, for custom kernels: tile kernels unpack them with bit operations ([19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#rules-and-operations)), thread kernels can see them as `@repr(packed)` block structs ([05](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md#memory-layout)) |
+| `fn blocks(self) -> Tensor<UInt8>` | the raw blocks as a byte tensor of shape `[rows, bytes per row]`, for custom kernels: tile kernels unpack them with bit operations ([19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#rules-and-operations)), thread kernels can see them as `@repr(packed)` block structs ([05](https://github.com/tsootr/book/blob/main/05-structs-and-variants.md#memory-layout)) |
 
 ## Operations
 
@@ -198,7 +198,7 @@ A complete, tested example with a small model is [examples/gpu/rmsnorm.tsr](http
 ```tsootr fragment
 // declared in std/gpu/ops
 @derive(Error, Debug)
-enum QuantError {
+variant QuantError {
     @{ msg: "{format:?} weights of shape {shape:?} need {expected} bytes, got {actual}" }
     SizeMismatch(format: Quant, shape: List<Int>, expected: Int, actual: Int),
     @{ msg: "{format:?} needs the last dimension to be a multiple of {block}" }

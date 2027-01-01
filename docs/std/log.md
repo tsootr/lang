@@ -63,9 +63,9 @@ Logging never fails: these functions have no `fails` clause, and a sink that can
 ```tsootr fragment
 // declared in std/log
 @derive(Show, Debug, Eq, Ord)
-enum Level { Trace, Debug, Info, Warn, Error }      // ordered: Trace < Debug < … < Error; `Show` gives the variant name
+variant Level { Trace, Debug, Info, Warn, Error }      // ordered: Trace < Debug < … < Error; `Show` gives the case name
 
-enum Field {
+variant Field {
     Null,
     Bool(Bool),
     Int(Int),
@@ -78,7 +78,7 @@ enum Field {
 }
 ```
 
-You rarely write `Field` by hand: the map literal in a logging call converts each value. `Bool`, the integer and float types, `Str`, `Time` and `Duration` become the matching variant; an `Error` becomes `Field.Error`; another `Data` value becomes `Field.Json`; any other `Show` value becomes `Field.Str` with its text.
+You rarely write `Field` by hand: the map literal in a logging call converts each value. `Bool`, the integer and float types, `Str`, `Time` and `Duration` become the matching case; an `Error` becomes `Field.Error`; another `Data` value becomes `Field.Json`; any other `Show` value becomes `Field.Str` with its text.
 
 ## Context fields
 
@@ -213,7 +213,7 @@ trait Sink: Send {
 
 ```tsootr fragment
 // declared in std/log
-enum Rotation {
+variant Rotation {
     Daily,                  // at midnight UTC, by the `Clock` of the sink
     Size(bytes: Int),       // before a write would make the file larger than `bytes`
 }
@@ -235,7 +235,7 @@ enum Rotation {
 ```tsootr fragment
 // declared in std/log
 @derive(Error, Debug)
-enum LogError {
+variant LogError {
     @{ msg: "{source}" }
     Fs(source: FsError),
 
@@ -247,7 +247,7 @@ enum LogError {
 }
 ```
 
-`try` converts `FsError` and `IoError` to the matching variant and any other error to `Other`, so a custom sink can call `try` on whatever it uses.
+`try` converts `FsError` and `IoError` to the matching case and any other error to `Other`, so a custom sink can call `try` on whatever it uses.
 
 ## Formatters
 
@@ -309,7 +309,7 @@ trait Processor: Send {
 }
 
 @derive(Eq, Debug)
-enum Keep { Keep, Drop }
+variant Keep { Keep, Drop }
 ```
 
 Processors run in the order they were added, and a dropped record goes to no processor or sink after that. There are no built-in processors yet: the context fields of `with_fields` and the span name already cover the most common needs.

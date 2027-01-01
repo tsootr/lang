@@ -1,10 +1,10 @@
 # `Option<T>` and `Result<T, E>`
 
-Two prelude enums for values that may be missing or may hold a failure.
+Two prelude variants for values that may be missing or may hold a failure.
 
 ```tsootr fragment
-enum Option<T> { some(T), none }
-enum Result<T, E> { ok(T), err(E) }
+variant Option<T> { some(T), none }
+variant Result<T, E> { ok(T), err(E) }
 ```
 
 - `Option<T>` is a value that may be absent: `map[k]`, `list.get(i)`, `s.find("x")`. A plain `T` is wrapped automatically where an `Option<T>` is expected, so `return user;` works in a function returning `Option<User>`. An `Option<T>` is copied implicitly when `T` is, like `Option<Int>` ([plain types](https://github.com/tsootr/book/blob/main/06-memory.md#plain-types)).
@@ -70,7 +70,7 @@ println("{taken} {slot}");
 |---|---|
 | `Result.of(f: fn() -> T fails E) -> Result<T, E>` | runs `f` and captures its outcome |
 | `fn get(own self) -> T fails E` | the value, or fails with the stored error |
-| `fn is_ok(self) -> Bool` / `fn is_err(self) -> Bool` | which variant the result is |
+| `fn is_ok(self) -> Bool` / `fn is_err(self) -> Bool` | which case the result is |
 | `fn ok(own self) -> Option<T>` / `fn err(own self) -> Option<E>` | the value or the error as an `Option`, dropping the other |
 | `fn map<U>(own self, f: fn(own T) -> U) -> Result<U, E>` | applies `f` to the value of `ok`; an `err` is unchanged |
 | `fn map_err<F>(own self, f: fn(own E) -> F) -> Result<T, F>` | applies `f` to the error of `err`; an `ok` is unchanged |

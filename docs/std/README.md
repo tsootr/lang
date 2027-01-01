@@ -87,7 +87,7 @@ Each module page has the same structure:
 | `fn parse<T: Parse>(self) -> T fails T.Error` | generic: `T` is chosen by the caller, `"42".parse<Int>()` |
 | `name: T = default` | an optional parameter, passed by name: `json.encode(x, pretty: true)` |
 
-Error types are shown as declarations with their `@{ msg: … }` attributes ([08](https://github.com/tsootr/book/blob/main/08-errors.md#designing-error-types)), so you can see the data each variant carries and the message it produces.
+Error types are shown as declarations with their `@{ msg: … }` attributes ([08](https://github.com/tsootr/book/blob/main/08-errors.md#designing-error-types)), so you can see the data each case carries and the message it produces.
 
 ## Stability
 

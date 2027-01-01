@@ -10,7 +10,7 @@ import std/config;
 import std/testing.{MapEnv};
 
 @derive(Show, Debug)
-enum LogLevel { Debug, Info, Warn }
+variant LogLevel { Debug, Info, Warn }
 
 @derive(Config, Debug)
 struct DbSettings {
@@ -63,12 +63,12 @@ A later source overrides an earlier one, setting by setting.
 | `config.load<T: Config>(file: Path) -> T fails ConfigError with Env, Fs` | all four sources; a missing file is an error |
 | `config.load<T: Config>() -> T fails ConfigError with Env` | defaults, environment and flags only |
 | `config.load_optional<T: Config>(file: Path) -> T fails ConfigError with Env, Fs` | like `load`, but a missing file is skipped |
-| `config.from_str<T: Config>(text: Str, format: Format) -> T fails ConfigError` | parse given text; useful in tests. `enum Format { Toml, Yaml, Json, Json5 }` |
+| `config.from_str<T: Config>(text: Str, format: Format) -> T fails ConfigError` | parse given text; useful in tests. `variant Format { Toml, Yaml, Json, Json5 }` |
 | `config.help<T: Config>() -> Str` | a help text listing every setting, its source names, type and default |
 
 ## The `Config` derive
 
-Field types can be any type that implements `Parse` (numbers, `Bool`, `Str`, `Duration`, `Path`, `IpAddr`, enums without data), `List<T>` (comma-separated in the environment), `Option<T>`, or another `@derive(Config)` struct for a section.
+Field types can be any type that implements `Parse` (numbers, `Bool`, `Str`, `Duration`, `Path`, `IpAddr`, variants without data), `List<T>` (comma-separated in the environment), `Option<T>`, or another `@derive(Config)` struct for a section.
 
 | Attribute (on a field) | Effect |
 |---|---|
@@ -88,7 +88,7 @@ All problems are collected and reported together, not one at a time:
 ```tsootr fragment
 // declared in std/config
 @derive(Error, Debug)
-enum ConfigError {
+variant ConfigError {
     @{ msg: "missing required setting {name} (set {env} or --{flag})" }
     Missing(name: Str, env: Str, flag: Str),
 
