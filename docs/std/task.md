@@ -18,7 +18,7 @@ println("{page} in {Time.now() - started}");
 // Output: user + orders in 100ms
 ```
 
-Guide: [13 — Concurrency](https://github.com/tsootr/book/blob/main/13-concurrency.md). The exact rules are in [concurrency](../reference/tasks.md).
+Guide: [13 — Concurrency](https://github.com/tsootr/book/blob/main/13-concurrency.md). The exact rules are in [concurrency](../reference/README.md#tasks).
 
 The rules in brief: `spawn` is only allowed inside a `scope` (or with a `Spawner`), the scope doesn't end until all its tasks have finished, and a failure or panic in one task cancels the others.
 
@@ -32,7 +32,7 @@ What `spawn expr` returns: a handle to a running task whose result is a `T` or a
 | `fn cancel(own self) -> ()` | asks the task to stop at its next suspension point; the handle is used up, so the task can't be joined afterwards |
 | `fn is_done(self) -> Bool` | whether the task has finished, without waiting |
 
-A task that is never joined still runs to the end of the scope. If it fails and nobody joins it, the scope cancels the others and re-raises the failure. The exact rule for the types of these errors is in [concurrency](../reference/tasks.md#when-a-task-fails).
+A task that is never joined still runs to the end of the scope. If it fails and nobody joins it, the scope cancels the others and re-raises the failure. The exact rule for the types of these errors is in [concurrency](../reference/L0070.md).
 
 ## `Spawner`
 
@@ -175,8 +175,8 @@ println("stopped");
 ## See also
 
 - [sync](sync.md) for shared state: `SyncSharedPtr`, `Mutex`, `Atomic`, `WorkQueue`.
-- [13](https://github.com/tsootr/book/blob/main/13-concurrency.md) for the guide, and [concurrency](../reference/tasks.md) for the exact rules.
-- [runtime](../reference/runtime.md#tasks) for how tasks are scheduled.
+- [13](https://github.com/tsootr/book/blob/main/13-concurrency.md) for the guide, and [concurrency](../reference/README.md#tasks) for the exact rules.
+- [runtime](../reference/L0108.md) for how tasks are scheduled.
 
 ## Design rationale
 

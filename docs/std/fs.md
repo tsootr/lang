@@ -193,7 +193,7 @@ trait FileHandle: Send {
 }
 ```
 
-`SystemFs` is the file system of the computer, which `main` starts with. Only `main` and `@integration` tests can name it ([capabilities](../reference/capabilities.md#the-rights-of-a-program)).
+`SystemFs` is the file system of the computer, which `main` starts with. Only `main` and `@integration` tests can name it ([capabilities](../reference/L0067.md)).
 
 ## Testing
 

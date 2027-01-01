@@ -154,7 +154,7 @@ The drivers are part of the operating system or the vendor's driver package, loa
 
 - `TSOOTR_TRACE=gpu` prints each launch, copy and wait with its duration.
 - The `Metrics` capability receives `gpu_memory_used_bytes`, `gpu_kernel_seconds` (a histogram per kernel) and `gpu_queue_wait_seconds` ([metrics](metrics.md)).
-- `tsootr gpu info` lists the devices, backends, features and drivers the program would see ([CLI](../reference/tool.md)).
+- `tsootr gpu info` lists the devices, backends, features and drivers the program would see ([CLI](../reference/README.md#the-tool)).
 
 ## Errors
 

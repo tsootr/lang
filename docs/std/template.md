@@ -63,7 +63,7 @@ A mistake in the text is a compile error at its place in the literal:
 val home = route"/my home";   // ERROR: a route has no spaces
 ```
 
-Guide: [15 — Metaprogramming](https://github.com/tsootr/book/blob/main/15-metaprogramming.md#template-literals). Exact rules: [template literals](../reference/compile-time.md#template-literals).
+Guide: [15 — Metaprogramming](https://github.com/tsootr/book/blob/main/15-metaprogramming.md#template-literals). Exact rules: [template literals](../reference/L0077.md).
 
 ## `TemplateFormat`
 
@@ -92,7 +92,7 @@ A format that must treat numbers and text differently, as `sql` does, implements
 | Field | Description |
 |---|---|
 | `at: Int` | where the value goes: before the byte of `text` with this number. Two values next to each other have the same place |
-| `ty: Type` | the type of the value ([reflection](../reference/compile-time.md#types-as-values)) |
+| `ty: Type` | the type of the value ([reflection](../reference/L0074.md)) |
 | `spec: Str` | the format specifier, without its `:`; empty when there is none |
 
 ## `TemplateError`

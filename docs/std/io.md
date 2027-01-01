@@ -140,7 +140,7 @@ using Stdio = Shout { to: SystemStdio } {
 // Output: QUIET
 ```
 
-`SystemStdio` is the implementation that `main` starts with. Only `main` and `@integration` tests can name it ([capabilities](../reference/capabilities.md#the-rights-of-a-program)).
+`SystemStdio` is the implementation that `main` starts with. Only `main` and `@integration` tests can name it ([capabilities](../reference/L0067.md)).
 
 ## Terminals
 

@@ -63,6 +63,7 @@ The examples are tests: every compiler of Tsootr has to agree with them. The lin
 | `tsootr` | it compiles, runs, and writes what stands behind `// Output:` |
 | `tsootr compile_fail E0303` | it is refused with this error |
 | `tsootr no_run` | it compiles, and has no end |
+| `tsootr fragment` | a part of a program: only its form is checked |
 
 A block with `text` isn't compiled. Where a program needs several files, the line `-- src/main.tsr` begins each of them.
 

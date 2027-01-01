@@ -6,7 +6,7 @@ How a page is built, and what of it is binding, is in the [conventions](../conve
 
 ## Names
 
-How the text of a program is divided into statements, how things are named, and where a name can be used. The [reference](../reference/names.md) explains these rules with examples. Which tokens and forms exist is in the [grammar](../reference/grammar.md).
+How the text of a program is divided into statements, how things are named, and where a name can be used. The [reference](../reference/README.md#names) explains these rules with examples. Which tokens and forms exist is in the [grammar](../reference/README.md#grammar).
 
 ### Names / Source files
 
@@ -81,7 +81,7 @@ How the text of a program is divided into statements, how things are named, and 
 
 ## Expressions
 
-What an expression gives, in which order its parts are computed, and how conditions, patterns and loops work. The [reference](../reference/expressions.md) explains these rules with examples. The operators are in [literals, numbers and operators](#numbers-and-operators).
+What an expression gives, in which order its parts are computed, and how conditions, patterns and loops work. The [reference](../reference/README.md#expressions) explains these rules with examples. The operators are in [literals, numbers and operators](#numbers-and-operators).
 
 ### Expressions / Values
 
@@ -199,7 +199,7 @@ What an expression gives, in which order its parts are computed, and how conditi
 
 ## Memory
 
-Who owns a value, when it is copied or moved, and who may use it meanwhile. The [reference](../reference/memory.md) explains these rules with examples. What happens at the end of a value is in [the life of a value](#life-of-a-value).
+Who owns a value, when it is copied or moved, and who may use it meanwhile. The [reference](../reference/README.md#memory) explains these rules with examples. What happens at the end of a value is in [the life of a value](#life-of-a-value).
 
 Three words are used in many rules:
 
@@ -312,7 +312,7 @@ Three words are used in many rules:
 
 ## Functions
 
-How functions are declared and called, and what a closure does with the variables around it. The [reference](../reference/functions.md) explains these rules with examples. How a parameter borrows or takes its argument is in [owning and borrowing](#memory--parameters).
+How functions are declared and called, and what a closure does with the variables around it. The [reference](../reference/README.md#functions) explains these rules with examples. How a parameter borrows or takes its argument is in [owning and borrowing](#memory--parameters).
 
 ### Functions / Declarations
 
@@ -405,7 +405,7 @@ How functions are declared and called, and what a closure does with the variable
 
 ## Types
 
-The types that a program declares, what they contain, and how methods belong to them. The [reference](../reference/types.md) explains these rules with examples. What a type can do through traits is in [traits](#traits), and type parameters are in [generics](#generics).
+The types that a program declares, what they contain, and how methods belong to them. The [reference](../reference/README.md#types) explains these rules with examples. What a type can do through traits is in [traits](#traits), and type parameters are in [generics](#generics).
 
 ### Types / Structs
 
@@ -475,7 +475,7 @@ The types that a program declares, what they contain, and how methods belong to 
 
 ## Traits
 
-What a trait declares, how a type implements it, which method a call runs, and traits as types. The [reference](../reference/traits.md) explains these rules with examples. Bounds and type parameters are in [generics](#generics), and the traits of the language in [built-in types](#built-in-types).
+What a trait declares, how a type implements it, which method a call runs, and traits as types. The [reference](../reference/README.md#traits) explains these rules with examples. Bounds and type parameters are in [generics](#generics), and the traits of the language in [built-in types](#built-in-types).
 
 ### Traits / Declaring a trait
 
@@ -557,7 +557,7 @@ What a trait declares, how a type implements it, which method a call runs, and t
 
 ## Errors
 
-What a missing value is, how a function fails, and what its caller does about it. The [reference](../reference/errors.md) explains these rules with examples.
+What a missing value is, how a function fails, and what its caller does about it. The [reference](../reference/README.md#errors) explains these rules with examples.
 
 ### Errors / Optional values
 
@@ -648,7 +648,7 @@ What a missing value is, how a function fails, and what its caller does about it
 
 ## Tasks
 
-How parts of a program run at the same time, what they share, and how they end. The [reference](../reference/tasks.md) explains these rules with examples. The functions and types are in [std/task](../std/task.md) and [std/sync](../std/sync.md).
+How parts of a program run at the same time, what they share, and how they end. The [reference](../reference/README.md#tasks) explains these rules with examples. The functions and types are in [std/task](../std/task.md) and [std/sync](../std/sync.md).
 
 ### Tasks / Tasks and scopes
 
@@ -757,7 +757,7 @@ How parts of a program run at the same time, what they share, and how they end. 
 
 ## Capabilities
 
-What code may do outside the program, and who allows it. The [reference](../reference/capabilities.md) explains these rules with examples.
+What code may do outside the program, and who allows it. The [reference](../reference/README.md#capabilities) explains these rules with examples.
 
 ### Capabilities / Declaring
 
@@ -828,7 +828,7 @@ What code may do outside the program, and who allows it. The [reference](../refe
 
 ## Modules
 
-How a program is divided into files, modules and packages, and what each can see of the others. The [reference](../reference/modules.md) explains these rules with examples.
+How a program is divided into files, modules and packages, and what each can see of the others. The [reference](../reference/README.md#modules) explains these rules with examples.
 
 ### Modules / Modules
 
@@ -897,7 +897,7 @@ How a program is divided into files, modules and packages, and what each can see
 
 ## Compile time
 
-What runs while a program is compiled: `comptime`, reflection, derives, attributes and template literals. The [reference](../reference/compile-time.md) explains these rules with examples.
+What runs while a program is compiled: `comptime`, reflection, derives, attributes and template literals. The [reference](../reference/README.md#compile-time) explains these rules with examples.
 
 ### Compile time / `comptime`
 
@@ -986,7 +986,7 @@ What runs while a program is compiled: `comptime`, reflection, derives, attribut
 
 ## Contracts
 
-What has to be true when a function is called, when it returns, and for every value of a type. The [reference](../reference/contracts.md) explains these rules with examples.
+What has to be true when a function is called, when it returns, and for every value of a type. The [reference](../reference/README.md#contracts) explains these rules with examples.
 
 ### Contracts / Declaring a contract
 
@@ -1060,7 +1060,7 @@ These rules hold for contracts, for the clauses `requires` and `ensures`, and fo
 
 ## System layer
 
-Code that uses addresses, exact layouts and instructions of the processor: the runtime, drivers and kernels. The [reference](../reference/system-layer.md) explains these rules with examples. Programs without an operating system are in [their own page](#programs-without-a-system), and calls of C in [another](#calling-c).
+Code that uses addresses, exact layouts and instructions of the processor: the runtime, drivers and kernels. The [reference](../reference/README.md#system-layer) explains these rules with examples. Programs without an operating system are in [their own page](#programs-without-a-system), and calls of C in [another](#calling-c).
 
 `std/sys` isn't frozen, and can change with every version. The marks of system code are.
 
@@ -1163,7 +1163,7 @@ Ordinary code relies on these rules. They hold when a `@system` block ends, also
 
 ## Life of a value
 
-When a value is destroyed, how a value can have several owners, and how a function promises not to ask for memory. The [reference](../reference/memory.md#destruction) explains these rules with examples. The words *plain*, *copied implicitly* and *needs ownership* are those of [owning and borrowing](#memory).
+When a value is destroyed, how a value can have several owners, and how a function promises not to ask for memory. The [reference](../reference/L0045.md) explains these rules with examples. The words *plain*, *copied implicitly* and *needs ownership* are those of [owning and borrowing](#memory).
 
 ### Life of a value / Destruction
 
@@ -1248,7 +1248,7 @@ These three are called *wrappers* here.
 
 ## Numbers and operators
 
-What a literal is, how numbers are converted and computed, and what each operator does. The [reference](../reference/operators.md) explains these rules with examples and tables. The number types and their sizes are in [built-in types](#built-in-types).
+What a literal is, how numbers are converted and computed, and what each operator does. The [reference](../reference/README.md#numbers-and-operators) explains these rules with examples and tables. The number types and their sizes are in [built-in types](#built-in-types).
 
 ### Numbers and operators / Literals
 
@@ -1337,7 +1337,7 @@ What a literal is, how numbers are converted and computed, and what each operato
 
 ## Built-in types
 
-The types and traits that the language itself knows, how their values are shown, and what a derive writes. The [reference](../reference/built-in-types.md) explains these rules with examples. The methods of each type are in the [standard library](../std/README.md).
+The types and traits that the language itself knows, how their values are shown, and what a derive writes. The [reference](../reference/README.md#built-in-types) explains these rules with examples. The methods of each type are in the [standard library](../std/README.md).
 
 ### Built-in types / Types
 
@@ -1388,7 +1388,7 @@ The types and traits that the language itself knows, how their values are shown,
 
 ## Generics
 
-Type parameters, what they can do, how their types are found, and lengths. The [reference](../reference/generics.md) explains these rules with examples.
+Type parameters, what they can do, how their types are found, and lengths. The [reference](../reference/README.md#generics) explains these rules with examples.
 
 ### Generics / Type parameters
 
@@ -1444,7 +1444,7 @@ Type parameters, what they can do, how their types are found, and lengths. The [
 
 ## Tests
 
-How a package tests itself: `test`, assertions, tables, properties and snapshots. The [reference](../reference/tests.md) explains these rules with examples. The functions are in [std/testing](../std/testing.md).
+How a package tests itself: `test`, assertions, tables, properties and snapshots. The [reference](../reference/README.md#tests) explains these rules with examples. The functions are in [std/testing](../std/testing.md).
 
 ### Tests / Declaring a test
 
@@ -1522,7 +1522,7 @@ How a package tests itself: `test`, assertions, tables, properties and snapshots
 
 ## Calling C
 
-How a package calls functions of a C library. The [reference](../reference/calling-c.md) explains these rules with examples, and [std/interop](../std/interop.md) has the types for text and objects of C. This part isn't frozen, and can change with every version.
+How a package calls functions of a C library. The [reference](../reference/README.md#calling-c) explains these rules with examples, and [std/interop](../std/interop.md) has the types for text and objects of C. This part isn't frozen, and can change with every version.
 
 ### Calling C / Declarations
 
@@ -1580,7 +1580,7 @@ The author of the package makes sure of these.
 
 ## Programs without a system
 
-What a kernel, a boot loader or the program of a small device can use, and what it supplies itself. The [reference](../reference/programs-without-a-system.md) explains these rules with examples. The target isn't frozen, and can change with every version.
+What a kernel, a boot loader or the program of a small device can use, and what it supplies itself. The [reference](../reference/README.md#programs-without-a-system) explains these rules with examples. The target isn't frozen, and can change with every version.
 
 ### Programs without a system / The image
 
@@ -1656,7 +1656,7 @@ What a kernel, a boot loader or the program of a small device can use, and what 
 
 ## Grammar
 
-How the text of a program is read: comments, literals, words, and forms that could mean two things. The [grammar](../reference/grammar.md) itself is a page of the reference. How statements end and what an identifier is, is in [names](#names).
+How the text of a program is read: comments, literals, words, and forms that could mean two things. The [grammar](../reference/README.md#grammar) itself is a page of the reference. How statements end and what an identifier is, is in [names](#names).
 
 ### Grammar / The text
 
@@ -1724,7 +1724,7 @@ How the text of a program is read: comments, literals, words, and forms that cou
 
 ## Runtime
 
-What every program contains: tasks, memory and panics while it runs. The [reference](../reference/runtime.md) explains it. How the runtime does this isn't fixed and can change with every version. In which order values are destroyed is in [the life of a value](#life-of-a-value).
+What every program contains: tasks, memory and panics while it runs. The [reference](../reference/README.md#runtime) explains it. How the runtime does this isn't fixed and can change with every version. In which order values are destroyed is in [the life of a value](#life-of-a-value).
 
 ### Runtime / Tasks
 
@@ -1746,7 +1746,7 @@ What every program contains: tasks, memory and panics while it runs. The [refere
 
 ## The tool
 
-What `tsootr.toml` says and what the commands do. The [reference](../reference/tool.md) lists the commands. They aren't frozen, and can change with every version; the format of `tsootr.toml` is.
+What `tsootr.toml` says and what the commands do. The [reference](../reference/README.md#the-tool) lists the commands. They aren't frozen, and can change with every version; the format of `tsootr.toml` is.
 
 ### The tool / `tsootr.toml`
 

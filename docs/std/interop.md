@@ -20,7 +20,7 @@ pub fn temp_dir() -> Str with Env {
 }
 ```
 
-Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#when-c-is-still-needed). The exact rules are in [calling C](../reference/calling-c.md).
+Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#when-c-is-still-needed). The exact rules are in [calling C](../reference/README.md#calling-c).
 
 ## Which type to use
 
@@ -101,7 +101,7 @@ The interpreter can't call C, so `tsootr test` compiles the tests of code that d
 
 ## See also
 
-[str](str.md) for `Bytes` and `BytesBuilder` · [calling C](../reference/calling-c.md) for the rules · [compress](compress.md) for compression without C.
+[str](str.md) for `Bytes` and `BytesBuilder` · [calling C](../reference/README.md#calling-c) for the rules · [compress](compress.md) for compression without C.
 
 ## Design rationale
 

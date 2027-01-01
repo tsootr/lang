@@ -45,7 +45,7 @@ Guide: [09 — Traits and generics](https://github.com/tsootr/book/blob/main/09-
 
 ## `Hasher` and the `Hash` trait
 
-The `Hash` trait's one method feeds a value into a `Hasher` ([built-in types](../reference/built-in-types.md#core-traits)). Values that are `==` must feed the same data. A derived `Hash` feeds each field in order; a hand-written one feeds exactly what `eq` compares ([hash.tsr](https://github.com/tsootr/examples/blob/main/traits/hash.tsr)):
+The `Hash` trait's one method feeds a value into a `Hasher` ([built-in types](../reference/L0104.md)). Values that are `==` must feed the same data. A derived `Hash` feeds each field in order; a hand-written one feeds exactly what `eq` compares ([hash.tsr](https://github.com/tsootr/examples/blob/main/traits/hash.tsr)):
 
 ```tsootr
 struct Email { text: Str }
@@ -110,7 +110,7 @@ test "crc32c of a known input" {
 
 - [crypto](crypto.md) for hashes that resist forgery (`sha256`, `blake3`) and for MACs.
 - [map](map.md) and [set](set.md), which use `Hash`.
-- [built-in types](../reference/built-in-types.md#core-traits) for the `Hash` and `Eq` rules.
+- [built-in types](../reference/L0104.md) for the `Hash` and `Eq` rules.
 
 ## Design rationale
 

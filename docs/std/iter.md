@@ -2,7 +2,7 @@
 
 An *iterator* produces values one at a time: each call to `next()` returns the next value, or `none` when it is finished. Iterators are **lazy**: a chain like `xs.iter().map(…).filter(…)` does no work until something consumes it (`count`, `sum`, `collect`, a `for` loop), and it builds no intermediate list.
 
-The `Iterator` and `Iterable` traits are in the prelude ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md), [built-in types](../reference/built-in-types.md#core-traits), example [iterator.tsr](https://github.com/tsootr/examples/blob/main/traits/iterator.tsr)).
+The `Iterator` and `Iterable` traits are in the prelude ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md), [built-in types](../reference/L0104.md), example [iterator.tsr](https://github.com/tsootr/examples/blob/main/traits/iterator.tsr)).
 
 ```tsootr
 # val log_lines = ["12:00 INFO: started", "12:01 ERROR: disk full", "12:02 ERROR: retrying"];

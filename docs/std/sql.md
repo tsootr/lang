@@ -51,7 +51,7 @@ A query is written as a `sql"…"` **template literal**. Each `{value}` becomes 
 | a fragment | `val filter = sql"AND active"; sql"SELECT … WHERE org = {org} {filter}"` |
 | raw text (rarely needed) | `sql.raw(text)` is flagged by the lint `raw-sql` |
 
-With `tsootr build --check-sql`, the compiler checks every query against the database schema (from a dev database or a schema file): table and column names, parameter types and result types ([CLI](../reference/tool.md)).
+With `tsootr build --check-sql`, the compiler checks every query against the database schema (from a dev database or a schema file): table and column names, parameter types and result types ([CLI](../reference/README.md#the-tool)).
 
 ## Connecting
 
@@ -181,7 +181,7 @@ Migrations are SQL files in `migrations/`, named `0001_create_users.sql`, `0002_
 | `sql.migrate(db: Db, dir: Path = "migrations") -> List<Str> fails sql.Error, FsError with Fs` | applies the pending migrations, returns their names |
 | `sql.embedded_migrations()` | the files of `migrations/`, embedded in the binary at compile time; pass instead of `dir` |
 
-From the command line (*planned*): `tsootr db migrate`, `tsootr db new <name>`, `tsootr db status` ([CLI](../reference/tool.md)).
+From the command line (*planned*): `tsootr db migrate`, `tsootr db new <name>`, `tsootr db status` ([CLI](../reference/README.md#the-tool)).
 
 **On MySQL and MariaDB, a failed migration can leave part of its changes behind.** Statements such as `CREATE TABLE` and `ALTER TABLE` commit at once on these servers and can't be rolled back. Put one schema change in each file, so there is no "half done". For these two databases, `_migrations` records each file before it runs and marks it complete afterwards. If a file stops partway, the next `sql.migrate` fails and names it instead of running it a second time: repair the schema by hand, then mark the file with `tsootr db migrate --resolved <name>`.
 

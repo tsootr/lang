@@ -123,7 +123,7 @@ test "PORT overrides the default" {
 
 - [toml](toml.md), [yaml](yaml.md) and [json](json.md) for the file formats.
 - [cli](cli.md) for programs with subcommands.
-- [os](os.md) for reading single environment variables, and [contracts](../reference/contracts.md) for `validate`.
+- [os](os.md) for reading single environment variables, and [contracts](../reference/README.md#contracts) for `validate`.
 
 ## Design rationale
 

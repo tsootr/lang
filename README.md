@@ -59,7 +59,7 @@ The example is the lint `unread-variable`.
 
 The example is `while`.
 
-1. **The rules**, as above, and the [grammar](docs/reference/grammar.md) ([R0252](docs/rules/R0252.md) and [R0254](docs/rules/R0254.md)).
+1. **The rules**, as above, and the [grammar](docs/reference/README.md#grammar) ([R0252](docs/rules/R0252.md) and [R0254](docs/rules/R0254.md)).
 2. **The syntax:** its words in [token.tsr](src/syntax/token.tsr), its node in [node.tsr](src/syntax/node.tsr), and how it is read in the file beside it with similar forms, here [control.tsr](src/syntax/control.tsr). A form that contains itself is read through `nested`, so that its depth has a limit. `tsootr fmt` needs to know its layout: a row in `shape` of [layout.tsr](src/fmt/layout.tsr).
 3. **The two variants:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view_expressions.tsr](src/syntax/view_expressions.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr).
 4. **The errors of the compiler** now name every place that has to decide something: its type in `check`, its parts in `typed.tsr`, and its steps in `lower`. A form that SIR can already say needs nothing after that. `while` is made of blocks, so `lir` and `x64` didn't change, and in `own` only the words of an error.

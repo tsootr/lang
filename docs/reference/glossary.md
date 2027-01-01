@@ -82,7 +82,7 @@
 
 **Suspension point.** An operation that may park the current task: waiting for a GPU, I/O, channel operations, `join`, `sleep`, lock acquisition, `check_cancel()`.
 
-**System code.** Code that uses memory addresses or instructions of the processor directly, which the compiler can't check completely. It is marked with `@system`. See [the system layer](system-layer.md).
+**System code.** Code that uses memory addresses or instructions of the processor directly, which the compiler can't check completely. It is marked with `@system`. See [the system layer](README.md#system-layer).
 
 **Task.** A lightweight unit of concurrent execution, scheduled M:N onto OS threads.
 

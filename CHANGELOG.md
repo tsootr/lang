@@ -20,7 +20,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 - Each rule and each error has a page of its own ([rules](docs/rules/README.md), [errors](docs/errors/README.md)), with its examples. The [conventions](docs/conventions.md) say what of a page is binding. `tsootr explain` prints both, as in `tsootr explain R0326`.
 - The [layout of `tsootr fmt`](docs/rules/README.md#layout) has rules.
-- `tsootr build --release` makes a [release build](docs/reference/tool.md#building), which checks no [contract](docs/rules/README.md#contracts--checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.
+- `tsootr build --release` makes a [release build](docs/reference/L0114.md), which checks no [contract](docs/rules/README.md#contracts--checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.
 - The capability `Programs` of [std/os](docs/std/os.md#other-programs-command-capability-programs) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
 - `fs.set_executable`, and `executable` in `Metadata`.
 - The [standard library](std/README.md) and its [pages](docs/std/README.md) are in the repository `lang`.

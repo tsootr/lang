@@ -58,10 +58,10 @@ Models store numbers with fewer bits than `Float32` to save memory and memory ba
 
 | Type | Bits | Range and precision | Use |
 |---|---|---|---|
-| `Float16` ([built-in types](../reference/built-in-types.md#overview)) | 16 | ±65504, about 3 decimal digits | activations, weights |
-| `BFloat16` ([built-in types](../reference/built-in-types.md#overview)) | 16 | the range of `Float32`, about 2 decimal digits | activations, weights |
-| `F8E4M3` ([built-in types](../reference/built-in-types.md#overview)) | 8 | ±448, about 1 decimal digit | weights, KV cache |
-| `F8E5M2` ([built-in types](../reference/built-in-types.md#overview)) | 8 | ±57344, less precise | gradients, some KV caches |
+| `Float16` ([built-in types](../reference/L0103.md)) | 16 | ±65504, about 3 decimal digits | activations, weights |
+| `BFloat16` ([built-in types](../reference/L0103.md)) | 16 | the range of `Float32`, about 2 decimal digits | activations, weights |
+| `F8E4M3` ([built-in types](../reference/L0103.md)) | 8 | ±448, about 1 decimal digit | weights, KV cache |
+| `F8E5M2` ([built-in types](../reference/L0103.md)) | 8 | ±57344, less precise | gradients, some KV caches |
 
 `F8E4M3` and `F8E5M2` are storage types: they convert to and from `Float32` (`F8E4M3.from_f32(x)`, `v.to_f32()`), and arithmetic converts them first, except on GPUs with the `Fp8` feature, where matrix products use them directly.
 

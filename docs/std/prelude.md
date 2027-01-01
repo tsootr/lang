@@ -8,7 +8,7 @@ Guide: [10 — Import rules](https://github.com/tsootr/book/blob/main/10-modules
 
 | Group | Types | Page |
 |---|---|---|
-| numbers, `Bool`, `Char`, `()`, `Never` | `Int`, `Int8` … `Int128`, `UInt`, `UInt8` (`Byte`) … `UInt128`, `Float`, `Float32`, `Float16`, `BFloat16`, `F8E4M3`, `F8E5M2` | [built-in types](../reference/built-in-types.md#overview); their methods: [math](math.md#integers) |
+| numbers, `Bool`, `Char`, `()`, `Never` | `Int`, `Int8` … `Int128`, `UInt`, `UInt8` (`Byte`) … `UInt128`, `Float`, `Float32`, `Float16`, `BFloat16`, `F8E4M3`, `F8E5M2` | [built-in types](../reference/L0103.md); their methods: [math](math.md#integers) |
 | text and bytes | `Str`, `StrBuilder`, `Char`, `Bytes`, `BytesBuilder` | [str](str.md) |
 | absence and failure | `Option<T>`, `Result<T, E>` | [option-result](option-result.md) |
 | collections | `List<T>`, `Map<K, V>`, `Set<T>`, `[T; N]`, `Range<T>` | [list](list.md), [map](map.md), [set](set.md) |
@@ -18,12 +18,12 @@ Guide: [10 — Import rules](https://github.com/tsootr/book/blob/main/10-modules
 | time | `Time`, `Instant`, `Duration` | [time](time.md) |
 | paths | `Path` | [fs](fs.md#path) |
 | hashing | `Hasher` (what `Hash` implementations write into) | [hash](hash.md#hasher-and-the-hash-trait) |
-| reflection and derives, only during compilation | `Type`, `TypeKind`, `Field`, `Variant`, `Code`, `Impl` | [attributes](../reference/compile-time.md#types-as-values) |
+| reflection and derives, only during compilation | `Type`, `TypeKind`, `Field`, `Variant`, `Code`, `Impl` | [attributes](../reference/L0074.md) |
 | errors | `Error` (the catch-all error type), `Utf8Error`, `ParseIntError`, `ParseFloatError`, `ParseBoolError` | [08](https://github.com/tsootr/book/blob/main/08-errors.md), [str](str.md#errors) |
 
 ## Traits
 
-`Eq`, `Ord` (with `Ordering`), `Hash`, `Show`, `Debug`, `Copy`, `Plain`, `Default`, `Drop`, `Send`, `Error`, `Iterator`, `Iterable`, `From`, `TryFrom`, `Parse`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `Contains`. Their required methods are listed in [built-in types](../reference/built-in-types.md#core-traits), and each has an example in [`examples/traits/`](https://github.com/tsootr/examples/blob/main/README.md#standard-traits).
+`Eq`, `Ord` (with `Ordering`), `Hash`, `Show`, `Debug`, `Copy`, `Plain`, `Default`, `Drop`, `Send`, `Error`, `Iterator`, `Iterable`, `From`, `TryFrom`, `Parse`, `Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`, `Index`, `Contains`. Their required methods are listed in [built-in types](../reference/L0104.md), and each has an example in [`examples/traits/`](https://github.com/tsootr/examples/blob/main/README.md#standard-traits).
 
 ## Functions
 
@@ -61,8 +61,8 @@ In tests, the `expect…` functions are also in scope ([testing](testing.md#asse
 
 ## See also
 
-- [built-in types](../reference/built-in-types.md) for the core traits and how values are shown.
-- [modules](../reference/modules.md#imports) for the import rules.
+- [built-in types](../reference/README.md#built-in-types) for the core traits and how values are shown.
+- [modules](../reference/L0061.md) for the import rules.
 - [std/README](README.md) for every other module.
 
 ## Design rationale
