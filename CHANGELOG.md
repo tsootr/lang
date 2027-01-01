@@ -4,6 +4,8 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ## 0.0.2
 
+1 January 2027.
+
 ### Broken
 
 - `variant` takes the place of `enum`, and what such a type has are its *cases*: each of them can have data of its own, so there is more to it than an enumeration ([L0026](docs/reference/L0026.md)). Nothing else is different.
