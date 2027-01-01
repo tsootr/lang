@@ -1,0 +1,209 @@
+//! Dates and times in a pattern such as `"ddd, D MMM YYYY [at] HH:mm"`.
+
+/// A part of a pattern.
+variant Piece {
+    /// It stands for itself.
+    Text(Str),
+    /// One of `PARTS`.
+    Part(Str),
+}
+
+val OF_DATES: List<Str> = ["YYYY", "MMMM", "MMM", "MM", "M", "DD", "D", "dddd", "ddd"];
+val OF_TIMES: List<Str> = ["HH", "H", "hh", "h", "mm", "ss", "SSS", "a", "Z"];
+
+/// The parts of a pattern. Panics when it has a letter that means nothing.
+fn pieces(pattern: Str) -> List<Piece> {
+    mut found: List<Piece> = [];
+    mut rest = pattern.copy();
+    while rest.chars().next() is some(c) {
+        if c == '[' {
+            val end = rest.find("]") ?? panic("the pattern {pattern:?} has a `[` without `]`");
+            found.push(.Text(rest.slice(1..end)));
+            rest = rest.slice(end + 1..rest.len());
+            continue;
+        }
+        val letter = "{c}";
+        mut n = letter.len();
+        if !(c in 'a'..='z' || c in 'A'..='Z') {
+            found.push(.Text(rest.slice(0..n)));
+        } else {
+            while rest.slice(n..rest.len()).starts_with(letter) { n += 1; }
+            val part = rest.slice(0..n);
+            if !OF_DATES.contains(part) && !OF_TIMES.contains(part) {
+                panic("`{part}` in the pattern {pattern:?} means nothing: put words in brackets");
+            }
+            found.push(.Part(part));
+        }
+        rest = rest.slice(n..rest.len());
+    }
+    found
+}
+
+/// A date, and with `time` also a time of day, in a pattern.
+fn write_pattern(pattern: Str, date: Date, time: Option<DateTime>) -> Str {
+    mut out = StrBuilder.new();
+    for piece in pieces(pattern) {
+        match piece {
+            .Text(t) => out.write(t),
+            .Part(p) => out.write(
+                if OF_DATES.contains(p) {
+                    date_part(p, date)
+                } else {
+                    time_part(
+                        p,
+                        time ?? panic("a `Date` has no `{p}`, which is in the pattern {pattern:?}"),
+                    )
+                },
+            ),
+        }
+    }
+    out.finish()
+}
+
+fn date_part(part: Str, d: Date) -> Str {
+    val (year, month, day) = d.parts();
+    match part {
+        "YYYY" => padded(year, 4),
+        "MMMM" => "{d.month()}",
+        "MMM" => "{d.month()}".take(3),
+        "MM" => padded(month, 2),
+        "M" => "{month}",
+        "DD" => padded(day, 2),
+        "D" => "{day}",
+        "dddd" => "{d.weekday()}",
+        _ => "{d.weekday()}".take(3),
+    }
+}
+
+fn time_part(part: Str, t: DateTime) -> Str {
+    val hour = t.hour();
+    // Noon and midnight are 12.
+    val short = (hour + 11) % 12 + 1;
+    match part {
+        "HH" => padded(hour, 2),
+        "H" => "{hour}",
+        "hh" => padded(short, 2),
+        "h" => "{short}",
+        "mm" => padded(t.minute(), 2),
+        "ss" => padded(t.second(), 2),
+        "SSS" => padded(t.nanosecond() / 1_000_000, 3),
+        "a" => if hour < 12 { "AM" } else { "PM" }
+        _ => offset_text(t.offset().as_secs()),
+    }
+}
+
+/// Whether one of these parts is in a pattern.
+fn has(all: List<Piece>, those: List<Str>) -> Bool => all.any(
+    fn(x) => match x {
+        .Part(p) => those.contains(p),
+        .Text(_) => false,
+    },
+);
+
+/// Reads a local time that is written in a pattern.
+fn read_pattern(text: Str, pattern: Str, tz: TimeZone) -> DateTime fails TimeParseError {
+    val all = pieces(pattern);
+    assert(
+        has(all, ["YYYY"]) && has(all, ["M", "MM", "MMM", "MMMM"]) && has(all, ["D", "DD"]),
+        "the pattern {pattern:?} needs a year, a month and a day",
+    );
+    assert(
+        has(all, ["h", "hh"]) == has(all, ["a"]),
+        "`h` and `a` need each other in the pattern {pattern:?}",
+    );
+    mut r = Reading.new(text);
+    mut (year, month, day) = (1, 1, 1);
+    mut (hour, minute, second, millis) = (0, 0, 0, 0);
+    mut in_afternoon = false;
+    mut weekday: Option<Int> = none;
+    mut offset: Option<Int> = none;
+    for piece in all {
+        match piece {
+            .Text(t) => try r.needs(t),
+            .Part(p) => match p {
+                "YYYY" => year = try r.number("a year", least: 4, most: 4),
+                "MMMM" => month = try r.name("the name of a month", MONTHS, short: false),
+                "MMM" => month = try r.name("the name of a month", MONTHS, short: true),
+                "MM" => month = try r.number("a month", least: 2, most: 2),
+                "M" => month = try r.number("a month", least: 1, most: 2),
+                "DD" => day = try r.number("a day", least: 2, most: 2),
+                "D" => day = try r.number("a day", least: 1, most: 2),
+                "dddd" => weekday = some(try r.name("a weekday", WEEKDAYS, short: false)),
+                "ddd" => weekday = some(try r.name("a weekday", WEEKDAYS, short: true)),
+                "HH" => hour = try r.number("an hour", least: 2, most: 2),
+                "H" => hour = try r.number("an hour", least: 1, most: 2),
+                "hh" => hour = try r.short_hour(2),
+                "h" => hour = try r.short_hour(1),
+                "mm" => minute = try r.number("a minute", least: 2, most: 2),
+                "ss" => second = try r.number("a second", least: 2, most: 2),
+                "SSS" => millis = try r.number("milliseconds", least: 3, most: 3),
+                "a" => in_afternoon = (try r.name("AM or PM", ["AM", "PM"], short: false)) == 2,
+                _ => offset = some(try r.offset()),
+            }
+        }
+    }
+    try r.ends();
+    if in_afternoon { hour += 12; }
+    val date = Date.new(year, month, day) ?? fail wrong(text, "there is no such date");
+    if hour > 23 || minute > 59 || second > 59 { fail wrong(text, "there is no such time of day"); }
+    if weekday is some(w) && w != date.weekday().number() {
+        fail wrong(text, "{date} is a {date.weekday()}");
+    }
+    val local = date.local(hour, minute, second);
+    val nanos = millis * 1_000_000;
+    val too_far = "a `Time` is from 1677 to 2262";
+    val ahead = offset ?? return DateTime.at_local(local, nanos, tz) ?? fail wrong(text, too_far);
+    if tz.ahead_at(local - ahead) != ahead {
+        fail wrong(text, "{offset_text(ahead)} isn't the offset of {tz} then");
+    }
+    DateTime.of(time_at(local - ahead, nanos) ?? fail wrong(text, too_far), tz)
+}
+
+val MONTHS: List<Str> = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+val WEEKDAYS: List<Str> = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+impl Reading {
+    /// One of these names, in upper or lower case, or its first three letters.
+    /// The first name is 1.
+    fn name(mut self, what: Str, names: List<Str>, short: Bool) -> Int fails TimeParseError {
+        for (i, whole) in names.iter().enumerate() {
+            val name = if short { whole.take(3) } else { whole.copy() };
+            val end = self.at + name.len();
+            // All names are ASCII, so a part with other letters is none of them.
+            if self.text.get(self.at..end) is some(part) && part.eq_ignore_case(name) {
+                self.at = end;
+                return i + 1;
+            }
+        }
+        fail self.expected(what)
+    }
+
+    /// An hour from 1 to 12, where 12 is the first one.
+    fn short_hour(mut self, least: Int) -> Int fails TimeParseError {
+        val n = try self.number("an hour", least, most: 2);
+        if n < 1 || n > 12 { fail wrong(self.text, "there is no such time of day"); }
+        n % 12
+    }
+}

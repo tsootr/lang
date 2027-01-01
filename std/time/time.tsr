@@ -1,0 +1,192 @@
+//! Dates, time zones and texts of times (`https://github.com/tsootr/lang/blob/main/docs/std/time.md`).
+//! `Time`, `Instant` and `Duration` are in the prelude, and use the functions here.
+
+/// A text that is no time, date or duration.
+@derive(Error, Eq, Debug, Copy)
+@{ msg: "invalid time {input:?}: {reason}" }
+export struct TimeParseError { input: Str, reason: Str }
+
+/// A time of day that a date doesn't have once.
+@derive(Error, Eq, Debug, Copy)
+export variant AmbiguousTime {
+    /// The clock went forward over it.
+    @{ msg: "{local} doesn't exist in {zone}" }
+    Skipped(local: Str, zone: Str),
+
+    /// The clock went back to before it.
+    @{ msg: "{local} occurs twice in {zone}" }
+    Twice(local: Str, zone: Str),
+}
+
+/// The error for a text.
+fn wrong(input: Str, reason: Str) -> TimeParseError {
+    TimeParseError { input: input.copy(), reason: reason.copy() }
+}
+
+val DAY: Int = 86400;
+
+/// `n / per`, rounded down.
+fn floor(n: Int, per: Int) -> Int => if n % per < 0 { n / per - 1 } else { n / per };
+
+/// The time `nanos` nanoseconds after `secs` seconds since 1970, unless it is
+/// too early or too late.
+fn time_at(secs: Int, nanos: Int) -> Option<Time> {
+    // The first and the last second of a `Time` are only there in part.
+    val (first, last) = (-9_223_372_037, 9_223_372_036);
+    if secs < first || secs > last { return none; }
+    if secs == first && nanos < 145_224_192 { return none; }
+    if secs == last && nanos > 854_775_807 { return none; }
+    // The product of the first second alone would be too small.
+    if secs < 0 { return some(Time.from_unix(secs + 1) - 1ns * (1_000_000_000 - nanos)); }
+    some(Time.from_unix(secs) + 1ns * nanos)
+}
+
+/// The nanoseconds of a time after its last whole second.
+fn nanos_of(t: Time) -> Int {
+    val n = (t - Time.from_unix(0)).as_nanos() % 1_000_000_000;
+    if n < 0 { n + 1_000_000_000 } else { n }
+}
+
+/// A number with zeros before it: `07`.
+fn padded(n: Int, width: Int) -> Str {
+    mut text = "{n}";
+    while text.len() < width { text = "0{text}"; }
+    text
+}
+
+/// `10:30:00.25`: the fraction is only there if it isn't 0.
+fn clock_text(secs: Int, nanos: Int) -> Str {
+    val text = "{padded(secs / 3600, 2)}:{padded(secs / 60 % 60, 2)}:{padded(secs % 60, 2)}";
+    if nanos == 0 { return text; }
+    "{text}.{without_zeros(padded(nanos, 9))}"
+}
+
+/// The digits of a fraction without the zeros at the end.
+fn without_zeros(digits: Str) -> Str {
+    val bytes = digits.to_bytes();
+    mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'0' { end -= 1; }
+    digits.slice(0..end)
+}
+
+/// `+01:00`. Seconds are only there if they aren't 0, as in old local times.
+fn offset_text(ahead: Int) -> Str {
+    val sign = if ahead < 0 { "-" } else { "+" };
+    val n = ahead.abs();
+    val text = "{sign}{padded(n / 3600, 2)}:{padded(n / 60 % 60, 2)}";
+    if n % 60 == 0 { text } else { "{text}:{padded(n % 60, 2)}" }
+}
+
+/// A time in the format of RFC 3339, in UTC.
+export(package) fn write_rfc3339(t: Time) -> Str {
+    val secs = t.unix();
+    val day = floor(secs, DAY);
+    "{Date.of_day(day)}T{clock_text(secs - day * DAY, nanos_of(t))}Z"
+}
+
+/// Reads a time in the format of RFC 3339.
+export(package) fn read_rfc3339(text: Str) -> Time fails TimeParseError {
+    mut r = Reading.new(text);
+    val date = try r.date();
+    if !r.skips("T") && !r.skips("t") && !r.skips(" ") { fail r.expected("a `T`"); }
+    val hour = try r.number("an hour", least: 2, most: 2);
+    try r.needs(":");
+    val minute = try r.number("a minute", least: 2, most: 2);
+    try r.needs(":");
+    val second = try r.number("a second", least: 2, most: 2);
+    if hour > 23 || minute > 59 || second > 59 { fail wrong(text, "there is no such time of day"); }
+    val nanos = if r.skips(".") { try r.fraction() } else { 0 };
+    val ahead = if r.skips("Z") || r.skips("z") { 0 } else { try r.offset() };
+    try r.ends();
+    val secs = date.day_number() * DAY + hour * 3600 + minute * 60 + second - ahead;
+    time_at(secs, nanos) ?? fail wrong(text, "a `Time` is from 1677 to 2262")
+}
+
+/// A text that is read from its start to its end.
+struct Reading { text: Str, bytes: Bytes, at: Int }
+
+impl Reading {
+    fn new(text: Str) -> Reading => Reading { text: text.copy(), bytes: text.to_bytes(), at: 0 };
+
+    /// The error that something isn't there.
+    fn expected(self, what: Str) -> TimeParseError {
+        wrong(self.text, "expected {what} at byte {self.at}")
+    }
+
+    /// Whether this text comes next, which is then read.
+    fn skips(mut self, part: Str) -> Bool {
+        val bytes = part.to_bytes();
+        val end = self.at + bytes.len();
+        if end > self.bytes.len() || self.bytes.slice(self.at..end) != bytes { return false; }
+        self.at = end;
+        true
+    }
+
+    fn needs(mut self, part: Str) -> () fails TimeParseError {
+        if !self.skips(part) { fail self.expected("`{part}`"); }
+    }
+
+    fn ends(self) -> () fails TimeParseError {
+        if self.at < self.bytes.len() { fail self.expected("the end"); }
+    }
+
+    /// The next byte, if it is a digit, which is then read.
+    fn digit(mut self) -> Option<Int> {
+        val b = try self.bytes.get(self.at);
+        if b < b'0' || b > b'9' { return none; }
+        self.at += 1;
+        some(Int(b) - 48)
+    }
+
+    /// A number with at least `least` and at most `most` digits.
+    fn number(mut self, what: Str, least: Int, most: Int) -> Int fails TimeParseError {
+        val start = self.at;
+        mut n = 0;
+        while self.at - start < most { n = n * 10 + (self.digit() ?? break); }
+        if self.at - start < least {
+            self.at = start;
+            fail self.expected(what);
+        }
+        n
+    }
+
+    /// The digits after the point, in nanoseconds. What is below one is left out.
+    fn fraction(mut self) -> Int fails TimeParseError {
+        mut unit = 1_000_000_000;
+        mut nanos = 0;
+        mut count = 0;
+        while self.digit() is some(d) {
+            unit /= 10;
+            nanos += unit * d;
+            count += 1;
+        }
+        if count == 0 { fail self.expected("a digit"); }
+        nanos
+    }
+
+    /// `+01:00`, in seconds.
+    fn offset(mut self) -> Int fails TimeParseError {
+        val sign = if self.skips("-") {
+            -1
+        } else if self.skips("+") {
+            1
+        } else {
+            fail self.expected("an offset")
+        };
+        val hours = try self.number("the hours of an offset", least: 2, most: 2);
+        try self.needs(":");
+        val minutes = try self.number("the minutes of an offset", least: 2, most: 2);
+        if hours > 23 || minutes > 59 { fail wrong(self.text, "there is no such offset"); }
+        sign * (hours * 3600 + minutes * 60)
+    }
+
+    /// `2026-03-01`.
+    fn date(mut self) -> Date fails TimeParseError {
+        val year = try self.number("a year", least: 4, most: 4);
+        try self.needs("-");
+        val month = try self.number("a month", least: 2, most: 2);
+        try self.needs("-");
+        val day = try self.number("a day", least: 2, most: 2);
+        Date.new(year, month, day) ?? fail wrong(self.text, "there is no such date")
+    }
+}

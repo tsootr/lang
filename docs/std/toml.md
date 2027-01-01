@@ -92,8 +92,9 @@ For application configuration that also reads environment variables and command-
 | `Option<T>` | the key is left out for `none`, and a missing key decodes as `none`: TOML has no `null` |
 | variant without data | its case name as a string |
 | variant with data | a table with the tag key, as in JSON |
-| `Duration` | a string: `"30s"`, `"1h30m"` |
-| dates and times, with or without a zone | decode into `Str`: `2026-03-01T09:00:00Z`. `Time` and `Date` follow with [`std/time`](time.md) |
+| `Duration` | a string: `"PT1H30M"`; `"30s"` and `"1h30m"` are read too |
+| a date, or a time with an offset | decodes into `Date` and `Time` of [`std/time`](time.md), which are written as strings |
+| any date or time | decodes into `Str`: `2026-03-01T09:00:00Z`, `2026-03-01T09:00:00` |
 
 All `data: (…)` attributes apply as described in [json](json.md#attributes).
 

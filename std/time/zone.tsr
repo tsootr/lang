@@ -1,0 +1,223 @@
+//! `TimeZone`, and the data of the IANA (`tools/zones` of `lang` makes it).
+
+/// The names in order, and the changes of each zone. All numbers have the
+/// lowest byte first:
+///
+/// | Bytes | |
+/// |---|---|
+/// | 2 | how many names there are |
+/// | 8 for each name | where the name is, and where its zone is |
+/// | | the names: the length in a byte, and the text |
+/// | | the zones |
+///
+/// A zone:
+///
+/// | Bytes | |
+/// |---|---|
+/// | 1 | how many offsets it has |
+/// | 4 for each offset | the seconds ahead of UTC |
+/// | 1 | which offset comes before the first change |
+/// | 1 | 1 if a rule gives the changes after the last one here |
+/// | 22 for a rule | the offset in winter and in summer, and the start and the end of summer: the month, the week, the weekday and the seconds after midnight |
+/// | 2 | how many changes there are |
+/// | 6 for each change | the seconds since 1970 and 2^39, and which offset it begins |
+val ZONES: Bytes = comptime.embed_bytes("time/zones.bin");
+
+/// What is added to the seconds of a change, so that none is negative.
+val BIAS: Int = 549_755_813_888;
+
+/// A place whose clocks show the same time.
+@derive(Plain, Eq, Hash)
+export opaque struct TimeZone {
+    /// 0 for UTC, -1 for a fixed offset, and otherwise from 1 the position of the name.
+    place: Int,
+    /// The fixed offset in seconds.
+    ahead: Int,
+}
+
+/// What a local time is in a zone, in seconds since 1970.
+variant Times {
+    Once(Int),
+    /// The time that counts from the last valid one.
+    Skipped(Int),
+    /// The first and the second one.
+    Twice(Int, Int),
+}
+
+impl TimeZone {
+    /// Coordinated Universal Time.
+    val UTC: TimeZone = TimeZone { place: 0, ahead: 0 };
+
+    /// The zone with a name such as `Europe/Paris`; `none` if the data has none.
+    fn named(name: Str) -> Option<TimeZone> {
+        if name == "UTC" { return some(TimeZone.UTC); }
+        mut (from, to) = (0, Int(ZONES.u16_le(0)));
+        while from < to {
+            val middle = (from + to) / 2;
+            match name_at(middle).cmp(name) {
+                .Equal => return some(TimeZone { place: middle + 1, ahead: 0 }),
+                .Less => from = middle + 1,
+                .Greater => to = middle,
+            }
+        }
+        none
+    }
+
+    /// A zone that is always this far ahead of UTC. Panics for 24 hours or
+    /// more, and for a part of a second.
+    fn fixed(offset: Duration) -> TimeZone {
+        assert(offset.abs() < 24h, "{offset} is no offset of a time zone");
+        assert(offset == Duration.from_secs(offset.as_secs()), "{offset} has a part of a second");
+        TimeZone { place: -1, ahead: offset.as_secs() }
+    }
+
+    /// The zone of this computer: that of the variable `TZ`, or else the one
+    /// that `/etc/localtime` links to. `UTC` if neither names a zone.
+    fn local() -> TimeZone with Env, Fs {
+        if Env.var("TZ") is some(v) && zone_of_path(v) is some(z) { return z; }
+        val link = Fs.read_link(Path.new("/etc/localtime")) catch { _ => return TimeZone.UTC };
+        zone_of_path("{link}") ?? TimeZone.UTC
+    }
+
+    /// `Europe/Paris`, `UTC` or `+05:30`.
+    fn name(self) -> Str => match self.place {
+        0 => "UTC",
+        -1 => offset_text(self.ahead),
+        n => name_at(n - 1),
+    };
+
+    /// The offset at a time, and when the next one begins.
+    helper fn period(self, at: Int) -> (Int, Option<Int>) {
+        if self.place <= 0 { return (self.ahead, none); }
+        period_in(Int(ZONES.u32_le(2 + (self.place - 1) * 8 + 4)), at)
+    }
+
+    /// The seconds ahead of UTC at a time.
+    helper fn ahead_at(self, at: Int) -> Int => self.period(at).0;
+
+    /// The times at which the clocks show `local`.
+    helper fn times_of(self, local: Int) -> Times {
+        // No offset is 16 hours or more.
+        val around = 57600;
+        mut start = local - around;
+        mut (ahead, next) = self.period(start);
+        mut first: Option<Int> = none;
+        loop {
+            val t = local - ahead;
+            val end = next ?? local + around;
+            if t >= start && t < end {
+                if first is some(f) { return .Twice(f, t); }
+                first = some(t);
+            }
+            if end >= local + around { break; }
+            val (later, after) = self.period(end);
+            // It would be after this period with its offset, and before the next one
+            // with the other.
+            if t >= end && local - later < end && first is none { return .Skipped(t); }
+            start = end;
+            ahead = later;
+            next = after;
+        }
+        .Once(first ?? unreachable())
+    }
+}
+
+impl Show for TimeZone {
+    fn show(self) -> Str => self.name();
+}
+
+impl Debug for TimeZone {
+    fn debug(self) -> Str => self.name();
+}
+
+/// The zone that `Europe/Paris`, `:Europe/Paris` or a file of the system names.
+fn zone_of_path(text: Str) -> Option<TimeZone> {
+    val name = text.strip_prefix(":") ?? text.copy();
+    val marker = "zoneinfo/";
+    val from = name.rfind(marker).map_or(0, fn(i) => i + marker.len());
+    TimeZone.named(name.slice(from..name.len()))
+}
+
+/// The name at a position in the data.
+fn name_at(n: Int) -> Str {
+    val at = Int(ZONES.u32_le(2 + n * 8));
+    Str.from_utf8_lossy(ZONES.slice(at + 1..at + 1 + Int(ZONES[at])))
+}
+
+/// The offset at a time in the zone whose data is at `zone`, and when the next
+/// one begins.
+fn period_in(zone: Int, at: Int) -> (Int, Option<Int>) {
+    val rule = zone + 1 + Int(ZONES[zone]) * 4 + 2;
+    val has_rule = ZONES[rule - 1] == 1;
+    val count_at = if has_rule { rule + 22 } else { rule };
+    val count = Int(ZONES.u16_le(count_at));
+    val changes = count_at + 2;
+    // How many changes are not after this time.
+    mut (from, to) = (0, count);
+    while from < to {
+        val middle = (from + to) / 2;
+        if change_at(changes, middle) <= at { from = middle + 1; } else { to = middle; }
+    }
+    if from == count && has_rule { return Rule.read(rule).period(at); }
+    val which = if from == 0 { ZONES[rule - 2] } else { ZONES[changes + from * 6 - 1] };
+    val ahead = Int(ZONES.i32_le(zone + 1 + Int(which) * 4));
+    (ahead, if from < count { some(change_at(changes, from)) } else { none })
+}
+
+/// When the change with this position happens.
+fn change_at(changes: Int, n: Int) -> Int {
+    val at = changes + n * 6;
+    Int(ZONES.u32_le(at)) + (Int(ZONES[at + 4]) << 32) - BIAS
+}
+
+/// The summer time of every year.
+struct Rule { winter: Int, summer: Int, start: Day, end: Day }
+
+/// A weekday in a month: the first one for the week 1, and the last one for 5.
+@derive(Plain)
+struct Day { month: Int, week: Int, weekday: Int, secs: Int }
+
+impl Rule {
+    fn read(at: Int) -> Rule => Rule {
+        winter: Int(ZONES.i32_le(at)),
+        summer: Int(ZONES.i32_le(at + 4)),
+        start: Day.read(at + 8),
+        end: Day.read(at + 15),
+    };
+
+    /// The offset at a time, and when the next one begins.
+    fn period(self, at: Int) -> (Int, Option<Int>) {
+        // The year as the clocks show it in winter.
+        val year = Date.of_day(floor(at + self.winter, DAY)).year();
+        // The changes of this year and the next one, in order.
+        val (s, e) = self.changes(year);
+        val (s2, e2) = self.changes(year + 1);
+        val in_summer = if s < e { at >= s && at < e } else { at >= s || at < e };
+        val next = if in_summer { if at < e { e } else { e2 } } else if at < s { s } else { s2 };
+        (if in_summer { self.summer } else { self.winter }, some(next))
+    }
+
+    /// When summer time begins and ends in a year.
+    fn changes(self, year: Int) -> (Int, Int) {
+        (self.start.in_year(year) - self.winter, self.end.in_year(year) - self.summer)
+    }
+}
+
+impl Day {
+    fn read(at: Int) -> Day => Day {
+        month: Int(ZONES[at]),
+        week: Int(ZONES[at + 1]),
+        weekday: Int(ZONES[at + 2]),
+        secs: Int(ZONES.i32_le(at + 3)),
+    };
+
+    /// The seconds of the local clock since 1970.
+    fn in_year(self, year: Int) -> Int {
+        val first = number_of_day(year, self.month, day: 1);
+        // Sunday is 0, as 1970-01-01 was a Thursday. The years are after 1.
+        val weekday = (first - FIRST_DAY + 1) % 7;
+        mut day = first + (self.weekday - weekday + 7) % 7 + (self.week - 1) * 7;
+        if day >= first + days_in(year, self.month) { day -= 7; }
+        day * DAY + self.secs
+    }
+}

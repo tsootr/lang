@@ -1,0 +1,251 @@
+//! Makes `std/time/zones.bin` from the time zone files of a system (TZif, RFC 9636):
+//!
+//!     tsootr run tools/zones -- /usr/share/zoneinfo std/time/zones.bin
+//!
+//! `std/time/zone.tsr` describes the form of the result. Changes of a name or of summer
+//! time without another offset are left out, and so are those that the rule at the end
+//! of a file gives too.
+
+import std/fs;
+import std/fs.{FsError};
+import std/time.{Date};
+
+/// The last second of each change is before this year, in files with every one of them.
+val LAST_YEAR: Int = 2037;
+
+/// What is added to the seconds of a change, so that none is negative.
+val BIAS: Int = 549_755_813_888;
+
+/// The offset from a time on.
+@derive(Plain, Eq, Debug)
+struct Change { at: Int, ahead: Int }
+
+/// A weekday in a month, and the seconds after its midnight.
+@derive(Plain, Eq, Debug)
+struct Day { month: Int, week: Int, weekday: Int, secs: Int }
+
+@derive(Copy, Eq, Debug)
+struct Rule { winter: Int, summer: Int, start: Day, end: Day }
+
+struct Zone { first: Int, changes: List<Change>, rule: Option<Rule> }
+
+fn main(args: List<Str>) -> () fails Error {
+    if args.len() != 2 { panic("usage: zones <directory with time zone files> <result>"); }
+    val root = Path.new(args[0]);
+    mut files: Map<Str, Str> = [:];
+    for n in try names_in(root, "") { files[n.copy()] = n; }
+    for (name, of) in try links(root) { if files[name] is none { files[name] = of; } }
+    val names = files.keys().collect().sorted();
+    mut data: List<Bytes> = [];
+    mut used: List<Int> = [];
+    for n in names {
+        val file = files[n] ?? unreachable();
+        val zone = coded(read_zone(try fs.read(root / file), n));
+        used.push(
+            data.position(fn(d) => d == zone)
+                ?? {
+                    data.push(zone);
+                    data.len() - 1
+                },
+        );
+    }
+    val whole = joined(names, used, data);
+    try fs.write(Path.new(args[1]), whole);
+    println("{names.len()} names, {data.len()} zones, {whole.len()} bytes");
+}
+
+/// The files below a directory that are zones: those with a capital letter at the start.
+/// `posix` and `right` have every zone once more.
+fn names_in(root: Path, below: Str) -> List<Str> fails FsError with Fs {
+    mut found: List<Str> = [];
+    for e in try fs.read_dir(root / below) {
+        val name = e.path.file_name() ?? continue;
+        val first = name.chars().next() ?? continue;
+        val path = if below == "" { name.copy() } else { "{below}/{name}" };
+        if !(first in 'A'..='Z') { continue; }
+        if (try fs.metadata(e.path)).kind == .Dir {
+            found.extend(try names_in(root, path));
+        } else if (try fs.read(e.path)).starts_with(b"TZif") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The other names of zones, each with the one that it stands for. Some systems have no
+/// files for the old ones, such as `US/Eastern`, but `tzdata.zi` always names them.
+fn links(root: Path) -> List<(Str, Str)> fails FsError, Utf8Error with Fs {
+    val lines = (try fs.read_to_str(root / "tzdata.zi")).lines();
+    lines.filter(fn(l) => l.starts_with("L ")).map(fn(l) {
+        val parts = l.split(" ");
+        (parts[2].copy(), parts[1].copy())
+    })
+}
+
+/// Reads the second part of a file, which has 64 bits for each time.
+fn read_zone(file: Bytes, name: Str) -> Zone {
+    val counts = fn(at: Int) => List.from_fn(6, fn(i) => Int(file.u32_be(at + 20 + i * 4)));
+    val old = counts(0);
+    val at = 44 + old[3] * 5 + old[4] * 6 + old[5] + old[2] * 8 + old[1] + old[0];
+    val c = counts(at);
+    val (leaps, times, types, letters) = (c[2], c[3], c[4], c[5]);
+    val which = at + 44 + times * 8;
+    val kinds = which + times;
+    val end = kinds + types * 6 + letters + leaps * 12 + c[1] + c[0];
+    val ahead = fn(kind: Int) => Int(file.i32_be(kinds + kind * 6));
+    mut before = ahead(0);
+    val first = before;
+    mut changes: List<Change> = [];
+    for i in 0..times {
+        val now = ahead(Int(file[which + i]));
+        if now == before { continue; }
+        changes.push(Change { at: Int(file.i64_be(at + 44 + i * 8)), ahead: now });
+        before = now;
+    }
+    val text = Str.from_utf8_lossy(file.slice(end + 1..file.len() - 1));
+    val (winter, rule) = read_rule(text, name);
+    if changes.last().map_or(first, fn(l) => l.ahead) != winter && rule is none {
+        panic("{name} ends with another offset than {text:?}");
+    }
+    if rule is some(r) { shorten(&changes, r); }
+    Zone { first, changes, rule }
+}
+
+/// Leaves out the last changes that the rule gives too.
+fn shorten(mut changes: List<Change>, r: Rule) -> () {
+    mut given: List<Change> = [];
+    for year in 1900..=LAST_YEAR {
+        mut both = [
+            Change { at: in_year(r.start, year) - r.winter, ahead: r.summer },
+            Change { at: in_year(r.end, year) - r.summer, ahead: r.winter },
+        ];
+        if both[0].at > both[1].at { both = [both[1], both[0]]; }
+        given.extend(both);
+    }
+    while changes.len() > 1 {
+        val last = changes[changes.len() - 1];
+        val before = changes[changes.len() - 2];
+        val i = given.position(fn(g) => g == last) ?? break;
+        // From the change before it on, the rule has the same offset.
+        if i == 0 || given[i - 1].at > before.at || given[i - 1].ahead != before.ahead { break; }
+        _ = changes.pop();
+    }
+}
+
+/// The seconds of the local clock since 1970.
+fn in_year(d: Day, year: Int) -> Int {
+    val epoch = Date.new(1970, month: 1, day: 1) ?? unreachable();
+    val first = Date.new(year, d.month, day: 1) ?? unreachable();
+    val to_weekday = (d.weekday - first.weekday().number() % 7 + 7) % 7;
+    mut day = first.add_days(to_weekday + (d.week - 1) * 7);
+    if day.month() != first.month() { day = day.add_days(-7); }
+    epoch.days_until(day) * 86400 + d.secs
+}
+
+/// The offset in winter, and the rule of `CET-1CEST,M3.5.0,M10.5.0/3`.
+fn read_rule(text: Str, name: Str) -> (Int, Option<Rule>) {
+    val parts = text.split(",");
+    val (winter, rest) = offset_after_name(parts[0]);
+    if rest == "" { return (winter, none); }
+    if parts.len() != 3 { panic("{name} has the rule {text:?}"); }
+    val (ahead, left) = offset_after_name(rest);
+    val summer = if left == "-" { winter + 3600 } else { ahead };
+    val rule = Rule { winter, summer, start: read_day(parts[1]), end: read_day(parts[2]) };
+    (winter, some(rule))
+}
+
+/// The seconds ahead of UTC after the name of an offset, and the text after them. Without
+/// a number, the text is `-`. The rules count them to the west.
+fn offset_after_name(text: Str) -> (Int, Str) {
+    val end = if text.starts_with("<") {
+        (text.find(">") ?? unreachable()) + 1
+    } else {
+        (text.char_indices().find(fn(c) => !is_letter(c.1)) ?? (text.len(), ' ')).0
+    };
+    val number = text.slice(end..text.len());
+    val len = (
+        number.char_indices().find(fn(c) => is_letter(c.1) || c.1 == '<') ?? (number.len(), ' ')
+    ).0;
+    if len == 0 { return (0, "-"); }
+    (-seconds(number.slice(0..len)), number.slice(len..number.len()))
+}
+
+fn is_letter(c: Char) -> Bool => c in 'a'..='z' || c in 'A'..='Z';
+
+/// `M10.5.0/3`
+fn read_day(text: Str) -> Day {
+    val (day, time) = text.split_once("/") ?? (text.copy(), "2");
+    val n = (day.strip_prefix("M") ?? panic("{text} is no weekday in a month")).split(".").map(
+        number,
+    );
+    Day { month: n[0], week: n[1], weekday: n[2], secs: seconds(time) }
+}
+
+/// `-3:30` in seconds.
+fn seconds(text: Str) -> Int {
+    val sign = if text.starts_with("-") { -1 } else { 1 };
+    val digits = text.strip_prefix("-") ?? text.strip_prefix("+") ?? text.copy();
+    mut (sum, unit) = (0, 3600);
+    for part in digits.split(":") {
+        sum += number(part) * unit;
+        unit /= 60;
+    }
+    sign * sum
+}
+
+fn number(text: Str) -> Int => text.parse<Int>() catch { e => panic("{text:?}: {e}") };
+
+/// The lowest bytes of a number, the lowest one first.
+fn bytes_of(n: Int, count: Int) -> List<Byte> {
+    List.from_fn(count, fn(i) => ((n >> (8 * i)) & 255).truncate<Byte>())
+}
+
+/// A zone as `std/time/zone.tsr` reads it.
+fn coded(z: Zone) -> Bytes {
+    mut offsets = [z.first];
+    for c in z.changes { if !offsets.contains(c.ahead) { offsets.push(c.ahead); } }
+    mut out = bytes_of(offsets.len(), 1);
+    for o in offsets { out.extend(bytes_of(o, 4)); }
+    out.push(0);
+    out.push(if z.rule.is_some() { 1 } else { 0 });
+    if z.rule is some(r) {
+        out.extend(bytes_of(r.winter, 4));
+        out.extend(bytes_of(r.summer, 4));
+        for d in [r.start, r.end] {
+            for n in [d.month, d.week, d.weekday] { out.extend(bytes_of(n, 1)); }
+            out.extend(bytes_of(d.secs, 4));
+        }
+    }
+    out.extend(bytes_of(z.changes.len(), 2));
+    for c in z.changes {
+        out.extend(bytes_of(c.at + BIAS, 5));
+        out.extend(bytes_of(offsets.position(fn(o) => o == c.ahead) ?? unreachable(), 1));
+    }
+    Bytes.from(out)
+}
+
+/// The whole file.
+fn joined(names: List<Str>, used: List<Int>, data: List<Bytes>) -> Bytes {
+    mut at = 2 + names.len() * 8;
+    mut texts: List<Byte> = [];
+    mut places: List<Int> = [];
+    for n in names {
+        places.push(at + texts.len());
+        texts.extend(bytes_of(n.len(), 1));
+        texts.extend(n.to_bytes().to_list());
+    }
+    at += texts.len();
+    mut starts: List<Int> = [];
+    for d in data {
+        starts.push(at);
+        at += d.len();
+    }
+    mut out = bytes_of(names.len(), 2);
+    for i in 0..names.len() {
+        out.extend(bytes_of(places[i], 4));
+        out.extend(bytes_of(starts[used[i]], 4));
+    }
+    out.extend(texts);
+    for d in data { out.extend(d.to_list()); }
+    Bytes.from(out)
+}

@@ -78,7 +78,7 @@ fn order_line(o: Order, loc: Locale, tz: TimeZone) -> Html =>
     html"<li>{o.number}: {loc.date_time(o.placed_at.in_zone(tz), .Medium)}</li>";
 
 val o = Order { number: 42, placed_at: try Time.parse("2026-03-01T17:05:00Z") };
-println(order_line(o, Locale.en_us, TimeZone.utc));
+println(order_line(o, Locale.en_us, TimeZone.UTC));
 // Output: <li>42: Mar 1, 2026, 5:05 PM</li>
 ```
 

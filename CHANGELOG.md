@@ -8,6 +8,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 - Other programs have a module of their own, [std/process](docs/std/process.md). `Command`, `Output`, `Child`, `ChildInput`, `ChildHandle`, `Streams`, `ProcessError` and the capability `Programs` are there, and not in `std/os` any more ([R1004](docs/rules/R1004.md)). To change a program, import them from `std/process`.
 - An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`. One of `Env` needs `hostname`, and one of `Process` needs `pid` and `cpus`.
+- `{t:?}` writes a `Time` as `2026-03-01T09:00:00Z`, and not with the fields of the struct. Snapshots that contain one change.
 
 ### Standard library
 
@@ -16,6 +17,8 @@ What changed in the language, the standard library and the compiler, for each [v
 - Files have a position: the trait `Seek` of [std/io](docs/std/io.md#seek), and `File.set_len`.
 - [std/fs](docs/std/fs.md) has symbolic links (`create_link`, `read_link`, `link_metadata`, `canonicalize`), patterns (`glob`) and temporary directories (`temp_dir`). `MemFs` has them too.
 - [std/os](docs/std/os.md) tells the name of the computer (`hostname`), the number of the process (`pid`) and how many CPUs it may use (`cpus`). `FakeProcess` of [std/testing](docs/std/testing.md#fakes) stands in for `Process`: a test sends the signals.
+- [std/time](docs/std/time.md) has dates (`Date`, `Month`, `Weekday`), time zones (`TimeZone`, with the data of the IANA), times of day in a zone (`DateTime`) and patterns for them. `Time` and `Duration` are read from a text and written as one, also by `Data`: `Time.parse`, `to_rfc3339`, `Duration.parse`. New are `Time.unix`, `unix_millis`, `date`, `in_zone` and `truncate`, and `Duration.from_secs_f`, `as_secs_f`, `ZERO` and `MAX`.
+- The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 
 ## 0.0.2

@@ -26,7 +26,7 @@ fn create_user(email: Str, admin: Bool, yes: Bool) -> () fails Error with Stdio,
 fn list_users() -> () fails Error with Stdio, UserRepo {
     mut t = Table.new(["ID", "Email", "Role", "Created"]).align(0, .Right);
     for u in try UserRepo.all() {
-        t.row([u.id.to_str(), u.email, u.role.show(), u.created_at.date().to_str()]);
+        t.row([u.id.to_str(), u.email, u.role.show(), u.created_at.date().show()]);
     }
     term.print_table(t);
 }

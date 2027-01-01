@@ -23,6 +23,7 @@ Large parts of the standard library are still planned. [bootstrap](https://githu
 | [editors/](editors/README.md) | colours and more for Neovim, Sublime Text, Visual Studio Code and Zed |
 | [tools/docs/](tools/docs/) | the program that checks these documents |
 | [tools/compare/](tools/compare/) | the program that compares this compiler with `bootstrap` |
+| [tools/zones/](tools/zones/) | the program that makes the time zone data of `std/time` |
 | [tools/release/](tools/release/install.sh) | the installer, and the script that packs a release |
 
 ## Building and testing

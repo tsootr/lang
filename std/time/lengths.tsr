@@ -1,0 +1,132 @@
+//! A `Duration` as a text.
+
+val UNITS: List<(Str, Duration)> = [
+    ("ns", 1ns),
+    ("us", 1us),
+    ("ms", 1ms),
+    ("s", 1s),
+    ("m", 1m),
+    ("h", 1h),
+    ("d", 1d),
+];
+
+/// Reads `1.5s`, `1h30m` or `-250ms`.
+export(package) fn read_duration(text: Str) -> Duration fails TimeParseError {
+    mut r = Reading.new(text);
+    val sign = if r.skips("-") { -1 } else { 1 };
+    mut sum: Int128 = 0;
+    loop {
+        val amount = try r.amount();
+        // `m` is also the start of `ms`, which comes first.
+        val (_, unit) = UNITS.find(fn(u) => r.is_unit(u.0))
+            ?? fail r.expected("a unit such as `s`");
+        while r.letter() {}
+        sum += try r.nanos(amount, unit);
+        if r.at == r.bytes.len() { break; }
+    }
+    try r.sum_of(sum * sign)
+}
+
+/// Reads `PT1H30M`, `-PT1.5S`, `P1DT12H` or `P2W`. A month and a year have no
+/// length.
+export(package) fn read_iso(text: Str) -> Duration fails TimeParseError {
+    mut r = Reading.new(text);
+    val sign = if r.skips("-") { -1 } else { 1 };
+    try r.needs("P");
+    mut sum: Int128 = 0;
+    mut in_time = false;
+    mut left = ["W", "D"];
+    while r.at < r.bytes.len() {
+        if !in_time && r.skips("T") {
+            in_time = true;
+            left = ["H", "M", "S"];
+        }
+        val amount = try r.amount();
+        // Each unit is there at most once, and the longer ones come first.
+        val i = left.position(fn(u) => r.skips_if(u)) ?? fail r.expected("a unit");
+        val unit = match left[i] {
+            "W" => 7d,
+            "D" => 1d,
+            "H" => 1h,
+            "M" => 1m,
+            _ => 1s,
+        };
+        r.at += 1;
+        left = left.slice(i + 1..left.len());
+        sum += try r.nanos(amount, unit);
+    }
+    if text.ends_with("P") || text.ends_with("T") { fail r.expected("a number"); }
+    try r.sum_of(sum * sign)
+}
+
+/// `PT1H30M` or `-PT1.5S`.
+export(package) fn write_iso(d: Duration) -> Str {
+    // The shortest one has no positive form.
+    val n = Int128(d.as_nanos()).abs();
+    if n == 0 { return "PT0S"; }
+    val secs = Int((n / 1_000_000_000).truncate<Int>());
+    val nanos = Int((n % 1_000_000_000).truncate<Int>());
+    mut out = if d.is_negative() { "-PT" } else { "PT" };
+    if secs >= 3600 { out += "{secs / 3600}H"; }
+    if secs / 60 % 60 > 0 { out += "{secs / 60 % 60}M"; }
+    if secs % 60 > 0 || nanos > 0 {
+        out += "{secs % 60}";
+        if nanos > 0 { out += ".{without_zeros(padded(nanos, 9))}"; }
+        out += "S";
+    }
+    out
+}
+
+/// A decimal number: its digits without the point, and how many come after it.
+@derive(Plain)
+struct Amount { digits: Int, after: Int }
+
+impl Reading {
+    fn amount(mut self) -> Amount fails TimeParseError {
+        val whole = try self.number("a number", least: 1, most: 18);
+        if !self.skips(".") { return Amount { digits: whole, after: 0 }; }
+        val start = self.at;
+        mut (digits, after) = (whole, 0);
+        // More of them say nothing in nanoseconds, and have no room.
+        while self.digit() is some(d) {
+            if digits < 100_000_000_000_000_000 {
+                digits = digits * 10 + d;
+                after += 1;
+            }
+        }
+        if self.at == start { fail self.expected("a digit"); }
+        Amount { digits, after }
+    }
+
+    /// Whether the letters that come next are this unit.
+    fn is_unit(self, unit: Str) -> Bool {
+        mut r = Reading { text: self.text, bytes: self.bytes, at: self.at };
+        r.skips(unit) && !r.letter()
+    }
+
+    /// Whether this letter comes next. It isn't read.
+    fn skips_if(self, letter: Str) -> Bool => self.bytes.get(self.at) == some(letter.to_bytes()[0]);
+
+    /// Whether a lower-case letter comes next, which is then read.
+    fn letter(mut self) -> Bool {
+        val b = self.bytes.get(self.at) ?? return false;
+        if b < b'a' || b > b'z' { return false; }
+        self.at += 1;
+        true
+    }
+
+    /// The nanoseconds of an amount, rounded.
+    fn nanos(self, a: Amount, unit: Duration) -> Int128 fails TimeParseError {
+        mut over: Int128 = 1;
+        for _ in 0..a.after { over *= 10; }
+        (Int128(a.digits) * Int128(unit.as_nanos()) + over / 2) / over
+    }
+
+    /// The length with this many nanoseconds.
+    fn sum_of(self, nanos: Int128) -> Duration fails TimeParseError {
+        if nanos < Int128(Int.MIN) || nanos > Int128(Int.MAX) {
+            fail wrong(self.text, "a `Duration` has at most 292 years");
+        }
+        Duration.from_nanos(nanos.truncate<Int>())
+    }
+}
