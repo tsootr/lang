@@ -74,7 +74,7 @@ Each standard capability has a fake. Provide them with `using`; a test that reac
 | `SeededRand` | `Rand` | `SeededRand.new(seed: Int)`: the same sequence on every run. A copy goes on with the same sequence |
 | `CaptureLog` (*planned*) | `Log`, `Sink` | `records()`, `contains(level, text)`; also usable as a sink of a real `Logger` ([log](log.md#testing)) |
 | `CaptureStdio` | `Stdio` | `CaptureStdio.new(stdin: Str = "", terminal: Option<TermSize> = none, colors: ColorSupport = .None)`, `fn keys(own self, k: List<Str>) -> CaptureStdio` (arrow keys and Space for prompts), `fn stdout(self) -> Str`, `fn stderr(self) -> Str`. With `terminal:` set, the program sees a terminal of that size ([term](term.md#testing)); for full-screen apps use `tui.test` ([tui](tui.md#testing)) |
-| `FakePrograms` | `Programs` | `on(program, fn(List<Str>) -> Output)`, `fn commands(self) -> List<List<Str>>` ([os](os.md#testing)) |
+| `FakePrograms` | `Programs` | `on(program, fn(List<Str>) -> Output)`, `fn commands(self) -> List<List<Str>>` ([process](process.md#testing)) |
 | `CpuGpu` | `Gpu` | `CpuGpu.new(subgroup: 32)`: runs kernels on the CPU with bounds, race and barrier checks ([gpu](gpu.md#implementations)) |
 | `CaptureMetrics` | `Metrics` | `counter(name, labels)`, `observations(name, labels)` ([metrics](metrics.md#testing)) |
 

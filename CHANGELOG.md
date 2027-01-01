@@ -2,6 +2,18 @@
 
 What changed in the language, the standard library and the compiler, for each [version](docs/rules/README.md#versions). The newest one is at the top.
 
+## Next version
+
+### Broken
+
+- Other programs have a module of their own, [std/process](docs/std/process.md). `Command`, `Output`, `Child`, `ChildInput`, `ChildHandle`, `Streams`, `ProcessError` and the capability `Programs` are there, and not in `std/os` any more ([R1004](docs/rules/R1004.md)). To change a program, import them from `std/process`.
+- An implementation of `ChildHandle` also needs `try_wait` and `signal`.
+
+### Standard library
+
+- <code>shell"…"</code> of [std/process](docs/std/process.md) writes a `Command` as in a shell, without one: it is split into arguments during compilation, and a value is never split.
+- `Child.try_wait` asks whether a program has ended, and `Child.signal` sends it a signal.
+
 ## 0.0.2
 
 1 January 2027.
@@ -47,7 +59,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - Each [rule](docs/rules/README.md), each [error](docs/errors/README.md), each part of the [reference](docs/reference/README.md) and each [optimisation](docs/optimizations/README.md) has a number and a page of its own, with its examples. The [conventions](docs/conventions.md) say what of a page is binding. `tsootr explain` prints them, as in `tsootr explain R0326`.
 - The [layout of `tsootr fmt`](docs/rules/README.md#layout) has rules.
 - `tsootr build --release` makes a [release build](docs/reference/L0114.md), which checks no [contract](docs/rules/README.md#contracts--checking) and warns about each `todo()` that the program can reach. An optimiser makes the program faster. So far, it keeps fewer variables in memory.
-- The capability `Programs` of [std/os](docs/std/os.md#other-programs-command-capability-programs) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
+- The capability `Programs` of [std/os](docs/std/process.md) starts other programs, with `Command`. `Std` includes it, and so does a `main` without a clause.
 - `fs.set_executable`, and `executable` in `Metadata`.
 - The [standard library](std/README.md) and its [pages](docs/std/README.md) are in the repository `lang`.
 - [std/toml](docs/std/toml.md) reads and writes TOML files.

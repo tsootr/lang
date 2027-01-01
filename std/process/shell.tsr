@@ -1,0 +1,170 @@
+//! The literal `shell"…"` (`https://github.com/tsootr/lang/blob/main/docs/std/process.md`, `shell"…"`).
+
+import std/template.{Slot, TemplateError, TemplateFormat};
+
+/// The format of `shell"…"`: a `Command` written as in a shell, which no
+/// shell ever sees.
+export struct shell;
+
+/// A value in a `shell"…"` literal.
+@derive(Copy)
+export opaque struct Inserted {
+    /// The arguments that it gives. A text is a part of one argument.
+    texts: List<Str>,
+}
+
+impl From<Str> for Inserted {
+    fn from(own s: Str) -> Inserted => Inserted { texts: [s] };
+}
+
+impl From<List<Str>> for Inserted {
+    fn from(own all: List<Str>) -> Inserted => Inserted { texts: all };
+}
+
+/// An argument while `parse` reads it.
+@derive(Copy)
+struct Word {
+    /// The text before each value, and after the last one.
+    texts: List<Str>,
+    /// Whether a part of it stands between `'`.
+    quoted: Bool,
+    /// Where a list goes that it contains.
+    list: Option<Int>,
+}
+
+/// What `parse` has read so far.
+struct Words {
+    /// The texts of each argument; the first one is the program.
+    done: List<List<Str>>,
+    current: Option<Word>,
+}
+
+impl Words {
+    /// The argument that is being read, which begins here if there is none.
+    fn open(mut self) -> Word {
+        self.current.take() ?? Word { texts: [""], quoted: false, list: none }
+    }
+
+    /// Adds a piece of text to the argument.
+    fn add(mut self, text: Str) -> () {
+        mut w = self.open();
+        val last = w.texts.pop() ?? "";
+        w.texts.push("{last}{text}");
+        self.current = some(w);
+    }
+
+    /// Adds a value to the argument.
+    fn insert(mut self, s: Slot) -> () fails TemplateError {
+        if self.done.is_empty() {
+            fail TemplateError {
+                at: s.at,
+                reason: "the program can't contain a value: use `Command.new`",
+            };
+        }
+        mut w = self.open();
+        val kind = "{s.ty}";
+        if kind.starts_with("List<") || kind.starts_with("[") {
+            if kind != "List<Str>" {
+                fail TemplateError {
+                    at: s.at,
+                    reason: "a `{kind}` can't be arguments: only a `List<Str>` can",
+                };
+            }
+            if !s.spec.is_empty() {
+                fail TemplateError { at: s.at, reason: "a list of arguments has no format" };
+            }
+            w.list = some(s.at);
+        }
+        w.texts.push("");
+        self.current = some(w);
+    }
+
+    /// Ends the argument, if there is one.
+    fn end(mut self) -> () fails TemplateError {
+        val w = self.current.take() ?? return;
+        if w.list is some(at) && (w.quoted || w.texts != ["", ""]) {
+            fail TemplateError { at, reason: "a list must be an argument of its own" };
+        }
+        self.done.push(w.texts);
+    }
+}
+
+/// Why `c` can't stand outside of `'`, if it is so.
+comptime fn refused(c: Char, first: Bool) -> Option<Str> {
+    if "|&;<>()$`\\*?[]\{\}".contains("{c}") || first && (c == '~' || c == '#') {
+        return some("`{c}` needs a shell: write it between `'` if it belongs to an argument");
+    }
+    if c == '"' { return some("arguments are put between `'`, not `\"`"); }
+    none
+}
+
+impl TemplateFormat for shell {
+    type Output = Command;
+    /// The texts of each argument, around its values.
+    type Plan = List<List<Str>>;
+    type Value = Inserted;
+
+    comptime fn parse(text: Str, slots: List<Slot>) -> List<List<Str>> fails TemplateError {
+        mut words = Words { done: [], current: none };
+        mut next = 0;
+        mut opened: Option<Int> = none;
+        for (at, c) in text.char_indices() {
+            while next < slots.len() && slots[next].at == at {
+                try words.insert(slots[next]);
+                next += 1;
+            }
+            if c == '\'' {
+                if opened.is_some() {
+                    opened = none;
+                } else {
+                    opened = some(at);
+                    mut w = words.open();
+                    w.quoted = true;
+                    words.current = some(w);
+                }
+                continue;
+            }
+            if opened.is_some() {
+                words.add("{c}");
+                continue;
+            }
+            if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+                try words.end();
+                continue;
+            }
+            if refused(c, first: words.current.is_none()) is some(reason) {
+                fail TemplateError { at, reason };
+            }
+            if c == '=' && words.done.is_empty() {
+                fail TemplateError { at, reason: "a variable is set with `.env(name, value)`" };
+            }
+            words.add("{c}");
+        }
+        for s in slots.slice(next..slots.len()) { try words.insert(s); }
+        if opened is some(at) { fail TemplateError { at, reason: "this `'` is never closed" }; }
+        try words.end();
+        if words.done.is_empty() || words.done[0] == [""] {
+            fail TemplateError { at: 0, reason: "there is no program" };
+        }
+        words.done
+    }
+
+    fn build(plan: List<List<Str>>, values: List<Inserted>) -> Command {
+        mut arguments: List<Str> = [];
+        mut next = 0;
+        for texts in plan.slice(1..plan.len()) {
+            val count = texts.len() - 1;
+            // `parse` let a list stand only alone. A text that stands alone is
+            // the same case.
+            if count == 1 && texts[0].is_empty() && texts[1].is_empty() {
+                arguments.extend(values[next].texts.copy());
+            } else {
+                mut out = texts[0].copy();
+                for i in 0..count { out += "{values[next + i].texts[0]}{texts[i + 1]}"; }
+                arguments.push(out);
+            }
+            next += count;
+        }
+        Command.new(plan[0][0]).args(arguments)
+    }
+}
