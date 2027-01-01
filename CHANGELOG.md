@@ -29,6 +29,7 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Corrected
 
+- Reading through a `subscript` with `mut self` needs a value that can change ([R0362](docs/rules/03-memory.md#r0362-what-a-subscript-lends-can-change-when-its-base-can)). Before, `g[0]` could change a `val`, and free memory that was still in use. To change a program, declare the variable with `mut`, or write `self` and keep what changes in a `CheckedPtr`.
 - When a field of a struct panics while it is destroyed, the other fields are still destroyed, also one that was moved on only some of the ways ([R2011](docs/rules/20-life-of-a-value.md#r2011-a-panic-in-drop-doesnt-stop-the-destruction)). The older compiler `bootstrap` forgets that one.
 - A stack trace names a module by its last part, also in a folder: `inner.f`, and not `deep/inner.f`. A function in a function is written in the same way, and not as `{f at 50}` ([R1214](docs/rules/12-modules.md#r1214-how-messages-name-a-module)).
 - An error about a variable that a closure captured marks the right place: the argument beside the closure, or the name in its capture list. It could mark a name inside the closure instead. For `fn[xs]`, the advice is `xs = xs.copy()`.

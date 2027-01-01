@@ -382,7 +382,7 @@ In a `subscript`, `match self.slots[i] { some(v) => { yield v; } … }` lends wh
 
 ### R0362 What a `subscript` lends can change when its base can
 
-It can be read, and assigned to when the value before the `[` can change.
+It can be read, and assigned to when the value before the `[` can change. A `subscript` with `mut self` needs such a value also to read, like a method with `mut self`, because the code around its `yield` can change it.
 
 - Error: E0120
 - Except: R0363
