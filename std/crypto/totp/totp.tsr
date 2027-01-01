@@ -1,0 +1,116 @@
+//! One-time codes of authenticator apps (RFC 6238,
+//! `https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#one-time-codes-totp`).
+
+import std/crypto.{CryptoError, equal, sha1};
+import std/encoding/base32;
+import std/net/url;
+
+/// How many seconds a code is shown.
+val STEP: Int = 30;
+
+/// The bytes of a block of SHA-1.
+val BLOCK: Int = 64;
+
+/// The fewest bytes of a secret.
+val LEAST: Int = 16;
+
+/// The number of the 30 seconds to which `code` belongs, or `none` if it is wrong or not later than
+/// `last_used`. `window` is how many codes before and after the current one are right.
+export fn verify(secret: TotpSecret, code: Str, last_used: Option<Int>, window: Int = 1) -> Option<
+    Int,
+>
+    with Clock
+{
+    assert(window >= 0 && window <= 10, "the window is 0 to 10, not {window}");
+    val given = code.replace(" ", "").to_bytes();
+    val now = current();
+    mut found: Option<Int> = none;
+    // All of them, whether or not one fits.
+    for step in now - window..now + window + 1 {
+        if step < 0 { continue; }
+        val is_right = equal(code_at(secret, step).to_bytes(), given);
+        if is_right && found.is_none() && step > (last_used ?? -1) { found = some(step); }
+    }
+    found
+}
+
+/// The code that the app shows now.
+export fn code(secret: TotpSecret) -> Str with Clock => code_at(secret, max(current(), 0));
+
+/// The address that apps read from a QR code. It contains the secret.
+export fn uri(secret: TotpSecret, issuer: Str, account: Str) -> Str {
+    val name = url.encode(issuer);
+    "otpauth://totp/{name}:{url.encode(account)}?secret={secret.to_base32()}&issuer={name}"
+}
+
+/// What the app and the server share. It is hidden wherever it is shown.
+@derive(Copy)
+export opaque struct TotpSecret { bytes: Bytes }
+
+impl TotpSecret {
+    /// 20 random bytes.
+    fn generate() -> TotpSecret with Rand => TotpSecret { bytes: Rand.bytes(20) };
+
+    /// From another program. It needs at least 16 bytes.
+    fn from_bytes(b: Bytes) -> TotpSecret fails CryptoError {
+        if b.len() < LEAST {
+            fail .InvalidKey("it has {b.len()} bytes, but needs at least {LEAST}");
+        }
+        TotpSecret { bytes: b.copy() }
+    }
+
+    /// The bytes, to store them.
+    fn reveal(self) -> Bytes => self.bytes.copy();
+
+    /// For users who can't scan a QR code.
+    fn to_base32(self) -> Str => base32.encode(self.bytes, padding: false);
+}
+
+/// From base32, with or without spaces.
+impl Parse for TotpSecret {
+    type Error = CryptoError;
+    fn parse(s: Str) -> TotpSecret fails CryptoError {
+        // The error of `base32` would show a part of the secret.
+        val b = base32.decode(s.replace(" ", "")) catch {
+            _ => fail .InvalidKey("it isn't base32"),
+        };
+        try TotpSecret.from_bytes(b)
+    }
+}
+
+impl Show for TotpSecret {
+    fn show(self) -> Str => "***";
+}
+
+impl Debug for TotpSecret {
+    fn debug(self) -> Str => "***";
+}
+
+/// The time says nothing about where the first difference is.
+impl Eq for TotpSecret {
+    fn eq(self, other: Self) -> Bool => equal(self.bytes, other.bytes);
+}
+
+/// How many times 30 seconds have passed since 1970.
+fn current() -> Int with Clock => Clock.now().unix().div_euclid(STEP);
+
+/// Six digits of the HMAC-SHA-1 of the step (RFC 4226).
+fn code_at(secret: TotpSecret, step: Int) -> Str {
+    mut text = BytesBuilder.with_capacity(8);
+    text.put_u64_be(UInt64(step));
+    val key = if secret.bytes.len() > BLOCK { sha1(secret.bytes) } else { secret.bytes.copy() };
+    val inner = sha1(joined(key, mix: 0x36, data: text.finish()));
+    val sum = sha1(joined(key, mix: 0x5c, data: inner));
+    val at = Int(sum[sum.len() - 1] & 15);
+    val number = sum.u32_be(at) & 0x7fff_ffff;
+    "{number % 1_000_000:06}"
+}
+
+/// A block with the key, in which `mix` is mixed into every byte, and `data`.
+fn joined(key: Bytes, mix: Byte, data: Bytes) -> Bytes {
+    mut out = BytesBuilder.with_capacity(BLOCK + data.len());
+    for b in key { out.write_byte(b ^ mix); }
+    for _ in key.len()..BLOCK { out.write_byte(mix); }
+    out.write(data);
+    out.finish()
+}

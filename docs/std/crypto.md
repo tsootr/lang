@@ -50,8 +50,8 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | store a password | `password.hash`, `password.verify` | argon2id; never a plain hash |
 | sign something that others check, such as a release | `signature.sign`, `signature.verify` | Ed25519; they need only the public key |
 | encrypt data that is stored | `aead.encrypt`, `aead.decrypt` | XChaCha20-Poly1305 |
-| signed tokens for other services | `jwt.sign`, `jwt.verify` (*planned*) | short-lived, with an expiry; HS256 between your own services, Ed25519 or ES256 when others verify |
-| two-factor codes from an authenticator app | `totp.new_secret`, `totp.verify` (*planned*) | 6 digits, 30 seconds |
+| a token that another service checks without asking you | `jwt.sign`, `jwt.verify` | short-lived; a shared key between your own services, Ed25519 or ES256 when others check it |
+| two-factor codes from an authenticator app | `TotpSecret.generate`, `totp.verify` | 6 digits, 30 seconds |
 | "sign in with" an identity provider | `oidc.Client` (*planned*) | OpenID Connect, with PKCE |
 
 ## Hashing
@@ -349,69 +349,118 @@ println(try PublicKey.parse("{public}") == public);
 
 ## JSON Web Tokens
 
-*Planned.*
+A JSON Web Token (JWT) is a small text that says something, such as "this is user 7", and is signed. Whoever has the key can check it without a database and without asking who made it.
 
-```tsootr fragment
+```tsootr
+import std/crypto.{SecretKey};
 import std/crypto/jwt;
-import std/crypto/jwt.{JwtKey};
+import std/crypto/jwt.{JwtError, JwtKey};
+import std/testing.{FakeClock, SeededRand};
 
 @derive(Data)
 struct Claims { sub: Str, role: Str }
 
-val signing_key = JwtKey.hs256(SecretKey.generate());
-val t = jwt.sign(Claims { sub: "user-7", role: "admin" }, key: signing_key, ttl: 15m);
-val claims = try jwt.verify<Claims>(t, key: signing_key);     // checks signature, expiry and algorithm
-println(claims.role);
-sleep(16m);                                                    // the clock of doc examples is fake
-println(jwt.verify<Claims>(t, key: signing_key) catch { e => "{e}" }.starts_with("token expired"));
-// Output:
-// admin
-// true
+test "a token is valid for 15 minutes" {
+    val clock = FakeClock.at("2026-03-01T09:00:00Z");
+    using Clock = clock, Rand = SeededRand.new(7) {
+        val key = JwtKey.hs256(SecretKey.generate());
+        val t = jwt.sign(Claims { sub: "user-7", role: "admin" }, key: key, ttl: 15m);
+        expect_eq((try jwt.verify<Claims>(t, key: key)).role, "admin");
+
+        clock.advance(15m);
+        expect_err(jwt.verify<Claims>(t, key: key), .Expired(..));
+    }
+}
 ```
 
 | Signature | Description |
 |---|---|
-| `jwt.sign<T: Data>(claims: T, key: JwtKey, ttl: Duration) -> Str with Clock` | adds `iat` and `exp` |
-| `jwt.verify<T: Data>(token: Str, key: JwtKey) -> T fails JwtError with Clock` | only the key's algorithm is accepted |
-| `JwtKey.hs256(secret: SecretKey) -> JwtKey`, `JwtKey.ed25519(…)`, `JwtKey.es256(…)`, `JwtKey.from_jwks(json: Str) -> List<JwtKey> fails JwtError` | a shared-secret key; public-key keys; the keys an identity provider publishes |
+| `jwt.sign<T: Data>(claims: T, key: JwtKey, ttl: Duration, issuer: Option<Str> = none, audience: Option<Str> = none) -> Str with Clock` | the token. It adds the time (`iat`), the end (`exp`) and, if they are given, `iss` and `aud` |
+| `jwt.verify<T: Data>(token: Str, key: JwtKey, issuer: Option<Str> = none, audience: Option<Str> = none, leeway: Duration = 0s) -> T fails JwtError with Clock` | the claims, if the signature, the times, the issuer and the audience are right |
+| `jwt.verify_any<T: Data>(token: Str, keys: List<JwtKey>, …) -> T fails JwtError with Clock` | the same with several keys, such as those of an identity provider or the old and the new one |
+| `jwt.to_jwks(keys: List<JwtKey>) -> Str` | the public keys as JSON, for those who check your tokens |
+
+**Is a token what you need?** For people who sign in to your own website, use a [session](http.md#sessions). A token can't be taken back: it stays valid until it expires, even if the user signs out or loses their rights. So let it live for minutes, not days.
+
+**Everybody can read a token.** It is signed, but not encrypted. Don't put anything secret into it.
+
+`jwt.sign` panics if the claims aren't an object, if they have `iat`, `exp`, `iss` or `aud` themselves, if `ttl` isn't positive, or if the key can only check. A type for `verify` can have these fields to read them, for example `exp: Int`.
+
+**What `verify` checks,** in this order:
+
+1. The token has at most 16 KiB and the usual form: three parts in base64, without padding.
+2. The algorithm in the token is the one of the key. The token never chooses it, and `none` doesn't exist.
+3. The signature is right. Only then are the claims read.
+4. `exp` is there and hasn't been reached, and `nbf`, if there is one, has. `leeway` allows for clocks that differ: for tokens of other services, `1m` is usual.
+5. `iss` is the issuer, if one is given.
+6. `aud` contains the audience. If the token has an `aud` and no audience is given, or the other way round, it is refused: the token is probably meant for another service.
+
+Keys and addresses that a token brings along (`jwk`, `jku`, `x5u`) are ignored, and a token with `crit`, which asks for extensions, is refused.
+
+### Keys for tokens
+
+| Signature | Description |
+|---|---|
+| `JwtKey.hs256(key: SecretKey) -> JwtKey` | one secret key for both sides (HMAC-SHA-256). Who can check can also sign |
+| `JwtKey.hs256_from_bytes(key: Bytes) -> JwtKey fails CryptoError` | the same with a key of another program. It needs at least 32 bytes |
+| `JwtKey.ed25519(key: SigningKey) -> JwtKey` | signs with a [key for signatures](#keys-for-signatures). Others need only the public key |
+| `JwtKey.from_pem(text: Str) -> JwtKey fails CryptoError` | from a file with a secret or a public key: Ed25519, P-256 (ES256), or a public RSA key (RS256) |
+| `JwtKey.from_jwks(text: Str) -> List<JwtKey> fails CryptoError` | the public keys that another service publishes. Keys that can't be used here are left out, such as those of other kinds or for other purposes |
+| `fn with_id(self, id: Str) -> JwtKey` | the same key with a name, which a token carries as `kid` |
+
+- **ES256** is there because some services demand it, such as Apple's. Between programs of your own, take `hs256` or `ed25519`.
+- **RSA keys only check.** Many identity providers sign with RS256. PS256, ES384 and other algorithms aren't supported.
+- **`verify_any`** tries the keys that have the algorithm of the token, and only the one with its name if the token and the key both have one.
+- A key is shown as `***`, and `to_jwks` panics for a shared key, which must not be published.
+
+**To change a key,** give the new one another name and pass both to `verify_any`. Sign with the new one, and drop the old one when its last token has expired.
 
 ## One-time codes (TOTP)
 
-*Planned.*
+Authenticator apps show a code of 6 digits that changes every 30 seconds. The server and the app share a secret, and both calculate the code from it and the time ([RFC 6238](https://www.rfc-editor.org/rfc/rfc6238)). So a stolen password alone isn't enough to sign in.
 
-Time-based one-time passwords are the 6-digit codes that authenticator apps show for two-factor sign-in. The server and the app share a secret; each derives the code of the current 30-second window from it and the time.
-
-```tsootr fragment
+```tsootr
 import std/crypto/totp;
+import std/crypto/totp.{TotpSecret};
+import std/testing.{FakeClock};
 
-// Enrolment: show the QR code, then confirm with a first code before enabling.
-val secret = totp.new_secret();
-val uri = totp.uri(secret, issuer: "Shop", account: "ada@example.com");
-println(uri.starts_with("otpauth://totp/Shop:ada%40example.com?secret="));
+test "each code works once" {
+    using Clock = FakeClock.at("1970-01-01T00:00:59Z") {
+        // Usually `TotpSecret.generate()`. This one is from the standard.
+        val secret = try TotpSecret.parse("GEZD GNBV GY3T QOJQ GEZD GNBV GY3T QOJQ");
+        expect_eq(totp.code(secret), "287082");
 
-// Sign-in: each code is accepted once.
-val code = totp.code(secret);                      // what the app shows now
-val step = totp.verify_step(secret, code);
-println(step.is_some());
-println(totp.verify(secret, code, last_used: step));
-// Output:
-// true
-// true
-// false
+        val step = totp.verify(secret, "287 082", last_used: none);
+        expect_eq(step, some(1));                       // store it with the user
+        expect_eq(totp.verify(secret, "287082", last_used: step), none);
+    }
+}
 ```
-
-The secret is stored encrypted with `aead.encrypt` ([encryption](#encryption)), and the matched step with the user, so the same code can't be used twice.
 
 | Signature | Description |
 |---|---|
-| `totp.new_secret() -> TotpSecret with Rand` | 160 random bits; redacted in `Show`/`Debug`. Store it encrypted ([encryption](#encryption)) |
-| `TotpSecret.from_bytes(b: Bytes) -> TotpSecret fails CryptoError` | `fn to_bytes(self) -> Bytes`, `fn to_base32(self) -> Str` (for typing the secret in by hand) |
-| `totp.uri(secret: TotpSecret, issuer: Str, account: Str) -> Str` | the `otpauth://` link that authenticator apps read from a QR code |
-| `totp.code(secret: TotpSecret) -> Str with Clock` | the current code |
-| `totp.verify(secret: TotpSecret, code: Str, last_used: Option<Int> = none, window: Int = 1) -> Bool with Clock` | constant time; accepts the codes of `window` steps before and after the current one, for clock drift |
-| `totp.verify_step(secret: TotpSecret, code: Str, last_used: Option<Int> = none, window: Int = 1) -> Option<Int> with Clock` | the matched time step: store it as `last_used`, so each code works only once |
+| `totp.verify(secret: TotpSecret, code: Str, last_used: Option<Int>, window: Int = 1) -> Option<Int> with Clock` | the number of the 30 seconds that the code belongs to, or `none` if it is wrong or was used. Spaces in the code don't matter |
+| `totp.code(secret: TotpSecret) -> Str with Clock` | the code that the app shows now, for tests and for programs that sign in themselves |
+| `totp.uri(secret: TotpSecret, issuer: Str, account: Str) -> Str` | the address `otpauth://…` that apps read from a QR code |
+| `TotpSecret.generate() -> TotpSecret with Rand` | 20 random bytes |
+| `TotpSecret.from_bytes(b: Bytes) -> TotpSecret fails CryptoError` | from another program. It needs at least 16 bytes |
+| `fn reveal(self) -> Bytes`, `fn to_base32(self) -> Str` | the secret, to store it, and as text for users who can't scan a QR code |
 
-Rate-limit code checks ([http](http.md#middleware)): a 6-digit code can be guessed with enough attempts.
+`TotpSecret.parse` reads base32, with or without spaces and in capitals or not. A secret is shown as `***` and can't be written as JSON.
+
+**To switch it on for a user:**
+
+1. Make a secret, and show `totp.uri` as a QR code and `to_base32` as text. The library can't draw QR codes, so that needs a package or a script on the page. Never send the address to a website that draws them, because it contains the secret.
+2. Ask for a first code and check it. Only then save the secret, encrypted with [`aead.encrypt`](#encryption): unlike a password, the server needs it in the clear.
+3. Give the user a few codes for the case that the phone is lost, made with `token.url_safe` and stored as `sha256`.
+
+**To check a code:**
+
+- **Store the number that `verify` returns,** and pass it as `last_used` the next time. Otherwise, somebody who sees a code can use it again. Do both in one transaction, so that two requests at the same time can't use the same code.
+- **Limit the attempts** for each user, for example to five in 15 minutes. There are only a million codes, and three are valid at a time.
+- **`window`** is how many codes before and after the current one are right, because clocks differ. It can be 0 to 10; otherwise, `verify` panics.
+
+Six digits, 30 seconds and SHA-1 are fixed, because many apps ignore other settings without a word. SHA-1 is safe for this purpose. The codes don't protect against a false website that passes them on at once.
 
 ## Signing in with an identity provider (OpenID Connect)
 
@@ -453,13 +502,11 @@ For server-to-server calls with no user present, `oidc.client_credentials(token_
 
 ## Building blocks
 
-*Planned.*
-
-Everything in this module is written in Tsootr. The few processor instructions it needs (AES, carry-less multiplication for GCM, SHA) come from [crypto/raw](crypto-raw.md), which also serves packages that implement other algorithms.
+Everything in this module is written in Tsootr. The few processor instructions it needs (AES, and carry-less multiplication for GCM) come from [crypto/raw](crypto-raw.md), which only the library can use for now.
 
 ## Errors
 
-`CryptoError` has `DecryptFailed`, `InvalidKey` and `BadHash`. The rest is *planned*.
+`CryptoError` has `DecryptFailed`, `InvalidKey` and `BadHash`. `oidc.Error` is *planned*.
 
 ```tsootr fragment
 // declared in std/crypto
@@ -494,18 +541,27 @@ variant Error {                                   // oidc.Error
 }
 
 @derive(Error, Problem, Debug)
-variant JwtError {
+variant JwtError {                                // std/crypto/jwt
     @{ status: 401, msg: "malformed token" }
     Malformed,
 
-    @{ status: 401, msg: "invalid token signature" }
+    @{ status: 401, msg: "the token isn't signed with a known key" }
     BadSignature,
 
-    @{ status: 401, msg: "token expired at {at}" }
+    @{ status: 401, msg: "the token expired at {at}" }
     Expired(at: Time),
 
-    @{ status: 401, msg: "token not valid before {at}" }
+    @{ status: 401, msg: "the token isn't valid before {at}" }
     NotYetValid(at: Time),
+
+    @{ status: 401, msg: "the token is from another issuer" }
+    WrongIssuer,
+
+    @{ status: 401, msg: "the token is meant for another service" }
+    WrongAudience,
+
+    @{ status: 401, msg: "the claims don't fit: {cause}", source: cause }
+    WrongClaims(cause: json.DecodeError),
 }
 ```
 
@@ -523,22 +579,7 @@ test "tokens are repeatable" {
 }
 ```
 
-*Planned:* with `FakeClock`, token expiry and TOTP windows are tested without waiting:
-
-```tsootr fragment
-import std/testing.{FakeClock};
-import std/crypto/jwt.{JwtKey};
-
-test "tokens expire after their ttl" {
-    val clock = FakeClock.at("2026-03-01T00:00:00Z");
-    using Rand = SeededRand.new(7), Clock = clock {
-        val key = JwtKey.hs256(SecretKey.generate());
-        val t = jwt.sign(Claims { sub: "u1", role: "user" }, key: key, ttl: 15m);
-        clock.advance(16m);
-        expect_err(jwt.verify<Claims>(t, key: key), .Expired(..));
-    }
-}
-```
+With `FakeClock`, a test doesn't have to wait until a token expires or a code changes. The examples of [tokens](#json-web-tokens) and [one-time codes](#one-time-codes-totp) show it.
 
 ## See also
 
@@ -554,4 +595,5 @@ test "tokens expire after their ttl" {
 - **Each group is a module of its own.** `hmac.sign` and `token.url_safe` say what they are for where they are called, and a program contains only what it imports.
 - **Written in Tsootr.** The algorithms are ordinary code, checked like the rest of the program; only a handful of processor instructions come from [crypto-raw](crypto-raw.md).
 - **Key exchange isn't offered.** X25519 gives two sides a common secret, but doesn't say who the other side is. [TLS](tls.md) combines it with certificates, so the library uses it only there.
-- **Verification fixes the algorithm.** `jwt.verify` accepts only the algorithm of the key it is given, which closes a class of attacks where a token chooses its own algorithm.
+- **The key decides the algorithm.** If a token could choose it, somebody could sign with a public key as if it were a shared one.
+- **`totp.verify` returns the step, not a `Bool`,** and `last_used` has no default. So nobody forgets by accident that a code must work only once.

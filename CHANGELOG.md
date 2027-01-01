@@ -35,6 +35,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - `aead` of [std/crypto](docs/std/crypto.md#encryption) encrypts data with XChaCha20-Poly1305 and shows every change to it. Its keys are a `SecretKey`, which is hidden wherever it is shown.
 - `password` of [std/crypto](docs/std/crypto.md#passwords) hashes passwords with argon2id, and checks hashes that other programs made with it.
 - `signature` of [std/crypto](docs/std/crypto.md#signatures) signs data with Ed25519, and everybody can check it with the public key. It reads and writes the key files of OpenSSL.
+- `jwt` of [std/crypto](docs/std/crypto.md#json-web-tokens) signs and checks JSON Web Tokens: HS256, Ed25519 and ES256, and RS256 for checking. `totp` has the [one-time codes](docs/std/crypto.md#one-time-codes-totp) of authenticator apps.
 - `mul_wide` and the products of `UInt128` and `Int128` are faster, because the product of two words is one instruction now ([Z0018](docs/optimizations/Z0018.md)).
 - The hashes of `std/crypto` are faster, because `rotate_left` and `rotate_right` are one instruction now ([Z0017](docs/optimizations/Z0017.md)). `crc32c` uses the instruction of the processor for it.
 - No optimisation turns a calculation with bits into a branch ([R3154](docs/rules/R3154.md)).

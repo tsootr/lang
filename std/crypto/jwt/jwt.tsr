@@ -1,0 +1,164 @@
+//! JSON Web Tokens (RFC 7519, `https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#json-web-tokens`).
+
+import std/data.{Data};
+import std/encoding/base64;
+import std/http.{Problem};
+import std/json;
+import std/json.{Json};
+
+/// The most bytes of a token.
+val LONGEST: Int = 16 * 1024;
+
+/// The claims that `sign` adds.
+val ADDED: List<Str> = ["iat", "exp", "iss", "aud"];
+
+/// About the year 2255, which a `Time` can still be.
+val LAST_SECOND: Float = 9_000_000_000.0;
+
+/// Why a token isn't accepted.
+@derive(Error, Problem, Debug)
+export variant JwtError {
+    @{ status: 401, msg: "malformed token" }
+    Malformed,
+
+    @{ status: 401, msg: "the token isn't signed with a known key" }
+    BadSignature,
+
+    @{ status: 401, msg: "the token expired at {at}" }
+    Expired(at: Time),
+
+    @{ status: 401, msg: "the token isn't valid before {at}" }
+    NotYetValid(at: Time),
+
+    @{ status: 401, msg: "the token is from another issuer" }
+    WrongIssuer,
+
+    @{ status: 401, msg: "the token is meant for another service" }
+    WrongAudience,
+
+    @{ status: 401, msg: "the claims don't fit: {cause}", source: cause }
+    WrongClaims(cause: json.DecodeError),
+}
+
+/// A token with the claims, the time and the end. Panics if the claims aren't an object or have
+/// one of the names that are added, if `ttl` isn't positive, and for a key that can only check.
+export fn sign<T: Data>(
+    claims: T,
+    key: JwtKey,
+    ttl: Duration,
+    issuer: Option<Str> = none,
+    audience: Option<Str> = none,
+) -> Str
+    with Clock
+{
+    assert(ttl > 0s, "the ttl of a token is positive, not {ttl}");
+    val text = json.encode(claims);
+    val names = (json.parse(text) catch { e => panic("{e}") }).as_object()
+        ?? panic("the claims of a token are an object, such as a struct");
+    for name in ADDED {
+        assert(
+            !names.contains_key(name),
+            "`jwt.sign` adds `{name}` itself: leave it out of the claims",
+        );
+    }
+    val now = Clock.now();
+    // Whole seconds, and never less than `ttl`.
+    val end = (now + ttl + 999_999_999ns).unix();
+    mut body = StrBuilder.new();
+    body.write(text.slice(0..text.len() - 1));
+    if !names.is_empty() { body.write(","); }
+    body.write("\"iat\":{now.unix()},\"exp\":{end}");
+    if issuer is some(name) { body.write(",\"iss\":{json.encode(name)}"); }
+    if audience is some(name) { body.write(",\"aud\":{json.encode(name)}"); }
+    body.write("\}");
+    val id = key.name().map_or("", fn(name) => ",\"kid\":{json.encode(name)}");
+    val header = "\{\"alg\":\"{key.algorithm()}\",\"typ\":\"JWT\"{id}\}";
+    val signed = "{base64.url_encode(header.to_bytes())}.{base64.url_encode(body.finish().to_bytes())}";
+    "{signed}.{base64.url_encode(key.sign(signed.to_bytes()))}"
+}
+
+/// The claims of a token that is right.
+export fn verify<T: Data>(
+    token: Str,
+    key: JwtKey,
+    issuer: Option<Str> = none,
+    audience: Option<Str> = none,
+    leeway: Duration = 0s,
+) -> T
+    fails JwtError
+    with  Clock => try verify_any<T>(token, [key.copy()], issuer, audience, leeway);
+
+/// The same with several keys.
+export fn verify_any<T: Data>(
+    token: Str,
+    keys: List<JwtKey>,
+    issuer: Option<Str> = none,
+    audience: Option<Str> = none,
+    leeway: Duration = 0s,
+) -> T
+    fails JwtError
+    with  Clock
+{
+    assert(!leeway.is_negative(), "the leeway isn't negative");
+    // The signature first: until then, nothing in the claims can be believed.
+    val text = try signed_text(token, keys);
+    val known = json.decode<Map<Str, Json>>(text) catch { e => fail .WrongClaims(e) };
+    val end = (try seconds(known, "exp")) ?? fail .WrongClaims(.MissingKey(path: "exp"));
+    val now = Float(Clock.now().unix_millis()) / 1000.0;
+    val spare = Float(leeway.as_millis()) / 1000.0;
+    if now - spare >= end { fail .Expired(time_of(end)); }
+    if (try seconds(known, "nbf")) is some(start) && now + spare < start {
+        fail .NotYetValid(time_of(start));
+    }
+    if issuer.is_some() && known.get("iss").and_then(fn(name) => name.as_str()) != issuer {
+        fail .WrongIssuer;
+    }
+    val fits = match (known.get("aud"), audience) {
+        (none, none) => true,
+        (some(.Str(one)), some(wanted)) => one == wanted,
+        (some(.Array(all)), some(wanted)) => all.iter().any(
+            fn(one) => one.as_str() == some(wanted.copy()),
+        ),
+        _ => false,
+    };
+    if !fits { fail .WrongAudience; }
+    json.decode<T>(text) catch { e => fail .WrongClaims(e) }
+}
+
+/// A time in seconds, perhaps with a fraction.
+fn seconds(known: Map<Str, Json>, name: Str) -> Option<Float> fails JwtError => match known.get(
+    name,
+) {
+    none | some(.Null) => none,
+    some(.Num(n)) => some(n),
+    some(other) => fail .WrongClaims(
+        .WrongType(path: name.copy(), expected: "number", found: json.encode(other)),
+    ),
+};
+
+/// The claims as JSON, if one of the keys signed them.
+fn signed_text(token: Str, keys: List<JwtKey>) -> Str fails JwtError {
+    if token.len() > LONGEST || token.contains("=") { fail .Malformed; }
+    val parts = token.split(".");
+    if parts.len() != 3 { fail .Malformed; }
+    val header = json.decode<Map<Str, Json>>(try text_of(parts[0])) catch { _ => fail .Malformed };
+    if header.contains_key("crit") { fail .Malformed; }
+    val algorithm = header.get("alg").and_then(fn(a) => a.as_str()) ?? fail .Malformed;
+    val id = header.get("kid").and_then(fn(name) => name.as_str());
+    val tag = base64.url_decode(parts[2]) catch { _ => fail .Malformed };
+    val signed = token.slice(0..parts[0].len() + 1 + parts[1].len()).to_bytes();
+    for key in keys {
+        if key.algorithm() != algorithm { continue; }
+        if (key.name(), id.copy()) is (some(a), some(b)) && a != b { continue; }
+        if key.fits(signed, tag) { return try text_of(parts[1]); }
+    }
+    fail .BadSignature
+}
+
+fn text_of(part: Str) -> Str fails JwtError {
+    val b = base64.url_decode(part) catch { _ => fail .Malformed };
+    Str.from_utf8(b) catch { _ => fail .Malformed }
+}
+
+/// Close to it if a `Time` can't be so far away.
+fn time_of(seconds: Float) -> Time => Time.from_unix(Int(seconds.clamp(0.0, LAST_SECOND)));

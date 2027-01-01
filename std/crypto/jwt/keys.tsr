@@ -1,0 +1,265 @@
+//! The keys of tokens (`https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#keys-for-tokens`).
+
+import std/crypto.{CryptoError, SecretKey, sha256};
+import std/crypto/hmac;
+import std/crypto/raw.{Der, p256_public, p256_sign, p256_usable, p256_verify, RsaKey};
+import std/crypto/signature;
+import std/crypto/signature.{PublicKey, SigningKey};
+import std/encoding/base64;
+import std/encoding/pem;
+import std/json;
+import std/json.{Json};
+
+/// A key for one algorithm. It is hidden wherever it is shown.
+@derive(Copy)
+export opaque struct JwtKey { kind: Kind, id: Option<Str> }
+
+@derive(Copy)
+variant Kind {
+    Shared(Bytes),
+    Ed25519(SigningKey),
+    Ed25519Public(PublicKey),
+    /// A number of 32 bytes, and its point: 4 and both coordinates.
+    P256(secret: Bytes, public: Bytes),
+    P256Public(Bytes),
+    Rsa(RsaKey),
+}
+
+// The names of the algorithms in DER.
+val EC_KEY: Bytes = b"\x2a\x86\x48\xce\x3d\x02\x01";
+val EC_P256: Bytes = b"\x2a\x86\x48\xce\x3d\x03\x01\x07";
+val RSA_KEY: Bytes = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+val ED25519_KEY: Bytes = b"\x2b\x65\x70";
+
+impl JwtKey {
+    /// One secret key for both sides.
+    fn hs256(key: SecretKey) -> JwtKey => of(.Shared(key.reveal()));
+
+    /// The same with a key of another program. It needs at least 32 bytes.
+    fn hs256_from_bytes(key: Bytes) -> JwtKey fails CryptoError {
+        if key.len() < 32 { fail .InvalidKey("it has {key.len()} bytes, but needs at least 32"); }
+        of(.Shared(key.copy()))
+    }
+
+    /// Signs with a key for signatures.
+    fn ed25519(key: SigningKey) -> JwtKey => of(.Ed25519(key.copy()));
+
+    /// From a file with a secret or a public key.
+    fn from_pem(text: Str) -> JwtKey fails CryptoError {
+        val block = pem.decode(text) catch {
+            _ => fail .InvalidKey("it isn't a PEM file with one key"),
+        };
+        val kind = match block.label {
+            "PUBLIC KEY" => public_kind(block.data),
+            "PRIVATE KEY" => secret_kind(block.data),
+            "EC PRIVATE KEY" => p256_secret(block.data, is_named: false),
+            "ENCRYPTED PRIVATE KEY" => fail .InvalidKey("it is protected by a password"),
+            _ => fail .InvalidKey("the file has a {block.label}"),
+        };
+        of(kind ?? fail .InvalidKey("it isn't a key for Ed25519, P-256 or checking RSA"))
+    }
+
+    /// The public keys that another service publishes, without those that can't be used here.
+    fn from_jwks(text: Str) -> List<JwtKey> fails CryptoError {
+        val whole = json.parse(text) catch { _ => fail .InvalidKey("it isn't JSON") };
+        val all = member(whole, "keys").and_then(fn(l) => l.as_array())
+            ?? fail .InvalidKey("there is no list `keys`");
+        mut keys: List<JwtKey> = [];
+        for k in all {
+            if (text_in(k, "use") ?? "sig") != "sig" { continue; }
+            val uses = member(k, "key_ops").and_then(fn(l) => l.as_array());
+            if uses is some(names) && !names.iter().any(fn(n) => n.as_str() == some("verify")) {
+                continue;
+            }
+            val key = JwtKey { kind: kind_of(k) ?? continue, id: text_in(k, "kid") };
+            if (text_in(k, "alg") ?? key.algorithm()) == key.algorithm() { keys.push(key); }
+        }
+        keys
+    }
+
+    /// The same key with a name, which a token carries as `kid`.
+    fn with_id(self, id: Str) -> JwtKey => JwtKey { kind: self.kind.copy(), id: some(id.copy()) };
+
+    helper fn name(self) -> Option<Str> => self.id.copy();
+
+    helper fn algorithm(self) -> Str => match self.kind {
+        .Shared(_) => "HS256",
+        .Ed25519(_) | .Ed25519Public(_) => "EdDSA",
+        .P256(..) | .P256Public(_) => "ES256",
+        .Rsa(_) => "RS256",
+    };
+
+    helper fn sign(self, data: Bytes) -> Bytes => match self.kind {
+        .Shared(key) => hmac.sign(key, data),
+        .Ed25519(key) => signature.sign(key, data),
+        .P256(secret, _) => p256_sign(secret, digest: sha256(data).to_bytes())
+            ?? panic("the key was checked"),
+        _ => panic("this key can only check tokens"),
+    };
+
+    helper fn fits(self, data: Bytes, tag: Bytes) -> Bool => match self.kind {
+        .Shared(key) => hmac.verify(key, data, tag: tag),
+        .Ed25519(key) => signature.verify(key.public_key(), data, signature: tag),
+        .Ed25519Public(key) => signature.verify(key, data, signature: tag),
+        .P256(_, public) | .P256Public(public) => p256_verify(
+            public,
+            digest: sha256(data).to_bytes(),
+            signature: tag,
+        ),
+        .Rsa(key) => key.verify_pkcs1(.Sha256, sha256(data).to_bytes(), signature: tag),
+    };
+}
+
+impl Show for JwtKey {
+    fn show(self) -> Str => "***";
+}
+
+impl Debug for JwtKey {
+    fn debug(self) -> Str => "***";
+}
+
+fn of(own kind: Kind) -> JwtKey => JwtKey { kind, id: none };
+
+/// From a `SubjectPublicKeyInfo` (RFC 5280).
+fn public_kind(data: Bytes) -> Option<Kind> {
+    mut whole = Der.new(data);
+    mut parts = whole.sequence() ?? return none;
+    mut algorithm = parts.sequence() ?? return none;
+    val name = algorithm.next(0x06) ?? return none;
+    val key = parts.bits() ?? return none;
+    if !whole.is_done() || !parts.is_done() { return none; }
+    if name == ED25519_KEY && algorithm.is_done() { return ed25519_public(key); }
+    if name == EC_KEY {
+        val curve = algorithm.next(0x06) ?? return none;
+        return if curve == EC_P256 && algorithm.is_done() { p256_point(key) } else { none };
+    }
+    if name != RSA_KEY { return none; }
+    mut rsa = Der.new(key);
+    mut numbers = rsa.sequence() ?? return none;
+    val modulus = numbers.number() ?? return none;
+    val exponent = numbers.number() ?? return none;
+    if !rsa.is_done() || !numbers.is_done() { return none; }
+    some(.Rsa(RsaKey.new(modulus, exponent) ?? return none))
+}
+
+/// From a `PrivateKeyInfo` (RFC 5208).
+fn secret_kind(data: Bytes) -> Option<Kind> {
+    mut whole = Der.new(data);
+    mut parts = whole.sequence() ?? return none;
+    val _version = parts.number() ?? return none;
+    mut algorithm = parts.sequence() ?? return none;
+    val name = algorithm.next(0x06) ?? return none;
+    val key = parts.next(0x04) ?? return none;
+    if !whole.is_done() { return none; }
+    if name == ED25519_KEY && algorithm.is_done() {
+        mut inner = Der.new(key);
+        val seed = inner.next(0x04) ?? return none;
+        if !inner.is_done() { return none; }
+        return some(.Ed25519(SigningKey.from_bytes(seed) catch { _ => return none }));
+    }
+    val curve = algorithm.next(0x06) ?? return none;
+    if name == EC_KEY && curve == EC_P256 { p256_secret(key, is_named: true) } else { none }
+}
+
+/// From an `ECPrivateKey` (RFC 5915). It names its curve itself unless something around it does.
+fn p256_secret(data: Bytes, is_named: Bool) -> Option<Kind> {
+    mut whole = Der.new(data);
+    mut parts = whole.sequence() ?? return none;
+    val _version = parts.number() ?? return none;
+    val secret = parts.next(0x04) ?? return none;
+    if !whole.is_done() { return none; }
+    if parts.tag() == some(0xa0) {
+        mut curve = Der.new(parts.next(0xa0) ?? return none);
+        if curve.next(0x06) != some(EC_P256) { return none; }
+    } else if !is_named {
+        return none;
+    }
+    val public = p256_public(secret) ?? return none;
+    some(.P256(secret, public))
+}
+
+fn ed25519_public(b: Bytes) -> Option<Kind> => some(
+    .Ed25519Public(PublicKey.from_bytes(b) catch { _ => return none }),
+);
+
+fn p256_point(b: Bytes) -> Option<Kind> => if p256_usable(b) {
+    some(.P256Public(b.copy()))
+} else {
+    none
+};
+
+/// What an object has under this name.
+fn member(of: Json, name: Str) -> Option<Json> => match of {
+    .Object(all) => all.get(name),
+    _ => none,
+};
+
+/// A text in a public key (RFC 7517).
+fn text_in(k: Json, name: Str) -> Option<Str> => member(k, name).and_then(
+    fn(value) => value.as_str(),
+);
+
+fn kind_of(k: Json) -> Option<Kind> => match (text_in(k, "kty") ?? "", text_in(k, "crv") ?? "") {
+    ("OKP", "Ed25519") => ed25519_public(part(k, "x") ?? return none),
+    ("EC", "P-256") => {
+        val (x, y) = (part(k, "x") ?? return none, part(k, "y") ?? return none);
+        if x.len() != 32 { return none; }
+        mut point = BytesBuilder.with_capacity(65);
+        point.write_byte(4);
+        point.write(x);
+        point.write(y);
+        p256_point(point.finish())
+    }
+    ("RSA", _) => {
+        val modulus = part(k, "n") ?? return none;
+        some(.Rsa(RsaKey.new(modulus, exponent: part(k, "e") ?? return none) ?? return none))
+    }
+    _ => none,
+};
+
+fn part(k: Json, name: Str) -> Option<Bytes> {
+    val t = text_in(k, name) ?? return none;
+    some(base64.url_decode(t) catch { _ => return none })
+}
+
+/// The public keys as JSON, for those who check your tokens. Panics for a shared key.
+export fn to_jwks(keys: List<JwtKey>) -> Str {
+    val texts = keys.map(fn(key) {
+        val numbers = match key.kind {
+            .Shared(_) => panic("a shared key must not be published"),
+            .Ed25519(secret) => of_ed25519(secret.public_key()),
+            .Ed25519Public(public) => of_ed25519(public),
+            .P256(_, b) | .P256Public(b) => [
+                ("kty", "EC"),
+                ("crv", "P-256"),
+                ("x", base64.url_encode(b.slice(1..33))),
+                ("y", base64.url_encode(b.slice(33..65))),
+            ],
+            .Rsa(rsa) => [
+                ("kty", "RSA"),
+                ("n", base64.url_encode(rsa.modulus)),
+                ("e", base64.url_encode(shortest(rsa.exponent))),
+            ],
+        };
+        mut parts = numbers;
+        parts.push(("use", "sig"));
+        parts.push(("alg", key.algorithm()));
+        if key.id is some(id) { parts.push(("kid", id.copy())); }
+        "\{{parts.map(fn((name, value)) => "\"{name}\":{json.encode(value)}").join(",")}\}"
+    });
+    "\{\"keys\":[{texts.join(",")}]\}"
+}
+
+fn of_ed25519(key: PublicKey) -> List<(Str, Str)> => [
+    ("kty", "OKP"),
+    ("crv", "Ed25519"),
+    ("x", base64.url_encode(key.to_bytes())),
+];
+
+/// A number without zeros at the start.
+fn shortest(n: UInt64) -> Bytes {
+    mut out = BytesBuilder.with_capacity(8);
+    out.put_u64_be(n);
+    val all = out.finish();
+    all.slice(n.leading_zeros() / 8..8)
+}
