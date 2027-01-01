@@ -7,7 +7,7 @@ The language is described by pages with a number. Each number has one page, and 
 | `R` | [rules](rules/README.md) | what holds in the language |
 | `E` | [errors](errors/README.md) | what an error means, and how to repair the program |
 | `L` | [reference](reference/README.md) | how a part of the language is used |
-| `Z` | optimizations | what a release build changes to be faster, and why no program notices it |
+| `Z` | [optimizations](optimizations/README.md) | what a release build changes to be faster, and why no program notices it |
 
 Where pages disagree, the rule is right.
 
@@ -82,4 +82,4 @@ The examples of a page are compiled together, each in a scope of its own. A rule
 
 When what is binding in a rule changes, its *History* gets a line with the version and the reason. `docs changed` compares two versions of the documents, and refuses a rule that changed without one.
 
-To write a new page, copy the template of its folder: [rules](rules/template.md), [errors](errors/template.md), [reference](reference/template.md). Then `docs lists` puts it into the list, and `docs check` looks at its form, its numbers and its links.
+To write a new page, copy the template of its folder: [rules](rules/template.md), [errors](errors/template.md), [reference](reference/template.md), [optimizations](optimizations/template.md). Then `docs lists` puts it into the list, and `docs check` looks at its form, its numbers and its links.
