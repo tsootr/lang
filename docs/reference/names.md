@@ -45,7 +45,7 @@ A `val` is a constant only outside functions. Inside, it is a variable, whatever
 | parameter with `mut` or `own` | yes (R0124) | yes |
 | constant | no | no (R0127) |
 
-`val` covers everything that can be reached from the variable. The exceptions are the types that guard their value while the program runs, such as `Mutex` and `Cell` (R0126).
+`val` covers everything that can be reached from the variable. The exceptions are the types that guard their value while the program runs, such as `Mutex` and `CheckedPtr` (R0126).
 
 An assignment never declares anything, so a mistyped name is an error (R0128).
 

@@ -153,7 +153,7 @@ Nothing that is reachable from a `val` can be changed: no field, no element, and
 
 ### R0126 A type that guards its value changes it through a `val`
 
-The methods of `Mutex`, `RwLock`, `Atomic` and `Cell` that change the value take `self` read-only, so they work on a `val`.
+The methods of `Mutex`, `RwLock`, `Atomic` and `CheckedPtr` that change the value take `self` read-only, so they work on a `val`.
 
 - See: R2028
 

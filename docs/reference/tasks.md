@@ -35,7 +35,7 @@ scope {
 
 Instead, let each task return its part, or share an `Atomic` or a `Mutex` (R0975).
 
-Only a value whose type is `Send` goes from one task to another (R0926). Nearly all are. `Rc` and `Cell` aren't, because they count and change without protection (R0927); `Arc` is the one to share.
+Only a value whose type is `Send` goes from one task to another (R0926). Nearly all are. `SharedPtr` and `CheckedPtr` aren't, because they count and change without protection (R0927); `SyncSharedPtr` is the one to share.
 
 ## When a task fails
 

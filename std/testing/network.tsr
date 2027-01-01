@@ -16,7 +16,7 @@ import std/net.{
 import std/sync.{Mutex};
 
 /// A network without any computer at first. A copy is the same network.
-pub struct FakeNet { state: Arc<Mutex<Hosts>>, script: Arc<Mutex<Script>> }
+pub struct FakeNet { state: SyncSharedPtr<Mutex<Hosts>>, script: SyncSharedPtr<Mutex<Script>> }
 
 /// The HTTP servers that only give fixed responses.
 struct Script {
@@ -41,10 +41,10 @@ struct Hosts {
     names: Map<Str, IpAddr>,
     failing: Map<Str, NetError>,
     /// Who waits for connections. The address `::` stands for every host.
-    listening: Map<SocketAddr, Arc<Sender<TcpStream>>>,
-    serving: Map<SocketAddr, Arc<Handler>>,
+    listening: Map<SocketAddr, SyncSharedPtr<Sender<TcpStream>>>,
+    serving: Map<SocketAddr, SyncSharedPtr<Handler>>,
     /// Who waits for datagrams.
-    sockets: Map<SocketAddr, Arc<Sender<(Bytes, SocketAddr)>>>,
+    sockets: Map<SocketAddr, SyncSharedPtr<Sender<(Bytes, SocketAddr)>>>,
     /// The next port that the system would choose.
     next_port: Int,
 }
@@ -67,14 +67,17 @@ impl FakeNet {
             next_port: 49152,
         };
         val script = Script { answers: [:], requests: [] };
-        FakeNet { state: Arc.new(Mutex.new(state)), script: Arc.new(Mutex.new(script)) }
+        FakeNet {
+            state: SyncSharedPtr.new(Mutex.new(state)),
+            script: SyncSharedPtr.new(Mutex.new(script)),
+        }
     }
 
     /// A server at `addr`. Its handler runs when the client waits for the
     /// answer.
     pub fn serve(own self, addr: Str, own handler: fn(own TcpStream) -> ()) -> FakeNet {
         val at = self.place(addr, true) catch { e => panic("{e}") };
-        val shared = Arc.new(Handler { run: handler, secure: false });
+        val shared = SyncSharedPtr.new(Handler { run: handler, secure: false });
         self.state.lock(fn(mut s) => { discard(s.serving.insert(at, shared)); });
         self
     }
@@ -92,7 +95,7 @@ impl FakeNet {
         val at = self.place(addr, true) catch { e => panic("{e}") };
         val script = self.script;
         val run = fn[script, secure](own conn: TcpStream) => answer(script, conn, secure);
-        val shared = Arc.new(Handler { run, secure });
+        val shared = SyncSharedPtr.new(Handler { run, secure });
         self.state.lock(fn(mut s) => { discard(s.serving.insert(at, shared)); });
         self
     }
@@ -180,7 +183,7 @@ impl Hosts {
 }
 
 /// What `at` leads to: an entry for its host, or one for every host.
-fn entry<V>(all: Map<SocketAddr, Arc<V>>, at: SocketAddr) -> Option<Arc<V>> {
+fn entry<V>(all: Map<SocketAddr, SyncSharedPtr<V>>, at: SocketAddr) -> Option<SyncSharedPtr<V>> {
     if all[at] is some(v) { return some(v.copy()); }
     all[SocketAddr.new(EVERY, at.port())].map(fn(v) => v.copy())
 }
@@ -193,7 +196,7 @@ impl Net for FakeNet {
     fn listen(self, addr: Str) -> TcpListener fails NetError {
         val wanted = try self.place(addr, true);
         val (to, from) = channel<TcpStream>(capacity: ROOM);
-        val sender = Arc.new(to);
+        val sender = SyncSharedPtr.new(to);
         val at = try self.state.lock(fn(mut s) {
             val here = s.with_port(wanted);
             if s.listening.contains_key(here) || s.serving.contains_key(here) {
@@ -243,7 +246,7 @@ impl Net for FakeNet {
     fn bind_udp(self, addr: Str) -> UdpSocket fails NetError {
         val wanted = try self.place(addr, true);
         val (to, from) = channel<(Bytes, SocketAddr)>(capacity: ROOM);
-        val sender = Arc.new(to);
+        val sender = SyncSharedPtr.new(to);
         val at = try self.state.lock(fn(mut s) {
             val here = s.with_port(wanted);
             if s.sockets.contains_key(here) { fail NetError.AddrInUse(addr: addr.copy()); }
@@ -326,7 +329,12 @@ fn taken(mut data: Bytes, max: Int) -> Bytes {
 }
 
 /// The client's end of a connection to a server of `serve`.
-struct Served { handler: Arc<Handler>, sent: Mutex<Sent>, here: SocketAddr, there: SocketAddr }
+struct Served {
+    handler: SyncSharedPtr<Handler>,
+    sent: Mutex<Sent>,
+    here: SocketAddr,
+    there: SocketAddr,
+}
 
 struct Sent {
     data: Bytes,
@@ -345,7 +353,7 @@ impl Served {
             some((s.data, s.ended))
         });
         val (data, ended) = request ?? return;
-        val written = Arc.new(Mutex.new(b""));
+        val written = SyncSharedPtr.new(Mutex.new(b""));
         val conn = Serving {
             left: Mutex.new(data),
             ended,
@@ -402,7 +410,7 @@ struct Serving {
     left: Mutex<Bytes>,
     /// Nothing comes after `left`.
     ended: Bool,
-    written: Arc<Mutex<Bytes>>,
+    written: SyncSharedPtr<Mutex<Bytes>>,
     here: SocketAddr,
     there: SocketAddr,
 }

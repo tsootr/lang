@@ -60,7 +60,7 @@ A closure that escapes, or one in a chain of iterators, changes a variable of th
 error[E0305]: this closure outlives the call, so it can't change `total`
 ```
 
-Return the value from the closure, or share it with `Rc<Cell<T>>`. In a chain of iterators, write a `for` loop or use `fold`. A task returns the value to its `join()`.
+Return the value from the closure, or share it with `SharedPtr<CheckedPtr<T>>`. In a chain of iterators, write a `for` loop or use `fold`. A task returns the value to its `join()`.
 
 - Rules: R0441, R0452, R0921
 - Example: [chapter 4](https://github.com/tsootr/book/blob/main/04-functions.md#capture)

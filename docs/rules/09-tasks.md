@@ -137,13 +137,13 @@ Each task of a `for mut` loop changes its own item.
 
 This holds for what a task captures, and for its result. A `Sender` or a `Receiver` is `Send` only if its values are. The error names the type, and the field that is the reason.
 
-What a task makes itself and keeps can have any type, as the argument in `spawn f(Rc.new(1))` ([R0902](#r0902-the-whole-expression-runs-in-the-task)). So can the values of a channel that only one task uses.
+What a task makes itself and keeps can have any type, as the argument in `spawn f(SharedPtr.new(1))` ([R0902](#r0902-the-whole-expression-runs-in-the-task)). So can the values of a channel that only one task uses.
 
 - Error: E0902
 
 ### R0927 Most types are `Send`
 
-These aren't: `Rc`, `Weak`, `Cell`, the [addresses](19-system-layer.md#addresses-and-tasks) of system code, and every type that contains one of them.
+These aren't: `SharedPtr`, `WeakPtr`, `CheckedPtr`, the [addresses](19-system-layer.md#addresses-and-tasks) of system code, and every type that contains one of them.
 
 - Error: E0604
 
@@ -387,7 +387,7 @@ In `parallel(chunk: 7, workers: 2) for …`, `chunk` is how many iterations a wo
 
 ## Shared values
 
-### R0974 Tasks share a value through an `Arc`
+### R0974 Tasks share a value through a `SyncSharedPtr`
 
 It can't be changed through it.
 

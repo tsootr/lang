@@ -131,13 +131,13 @@ The variables that are declared before a `defer` still exist when it runs. Those
 
 ## Shared values
 
-### R2026 `Rc` and `Arc` share a value
+### R2026 `SharedPtr` and `SyncSharedPtr` share a value
 
-`Rc<T>` and `Arc<T>` give several owners access to one value on the heap.
+`SharedPtr<T>` and `SyncSharedPtr<T>` give several owners access to one value on the heap.
 
 ### R2027 A shared value can't change
 
-Nothing can be changed through an `Rc` or an `Arc`.
+Nothing can be changed through a `SharedPtr` or a `SyncSharedPtr`.
 
 - Error: E0120
 - Except: R2058
@@ -146,52 +146,52 @@ Nothing can be changed through an `Rc` or an `Arc`.
 
 ### R2028 A shared value changes only through a type that guards it
 
-`Cell`, `Mutex`, `RwLock` and `Atomic` make sure, while the program runs, that only one access at a time changes the value ([std/sync](../std/sync.md)).
+`CheckedPtr`, `Mutex`, `RwLock` and `Atomic` make sure, while the program runs, that only one access at a time changes the value ([std/sync](../std/sync.md)).
 
 ### R2058 `make_mut` changes the value of one owner
 
-`r.make_mut(f)` lets `f` change the value of an `Rc` or an `Arc` that can change itself. The value is changed in place when `r` is its only handle, weak ones included. Otherwise it is copied first, and `r` gets the copy, so its type must implement `Copy`. The other owners don't see the change.
+`r.make_mut(f)` lets `f` change the value of a `SharedPtr` or a `SyncSharedPtr` that can change itself. The value is changed in place when `r` is its only handle, weak ones included. Otherwise it is copied first, and `r` gets the copy, so its type must implement `Copy`. The other owners don't see the change.
 
 - Error: E0120, E0604
 
-### R2029 `Rc` isn't `Send`
+### R2029 `SharedPtr` isn't `Send`
 
 - Error: E0604
 - Why: two tasks could count its owners at the same time.
 
-### R2030 `Arc<T>` is `Send` when `T` is
+### R2030 `SyncSharedPtr<T>` is `Send` when `T` is
 
 - Error: E0604
 
-## Reading through `Box`, `Rc` and `Arc`
+## Reading through `SinglePtr`, `SharedPtr` and `SyncSharedPtr`
 
 These three are called *wrappers* here.
 
 ### R2031 A wrapper is read like the value inside
 
-Where a value of type `T` is only read, a `Box<T>`, `Rc<T>` or `Arc<T>` is accepted, and the value inside is read. This holds for the access to a field, a method call, an index, an operator, the value of a `for` loop, a default parameter, and a pattern that looks into the value.
+Where a value of type `T` is only read, a `SinglePtr<T>`, `SharedPtr<T>` or `SyncSharedPtr<T>` is accepted, and the value inside is read. This holds for the access to a field, a method call, an index, an operator, the value of a `for` loop, a default parameter, and a pattern that looks into the value.
 
 - Except: R2033, R2035, R2040
 
 ### R2032 The value inside may also be converted
 
-For a default parameter, the value inside may convert to the type of the parameter: a `Box<Circle>` is accepted for `s: Shape`, and an `Rc<Str>` for `s: Option<Str>`.
+For a default parameter, the value inside may convert to the type of the parameter: a `SinglePtr<Circle>` is accepted for `s: Shape`, and a `SharedPtr<Str>` for `s: Option<Str>`.
 
 ### R2033 A pattern that is only a name matches the wrapper
 
-`x` and `_` match the `Box`, `Rc` or `Arc` itself.
+`x` and `_` match the `SinglePtr`, `SharedPtr` or `SyncSharedPtr` itself.
 
 ### R2034 Each part of a pattern is read through
 
-`.Add(.Num(a), rest)` matches a variant with two `Box` fields.
+`.Add(.Num(a), rest)` matches a variant with two `SinglePtr` fields.
 
 ### R2035 A method of the wrapper comes first
 
-A method that `Box`, `Rc` or `Arc` has itself, such as `copy`, is chosen before one of the value inside.
+A method that `SinglePtr`, `SharedPtr` or `SyncSharedPtr` has itself, such as `copy`, is chosen before one of the value inside.
 
-### R2036 The value in a `Box` can be changed in place
+### R2036 The value in a `SinglePtr` can be changed in place
 
-This needs a `Box` that can change: `b.field = v`, `f(&b)`, or a call of a `mut self` method.
+This needs a `SinglePtr` that can change: `b.field = v`, `f(&b)`, or a call of a `mut self` method.
 
 - Error: E0120
 
@@ -202,11 +202,11 @@ This needs a `Box` that can change: `b.field = v`, `f(&b)`, or a call of a `mut 
 
 ### R2038 An `own` parameter doesn't accept a wrapper
 
-A `Box<T>`, `Rc<T>` or `Arc<T>` can't be given to a parameter `own x: T`.
+A `SinglePtr<T>`, `SharedPtr<T>` or `SyncSharedPtr<T>` can't be given to a parameter `own x: T`.
 
 - Error: E0201
 
-### R2039 `into_inner` takes the value out of a `Box`
+### R2039 `into_inner` takes the value out of a `SinglePtr`
 
 ### R2040 A type that isn't known yet gets the wrapper
 
@@ -241,7 +241,7 @@ This holds although the end of a very long chain of values can ask for a little 
 
 ### R2046 An implicit copy doesn't count
 
-A copy of a `Str`, an `Rc` or an `Arc` shares the memory.
+A copy of a `Str`, a `SharedPtr` or a `SyncSharedPtr` shares the memory.
 
 - See: R0317
 

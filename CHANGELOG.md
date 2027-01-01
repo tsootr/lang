@@ -4,6 +4,18 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ## Next version
 
+### Broken
+
+- The types that own and share a value have names that say what they do ([std/sync](docs/std/sync.md)). To change a program, replace the names; nothing else is different.
+
+  | Before | Now |
+  |---|---|
+  | `Box` | `SinglePtr` |
+  | `Rc` | `SharedPtr` |
+  | `Arc` | `SyncSharedPtr` |
+  | `Weak` | `WeakPtr` |
+  | `Cell` | `CheckedPtr` |
+
 ### Added
 
 - The [layout of `tsootr fmt`](docs/rules/31-layout.md) has rules.

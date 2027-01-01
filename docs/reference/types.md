@@ -49,7 +49,7 @@ println("{Level.High.to_int()} {Level.from_int(9) is none}");
 // Output: 2 true
 ```
 
-A type can't contain itself, because its size would have no end. `Box` or a collection stores the inner value elsewhere (R0525).
+A type can't contain itself, because its size would have no end. `SinglePtr` or a collection stores the inner value elsewhere (R0525).
 
 ## Methods
 

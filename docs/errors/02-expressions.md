@@ -159,7 +159,7 @@ error[E0216]: type alias `Tree` refers to itself
 error[E0216]: the associated type `Out` needs itself
 ```
 
-Use a struct or an enum for a recursive type: `enum Tree { Leaf, Node(Box<Tree>, Box<Tree>) }`. In a recursive type, `Box` or a collection holds the inner values.
+Use a struct or an enum for a recursive type: `enum Tree { Leaf, Node(SinglePtr<Tree>, SinglePtr<Tree>) }`. In a recursive type, `SinglePtr` or a collection holds the inner values.
 
 - Rules: R0525, R0527, R0549, R0615
 

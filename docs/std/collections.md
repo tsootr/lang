@@ -118,7 +118,7 @@ println(prices.ceiling(50));
 | `fn remove(mut self, k: K) -> Option<V>` | removes an entry, returning its value |
 | `fn len(self) -> Int`, `fn capacity(self) -> Int` | the number of entries; the most it holds before evicting |
 
-To share a cache between tasks, wrap it: `Arc<Mutex<LruCache<K, V>>>` ([sync](sync.md)).
+To share a cache between tasks, wrap it: `SyncSharedPtr<Mutex<LruCache<K, V>>>` ([sync](sync.md)).
 
 ## `Arena<T>` and `Id<T>`
 

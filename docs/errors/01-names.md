@@ -4,7 +4,7 @@ The rules are in [names](../rules/01-names.md).
 
 ### E0120
 
-A `val` binding is reassigned or mutated, a `mut self` method is called on it, or it is passed to a `mut` parameter with `&`. The same holds for a parameter without `mut` or `own`, for a loop variable, for the value inside an `Rc` or `Arc`, and for a constant such as `Account.LIMIT`. `for mut x in xs`, `match &x` and `&x is …` need an `xs` or `x` that can change. A name for a whole `map[key]` can't change, because the entry may be missing. A name in a pattern changes only with `mut`, and it changes the matched value only with `&` before that value. Something that isn't a variable or a part of one, such as the result of a call or the part `xs[1..3]` of a list, can't be assigned at all.
+A `val` binding is reassigned or mutated, a `mut self` method is called on it, or it is passed to a `mut` parameter with `&`. The same holds for a parameter without `mut` or `own`, for a loop variable, for the value inside a `SharedPtr` or `SyncSharedPtr`, and for a constant such as `Account.LIMIT`. `for mut x in xs`, `match &x` and `&x is …` need an `xs` or `x` that can change. A name for a whole `map[key]` can't change, because the entry may be missing. A name in a pattern changes only with `mut`, and it changes the matched value only with `&` before that value. Something that isn't a variable or a part of one, such as the result of a call or the part `xs[1..3]` of a list, can't be assigned at all.
 
 ```text
 error[E0120]: `xs` is a `val`

@@ -40,7 +40,7 @@ error[E1303]: the value of `TABLE` took more than 10000000 steps
 A constant has a type whose values can change, are destroyed, or keep a capability. Or its value is a chain of more than 1000 values inside each other.
 
 ```text
-error[E1304]: a constant can't hold a `Cell<Int>`
+error[E1304]: a constant can't hold a `CheckedPtr<Int>`
 ```
 
 Create the value while the program runs, and pass it to the functions that need it.

@@ -274,7 +274,7 @@ One that isn't `Send` can't be stored, returned or given to an `own` parameter.
 
 ### R0446 A closure is never `Copy`
 
-Several owners can share a struct that holds one, in an `Rc`.
+Several owners can share a struct that holds one, in a `SharedPtr`.
 
 - Error: E0204
 - Why: its type doesn't say what it captured.

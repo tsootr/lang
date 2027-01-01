@@ -174,7 +174,7 @@ println("stopped");
 
 ## See also
 
-- [sync](sync.md) for shared state: `Arc`, `Mutex`, `Atomic`, `WorkQueue`.
+- [sync](sync.md) for shared state: `SyncSharedPtr`, `Mutex`, `Atomic`, `WorkQueue`.
 - [13](https://github.com/tsootr/book/blob/main/13-concurrency.md) for the guide, and [concurrency](../reference/tasks.md) for the exact rules.
 - [runtime](../reference/runtime.md#tasks) for how tasks are scheduled.
 

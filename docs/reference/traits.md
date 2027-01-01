@@ -34,7 +34,7 @@ In a whole program, a type implements a trait at most once (R0620). So `==` mean
 
 ## Which method runs
 
-The search has a fixed order: the methods of the type, then those of the traits in scope, then the same for the value inside a `Box`, `Rc` or `Arc` (R0628). When two traits have the method, the call names one (R0633, R0634).
+The search has a fixed order: the methods of the type, then those of the traits in scope, then the same for the value inside a `SinglePtr`, `SharedPtr` or `SyncSharedPtr` (R0628). When two traits have the method, the call names one (R0633, R0634).
 
 ```tsootr
 trait Metric { fn unit(self) -> Str; }

@@ -67,7 +67,7 @@ How each type is encoded in JSON:
 | `Option<T>` | the value, or `null`; a missing key decodes as `none` |
 | `List<T>`, `Set<T>` | array |
 | `Map<Str, V>` | object; other key types encode as an array of `[key, value]` pairs |
-| `Box<T>` | as `T` |
+| `SinglePtr<T>` | as `T` |
 | struct | object with one key per field |
 | struct with one positional field, `UserId(Int)` | as that field; with several fields, an array |
 | enum whose variants carry no data | the variant name: `"Pro"` |

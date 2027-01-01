@@ -21,7 +21,7 @@ Some values are copied without a word, others only by `.copy()`:
 | Type | A second use that needs ownership | Rules |
 |---|---|---|
 | plain: numbers, `Bool`, `Char`, `Duration`, `Time`, `()`, and what is made of them | copies it | R0304 to R0309 |
-| `Str`, `Bytes`, `Rc`, `Arc`, and an `Option` or a tuple of them | copies it, and shares what is on the heap | R0315 to R0318 |
+| `Str`, `Bytes`, `SharedPtr`, `SyncSharedPtr`, and an `Option` or a tuple of them | copies it, and shares what is on the heap | R0315 to R0318 |
 | any other type that implements `Copy`: lists, maps, structs | is an error, until `.copy()` is written | R0313, R0319 |
 | something that exists once: a file, a connection, a lock, a task | is an error | R0314 |
 
@@ -89,7 +89,7 @@ println(sum);
 
 ## Borrows
 
-A borrow is temporary: it ends with the call, the loop or the block that made it (R0348), and nothing can keep it (R0349). So a struct has no field that refers to a value of somebody else. It owns the value, shares it with `Rc` or `Arc`, or keeps a position.
+A borrow is temporary: it ends with the call, the loop or the block that made it (R0348), and nothing can keep it (R0349). So a struct has no field that refers to a value of somebody else. It owns the value, shares it with `SharedPtr` or `SyncSharedPtr`, or keeps a position.
 
 A call borrows its arguments until it returns, so it can't also take one of them (R0379).
 
@@ -176,11 +176,11 @@ println(sign(3));
 
 ## Shared ownership
 
-`Rc<T>` shares a value within a task, `Arc<T>` also between tasks (R2026, R2029, R2030). Neither lets anyone change the value (R2027). For that, a `Cell`, a `Mutex`, a `RwLock` or an `Atomic` goes inside (R2028). `make_mut` changes the value for one owner only, which gets a copy when there are others (R2058).
+`SharedPtr<T>` shares a value within a task, `SyncSharedPtr<T>` also between tasks (R2026, R2029, R2030). Neither lets anyone change the value (R2027). For that, a `CheckedPtr`, a `Mutex`, a `RwLock` or an `Atomic` goes inside (R2028). `make_mut` changes the value for one owner only, which gets a copy when there are others (R2058).
 
-### Reading through `Box`, `Rc` and `Arc`
+### Reading through `SinglePtr`, `SharedPtr` and `SyncSharedPtr`
 
-Reading needs no special syntax: `b.field`, `b.method()` and a pattern all look at the value inside (R2031, R2034). Changing it works for a `Box` only (R2036). Giving it away doesn't work through a wrapper (R2037): `into_inner()` takes it out of a `Box` (R2039).
+Reading needs no special syntax: `b.field`, `b.method()` and a pattern all look at the value inside (R2031, R2034). Changing it works for a `SinglePtr` only (R2036). Giving it away doesn't work through a wrapper (R2037): `into_inner()` takes it out of a `SinglePtr` (R2039).
 
 ## Functions that don't allocate
 

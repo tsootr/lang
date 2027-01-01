@@ -50,7 +50,7 @@
 
 **NPU** (neural processing unit). A processor built for neural networks, such as Huawei's Ascend: its cores drive matrix and vector units on whole blocks of data instead of running thousands of threads. Programmed with tile kernels. See [19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#tile-kernels).
 
-**Plain type.** A type copied implicitly by a bit copy, such as numbers, `Bool` and small `@derive(Plain)` structs. `Str`, `Bytes`, `Rc` and `Arc` are copied implicitly too, but they own memory, so they aren't plain.
+**Plain type.** A type copied implicitly by a bit copy, such as numbers, `Bool` and small `@derive(Plain)` structs. `Str`, `Bytes`, `SharedPtr` and `SyncSharedPtr` are copied implicitly too, but they own memory, so they aren't plain.
 
 **Preemption.** The runtime pausing a long-running task so that other tasks get a turn, without the task asking for it. See [13](https://github.com/tsootr/book/blob/main/13-concurrency.md).
 
@@ -70,7 +70,7 @@
 
 **Second-class.** A value that can be used but not stored, returned or captured by an escaping closure: borrows, iterators over borrowed data, `Task` and `Spawner` handles.
 
-**Send.** An auto-trait for types whose values may move into another task. Everything is `Send` except single-task sharing types (`Rc`, `Weak`, `Cell`), what contains them, and traits used as types that don't require it.
+**Send.** An auto-trait for types whose values may move into another task. Everything is `Send` except single-task sharing types (`SharedPtr`, `WeakPtr`, `CheckedPtr`), what contains them, and traits used as types that don't require it.
 
 **Shared memory (GPU).** A small, fast memory shared by the threads of one GPU group, used to exchange data between them. Not related to sharing values between tasks. See [19](https://github.com/tsootr/book/blob/main/19-gpu-programming.md#inside-a-kernel).
 

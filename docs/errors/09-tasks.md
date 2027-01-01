@@ -19,8 +19,8 @@ error[E0901]: `total` is mutated by two tasks in the same scope
 A value whose type isn't `Send` would cross into another task, or a closure that captured one is stored, returned or given away as a function value, which any task may use.
 
 ```text
-error[E0902]: `Rc<Cache>` can't be sent to another task
-  help: use `Arc<Cache>` to share it between tasks
+error[E0902]: `SharedPtr<Cache>` can't be sent to another task
+  help: use `SyncSharedPtr<Cache>` to share it between tasks
 ```
 
 - Rules: R0445, R0455, R0926, R0929, R0931, R0932, R0933, R0934, R0970, R1925

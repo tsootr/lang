@@ -13,7 +13,7 @@ Guide: [10 — Import rules](https://github.com/tsootr/book/blob/main/10-modules
 | absence and failure | `Option<T>`, `Result<T, E>` | [option-result](option-result.md) |
 | collections | `List<T>`, `Map<K, V>`, `Set<T>`, `[T; N]`, `Range<T>` | [list](list.md), [map](map.md), [set](set.md) |
 | iteration | `Iterator`, `Iterable`, `Iter<T>` | [iter](iter.md) |
-| ownership and sharing | `Box<T>`, `Rc<T>`, `Arc<T>`, `Weak<T>`, `Cell<T>` | [sync](sync.md) |
+| ownership and sharing | `SinglePtr<T>`, `SharedPtr<T>`, `SyncSharedPtr<T>`, `WeakPtr<T>`, `CheckedPtr<T>` | [sync](sync.md) |
 | concurrency | `Task<T, E>`, `Spawner`, `Sender<T>`, `Receiver<T>`, `TimedOut`, `TaskPanicked`, `Closed`, `Full` | [task](task.md) |
 | time | `Time`, `Instant`, `Duration` | [time](time.md) |
 | paths | `Path` | [fs](fs.md#path) |

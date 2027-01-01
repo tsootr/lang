@@ -72,7 +72,7 @@ The tag of a literal is the name of a type that implements this trait. The type 
 | Member | Description |
 |---|---|
 | `type Output` | what a literal gives |
-| `type Plan` | what `parse` finds out about the text. It is a constant of the program, so it can't hold a value that changes, such as a `Cell` |
+| `type Plan` | what `parse` finds out about the text. It is a constant of the program, so it can't hold a value that changes, such as a `CheckedPtr` |
 | `type Value: Copy` | what each `{value}` of a literal becomes, before `build` gets it |
 | `comptime fn parse(text: Str, slots: List<Slot>) -> Self.Plan fails TemplateError` | checks the text during compilation. `text` is the literal without its values, with escapes such as `\n` replaced |
 | `fn build(plan: Self.Plan, values: List<Self.Value>) -> Self.Output` | makes the result when the program runs. `values` has one item for each slot |

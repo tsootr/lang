@@ -168,7 +168,7 @@ These are variables, parameters and functions outside `impl` blocks and traits.
 
 ### R0628 The order of the search
 
-For `x.name(…)`, these are tried in order: the methods of the type (R0629), those of the traits in scope (R0631), and the same again for the value inside a `Box`, `Rc` or `Arc` (R2031).
+For `x.name(…)`, these are tried in order: the methods of the type (R0629), those of the traits in scope (R0631), and the same again for the value inside a `SinglePtr`, `SharedPtr` or `SyncSharedPtr` (R2031).
 
 ### R0629 A method of the type comes first
 

@@ -139,7 +139,7 @@ An enum with `@repr(Int)` has the functions `fn from_int(n: Int) -> Option<Self>
 
 ### R0525 A type can't contain itself
 
-A recursive struct or enum reaches itself only through a type that stores its value elsewhere, such as `Box<T>`, `List<T>` or `Map<K, V>`.
+A recursive struct or enum reaches itself only through a type that stores its value elsewhere, such as `SinglePtr<T>`, `List<T>` or `Map<K, V>`.
 
 - Error: E0216
 - Why: its size would have no end.

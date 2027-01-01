@@ -1,6 +1,6 @@
 # Sharing and synchronisation: `std/sync`
 
-Types for sharing a value between several owners and between tasks. `Box`, `Rc`, `Arc`, `Weak` and `Cell` are in the prelude; the others come from `std/sync`:
+Types for sharing a value between several owners and between tasks. `SinglePtr`, `SharedPtr`, `SyncSharedPtr`, `WeakPtr` and `CheckedPtr` are in the prelude; the others come from `std/sync`:
 
 ```tsootr
 import std/sync.{Mutex, RwLock, Atomic, Semaphore, Once, Lazy, WorkQueue};
@@ -9,8 +9,8 @@ import std/sync.{Mutex, RwLock, Atomic, Semaphore, Once, Lazy, WorkQueue};
 `Mutex` and `Atomic` exist today. The other types of `std/sync` on this page are *planned*.
 
 ```tsootr
-val hits = Arc.new(Atomic<Int>.new(0));
-val seen = Arc.new(Mutex.new(Set<Str>.new()));
+val hits = SyncSharedPtr.new(Atomic<Int>.new(0));
+val seen = SyncSharedPtr.new(Mutex.new(Set<Str>.new()));
 scope {
     for page in own ["/", "/about", "/"] {
         spawn {
@@ -29,41 +29,43 @@ Most code needs none of these: values are owned by one variable and passed by bo
 
 | Need | Single task | Across tasks |
 |---|---|---|
-| shared, read-only | `Rc<T>` | `Arc<T>` |
-| shared, modifiable | `Rc<Cell<T>>` | `Arc<Mutex<T>>`, `Arc<RwLock<T>>` |
-| a shared counter or flag | `Rc<Cell<Int>>` | `Arc<Atomic<Int>>` |
-| a non-owning handle | `Weak<T>` | none yet |
+| shared, read-only | `SharedPtr<T>` | `SyncSharedPtr<T>` |
+| shared, modifiable | `SharedPtr<CheckedPtr<T>>` | `SyncSharedPtr<Mutex<T>>`, `SyncSharedPtr<RwLock<T>>` |
+| a shared counter or flag | `SharedPtr<CheckedPtr<Int>>` | `SyncSharedPtr<Atomic<Int>>` |
+| a non-owning handle | `WeakPtr<T>` | none yet |
+
+All of them are safe: the compiler or the running program stops every wrong use. They have nothing to do with `Ptr` and `PtrMut` of [std/sys](../rules/19-system-layer.md), which are plain addresses for system code.
 
 The single-task types are not `Send`: the compiler refuses to let them cross into another task ([13](https://github.com/tsootr/book/blob/main/13-concurrency.md#send)).
 
 Mutation always goes through a closure (`m.lock(fn(mut v) => …)`), so a lock can't be held by mistake after the closure ends, and an unlock can't be forgotten.
 
-## `Box<T>`
+## `SinglePtr<T>`
 
-A value stored on the heap with a single owner. Needed for recursive types (`enum Expr { Num(Int), Add(Box<Expr>, Box<Expr>) }`).
+A value stored on the heap with a single owner. Needed for recursive types (`enum Expr { Num(Int), Add(SinglePtr<Expr>, SinglePtr<Expr>) }`).
 
 | Signature | Description |
 |---|---|
-| `Box.new(own x: T) -> Box<T>` | moves `x` to the heap |
+| `SinglePtr.new(own x: T) -> SinglePtr<T>` | moves `x` to the heap |
 | reading, patterns, method calls | go through to the inner value ([below](#reading-the-value-inside)) |
 | `fn into_inner(own self) -> T` | takes the value out, consuming the wrapper |
 
-## `Rc<T>` and `Arc<T>`
+## `SharedPtr<T>` and `SyncSharedPtr<T>`
 
-Shared, **read-only** ownership: the value is freed when the last handle is dropped. `Arc` uses an atomic count, so it can be shared between tasks; `Rc` is faster but stays in one task.
+Shared, **read-only** ownership: the value is freed when the last handle is dropped. `SyncSharedPtr` uses an atomic count, so it can be shared between tasks; `SharedPtr` is faster but stays in one task.
 
 | Signature | Description |
 |---|---|
-| `Rc.new(own x: T) -> Rc<T>` / `Arc.new(own x: T) -> Arc<T>` | the first handle to a new shared value |
-| `fn copy(self) -> Rc<T>` | a new handle to the same value (O(1), no deep copy) |
+| `SharedPtr.new(own x: T) -> SharedPtr<T>` / `SyncSharedPtr.new(own x: T) -> SyncSharedPtr<T>` | the first handle to a new shared value |
+| `fn copy(self) -> SharedPtr<T>` | a new handle to the same value (O(1), no deep copy) |
 | reading, patterns, method calls | go through to the value, read-only ([below](#reading-the-value-inside)) |
 | `fn make_mut<R>(mut self, f: fn(mut T) -> R) -> R where T: Copy` | copy-on-write: `f` modifies the value in place if this is the only handle, weak ones included; otherwise the value is copied first and this handle gets the copy |
-| `fn downgrade(self) -> Weak<T>` | a handle that doesn't keep the value alive (`Rc` only) |
+| `fn downgrade(self) -> WeakPtr<T>` | a handle that doesn't keep the value alive (`SharedPtr` only) |
 | `fn count(self) -> Int` | number of strong handles |
-| `fn ptr_eq(self, other: Rc<T>) -> Bool` | same allocation |
+| `fn ptr_eq(self, other: SharedPtr<T>) -> Bool` | same allocation |
 
 ```tsootr
-val a = Rc.new([1, 2, 3]);
+val a = SharedPtr.new([1, 2, 3]);
 mut b = a;                                // a second handle, not a copy of the list
 println(a.count());
 b.make_mut(fn(mut xs) => xs.push(4));     // shared, so `b` gets its own copy first
@@ -75,39 +77,39 @@ println("{a.count()} {a.len()} {b.len()}");
 
 ### Reading the value inside
 
-`Box<T>`, `Rc<T>` and `Arc<T>` are accepted wherever a `T` is only read, so the value inside needs no extra step ([memory](../rules/20-life-of-a-value.md#reading-through-box-rc-and-arc)):
+`SinglePtr<T>`, `SharedPtr<T>` and `SyncSharedPtr<T>` are accepted wherever a `T` is only read, so the value inside needs no extra step ([memory](../rules/20-life-of-a-value.md#reading-through-singleptr-sharedptr-and-syncsharedptr)):
 
 ```tsootr
 fn total(xs: List<Int>) -> Int => xs.sum();
 
-val shared = Rc.new([1, 2, 3]);
+val shared = SharedPtr.new([1, 2, 3]);
 println("{shared[0]} {shared.len()} {total(shared)}");
 // Output: 1 3 6
 ```
 
-They implement `Eq`, `Ord`, `Hash`, `Show` and `Debug` when `T` does, and show the value inside. `Box<T>` implements `Copy` when `T` does, and its copy is independent.
+They implement `Eq`, `Ord`, `Hash`, `Show` and `Debug` when `T` does, and show the value inside. `SinglePtr<T>` implements `Copy` when `T` does, and its copy is independent.
 
-## `Weak<T>`
+## `WeakPtr<T>`
 
-A handle to the value of an `Rc` that doesn't keep it alive, used to break cycles (a child pointing back to its parent).
-
-| Signature | Description |
-|---|---|
-| `fn get(self) -> Option<Rc<T>>` | `none` if the value was freed |
-
-## `Cell<T>`
-
-Modification of a shared value inside one task. The cell checks at run time that two modifications never overlap.
+A handle to the value of a `SharedPtr` that doesn't keep it alive, used to break cycles (a child pointing back to its parent).
 
 | Signature | Description |
 |---|---|
-| `Cell.new(own x: T) -> Cell<T>` | a cell holding `x` |
+| `fn get(self) -> Option<SharedPtr<T>>` | `none` if the value was freed |
+
+## `CheckedPtr<T>`
+
+Modification of a shared value inside one task. This runtime checked pointer makes sure that two modifications never overlap.
+
+| Signature | Description |
+|---|---|
+| `CheckedPtr.new(own x: T) -> CheckedPtr<T>` | a runtime checked pointer to `x` |
 | `fn update(self, f: fn(mut T) -> ()) -> ()` | panics if called again from inside `f` |
 | `fn read<R>(self, f: fn(T) -> R) -> R` | runs `f` with read access to the value |
 | `fn replace(self, own x: T) -> T` | stores `x` and returns the previous value |
 
 ```tsootr
-val counter = Rc.new(Cell.new(0));
+val counter = SharedPtr.new(CheckedPtr.new(0));
 val other = counter;
 other.update(fn(mut n) => n += 5);
 println(counter.read(fn(n) => n));        // both handles see the change
@@ -174,8 +176,8 @@ Limits how many tasks do something at the same time, such as calls to a rate-lim
 
 ```tsootr
 val api = Semaphore.new(2);
-val peak = Arc.new(Atomic<Int>.new(0));
-val now = Arc.new(Atomic<Int>.new(0));
+val peak = SyncSharedPtr.new(Atomic<Int>.new(0));
+val now = SyncSharedPtr.new(Atomic<Int>.new(0));
 scope {
     for _ in 0..5 {
         spawn api.acquire(fn() => {
@@ -198,7 +200,7 @@ One-time initialisation, safe across tasks.
 |---|---|
 | `Lazy.new(f: fn() -> T) -> Lazy<T>` | `f` runs on first access |
 | `fn get(self) -> T` | the value, computing it if needed (other tasks wait) |
-| `Once.new() -> Once<T>` | an empty cell, set at most once |
+| `Once.new() -> Once<T>` | an empty place, set at most once |
 | `fn get_or_init(self, f: fn() -> T) -> T` | the value, running `f` to set it if this is the first call (concurrent callers wait) |
 | `fn get(self) -> Option<T>` | `none` before initialisation |
 
@@ -228,7 +230,7 @@ A queue that many producers fill and many workers drain; each item goes to exact
 
 ```tsootr
 val queue: WorkQueue<Int> = WorkQueue.new(10);
-val done = Arc.new(Atomic<Int>.new(0));
+val done = SyncSharedPtr.new(Atomic<Int>.new(0));
 scope {
     for _ in 0..3 {
         val q = queue.copy();
@@ -255,5 +257,5 @@ Code that shares state between tasks is tested with `@deterministic` tests, whic
 
 - **Locks take a closure.** A lock guard that can be stored can also be kept by mistake across a long operation or never released. Passing the critical section as a closure ends the lock with the closure, always.
 - **Shared values are read-only unless wrapped.** Shared ownership would otherwise let two owners see each other's changes, which value semantics rule out ([06](https://github.com/tsootr/book/blob/main/06-memory.md#shared-ownership)). The wrapper type says how concurrent changes are kept apart.
-- **One type per need.** `Rc`/`Arc`, `Cell`/`Mutex` and the rest differ in cost and in whether they cross tasks; the compiler's `Send` check stops the single-task version from being used across tasks by accident.
+- **One type per need.** `SharedPtr`/`SyncSharedPtr`, `CheckedPtr`/`Mutex` and the rest differ in cost and in whether they cross tasks; the compiler's `Send` check stops the single-task version from being used across tasks by accident.
 - **Sequentially consistent atomics only.** Weaker memory orderings are faster on some processors but are a common source of subtle bugs; services rarely need them.

@@ -104,7 +104,7 @@ Types that stand for something that exists once, such as `File`, `TcpStream`, `M
 
 ### R0315 Texts and shared values are copied implicitly
 
-A `Str`, a `Bytes`, an `Rc` or an `Arc` is copied wherever a use needs ownership and isn't the last one.
+A `Str`, a `Bytes`, a `SharedPtr` or a `SyncSharedPtr` is copied wherever a use needs ownership and isn't the last one.
 
 - Why: such a copy is cheap (R0317), and written copies of texts never pointed at a mistake in the programs that tried it.
 
@@ -114,7 +114,7 @@ An `Option` or a tuple is copied implicitly when it is made only of plain types 
 
 ### R0317 An implicit copy shares what is on the heap
 
-Copying a `Str`, a `Bytes`, an `Rc` or an `Arc` counts one more owner. It takes the same short time whatever the size.
+Copying a `Str`, a `Bytes`, a `SharedPtr` or a `SyncSharedPtr` counts one more owner. It takes the same short time whatever the size.
 
 ### R0318 A shared text is copied when an owner changes it
 
@@ -389,7 +389,7 @@ It can be read, and assigned to when the value before the `[` can change.
 
 ### R0363 A `subscript` lends no right that it doesn't have
 
-Nothing can be changed through it when what it lends is a part of a parameter that the `subscript` only reads, or of a value in an `Rc` or an `Arc`.
+Nothing can be changed through it when what it lends is a part of a parameter that the `subscript` only reads, or of a value in a `SharedPtr` or a `SyncSharedPtr`.
 
 - Error: E0120
 

@@ -63,7 +63,7 @@ So is an error that `try` passes out of a constant or a `comptime` expression. T
 
 ### R1311 What a constant can't contain
 
-Its type has no `Cell`, `Rc`, `Arc`, `Weak`, closure, trait type or `Type`, nothing with `Drop`, and nothing that keeps a capability. The same holds for the value of a `comptime` expression.
+Its type has no `CheckedPtr`, `SharedPtr`, `SyncSharedPtr`, `WeakPtr`, closure, trait type or `Type`, nothing with `Drop`, and nothing that keeps a capability. The same holds for the value of a `comptime` expression.
 
 - Error: E1304
 - Why: a constant is never destroyed, and every use sees the same value.

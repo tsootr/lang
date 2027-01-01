@@ -13,7 +13,7 @@ What is available in every file without an import. This page gives an overview. 
 | a value that may be missing | `Option<T>`: `some(x)` or `none` |
 | a stored success or failure | `Result<T, E>`: `ok(x)` or `err(e)` |
 | collections | [`List<T>`](../std/list.md), [`Map<K, V>`](../std/map.md), [`Set<T>`](../std/set.md), `[T; N]`, `Range<T>` |
-| owning and sharing | `Box<T>`, `Rc<T>`, `Arc<T>`, `Weak<T>`, `Cell<T>` ([std/sync](../std/sync.md)) |
+| owning and sharing | `SinglePtr<T>`, `SharedPtr<T>`, `SyncSharedPtr<T>`, `WeakPtr<T>`, `CheckedPtr<T>` ([std/sync](../std/sync.md)) |
 | tasks | `Task`, `Spawner`, `Sender`, `Receiver` |
 | time | `Time`, `Instant`, `Duration` ([std/time](../std/time.md)) |
 

@@ -109,7 +109,7 @@ def owner(name):
 
 def weak(v):
     # The value may be gone.
-    return "Weak(%#x)" % int(v["value"])
+    return "WeakPtr(%#x)" % int(v["value"])
 
 
 def function(v):
@@ -122,11 +122,11 @@ def function(v):
 NAMES = {"Str": text, "Bytes": raw}
 STARTS = {
     "List<": items,
-    "Box<": owner("Box"),
-    "Rc<": owner("Rc"),
-    "Arc<": owner("Arc"),
-    "Cell<": owner("Cell"),
-    "Weak<": weak,
+    "SinglePtr<": owner("SinglePtr"),
+    "SharedPtr<": owner("SharedPtr"),
+    "SyncSharedPtr<": owner("SyncSharedPtr"),
+    "CheckedPtr<": owner("CheckedPtr"),
+    "WeakPtr<": weak,
     "fn(": function,
     "(": parts,
 }
