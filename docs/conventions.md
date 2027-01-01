@@ -64,6 +64,8 @@ The examples are tests: every compiler of Tsootr has to agree with them. The lin
 | `tsootr compile_fail E0303` | it is refused with this error |
 | `tsootr no_run` | it compiles, and has no end |
 
+A block with `text` isn't compiled. Where a program needs several files, the line `-- src/main.tsr` begins each of them.
+
 The examples of a page are compiled together, each in a scope of its own. A rule without an example says under *Verification* where its test is, or why there is none.
 
 ## Stability
