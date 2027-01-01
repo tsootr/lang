@@ -1,0 +1,173 @@
+// Checking RSA signatures (RFC 8017). Nothing here is secret.
+
+import std/crypto.{sha256, sha384, sha512};
+
+/// The hash in a signature.
+@derive(Plain, Eq, Debug)
+export(package) variant RsaHash { Sha256, Sha384, Sha512 }
+
+impl RsaHash {
+    fn size(self) -> Int => match self {
+        .Sha256 => 32,
+        .Sha384 => 48,
+        .Sha512 => 64,
+    };
+
+    fn of(self, data: Bytes) -> Bytes => match self {
+        .Sha256 => sha256(data).to_bytes(),
+        .Sha384 => sha384(data).to_bytes(),
+        .Sha512 => sha512(data).to_bytes(),
+    };
+
+    /// What stands before the hash: its name and its size in ASN.1.
+    fn start(self) -> Bytes {
+        val (all, name, size): (Byte, Byte, Byte) = match self {
+            .Sha256 => (0x31, 1, 0x20),
+            .Sha384 => (0x41, 2, 0x30),
+            .Sha512 => (0x51, 3, 0x40),
+        };
+        Bytes.from([
+            0x30,
+            all,
+            0x30,
+            0x0d,
+            0x06,
+            0x09,
+            0x60,
+            0x86,
+            0x48,
+            0x01,
+            0x65,
+            0x03,
+            0x04,
+            0x02,
+            name,
+            0x05,
+            0x00,
+            0x04,
+            size,
+        ])
+    }
+}
+
+/// A public key of 2048 to 8192 bits.
+export(package) struct RsaKey {
+    /// Without zeros at the start.
+    modulus: Bytes,
+    exponent: UInt64,
+    bits: Int,
+}
+
+impl RsaKey {
+    /// From both numbers with the highest byte first. `none` if the key has too few or too many bits,
+    /// or an unusual exponent.
+    fn new(modulus: Bytes, exponent: Bytes) -> Option<RsaKey> {
+        val (m, e) = (without_zeros(modulus), without_zeros(exponent));
+        if m.len() < 256 || m.len() > 1024 || e.is_empty() || e.len() > 4 { return none; }
+        val bits = m.len() * 8 - m[0].leading_zeros();
+        mut power: UInt64 = 0;
+        for b in e { power = power << 8 | UInt64(b); }
+        if bits < 2048 || m[m.len() - 1] & 1 == 0 || power < 3 || power & 1 == 0 { return none; }
+        some(RsaKey { modulus: m, exponent: power, bits })
+    }
+
+    /// PKCS #1 v1.5. `digest` is the hash of the data.
+    fn verify_pkcs1(self, hash: RsaHash, digest: Bytes, signature: Bytes) -> Bool {
+        if digest.len() != hash.size() { return false; }
+        val found = self.opened(signature) ?? return false;
+        val start = hash.start();
+        // Everything is made here and compared, so there is nothing in the signature to misread.
+        mut want = BytesBuilder.with_capacity(found.len());
+        want.write_byte(0);
+        want.write_byte(1);
+        for _ in 0..found.len() - 3 - start.len() - digest.len() { want.write_byte(255); }
+        want.write_byte(0);
+        want.write(start);
+        want.write(digest);
+        want.finish() == found
+    }
+
+    /// PSS with the same hash for the mask, and a salt of its size.
+    fn verify_pss(self, hash: RsaHash, digest: Bytes, signature: Bytes) -> Bool {
+        val size = hash.size();
+        if digest.len() != size { return false; }
+        val whole = self.opened(signature) ?? return false;
+        // The number has one bit less than the modulus, and may need one byte less.
+        val length = (self.bits + 6) / 8;
+        val skipped = whole.len() - length;
+        if skipped == 1 && whole[0] != 0 { return false; }
+        val found = whole.slice(skipped..whole.len());
+        val unused = 8 * length - (self.bits - 1);
+        if found[length - 1] != 0xbc || UInt(found[0]) >> (8 - unused) != 0 { return false; }
+        val rest = length - size - 1;
+        val tag = found.slice(rest..rest + size);
+        mut data: List<Byte> = [];
+        mut counter: UInt32 = 0;
+        while data.len() < rest {
+            mut seed = BytesBuilder.with_capacity(size + 4);
+            seed.write(tag);
+            seed.put_u32_be(counter);
+            for b in hash.of(seed.finish()) {
+                if data.len() < rest { data.push(b ^ found[data.len()]); }
+            }
+            counter += 1;
+        }
+        data[0] &= 255 >> unused;
+        val salt_at = rest - size;
+        for i in 0..salt_at - 1 { if data[i] != 0 { return false; } }
+        if data[salt_at - 1] != 1 { return false; }
+        mut again = BytesBuilder.with_capacity(8 + 2 * size);
+        again.write(b"\x00\x00\x00\x00\x00\x00\x00\x00");
+        again.write(digest);
+        for i in salt_at..rest { again.write_byte(data[i]); }
+        hash.of(again.finish()) == tag
+    }
+
+    /// The signature to the power of the exponent, with as many bytes as the modulus.
+    fn opened(self, signature: Bytes) -> Option<Bytes> {
+        if signature.len() != self.modulus.len() { return none; }
+        val n = self.modulus.len();
+        if n <= 256 {
+            power_of<32>(self, signature)
+        } else if n <= 384 {
+            power_of<48>(self, signature)
+        } else if n <= 512 {
+            power_of<64>(self, signature)
+        } else {
+            power_of<128>(self, signature)
+        }
+    }
+}
+
+/// `opened` with a number of words that is large enough.
+fn power_of<comptime N: Int>(key: RsaKey, signature: Bytes) -> Option<Bytes> {
+    val m: [UInt64; N] = words_be(filled_up(key.modulus, 8 * N), at: 0);
+    val s: [UInt64; N] = words_be(filled_up(signature, 8 * N), at: 0);
+    if less(s, m).1 == 0 { return none; }
+    val modulus = Modulus.new(m, key.bits);
+    val base = modulus.enter(s);
+    mut r = base;
+    val highest = 63 - key.exponent.leading_zeros();
+    for down in 1..highest + 1 {
+        r = modulus.product(r, r);
+        if key.exponent >> (highest - down) & 1 == 1 { r = modulus.product(r, base); }
+    }
+    mut out = BytesBuilder.with_capacity(8 * N);
+    put_words_be(&out, modulus.leave(r));
+    val all = out.finish();
+    some(all.slice(8 * N - key.modulus.len()..8 * N))
+}
+
+fn without_zeros(b: Bytes) -> Bytes {
+    mut at = 0;
+    while at < b.len() && b[at] == 0 { at += 1; }
+    b.slice(at..b.len())
+}
+
+/// With zeros at the start up to this size.
+fn filled_up(b: Bytes, size: Int) -> Bytes {
+    mut out = BytesBuilder.with_capacity(size);
+    for _ in b.len()..size { out.write_byte(0); }
+    out.write(b);
+    out.finish()
+}

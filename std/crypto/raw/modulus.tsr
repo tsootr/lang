@@ -1,0 +1,172 @@
+// Numbers modulo an odd number, for the curves of NIST and for RSA. They have N words of 64 bits, the
+// lowest first. A number `a` is kept as `a * R` with R = 2^(64 N), so that a product needs no division
+// (P. Montgomery, 1985). Nothing here has a branch that depends on a number, except where it says so.
+
+/// What the calculations modulo `m` need.
+@derive(Plain)
+struct Modulus<comptime N: Int> {
+    m: [UInt64; N],
+    /// -1 / m modulo 2^64.
+    k: UInt64,
+    /// R * R modulo `m`.
+    rr: [UInt64; N],
+}
+
+impl<comptime N: Int> Modulus<N> {
+    /// For an odd number whose highest bit is bit `bits - 1`. The number isn't secret.
+    fn new(m: [UInt64; N], bits: Int) -> Modulus<N> {
+        // Each step doubles the number of right bits.
+        mut inverse: UInt64 = 1;
+        for _ in 0..6 { inverse = inverse *% (2 -% m[0] *% inverse); }
+        val start = Modulus<N> { m, k: inverse.wrapping_neg(), rr: m };
+        // From a power of 2 below `m` to R * 2^N, and from there to R * 2^(64 N).
+        mut r: [UInt64; N] = [0; N];
+        r[(bits - 1) / 64] = 1 << (bits - 1) % 64;
+        for _ in bits - 1..65 * N { r = start.sum(r, r); }
+        for _ in 0..6 { r = start.product(r, r); }
+        Modulus { m, k: start.k, rr: r }
+    }
+
+    /// `a * b / R`. One of them has to be below `m`.
+    fn product(self, a: [UInt64; N], b: [UInt64; N]) -> [UInt64; N] {
+        mut t: [UInt64; N] = [0; N];
+        mut top: UInt64 = 0;
+        for i in 0..N {
+            mut c: UInt64 = 0;
+            for j in 0..N {
+                val (high, low) = product_and(a[j], b[i], t[j], c);
+                t[j] = low;
+                c = high;
+            }
+            val s = top +% c;
+            val over = carry_of(top, c, s);
+            // This multiple of `m` makes the lowest word 0, and it falls off.
+            val q = t[0] *% self.k;
+            val (first, _) = product_and(q, self.m[0], t[0], 0);
+            c = first;
+            for j in 1..N {
+                val (high, low) = product_and(q, self.m[j], t[j], c);
+                t[j - 1] = low;
+                c = high;
+            }
+            val last = s +% c;
+            t[N - 1] = last;
+            top = over +% carry_of(s, c, last);
+        }
+        self.below(t, top)
+    }
+
+    fn sum(self, a: [UInt64; N], b: [UInt64; N]) -> [UInt64; N] {
+        mut t: [UInt64; N] = [0; N];
+        mut c: UInt64 = 0;
+        for i in 0..N {
+            val s = a[i] +% b[i];
+            val all = s +% c;
+            c = carry_of(a[i], b[i], s) | carry_of(s, c, all);
+            t[i] = all;
+        }
+        self.below(t, c)
+    }
+
+    fn difference(self, a: [UInt64; N], b: [UInt64; N]) -> [UInt64; N] {
+        val (d, borrow) = less(a, b);
+        val mask = borrow.wrapping_neg();
+        mut t: [UInt64; N] = [0; N];
+        mut c: UInt64 = 0;
+        for i in 0..N {
+            val more = self.m[i] & mask;
+            val s = d[i] +% more;
+            val all = s +% c;
+            c = carry_of(d[i], more, s) | carry_of(s, c, all);
+            t[i] = all;
+        }
+        t
+    }
+
+    /// `t` with `top` as a further word, less `m` if it isn't below `m`.
+    fn below(self, t: [UInt64; N], top: UInt64) -> [UInt64; N] {
+        val (d, borrow) = less(t, self.m);
+        // `m` doesn't fit if the subtraction borrows more than `top` has.
+        choice(borrow & (top ^ 1), t, d)
+    }
+
+    /// Into the form with R.
+    fn enter(self, a: [UInt64; N]) -> [UInt64; N] => self.product(a, self.rr);
+
+    /// Back from the form with R.
+    fn leave(self, a: [UInt64; N]) -> [UInt64; N] {
+        mut one: [UInt64; N] = [0; N];
+        one[0] = 1;
+        self.product(a, one)
+    }
+
+    /// `1 / a` for a prime `m`, and 0 for 0: `a` to the power of `m - 2`. Both are in the form with R.
+    fn inverse(self, a: [UInt64; N]) -> [UInt64; N] {
+        mut one: [UInt64; N] = [0; N];
+        one[0] = 1;
+        one = self.enter(one);
+        mut powers: [[UInt64; N]; 16] = [one; 16];
+        for i in 1..16 { powers[i] = self.product(powers[i - 1], a); }
+        mut r = one;
+        // The exponent isn't secret. Both primes end with a word above 1, so `- 2` stays in it.
+        for down in 0..16 * N {
+            val at = 16 * N - 1 - down;
+            for _ in 0..4 { r = self.product(r, r); }
+            val word = if at < 16 { self.m[0] -% 2 } else { self.m[at / 16] };
+            r = self.product(r, powers[Int(word >> (at % 16 * 4) & 15)]);
+        }
+        r
+    }
+}
+
+/// `a * b + c + d`, which always fits into two words: the high and the low one.
+fn product_and(a: UInt64, b: UInt64, c: UInt64, d: UInt64) -> (UInt64, UInt64) {
+    val (high, low) = a.mul_wide(b);
+    val s = low +% c;
+    val all = s +% d;
+    (high +% carry_of(low, c, s) +% carry_of(s, d, all), all)
+}
+
+/// 1 if `a + b`, which is `sum` in 64 bits, has one bit more.
+fn carry_of(a: UInt64, b: UInt64, sum: UInt64) -> UInt64 => (a & b | (a | b) & ~sum) >> 63;
+
+/// `a - b`, and 1 if it is below 0.
+fn less<comptime N: Int>(a: [UInt64; N], b: [UInt64; N]) -> ([UInt64; N], UInt64) {
+    mut t: [UInt64; N] = [0; N];
+    mut c: UInt64 = 0;
+    for i in 0..N {
+        val d = a[i] -% b[i];
+        val all = d -% c;
+        // `d + b` is `a` again, and `all + c` is `d`.
+        c = carry_of(d, b[i], a[i]) | carry_of(all, c, d);
+        t[i] = all;
+    }
+    (t, c)
+}
+
+/// `a` if `bit` is 1, and `b` if it is 0.
+fn choice<comptime N: Int>(bit: UInt64, a: [UInt64; N], b: [UInt64; N]) -> [UInt64; N] {
+    val mask = bit.wrapping_neg();
+    mut t: [UInt64; N] = [0; N];
+    for i in 0..N { t[i] = b[i] ^ mask & (a[i] ^ b[i]); }
+    t
+}
+
+/// 1 if every word is 0, otherwise 0.
+fn all_zero<comptime N: Int>(a: [UInt64; N]) -> UInt64 {
+    mut all: UInt64 = 0;
+    for i in 0..N { all |= a[i]; }
+    same_mask(all, 0) & 1
+}
+
+/// From bytes with the highest first: `8 * N` of them, from `at` on.
+fn words_be<comptime N: Int>(b: Bytes, at: Int) -> [UInt64; N] {
+    mut t: [UInt64; N] = [0; N];
+    for i in 0..N { t[i] = b.u64_be(at + 8 * (N - 1 - i)); }
+    t
+}
+
+/// The opposite of `words_be`.
+fn put_words_be<comptime N: Int>(mut to: BytesBuilder, a: [UInt64; N]) -> () {
+    for i in 0..N { to.put_u64_be(a[N - 1 - i]); }
+}

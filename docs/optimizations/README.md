@@ -31,3 +31,4 @@ They run in release builds, each one several times if others give it new work. `
 - [Z0017](Z0017.md) Rotate bits with one instruction
 - [Z0015](Z0015.md) Leave out the protection of shared memory without threads
 - [Z0016](Z0016.md) Keep values in registers
+- [Z0018](Z0018.md) Multiply two words with one instruction

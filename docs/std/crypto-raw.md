@@ -93,6 +93,32 @@ Key exchange and signatures in TLS (X25519, P-256, Ed25519) compute with integer
 | `field.mul_add(a: UInt64, b: UInt64, c: UInt64, d: UInt64) -> (UInt64, UInt64)` | `a × b + c + d` as two 64-bit halves, which never overflows |
 | `field.P25519`, `field.P256` | the field types of the two curves, with `add`, `sub`, `mul`, `square`, `invert` and `ct_select`, all constant-time |
 
+## What TLS and JSON Web Tokens need
+
+For the library only. Programs sign with [`signature`](crypto.md#signatures), which offers one kind.
+
+| What | Used for |
+|---|---|
+| P-256: key exchange | TLS with servers that don't know X25519 |
+| P-256: signing and checking (ECDSA with SHA-256) | certificates, and JSON Web Tokens with `ES256` |
+| P-384: checking (ECDSA with SHA-384) | certificates: some authorities sign with a P-384 key, also when the key of the server is P-256 |
+| RSA: checking, with PKCS #1 v1.5 and PSS, and SHA-256, SHA-384 or SHA-512 | certificates, TLS, and the tokens of identity providers (`RS256`) |
+
+**Signing with RSA isn't offered.** A server needs a certificate with a P-256 key, which every common authority offers, or with an Ed25519 key between your own services. Browsers don't accept the second kind.
+
+**What is refused:**
+
+- RSA keys below 2048 bits or above 8192, and exponents that are even, below 3, or longer than 32 bits. Without an upper limit, a key from outside could make a check as slow as its sender likes.
+- Signatures with SHA-1.
+- Points that aren't on the curve, and numbers outside of their range.
+- RSA padding that differs in any byte from what the standard says. For PKCS #1 v1.5, the library makes the whole padding itself and compares, and doesn't read the one in the signature. With PSS, the salt has to be as long as the hash.
+
+**The random number of an ECDSA signature** comes from the secret key and the message (RFC 6979), and not from `Rand`. If one of them is used twice, or a few of its bits are known, others can calculate the secret key.
+
+**Constant time:** the key exchange and signing with P-256 take the same way for every secret, and `tools/constant-time` follows both. Additions of points use formulas without special cases. Checking a signature handles nothing secret, so it may take shortcuts.
+
+**The arithmetic** of both curves and of RSA is the same code, with 4, 6 or up to 128 words of 64 bits (Montgomery multiplication). The product of two words is one instruction ([Z0018](../optimizations/Z0018.md)). In a program built by the compiler in Tsootr, a key exchange, a signature or a check with P-256 takes about 2 ms, a check with P-384 about 5 ms, and one with RSA-2048 about 0.3 ms.
+
 ## Testing
 
 Each function has the published test vectors of its standard as tests in the standard library. A package built on this module should also compare its output with the vectors of the protocol it implements, and use a property test against a slow reference version ([18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#proving-a-library-correct-and-fast)).

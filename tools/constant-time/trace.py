@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that a program does the same whatever the secret is.
 
-    trace.py PROGRAM
+    trace.py PROGRAM [COUNT]
 
 Runs PROGRAM (`secrets.tsr`, built with `--release`) with several secrets and compares which way
 it takes between the lines `start` and `stop`. A branch that depends on a secret makes them differ.
@@ -9,7 +9,9 @@ Only for Linux on x86-64.
 
 The program stops after every instruction. In code that runs often, it stops only after the
 next branch that is taken, if the processor can do that: this says as much about the way, and is
-faster.
+faster. Virtual machines often can't, such as those of GitHub.
+
+COUNT is the number of secrets. Four are enough for a program that only uses a hash of them.
 """
 
 import array
@@ -113,6 +115,7 @@ def main():
         sys.exit(f"{program} isn't a program")
     secrets = [BASE, b"\0" * 32, b"\xff" * 32, b"X" + BASE[1:], BASE[:-1] + b"X", BASE[:16] + b"\0" * 16]
     secrets += [bytes((i * 73 + n * 151 + 29) % 256 for i in range(32)) for n in range(4)]
+    secrets = secrets[: int(sys.argv[2])] if len(sys.argv) > 2 else secrets
     with multiprocessing.Pool(min(4, os.cpu_count())) as pool:
         first, *others = pool.starmap(trace, [(program, s) for s in secrets], chunksize=1)
     if len(first) < 1000:
