@@ -32,6 +32,8 @@ What changed in the language, the standard library and the compiler, for each [v
 - The integers have the rest of the methods of [std/math](docs/std/math.md#integers): `to_be_bytes`, `to_le_bytes` and back, `mul_wide`, `swap_bytes`, `reverse_bits`, `count_zeros`, `isqrt`, `ilog2`, `ilog10`, `next_power_of_two`, `unsigned_abs`, `wrapping_neg` and `wrapping_shl`. Counting bits is much faster.
 - [std/math](docs/std/math.md) has `Decimal` for money and other exact numbers with a fraction, `BigInt` for whole numbers of any size, the rounding modes (`Rounding`, `Float.round_with`) and constants such as `math.PI`. JSON and TOML keep every digit of them.
 - [std/crypto](docs/std/crypto.md) begins: `sha256`, `sha384`, `sha512` and `blake3`, `hmac` for messages of other services, `token` for session ids and API keys, `crypto.equal`, and operations whose time says nothing about a secret (`std/crypto/ct`). Nobody outside has reviewed this code yet.
+- The hashes of `std/crypto` are faster, because `rotate_left` and `rotate_right` are one instruction now ([Z0017](docs/optimizations/Z0017.md)). `crc32c` uses the instruction of the processor for it.
+- No optimisation turns a calculation with bits into a branch ([R3154](docs/rules/R3154.md)).
 - `Uuid` of the new module [std/uuid](docs/std/uuid.md): versions 4, 5 and 7, also as `rand.uuid()` and in JSON and TOML.
 - A number literal is a `Decimal` or a `BigInt` where one is wanted, with exactly the digits that are written ([R2104](docs/rules/R2104.md)).
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).

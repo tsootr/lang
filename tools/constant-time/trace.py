@@ -48,7 +48,8 @@ def trace(program, secret):
         libc.ptrace(TRACEME, 0, None, None)
         null = os.open("/dev/null", os.O_WRONLY)
         os.dup2(null, 1)
-        os.execve(program, [program, secret.hex()], {"TSOOTR_WORKERS": "1"})
+        env = {"TSOOTR_WORKERS": "1", **{k: v for k, v in os.environ.items() if k == "TSOOTR_CPU"}}
+        os.execve(program, [program, secret.hex()], env)
     os.waitpid(child, 0)
     ptrace(SETOPTIONS, child, TRACESYSGOOD | TRACECLONE | EXITKILL)
     memory = os.open(f"/proc/{child}/mem", os.O_RDONLY)
@@ -86,6 +87,8 @@ def trace(program, secret):
 
 def main():
     program = os.path.abspath(sys.argv[1])
+    if not os.access(program, os.X_OK):
+        sys.exit(f"{program} isn't a program")
     secrets = [BASE, b"\0" * 32, b"\xff" * 32, b"X" + BASE[1:], BASE[:-1] + b"X", BASE[:16] + b"\0" * 16]
     secrets += [bytes((i * 73 + n * 151 + 29) % 256 for i in range(32)) for n in range(4)]
     with multiprocessing.Pool(min(4, os.cpu_count())) as pool:

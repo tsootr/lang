@@ -88,7 +88,7 @@ A `Hasher` computes SipHash-1-3.
 | `siphash(data: Bytes, seed: Seed) -> UInt64` | SipHash-2-4: without the seed, nobody can predict a value or find two inputs with the same one. Slower than `xxh3` |
 | `fnv1a(data: Bytes) -> UInt64` | small and simple; `fnv1a_32` returns a `UInt32` |
 | `crc32(data: Bytes) -> UInt32` | the CRC used by gzip, zip and PNG ([compress](compress.md), [archive](archive.md), [image](image.md)) |
-| `crc32c(data: Bytes) -> UInt32` | the CRC used by storage systems and network protocols; *planned:* a dedicated processor instruction where there is one ([crypto/raw](crypto-raw.md#carry-less-multiplication)) |
+| `crc32c(data: Bytes) -> UInt32` | the CRC used by storage systems and network protocols; it uses the instruction of the processor where there is one ([crypto/raw](crypto-raw.md#carry-less-multiplication)) |
 | `Xxh3.new() -> Xxh3` | incremental: `fn update(mut self, data: Bytes) -> ()`, `fn finish(self) -> UInt64`; `Crc32` and `Crc32c` have the same shape, with a `UInt32` |
 | `Seed.random() -> Seed with Rand` | a new random seed; keep it for as long as the hashes must stay comparable |
 | `Seed.from_bytes(b: [Byte; 16]) -> Seed` | for a seed kept in configuration, so several instances agree. A seed is shown as `***` |

@@ -28,5 +28,6 @@ They run in release builds, each one several times if others give it new work. `
 - [Z0012](Z0012.md) Divide by a known number without a division
 - [Z0013](Z0013.md) Compare texts eight bytes at once
 - [Z0014](Z0014.md) Take a text with one part as it is
+- [Z0017](Z0017.md) Rotate bits with one instruction
 - [Z0015](Z0015.md) Leave out the protection of shared memory without threads
 - [Z0016](Z0016.md) Keep values in registers

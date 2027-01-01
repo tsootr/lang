@@ -2,6 +2,8 @@
 
 The primitives that [crypto](crypto.md), [tls](tls.md) and cryptography packages are built from: block ciphers, carry-less multiplication, hash compression functions and elliptic-curve field arithmetic. Applications should not use this module: [crypto](crypto.md) offers one safe, complete choice per task, while these functions do one step each and are easy to combine wrongly (reusing a nonce, skipping an authentication check). The `raw-crypto` lint warns when this module is imported outside a library package.
 
+*Planned.* First, only the standard library itself uses these functions. They open to other packages once [crypto](crypto.md) and [tls](tls.md) have shown that their form is right.
+
 ```tsootr
 import std/crypto/raw.{aes, clmul, sha, field};
 ```
@@ -17,6 +19,21 @@ Some cryptographic algorithms are slow or hard to make safe in ordinary code:
 - **SHA-1 and SHA-2** have dedicated instructions on recent processors, several times faster than the portable code.
 
 Tsootr code can't issue a specific processor instruction ([simd](simd.md#what-libraries-build-on-it)). This module gives each of these instructions a name. On a processor without the instruction, the compiler uses a portable version written in Tsootr that is **constant-time**, never a table indexed by secret values, so the choice of processor never changes what an attacker can measure, only the speed. The functions are implemented by the compiler ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#types-the-compiler-implements)), and the portable versions are tested against the instructions with `tsootr test --cpu=all` ([simd](simd.md#testing)).
+
+## Which processor runs the program
+
+A program asks the processor which instructions it has when it first needs to know, and remembers the answer. Each function then uses the instruction or the portable version. The results are the same.
+
+| Instructions | For | On x86-64 processors |
+|---|---|---|
+| AES-NI | `aes` | nearly all since 2010 |
+| PCLMULQDQ | `clmul` | nearly all since 2010 |
+| SSE 4.2 | `clmul.crc32c_step` | nearly all since 2008 |
+| SHA (later) | `sha` | AMD since 2017, Intel servers since 2021 |
+
+With the environment variable `TSOOTR_CPU=baseline`, a program uses only the portable versions. That is for tests: each of them runs both ways. Code that runs during compilation, or without a system, always uses them.
+
+**The portable versions:** AES calculates four blocks at once with single bits of 64-bit numbers (*bitslicing*), and carry-less multiplication leaves gaps between the bits, so that a carry can't reach the next one. Neither has a table or a branch that depends on a value. They are much slower: in a program built by the compiler in Tsootr, AES-256 takes one second for about 35 MB, and for 4 GB with the instructions.
 
 ## AES
 

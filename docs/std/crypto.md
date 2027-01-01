@@ -129,7 +129,7 @@ println(ct.select(ct.less(3, 5), 10, 20));
 
 `ct.Choice` is a separate type so that a secret comparison can't be used in an `if` by accident: `if ct.eq(a, b) { … }` is a type error, `if ct.eq(a, b).reveal() { … }` says where the secret becomes public.
 
-**What is guaranteed:** the tests of both compilers run a release build of these functions with several secrets, one processor instruction at a time, and fail when the secrets don't lead to exactly the same instructions ([tools/constant-time](../../tools/constant-time/trace.py)). *Planned:* a rule that no optimisation may bring one back, also in code of yours that uses them, and the lint `secret-branch`, which warns when a value of a type marked `@secret` is used in a condition or as an index. When `tsootr run` interprets a program, nothing about its time is guaranteed.
+**What is guaranteed:** the tests of both compilers run a release build of these functions with several secrets, one processor instruction at a time, and fail when the secrets don't lead to exactly the same instructions ([tools/constant-time](../../tools/constant-time/trace.py)). No optimisation brings one back, also in code of yours ([R3154](../rules/R3154.md)). *Planned:* the lint `secret-branch`, which warns when a value of a type marked `@secret` is used in a condition or as an index. When `tsootr run` interprets a program, nothing about its time is guaranteed.
 
 `BigInt` from [math](math.md#bigint) is not constant time; cryptographic code does its arithmetic on fixed-size integers with these functions.
 

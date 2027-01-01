@@ -1,0 +1,113 @@
+//! The building blocks in `std/crypto/raw`, and the operations of R3154, for `trace.py`: they get a
+//! secret from the command line. Without one, the program prints their results, which have to be the
+//! same with and without the instructions of the processor (`TSOOTR_CPU=baseline`).
+//!
+//! Only the library can use `std/crypto/raw`, so this needs a copy of it where
+//! `export(package)` is `export` in that module.
+
+import std/crypto/raw.{AesKey, carryless, Element};
+import std/encoding/hex;
+import std/hash.{crc32c};
+import std/os/env;
+
+/// Numbers that look random.
+struct Numbers { state: UInt64 }
+
+impl Numbers {
+    fn next(mut self) -> UInt64 {
+        self.state = self.state +% 0x9E37_79B9_7F4A_7C15;
+        val x = (self.state ^ self.state >> 30) *% 0xBF58_476D_1CE4_E5B9;
+        val y = (x ^ x >> 27) *% 0x94D0_49BB_1331_11EB;
+        y ^ y >> 31
+    }
+
+    fn bytes(mut self, n: Int) -> Bytes => Bytes.from(List.from_fn(
+        n,
+        fn(_) => Byte(self.next() & 255),
+    ));
+}
+
+/// Eight copies of a block through AES.
+fn encrypted(key: Str, block: Str) -> Str fails Error {
+    val b = try hex.decode(block);
+    mut blocks: [UInt64; 16] = [0; 16];
+    for i in 0..16 { blocks[i] = b.u64_le(i % 2 * 8); }
+    AesKey.new(try hex.decode(key)).encrypt(&blocks);
+    for i in 2..16 { assert(blocks[i] == blocks[i % 2]); }
+    "{blocks[0].swap_bytes():016x}{blocks[1].swap_bytes():016x}"
+}
+
+fn results() -> () fails Error with Stdio {
+    // FIPS 197, appendix C.1 and C.3.
+    val block = "00112233445566778899aabbccddeeff";
+    println(try encrypted("000102030405060708090a0b0c0d0e0f", block));
+    println(
+        try encrypted("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", block),
+    );
+    // The example of the processor's manual for the multiplication.
+    val (high, low) = carryless(0x7B5B_5465_7374_5665, 0x4869_2853_6861_7929);
+    println("{high:016x} {low:016x}");
+    mut r = Numbers { state: 1 };
+    for n in 0..12 {
+        mut blocks: [UInt64; 16] = [0; 16];
+        for i in 0..16 { blocks[i] = r.next(); }
+        val key = r.bytes(16 + n % 2 * 16);
+        val before = List.from_fn(16, fn(i) => "{blocks[i]:016x}").join("");
+        AesKey.new(key).encrypt(&blocks);
+        println(
+            "aes {key.to_hex()} {before} {List.from_fn(16, fn(i) => "{blocks[i]:016x}").join("")}",
+        );
+        val (a, b, c, d) = (r.next(), r.next(), r.next(), r.next());
+        val (h, l) = carryless(a, b);
+        println("mul {a:016x} {b:016x} {h:016x}{l:016x}");
+        val e = Element { high: a, low: b }.multiply(Element { high: c, low: d });
+        println("gcm {a:016x}{b:016x} {c:016x}{d:016x} {e.high:016x}{e.low:016x}");
+        val data = r.bytes(n * 7);
+        println("crc {data.to_hex()}. {crc32c(data):08x}");
+    }
+    for (a, b) in [(0, 0), (UInt64.MAX, UInt64.MAX), (1, UInt64.MAX), (1 << 63, 1 << 63)] {
+        val (h, l) = carryless(a, b);
+        println("mul {a:016x} {b:016x} {h:016x}{l:016x}");
+    }
+}
+
+/// The operations of R3154.
+fn plain(a: UInt64, b: UInt64) -> UInt64 {
+    val (h, l) = a.mul_wide(b);
+    val s = a.truncate<UInt32>();
+    val t = s.rotate_left(7) ^ s.rotate_right(2) ^ s >> 3 ^ s << 9;
+    val u = a.truncate<Int64>() >> 7;
+    (a +% b)
+        ^ (a -% b)
+        ^ a *% b
+        ^ a.wrapping_neg()
+        ^ h
+        ^ l
+        ^ (~a & b | a << 5 | b >> 11)
+        ^ UInt64(t)
+        ^ a.rotate_left(13)
+        ^ u.truncate<UInt64>()
+}
+
+fn main() -> () fails Error with Stdio, Env {
+    val given = env.args().first()
+        ?? {
+            try results();
+            return;
+        };
+    val s = try hex.decode(given);
+    println("start");
+    val long = AesKey.new(s);
+    val short = AesKey.new(s.slice(0..16));
+    mut blocks: [UInt64; 16] = [0; 16];
+    for i in 0..16 { blocks[i] = s.u64_le(i % 4 * 8) +% UInt64(i); }
+    long.encrypt(&blocks);
+    short.encrypt(&blocks);
+    val e = Element { high: blocks[0], low: s.u64_le(0) }.multiply(Element {
+        high: s.u64_le(8),
+        low: blocks[1],
+    });
+    val p = plain(s.u64_le(0), s.u64_le(8));
+    println("stop");
+    println("{e.high ^ e.low ^ p}");
+}

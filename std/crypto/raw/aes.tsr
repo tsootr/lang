@@ -1,0 +1,302 @@
+import std/runtime.{AES, has_instructions};
+import std/sys.{address_of, aes_blocks, place_of};
+
+// The portable version works on four blocks at once. Bit `i` of each of their 64 bytes is in the
+// number `q[i]`, so the table of AES becomes a calculation with whole numbers. The method and the
+// order of the bits are those of BearSSL (T. Pornin), and the circuit for the table is that of
+// J. Boyar and R. Peralta.
+
+/// Four blocks, one bit of each byte in each number.
+type Bits = [UInt64; 8];
+
+/// The round keys for AES with a key of 128 or 256 bits.
+export(package) struct AesKey {
+    rounds: Int,
+    /// 16 bytes for each round and for the start.
+    plain: [UInt64; 30],
+    /// The same as `Bits`, unless the processor does the work.
+    sliced: List<UInt64>,
+}
+
+impl AesKey {
+    /// Of a key with 16 or 32 bytes.
+    fn new(key: Bytes) -> AesKey {
+        val words = key.len() / 4;
+        assert(words == 4 || words == 8, "a key of AES has 16 or 32 bytes");
+        val rounds = words + 6;
+        mut w: [UInt32; 60] = [0; 60];
+        for i in 0..words { w[i] = key.u32_le(4 * i); }
+        mut round: UInt32 = 1;
+        for i in words..4 * (rounds + 1) {
+            mut x = w[i - 1];
+            if i % words == 0 {
+                x = substituted(x.rotate_right(8)) ^ round;
+                round = round << 1 ^ (round >> 7) * 0x11B;
+            } else if words == 8 && i % 8 == 4 {
+                x = substituted(x);
+            }
+            w[i] = w[i - words] ^ x;
+        }
+        mut plain: [UInt64; 30] = [0; 30];
+        for i in 0..2 * (rounds + 1) { plain[i] = UInt64(w[2 * i]) | UInt64(w[2 * i + 1]) << 32; }
+        mut sliced: List<UInt64> = [];
+        if !has_instructions(AES) {
+            for i in 0..rounds + 1 {
+                // The same key for each of the four blocks.
+                val (low, high) = (plain[2 * i], plain[2 * i + 1]);
+                val q = sliced_of([low, high, low, high, low, high, low, high], from: 0);
+                for n in 0..8 { sliced.push(q[n]); }
+            }
+        }
+        AesKey { rounds, plain, sliced }
+    }
+
+    /// Encrypts eight blocks of 16 bytes in place. Each number has eight bytes, the lowest first.
+    fn encrypt(self, mut blocks: [UInt64; 16]) -> () {
+        if self.sliced.is_empty() {
+            // Safety: the addresses are those of eight blocks and of a key for each round, and
+            // the processor has the instructions, because there are no keys as `Bits`.
+            @system { aes_blocks(address_of(&blocks), place_of(self.plain), self.rounds); }
+            return;
+        }
+        for from in [0, 8] {
+            mut q = sliced_of(blocks, from);
+            self.add_key(&q, 0);
+            for round in 1..self.rounds {
+                substitute(&q);
+                shift_rows(&q);
+                mix_columns(&q);
+                self.add_key(&q, round);
+            }
+            substitute(&q);
+            shift_rows(&q);
+            self.add_key(&q, self.rounds);
+            turn(&q);
+            for i in 0..4 {
+                val (low, high) = joined(q[i], q[i + 4]);
+                blocks[from + 2 * i] = low;
+                blocks[from + 2 * i + 1] = high;
+            }
+        }
+    }
+
+    fn add_key(self, mut q: Bits, round: Int) -> () {
+        for i in 0..8 { q[i] ^= self.sliced[8 * round + i]; }
+    }
+}
+
+impl Debug for AesKey {
+    fn debug(self) -> Str => "AesKey(***)";
+}
+
+/// Each byte of `x` through the table of AES.
+fn substituted(x: UInt32) -> UInt32 {
+    mut q: Bits = [UInt64(x), 0, 0, 0, 0, 0, 0, 0];
+    turn(&q);
+    substitute(&q);
+    turn(&q);
+    q[0].truncate()
+}
+
+/// The four blocks at `from` as `Bits`.
+fn sliced_of<comptime N: Int>(blocks: [UInt64; N], from: Int) -> Bits {
+    mut q: Bits = [0; 8];
+    for i in 0..4 {
+        val (even, odd) = (blocks[from + 2 * i], blocks[from + 2 * i + 1]);
+        val (a, b) = (spread(even & 0xFFFF_FFFF), spread(even >> 32));
+        val (c, d) = (spread(odd & 0xFFFF_FFFF), spread(odd >> 32));
+        q[i] = a | c << 8;
+        q[i + 4] = b | d << 8;
+    }
+    turn(&q);
+    q
+}
+
+/// The four bytes of `x` with an empty byte after each.
+fn spread(x: UInt64) -> UInt64 {
+    val y = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+    (y | y << 8) & 0x00FF_00FF_00FF_00FF
+}
+
+/// The opposite.
+fn gathered(x: UInt64) -> UInt64 {
+    val y = x & 0x00FF_00FF_00FF_00FF;
+    val z = (y | y >> 8) & 0x0000_FFFF_0000_FFFF;
+    (z | z >> 16) & 0xFFFF_FFFF
+}
+
+/// The two halves of a block.
+fn joined(a: UInt64, b: UInt64) -> (UInt64, UInt64) {
+    (gathered(a) | gathered(b) << 32, gathered(a >> 8) | gathered(b >> 8) << 32)
+}
+
+/// Exchanges bits between two numbers: those of `high` in `a` with those of `low` in `b`.
+fn exchange(mut q: Bits, a: Int, b: Int, low: UInt64, by: Int) -> () {
+    val (x, y) = (q[a], q[b]);
+    val both = (x >> by ^ y) & low;
+    q[a] = x ^ both << by;
+    q[b] = y ^ both;
+}
+
+/// Bytes to `Bits`, or back.
+fn turn(mut q: Bits) -> () {
+    for i in [0, 2, 4, 6] { exchange(&q, i, i + 1, low: 0x5555_5555_5555_5555, by: 1); }
+    for i in [0, 1, 4, 5] { exchange(&q, i, i + 2, low: 0x3333_3333_3333_3333, by: 2); }
+    for i in 0..4 { exchange(&q, i, i + 4, low: 0x0F0F_0F0F_0F0F_0F0F, by: 4); }
+}
+
+fn shift_rows(mut q: Bits) -> () {
+    for i in 0..8 {
+        val x = q[i];
+        q[i] = x & 0x0000_0000_0000_FFFF
+            | (x & 0x0000_0000_FFF0_0000) >> 4
+            | (x & 0x0000_0000_000F_0000) << 12
+            | (x & 0x0000_FF00_0000_0000) >> 8
+            | (x & 0x0000_00FF_0000_0000) << 8
+            | (x & 0xF000_0000_0000_0000) >> 12
+            | (x & 0x0FFF_0000_0000_0000) << 4;
+    }
+}
+
+fn mix_columns(mut q: Bits) -> () {
+    mut last = q[7];
+    val top = last ^ last.rotate_right(16);
+    // Twice a byte is a shift, and four of the bits also get the highest one.
+    for i in 0..8 {
+        val x = q[i];
+        val r = x.rotate_right(16);
+        val carried = if i == 0 || i == 1 || i == 3 || i == 4 { top } else { 0 };
+        val before = if i == 0 { 0 } else { last };
+        q[i] = before ^ carried ^ r ^ (x ^ r).rotate_right(32);
+        last = x ^ r;
+    }
+}
+
+/// Each byte through the table of AES.
+fn substitute(mut q: Bits) -> () {
+    val (x0, x1, x2, x3) = (q[7], q[6], q[5], q[4]);
+    val (x4, x5, x6, x7) = (q[3], q[2], q[1], q[0]);
+    val y14 = x3 ^ x5;
+    val y13 = x0 ^ x6;
+    val y9 = x0 ^ x3;
+    val y8 = x0 ^ x5;
+    val t0 = x1 ^ x2;
+    val y1 = t0 ^ x7;
+    val y4 = y1 ^ x3;
+    val y12 = y13 ^ y14;
+    val y2 = y1 ^ x0;
+    val y5 = y1 ^ x6;
+    val y3 = y5 ^ y8;
+    val t1 = x4 ^ y12;
+    val y15 = t1 ^ x5;
+    val y20 = t1 ^ x1;
+    val y6 = y15 ^ x7;
+    val y10 = y15 ^ t0;
+    val y11 = y20 ^ y9;
+    val y7 = x7 ^ y11;
+    val y17 = y10 ^ y11;
+    val y19 = y10 ^ y8;
+    val y16 = t0 ^ y11;
+    val y21 = y13 ^ y16;
+    val y18 = x0 ^ y16;
+    val t2 = y12 & y15;
+    val t3 = y3 & y6;
+    val t4 = t3 ^ t2;
+    val t5 = y4 & x7;
+    val t6 = t5 ^ t2;
+    val t7 = y13 & y16;
+    val t8 = y5 & y1;
+    val t9 = t8 ^ t7;
+    val t10 = y2 & y7;
+    val t11 = t10 ^ t7;
+    val t12 = y9 & y11;
+    val t13 = y14 & y17;
+    val t14 = t13 ^ t12;
+    val t15 = y8 & y10;
+    val t16 = t15 ^ t12;
+    val t17 = t4 ^ t14;
+    val t18 = t6 ^ t16;
+    val t19 = t9 ^ t14;
+    val t20 = t11 ^ t16;
+    val t21 = t17 ^ y20;
+    val t22 = t18 ^ y19;
+    val t23 = t19 ^ y21;
+    val t24 = t20 ^ y18;
+    val t25 = t21 ^ t22;
+    val t26 = t21 & t23;
+    val t27 = t24 ^ t26;
+    val t28 = t25 & t27;
+    val t29 = t28 ^ t22;
+    val t30 = t23 ^ t24;
+    val t31 = t22 ^ t26;
+    val t32 = t31 & t30;
+    val t33 = t32 ^ t24;
+    val t34 = t23 ^ t33;
+    val t35 = t27 ^ t33;
+    val t36 = t24 & t35;
+    val t37 = t36 ^ t34;
+    val t38 = t27 ^ t36;
+    val t39 = t29 & t38;
+    val t40 = t25 ^ t39;
+    val t41 = t40 ^ t37;
+    val t42 = t29 ^ t33;
+    val t43 = t29 ^ t40;
+    val t44 = t33 ^ t37;
+    val t45 = t42 ^ t41;
+    val z0 = t44 & y15;
+    val z1 = t37 & y6;
+    val z2 = t33 & x7;
+    val z3 = t43 & y16;
+    val z4 = t40 & y1;
+    val z5 = t29 & y7;
+    val z6 = t42 & y11;
+    val z7 = t45 & y17;
+    val z8 = t41 & y10;
+    val z9 = t44 & y12;
+    val z10 = t37 & y3;
+    val z11 = t33 & y4;
+    val z12 = t43 & y13;
+    val z13 = t40 & y5;
+    val z14 = t29 & y2;
+    val z15 = t42 & y9;
+    val z16 = t45 & y14;
+    val z17 = t41 & y8;
+    val t46 = z15 ^ z16;
+    val t47 = z10 ^ z11;
+    val t48 = z5 ^ z13;
+    val t49 = z9 ^ z10;
+    val t50 = z2 ^ z12;
+    val t51 = z2 ^ z5;
+    val t52 = z7 ^ z8;
+    val t53 = z0 ^ z3;
+    val t54 = z6 ^ z7;
+    val t55 = z16 ^ z17;
+    val t56 = z12 ^ t48;
+    val t57 = t50 ^ t53;
+    val t58 = z4 ^ t46;
+    val t59 = z3 ^ t54;
+    val t60 = t46 ^ t57;
+    val t61 = z14 ^ t57;
+    val t62 = t52 ^ t58;
+    val t63 = t49 ^ t58;
+    val t64 = z4 ^ t59;
+    val t65 = t61 ^ t62;
+    val t66 = z1 ^ t63;
+    val s0 = t59 ^ t63;
+    val s6 = t56 ^ ~t62;
+    val s7 = t48 ^ ~t60;
+    val t67 = t64 ^ t65;
+    val s3 = t53 ^ t66;
+    val s4 = t51 ^ t66;
+    val s5 = t47 ^ t65;
+    val s1 = t64 ^ ~s3;
+    val s2 = t55 ^ ~t67;
+    q[7] = s0;
+    q[6] = s1;
+    q[5] = s2;
+    q[4] = s3;
+    q[3] = s4;
+    q[2] = s5;
+    q[1] = s6;
+    q[0] = s7;
+}

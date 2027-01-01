@@ -1773,6 +1773,7 @@ What `tsootr.toml` says and what the commands do. The [reference](../reference/R
 - [R2913](R2913.md) A release build checks no contract
 - [R2914](R2914.md) A release build does the same otherwise
 - [R2915](R2915.md) A release build reports the same errors
+- [R3154](R3154.md) A calculation with bits has no hidden branch
 - [R2916](R2916.md) `gdb` shows a program by its source
 - [R2917](R2917.md) A program has a script that shows its values
 
