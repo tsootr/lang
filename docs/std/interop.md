@@ -13,7 +13,7 @@ A function of a C library is declared with `@extern`. This one gives the value o
 fn getenv(name: CStr) -> Option<CStr> with Env;
 
 /// The directory for temporary files.
-pub fn temp_dir() -> Str with Env {
+export fn temp_dir() -> Str with Env {
     val name = CStr.new("TMPDIR") catch { _ => return "/tmp" };
     guard getenv(name) is some(dir) else { return "/tmp"; }
     dir.to_str() catch { _ => "/tmp" }
@@ -78,7 +78,7 @@ fn gzopen(path: CStr, mode: CStr) -> Option<Handle<GzFile>> with Fs;
 fn gzclose(file: Handle<GzFile>) -> Int32;
 
 /// A compressed file.
-pub struct Reader { file: Handle<GzFile> }
+export opaque struct Reader { file: Handle<GzFile> }
 
 impl Drop for Reader {
     fn drop(mut self) -> () { _ = gzclose(self.file); }

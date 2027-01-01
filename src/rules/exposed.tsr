@@ -1,19 +1,76 @@
 import ~/base.{Id};
 import ~/check.{Bodies};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared, show_visibility};
-import ~/syntax.{Visibility};
-import ~/types.{Program, Type};
+import ~/names.{Block, Declared, MemberItem, show_visibility};
+import ~/package.{File};
+import ~/syntax.{Name, Visibility};
+import ~/types.{Members, Program, Signature, Type};
 
 /// R1227: the signature of an item uses only types that all its users can see.
 fn hidden_types(p: Program, _bodies: Bodies) -> List<Diagnostic> {
-    p.names.declared.ids().filter_map(fn(d) {
-        if !p.names.is_checked(p.packages, d) { return none; }
-        val hidden = signature_of(p, d).flat_map(
-            fn((seen, ty)) => named_in(p, ty).filter(fn(used) => hides(p, d, used, seen)),
+    mut out: List<Diagnostic> = [];
+    for d in p.names.declared.ids() {
+        if !p.names.is_checked(p.packages, d) { continue; }
+        val (file, name) = (p.names.declared[d].file, p.names.declared[d].name.copy());
+        out.extend(first_hidden(p, file, name, signature_of(p, d)));
+        if p.items[d] is .Trait(t) {
+            out.extend(hidden_in_members(p, file, t.members, p.names.declared[d].visibility));
+        }
+    }
+    // What only the package sees of a type can use everything.
+    for b in p.names.blocks.ids() {
+        val file = p.names.blocks[b].file;
+        if p.blocks[b].of.is_some() || !p.packages.is_checked(file) { continue; }
+        if p.member_visibility(b, .Everyone) != .Everyone { continue; }
+        val functions = p.blocks[b].members.functions.filter(
+            fn(f) => p.function_visibility(f) == .Everyone,
         );
-        hidden.first().map(fn(used) => exposed(p, d, used))
-    })
+        val constants = p.blocks[b].members.constants.filter(fn(c) => c.visibility == .Everyone);
+        val limits = subscripts_of(p, b);
+        val subscripts = p.blocks[b].members.subscripts
+            .enumerate()
+            .filter(fn((i, _)) => limits[i] == .Everyone)
+            .map(fn((_, s)) => s.copy());
+        val seen = Members { types: [], constants, functions, subscripts };
+        out.extend(hidden_in_members(p, file, seen, .Everyone));
+    }
+    out
+}
+
+/// The same for the members of a trait or a type, which `seen` tells who sees.
+fn hidden_in_members(p: Program, file: Id<File>, all: Members, seen: Visibility) -> List<
+    Diagnostic,
+> {
+    mut out: List<Diagnostic> = [];
+    for c in all.constants { out.extend(first_hidden(p, file, c.name, [(seen, c.ty)])); }
+    for f in all.functions {
+        val s = p.functions[f].copy();
+        out.extend(first_hidden(p, file, s.name, types_of(s, seen)));
+    }
+    for s in all.subscripts { out.extend(first_hidden(p, file, s.name, types_of(s, seen))); }
+    out
+}
+
+/// The error for the first type that fewer places can see than those that see `name`.
+fn first_hidden(
+    p: Program,
+    file: Id<File>,
+    name: Name,
+    types: List<(Visibility, Id<Type>)>,
+) -> List<Diagnostic> {
+    for (seen, ty) in types {
+        val used = named_in(p, ty).find(fn(u) => hides(p, file, u, seen)) ?? continue;
+        return [exposed(p, file, name, seen, used)];
+    }
+    []
+}
+
+/// The types in the signature of a function.
+fn types_of(s: Signature, seen: Visibility) -> List<(Visibility, Id<Type>)> {
+    mut types = s.params.map(fn(param) => (seen, param.ty));
+    types.push((seen, s.result));
+    types.push((seen, s.errors));
+    types
 }
 
 /// The declarations that a type names.
@@ -26,10 +83,10 @@ fn named_in(p: Program, t: Id<Type>) -> List<Id<Declared>> {
     found
 }
 
-/// Whether fewer places can see `used` than those that see `d`, which uses it. One of
-/// another package was imported, so it is `pub`.
-fn hides(p: Program, d: Id<Declared>, used: Id<Declared>, seen: Visibility) -> Bool {
-    val package = p.packages.package_of(p.names.declared[d].file);
+/// Whether fewer places can see `used` than those that see what uses it in `file`. One
+/// of another package was imported, so it is `export`.
+fn hides(p: Program, file: Id<File>, used: Id<Declared>, seen: Visibility) -> Bool {
+    val package = p.packages.package_of(file);
     val other = p.packages.package_of(p.names.declared[used].file);
     other == package && p.names.declared[used].visibility < seen
 }
@@ -38,14 +95,12 @@ fn hides(p: Program, d: Id<Declared>, used: Id<Declared>, seen: Visibility) -> B
 fn signature_of(p: Program, d: Id<Declared>) -> List<(Visibility, Id<Type>)> {
     val seen = p.names.declared[d].visibility;
     match p.names.declared[d].item {
-        .Function(f) => {
-            mut types = p.functions[f].params.map(fn(param) => (seen, param.ty));
-            types.push((seen, p.functions[f].result));
-            types.push((seen, p.functions[f].errors));
-            types
-        }
+        .Function(f) => types_of(p.functions[f], seen),
         _ => match p.items[d] {
-            .Struct(_, fields) => fields.map(fn(f) => (min(seen, f.visibility), f.ty)),
+            // Only what other packages see counts.
+            .Struct(_, fields) => fields.filter(fn(f) => f.visibility == .Everyone).map(
+                fn(f) => (f.visibility, f.ty),
+            ),
             .Enum(_, variants) => variants.flat_map(fn(v) => v.fields.map(fn(f) => (seen, f.1))),
             .Alias(_, t) => [(seen, t)],
             .Constant(some(t)) => [(seen, t)],
@@ -55,18 +110,29 @@ fn signature_of(p: Program, d: Id<Declared>) -> List<(Visibility, Id<Type>)> {
 }
 
 /// The error for an item that uses a type which fewer places can see.
-fn exposed(p: Program, d: Id<Declared>, used: Id<Declared>) -> Diagnostic {
-    val item = p.names.declared[d].name.copy();
+fn exposed(
+    p: Program,
+    from: Id<File>,
+    item: Name,
+    visibility: Visibility,
+    used: Id<Declared>,
+) -> Diagnostic {
     val other = p.names.declared[used].name.copy();
     val m = p.names.module_of(p.packages, used);
-    val from = p.names.declared[d].file;
-    val seen = if p.names.declared[d].visibility == .Everyone { "`pub`" } else { "`pub(pkg)`" };
+    val seen = if visibility == .Everyone { "`export`" } else { "`export(package)`" };
     val who = match p.names.declared[used].visibility {
-        .Package | .Everyone => "`pub(pkg)`",
+        .Package | .Everyone => "`export(package)`",
         .Module => show_visibility(p.packages, .Module, m, from),
     };
     val message = "`{item.text}` is {seen}, but it uses `{other.text}`, which is {who}";
     Diagnostic.error("E1202", "R1227", item.at, message).note(other.at, "declared here").with_help(
         "add {seen} to `{other.text}`, or let fewer places see `{item.text}`",
+    )
+}
+
+/// How visible each `subscript` of a block is, as it is written.
+fn subscripts_of(p: Program, b: Id<Block>) -> List<Visibility> {
+    p.names.blocks[b].members.filter_map(
+        fn(m) => if m.item is MemberItem.Subscript(_) { some(m.visibility) } else { none },
     )
 }

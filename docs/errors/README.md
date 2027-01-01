@@ -115,7 +115,7 @@ The rules are in [modules and packages](../rules/README.md#modules).
 
 - [E1201](E1201.md) A package imports itself by its name
 - [E1202](E1202.md) An item or a field isn't visible here
-- [E1203](E1203.md) `@open` on a type that can't have it
+- [E1203](E1203.md) `readonly`, `opaque` or `helper` is missing, or can't stand here
 - [E1204](E1204.md) `tsootr.toml` isn't valid
 - [E1205](E1205.md) An unknown package in an import
 - [E1206](E1206.md) An import of a module that doesn't exist

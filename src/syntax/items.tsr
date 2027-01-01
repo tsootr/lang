@@ -152,19 +152,19 @@ impl Parser {
     /// A declaration with its attributes and its visibility.
     fn declaration(mut self, place: Place) -> Option<Part> {
         mut parts = try self.attributes();
-        if self.is_at(.Pub) {
-            if place == .Trait {
+        if self.visibility_len() > 0 {
+            if place == .Trait && self.is_at_export() {
                 self.report(
                     "R1224",
-                    "a trait says who sees its functions, so `pub` can't stand here",
+                    "a trait says who sees its functions, so `export` can't stand here",
                 );
                 return none;
             }
             if place == .Block {
-                self.pub_in_function();
+                self.export_in_function();
                 return none;
             }
-            parts.push(try self.visibility());
+            parts.push(try self.visibility(place));
         }
         parts.push(try self.item(place));
         some(self.node(.Declaration, parts))
@@ -177,11 +177,11 @@ impl Parser {
         _ => false,
     };
 
-    /// Reports a `pub` in a function.
-    fn pub_in_function(mut self) -> () {
+    /// Reports an `export` in a function.
+    fn export_in_function(mut self) -> () {
         self.report(
             "R1249",
-            "`pub` can't stand in a function: nothing outside sees what is declared here",
+            "`export` can't stand in a function: nothing outside sees what is declared here",
         );
     }
 
@@ -287,14 +287,105 @@ impl Parser {
         some(self.node(.Attribute, parts))
     }
 
-    /// `pub` or `pub(pkg)`
-    fn visibility(mut self) -> Option<Part> {
-        mut parts = [self.take()];
-        if self.is_at(.OpenParen) && self.is_word("pkg", n: 1) {
+    /// Whether `export` stands here, or `pub`, which other languages write.
+    fn is_at_export(self) -> Bool => self.is_at(.Export) || self.is_at_pub();
+
+    /// Whether the name `pub` stands here as the word of another language: before a
+    /// declaration, a name, or `(…)` and one of them.
+    fn is_at_pub(self) -> Bool {
+        if !self.is_word("pub") { return false; }
+        val has_part = self.ahead(1).kind == .OpenParen
+            && self.ahead(2).kind == .Name
+            && self.ahead(3).kind == .CloseParen;
+        val next = self.ahead(if has_part { 4 } else { 1 }).kind;
+        next == .Name || BEGINNINGS.contains(next)
+    }
+
+    /// The word that says what other packages can do, if it stands `n` places after the next
+    /// token, before something that is declared (R3152).
+    fn limit_at(self, n: Int) -> Option<Str> {
+        if !BEGINNINGS.contains(self.ahead(n + 1).kind) { return none; }
+        ["readonly", "opaque", "helper"].find(fn(w) => self.is_word(w, n: n))
+    }
+
+    /// The number of tokens before the declaration that say who sees it.
+    fn visibility_len(self) -> Int {
+        val word = if !self.is_at_export() {
+            0
+        } else if self.ahead(1).kind == .OpenParen {
+            4
+        } else {
+            1
+        };
+        if self.limit_at(word).is_some() { word + 1 } else { word }
+    }
+
+    /// `export`, `export(package)`, and then `readonly` or `opaque` before `struct`, or
+    /// `helper` before a member of an `impl` block.
+    fn visibility(mut self, place: Place) -> Option<Part> {
+        mut parts: List<Part> = [];
+        if self.is_at_pub() {
+            self.foreign(
+                "has no `pub`",
+                if place == .Impl {
+                    "remove it: a member is as visible as its type"
+                } else if self.ahead(1).kind == .OpenParen {
+                    "write `export(package)`"
+                } else {
+                    "write `export`"
+                },
+            );
+            parts.extend(try self.export_word());
+        } else if self.is_at(.Export) {
+            if place == .Impl {
+                self.report(
+                    "R1223",
+                    "a member is as visible as its type: remove `export`, or write `helper` to keep it inside the package",
+                );
+            }
+            parts.extend(try self.export_word());
+        }
+        if self.limit_at(0) is some(word) {
+            val fits = if word == "helper" {
+                place == .Impl
+            } else {
+                self.ahead(1).kind == .Struct
+            };
+            if !fits {
+                val what = if word == "helper" { "members of an `impl` block" } else { "structs" };
+                self.report("R3152", "`{word}` is only for {what}");
+            }
             parts.push(self.take());
+        }
+        some(self.node(.Visibility, parts))
+    }
+
+    /// `export` or `pub`, with the `(package)` behind it.
+    fn export_word(mut self) -> Option<List<Part>> {
+        val is_foreign = self.is_at_pub();
+        mut parts = [self.take()];
+        if self.is_at(.OpenParen) {
+            parts.push(self.take());
+            // `pub(crate)` and the like were reported.
+            if !self.is_word("package") && !is_foreign {
+                self.expected("`package`");
+                return none;
+            }
             parts.push(self.take());
             parts.push(try self.expect(.CloseParen));
         }
+        some(parts)
+    }
+
+    /// The visibility before a field, which can't have one (R0508).
+    fn of_field(mut self) -> Option<Part> {
+        val help = "the struct says what other packages can do with its fields";
+        if self.is_at(.Export) {
+            self.report("R0508", "a field has no `export` of its own: {help}");
+        } else {
+            self.foreign("has no `pub`", "remove it: {help}");
+        }
+        val parts = try self.export_word();
         some(self.node(.Visibility, parts))
     }
 
@@ -483,7 +574,7 @@ impl Parser {
         some(self.node(.Struct, parts))
     }
 
-    /// `{ a: Int, pub b: Str = "", invariant a > 0 }`
+    /// `{ a: Int, b: Str = "", invariant a > 0 }`
     fn fields(mut self) -> Option<Part> {
         self.list(.Fields, .OpenBrace, .CloseBrace, fn(mut p) {
             if p.is_word("invariant") && p.ahead(1).kind != .Colon {
@@ -491,7 +582,9 @@ impl Parser {
                 return some(p.node(.Invariant, parts));
             }
             mut parts = try p.attributes();
-            if p.is_at(.Pub) { parts.push(try p.visibility()); }
+            if p.is_at_pub() || p.is_at(.Export) && p.ahead(1).kind != .Colon {
+                parts.push(try p.of_field());
+            }
             parts.push(try p.any_name("the name of a field"));
             parts.push(try p.expect(.Colon));
             parts.push(try p.type_form());

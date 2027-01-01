@@ -139,7 +139,7 @@ Processors of one family gain instructions over the years: an x86-64 processor f
 
 ```tsootr
 @multiversion(levels: ["x86-64-v3", "x86-64-v4"])
-pub fn count_newlines(data: Bytes) -> Int => count_byte(data, b'\n');
+export fn count_newlines(data: Bytes) -> Int => count_byte(data, b'\n');
 
 println(count_newlines(b"one\ntwo\nthree\n"));
 // Output: 3

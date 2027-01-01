@@ -1,0 +1,118 @@
+import ~/package.{SMALL_MANIFEST};
+
+/// What the tests use from another module, and in `tests/` from outside of the package.
+val LIMITED = """
+    export struct Open \{ n: Int, xs: List<Int> \}
+    export readonly struct Kept \{ n: Int, xs: List<Int>, open: Open \}
+    export opaque struct Hidden \{ n: Int \}
+    export readonly struct Meters(Float);
+    export opaque struct Feet(Float);
+    export enum Either \{ One(k: Kept), Other \}
+    export fn open() -> Open => Open \{ n: 1, xs: [] \};
+    export fn kept() -> Kept => Kept \{ n: 1, xs: [1], open: open() \};
+    export fn hidden() -> Hidden => Hidden \{ n: 1 \};
+    export fn meters() -> Meters => Meters(1.0);
+    export fn feet() -> Feet => Feet(1.0);
+    impl Kept \{
+        val A: Int = 1;
+        helper val B: Int = 2;
+        fn all(self) -> Int => self.n;
+        helper fn own(self) -> Int => self.n;
+        helper subscript (self, i: Int) -> Int \{ yield self.xs[i]; \}
+    \}
+    """;
+
+/// The mistakes of this code in another module of the package, or outside of it.
+fn found_with_limits(code: Str, outside: Bool) -> Str {
+    val names = [
+        "open",
+        "kept",
+        "hidden",
+        "meters",
+        "feet",
+        "Open",
+        "Kept",
+        "Hidden",
+        "Meters",
+        "Feet",
+        "Either",
+    ];
+    val used = names.filter(fn(n) => code.contains(n)).join(", ");
+    val text = "import ~/a.\{{used}\};\nfn change(mut n: Int) -> () \{ n += 1; \}\nfn f() -> () \{ {code} \}\nfn g() -> () \{ mut n = 1; change(&n); f(); \}";
+    found_in_package([
+        "tsootr.toml": SMALL_MANIFEST.copy(),
+        "src/main.tsr": "fn main() -> () \{\}",
+        "src/a/a.tsr": LIMITED.copy(),
+        if outside { "tests/t.tsr" } else { "src/b/b.tsr" }: text,
+    ])
+}
+
+test "what other packages can do with a struct" for (code, error) in [
+    // An open one.
+    ("mut a = open(); a.n = 2; a.xs.push(1); change(&a.n); _ = Open \{ n: 1, xs: [] \};", ""),
+    // `readonly`: read, and replace the whole value.
+    ("mut k = kept(); println(k.n + k.xs[0] + k.open.n); k = kept();", ""),
+    ("val k = kept(); val Kept \{ n, .. \} = k; println(n);", ""),
+    ("val m = meters(); println(m.0);", ""),
+    ("mut k = kept(); k.n = 2;", "E0120 R3149 k.n"),
+    ("mut k = kept(); k.n += 2;", "E0120 R3149 k.n"),
+    ("mut k = kept(); k.open.n = 2;", "E0120 R3149 k.open.n"),
+    ("mut k = kept(); k.xs[0] = 2;", "E0120 R3149 k.xs[0]"),
+    ("mut k = kept(); k.xs.push(2);", "E0120 R3149 k.xs"),
+    ("mut k = kept(); change(&k.n);", "E0120 R3149 k.n"),
+    ("mut k = kept(); for mut x in k.xs \{ x += 1; \}", "E0120 R3149 k.xs"),
+    ("mut ks = [kept()]; for mut Kept \{ n, .. \} in ks \{ n += 1; \}", "E0120 R3149 n"),
+    ("mut k = kept(); match &k \{ Kept \{ mut n, .. \} => \{ n += 1; \} \}", "E0120 R3149 n"),
+    ("mut e = Either.Other; if &e is .One(Kept \{ mut n, .. \}) \{ n += 1; \}", "E0120 R3149 n"),
+    ("mut m = meters(); m.0 = 2.0;", "E0120 R3149 m.0"),
+    (
+        "_ = Kept \{ n: 1, xs: [], open: open() \};",
+        "E1202 R3149 n, E1202 R3149 xs, E1202 R3149 open",
+    ),
+    ("_ = Kept \{ ..kept() \};", "E1202 R3149 Kept"),
+    ("_ = Meters(1.0);", "E1202 R3149 Meters"),
+    // `opaque`: nothing.
+    ("val h = hidden(); println(h.n);", "E1202 R3150 n"),
+    ("mut h = hidden(); h = hidden(); val f = feet(); println(f.0);", "E1202 R3150 0"),
+    ("val h = hidden(); match h \{ Hidden \{ n \} => println(n) \}", "E1202 R3150 n"),
+    ("_ = Hidden \{ n: 1 \};", "E1202 R3150 n"),
+    ("_ = Feet(1.0);", "E1202 R3150 Feet"),
+    // The members are as visible as the type.
+    ("println(kept().all() + Kept.A);", ""),
+    ("println(kept().own());", "E1202 R1223 own"),
+    ("println(Kept.B);", "E1202 R1223 B"),
+    ("println(kept()[0]);", "E1202 R1223 kept()[0]"),
+] {
+    expect((code, found_with_limits(code, outside: true)) == (code, error));
+    // All of this is right in the package itself.
+    expect((code, found_with_limits(code, outside: false)) == (code, ""));
+}
+
+test "where the words of visibility stand" for (text, error) in [
+    ("export readonly struct A \{ n: Int, invariant n > 0 \}", ""),
+    ("export opaque struct A \{ n: Int, invariant n > 0 \}", ""),
+    ("export(package) struct A \{ n: Int, invariant n > 0 \}", ""),
+    ("export struct A \{ n: Int, invariant n > 0 \}", "E1203 R1728 invariant n > 0"),
+    ("opaque struct A \{ n: Int \}", "E1203 R3152 A"),
+    ("export(package) readonly struct A \{ n: Int \}", "E1203 R3152 A"),
+    ("struct A; impl A \{ helper fn f() -> () \{\} \}", "E1203 R3152 helper fn f() -> () \{\}"),
+    (
+        "export(package) struct A; impl A \{ helper val N: Int = 1; \}",
+        "E1203 R3152 helper val N: Int = 1;",
+    ),
+    (
+        "export struct A; impl Show for A \{ helper fn show(self) -> Str => \"\"; \}",
+        "E1203 R3152 helper fn show(self) -> Str => \"\";",
+    ),
+    // What other packages don't see can have types that they don't see.
+    ("struct B; export opaque struct A \{ b: B \} impl A \{ helper fn b(self) -> B => B; \}", ""),
+    ("struct B; export(package) struct A \{ b: B \} impl A \{ fn b(self) -> B => B; \}", ""),
+    ("struct B; export readonly struct A \{ b: B \}", "E1202 R1227 A"),
+    ("struct B; export struct A; impl A \{ fn b(self) -> B => B; \}", "E1202 R1227 b"),
+] {
+    val found = found_in_package([
+        "tsootr.toml": SMALL_MANIFEST.copy(),
+        "src/main.tsr": "{text}\nfn main() -> () \{\}",
+    ]);
+    expect((text, found) == (text, error));
+}

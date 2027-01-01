@@ -6,6 +6,19 @@ What changed in the language, the standard library and the compiler, for each [v
 
 ### Broken
 
+- `export` takes the place of `pub`, and mirrors `import`. A struct says once what other packages can do with its fields, so a field has no visibility of its own ([L0062](docs/reference/L0062.md)).
+
+  | Before | Now |
+  |---|---|
+  | `pub fn`, `pub(pkg) fn` | `export fn`, `export(package) fn` |
+  | `@open pub struct`, or `pub` on each field | `export struct`: other packages read and change the fields ([R0504](docs/rules/R0504.md)) |
+  | `pub struct` with `pub` on some fields | `export readonly struct`: other packages only read them ([R3149](docs/rules/R3149.md)) |
+  | `pub struct` with private fields | `export opaque struct`: other packages don't see them ([R3150](docs/rules/R3150.md)) |
+  | `pub fn` in an `impl` | `fn`: a member is as visible as its type ([R1223](docs/rules/R1223.md)) |
+  | `fn` in an `impl` | `helper fn`, if other packages see the type ([R3151](docs/rules/R3151.md)) |
+  | `--contracts=pub`, the lint `pub-error-type`, `Field.is_pub` | `--contracts=export`, `export-error-type`, `Field.is_open` |
+
+  **Be careful with a struct that had private fields:** a plain `export struct` opens them for every package. Inside a package, every module that sees a struct can now use its fields. An `export struct` with an `invariant` has to be `readonly` or `opaque` ([R1728](docs/rules/R1728.md)).
 - The types that own and share a value have names that say what they do ([std/sync](docs/std/sync.md)). To change a program, replace the names; nothing else is different. Before 1.0.0, a name of the core can change in this way ([R3008](docs/rules/R3008.md)).
 
   | Before | Now |

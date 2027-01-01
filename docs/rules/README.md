@@ -412,11 +412,11 @@ The types that a program declares, what they contain, and how methods belong to 
 - [R0501](R0501.md) A struct has named fields
 - [R0502](R0502.md) A field can have a default value
 - [R0503](R0503.md) The fields of a struct have different names
-- [R0504](R0504.md) A field is private to its module
+- [R0504](R0504.md) The fields of a struct are as visible as the struct
 - [R0505](R0505.md) A struct literal gives every field once
 - [R0506](R0506.md) A variable can stand for the field with its name
 - [R0507](R0507.md) A literal can take the other fields from a value
-- [R0508](R0508.md) A struct with a private field is made in its module
+- [R0508](R0508.md) Who can make a value of a struct
 - [R0509](R0509.md) A tuple struct has positional fields
 - [R0510](R0510.md) A positional field has no visibility of its own
 - [R0511](R0511.md) A struct can have no fields
@@ -424,6 +424,8 @@ The types that a program declares, what they contain, and how methods belong to 
 - [R0513](R0513.md) `@open` makes all fields as visible as the struct
 - [R0514](R0514.md) Where `@open` stands
 - [R0515](R0515.md) Only fields that exist can be named
+- [R3149](R3149.md) `readonly`: other packages only read the fields
+- [R3150](R3150.md) `opaque`: other packages don't see the fields
 
 ### Types / Enums
 
@@ -577,7 +579,7 @@ What a missing value is, how a function fails, and what its caller does about it
 - [R0711](R0711.md) The error set decides the open type arguments of an error
 - [R0712](R0712.md) `fail .Variant` finds the enum in the error set
 - [R0713](R0713.md) A function without `fails` can't fail
-- [R0714](R0714.md) A new type in `fails` of a `pub` function breaks its users
+- [R0714](R0714.md) A new type in `fails` of an `export` function breaks its users
 
 ### Errors / Calling a failing function
 
@@ -860,16 +862,18 @@ How a program is divided into files, modules and packages, and what each can see
 ### Modules / Visibility
 
 - [R1222](R1222.md) Who can see an item
-- [R1223](R1223.md) The members of an `impl` have a visibility of their own
+- [R1223](R1223.md) The members of an `impl` are as visible as the type
 - [R1224](R1224.md) The members of a trait are as visible as the trait
-- [R1249](R1249.md) A declaration in a function has no `pub`
+- [R1249](R1249.md) A declaration in a function has no visibility
 - [R1225](R1225.md) An implementation is visible where its trait and its type are
-- [R1226](R1226.md) A private method hides nothing outside its module
+- [R1226](R1226.md) A `helper` hides nothing outside its package
 - [R1227](R1227.md) A signature uses only types that its users can see
-- [R1228](R1228.md) `@internal` leaves a `pub` item out of the documentation
-- [R1229](R1229.md) The files in `tests/` see only what is `pub`
+- [R1228](R1228.md) `@internal` leaves an `export` item out of the documentation
+- [R1229](R1229.md) The files in `tests/` see only what is `export`
 - [R1230](R1230.md) A directory in `tests/` is a module for tests
 - [R1231](R1231.md) A directory in `tests/` with a `tsootr.toml` is a package of its own
+- [R3151](R3151.md) `helper` keeps a member inside the package
+- [R3152](R3152.md) Where `readonly`, `opaque` and `helper` stand
 
 ### Modules / Packages
 
@@ -963,7 +967,7 @@ What runs while a program is compiled: `comptime`, reflection, derives, attribut
 - [R1348](R1348.md) `@inline` and `@cold` are advice
 - [R1349](R1349.md) The result of a `@must_use` function is used
 - [R1350](R1350.md) A use of something deprecated is reported
-- [R1351](R1351.md) `@internal` stands only on something `pub`
+- [R1351](R1351.md) `@internal` stands only on something with `export`
 - [R1352](R1352.md) An attribute that isn't built yet is an error
 - [R1364](R1364.md) A function for a GPU has a mark
 
@@ -993,7 +997,7 @@ What has to be true when a function is called, when it returns, and for every va
 - [R1701](R1701.md) A contract is a condition with a name
 - [R1702](R1702.md) A contract can have several clauses
 - [R1703](R1703.md) The result type of a contract isn't written
-- [R1704](R1704.md) A contract can be generic and `pub`
+- [R1704](R1704.md) A contract can be generic and `export`
 - [R1705](R1705.md) A contract can belong to a type or a trait
 - [R1706](R1706.md) `else` gives a message
 - [R1707](R1707.md) A contract is also a function
@@ -1081,7 +1085,7 @@ Code that uses addresses, exact layouts and instructions of the processor: the r
 - [R1910](R1910.md) A `@system` method belongs to a `@system` method of the trait
 - [R1911](R1911.md) `main` can't be `@system`
 - [R1912](R1912.md) Each mark has a `Safety:` text
-- [R1913](R1913.md) A `pub` function with an address is `@system`
+- [R1913](R1913.md) An `export` function with an address is `@system`
 - [R1914](R1914.md) System code switches no check off
 - [R1915](R1915.md) `tsootr audit --system` lists the marks
 - [R1916](R1916.md) Code that uses `std/sys` is compiled to run
