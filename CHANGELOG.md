@@ -9,7 +9,6 @@ What changed in the language, the standard library and the compiler, for each [v
 - Other programs have a module of their own, [std/process](docs/std/process.md). `Command`, `Output`, `Child`, `ChildInput`, `ChildHandle`, `Streams`, `ProcessError` and the capability `Programs` are there, and not in `std/os` any more ([R1004](docs/rules/R1004.md)). To change a program, import them from `std/process`.
 - An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`. One of `Env` needs `hostname`, and one of `Process` needs `pid` and `cpus`.
 - `{t:?}` writes a `Time` as `2026-03-01T09:00:00Z`, and not with the fields of the struct. Snapshots that contain one change.
-
 - `Hasher.fixed()` gives other results than before, because a `Hasher` computes SipHash-1-3 now. From this version on, they stay the same.
 
 ### Security
@@ -31,6 +30,8 @@ What changed in the language, the standard library and the compiler, for each [v
 - <code>url"…"</code> and `Url` of the new module [std/net/url](docs/std/url.md): a value in an address is always encoded, `Url.parse` accepts only the schemes that it is given, and a password is never shown. The documents had them in `std/encoding`.
 - [std/hash](docs/std/hash.md) has `xxh3`, `xxh3_128`, `siphash`, `fnv1a`, `crc32` and `crc32c`, also for data that comes in parts, and `hash.of` for values.
 - The integers have the rest of the methods of [std/math](docs/std/math.md#integers): `to_be_bytes`, `to_le_bytes` and back, `mul_wide`, `swap_bytes`, `reverse_bits`, `count_zeros`, `isqrt`, `ilog2`, `ilog10`, `next_power_of_two`, `unsigned_abs`, `wrapping_neg` and `wrapping_shl`. Counting bits is much faster.
+- [std/math](docs/std/math.md) has `Decimal` for money and other exact numbers with a fraction, `BigInt` for whole numbers of any size, the rounding modes (`Rounding`, `Float.round_with`) and constants such as `math.PI`. JSON and TOML keep every digit of them.
+- A number literal is a `Decimal` or a `BigInt` where one is wanted, with exactly the digits that are written ([R2104](docs/rules/R2104.md)).
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 

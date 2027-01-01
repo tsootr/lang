@@ -85,7 +85,7 @@ For application configuration that also reads environment variables and command-
 | Tsootr | TOML |
 |---|---|
 | `Int`, `Float`, `Bool`, `Str` | integer, float, boolean, string |
-| `Decimal`, `BigInt` | float or integer with every digit, decoded from its text; a string is accepted too |
+| `Decimal`, `BigInt` | float or integer with every digit, decoded from its text; a string is accepted too. TOML has no integers beyond `Int`, so one of these can only be read from a string, and writing it panics |
 | struct | a table: `[name]` when nested, the top-level keys for the outer struct |
 | `List<T>` | an array; a list of structs is an array of tables, `[[name]]` |
 | `Map<Str, V>` | a table |

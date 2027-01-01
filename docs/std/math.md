@@ -238,8 +238,8 @@ A `Decimal` is an exact base-10 number: `19.99` is stored as the digits `1999` w
 
 | Signature | Description |
 |---|---|
-| a float or integer literal where a `Decimal` is expected | `val price: Decimal = 19.99;` is exact: the literal's digits are used, never a float |
-| `Decimal.parse(s: Str, max_digits: Int = 1000) -> Decimal fails ParseDecimalError` | `"12.50"`, `"-3"`, `"1e-3"`; no thousands separators. More than `max_digits` digits is an error, so hostile input can't make a number with millions of digits |
+| a float or integer literal where a `Decimal` is expected | `val price: Decimal = 19.99;` is exact: the literal's digits are used, never a float. `19.90` has the scale 2, `1e-3` the scale 3 and `1e3` the scale 0. A pattern can't be such a literal; compare with `==` instead |
+| `Decimal.parse(s: Str, max_digits: Int = 1000) -> Decimal fails ParseDecimalError` | `"12.50"`, `"-3"`, `"1e-3"`; no spaces and no thousands separators. More than `max_digits` digits is an error, so hostile input can't make a number with millions of digits. The zeros that an exponent adds count too: `"1e5000"` is an error. `"12.50".parse<Decimal>()` is the same with the usual limit |
 | `Decimal.from(i: Int) -> Decimal` | from any integer type; scale 0 |
 | `Decimal.from_float(f: Float) -> Option<Decimal>` | the exact value of the float, which is rarely what you want: `Decimal.from_float(0.1)` is `0.1000000000000000055511151231257827…`; round it afterwards. `none` for `NAN` and infinities |
 | `Decimal.ZERO`, `Decimal.ONE` | 0 and 1, scale 0 |
@@ -248,7 +248,7 @@ There is no implicit conversion between `Float` and `Decimal` in either directio
 
 ### Arithmetic
 
-`+`, `-`, `*`, unary `-`, `==` and the comparisons work between two `Decimal` values. `Decimal` also implements `Hash`, `Show`, `Debug`, `Copy` and `Data`. It is not `Plain`, because a large value lives on the heap, so a duplicate is made with `.copy()`, which is cheap. An integer variable must be converted first: `price * Decimal.from(qty)`.
+`+`, `-`, `*`, unary `-`, `==` and the comparisons work between two `Decimal` values. `Decimal` also implements `Hash`, `Show`, `Debug`, `Copy` and `Data`. It is not `Plain`, because a large value lives on the heap, so a duplicate is made with `.copy()`, which is cheap. An integer variable must be converted first: `price * Decimal.from(qty)`. `Default` is 0, so `sum()` works on a list of decimals. Equal values have the same hash, also with different scales.
 
 The scale of a result follows fixed rules, so it never depends on the values:
 
@@ -256,6 +256,7 @@ The scale of a result follows fixed rules, so it never depends on the values:
 |---|---|---|
 | `a + b`, `a - b` | the larger of the two scales | `1.5 + 2.25` is `3.75` |
 | `a * b` | the sum of the two scales | `19.99 * 0.20` is `3.9980` |
+| `a.pow(n)` | `n` times the scale; `n` is 0 or more | `1.035` with `pow(3)` is `1.108717875` |
 | `a == b`, `a < b` | compares values, ignoring scale | `2.5 == 2.50` is true |
 
 **There is no `/` operator.** One divided by three has no exact decimal result, so a division must say how many digits to keep and how to round. Writing `a / b` on decimals is a compile error that suggests `div`:
@@ -270,12 +271,12 @@ The scale of a result follows fixed rules, so it never depends on the values:
 
 | Signature | Description |
 |---|---|
-| `fn round(self, scale: Int, mode: Rounding = .HalfEven) -> Decimal` | 2.345 rounded with `round(2, .HalfUp)` is `2.35`; the result has exactly `scale` digits after the point (2.5 with `round(2)` is `2.50`) |
+| `fn round(self, scale: Int, mode: Rounding = .HalfEven) -> Decimal` | 2.345 rounded with `round(2, .HalfUp)` is `2.35`; the result has exactly `scale` digits after the point (2.5 with `round(2)` is `2.50`). A negative `scale` panics, here and in `div` |
 | `fn trunc(self) -> Decimal` | drops the fraction: `-2.7` → `-2` |
 | `fn scale(self) -> Int` | `2` for `12.50` |
 | `fn normalize(self) -> Decimal` | removes trailing zeros: `12.50` → `12.5` |
 | `fn abs(self) -> Decimal`, `fn signum(self) -> Int`, `fn is_zero(self) -> Bool` | the value without its sign; `-1`, `0` or `1`; whether the value is 0 at any scale |
-| `fn to_int(self) -> Option<Int>` | `none` if there is a fraction or the value doesn't fit `Int` |
+| `fn to_int(self) -> Option<Int>` | `none` if there is a fraction other than 0 or the value doesn't fit `Int` |
 | `fn to_float(self) -> Float` | the nearest float: lossy, for charts and statistics |
 
 ```tsootr
@@ -299,8 +300,8 @@ Dividing 100.00 among three people with `div` gives 33.33 three times, and a cen
 
 | Signature | Description |
 |---|---|
-| `fn allocate(self, parts: Int) -> List<Decimal>` | equal shares; the leftover units of the last digit go to the first shares: 100.00 with `allocate(3)` gives `[33.34, 33.33, 33.33]` |
-| `fn allocate_by(self, weights: List<Int>) -> List<Decimal>` | shares in proportion to `weights`: 10.00 with `allocate_by([1, 1, 2])` gives `[2.50, 2.50, 5.00]`; panics if the weights are empty or all zero |
+| `fn allocate(self, parts: Int) -> List<Decimal>` | equal shares; the leftover units of the last digit go to the first shares: 100.00 with `allocate(3)` gives `[33.34, 33.33, 33.33]`. A negative amount gives the same shares with a minus; panics unless `parts` is 1 or more |
+| `fn allocate_by(self, weights: List<Int>) -> List<Decimal>` | shares in proportion to `weights`: 10.00 with `allocate_by([1, 1, 2])` gives `[2.50, 2.50, 5.00]`. Each share is rounded down first, and the leftover units go one by one to the first shares whose weight isn't 0; panics if the weights are empty, all zero or if one is negative |
 
 ```tsootr
 val bill: Decimal = 100.00;
@@ -313,7 +314,7 @@ println(bill.allocate_by([1, 1, 2]));
 
 ### Text
 
-`Show` writes the plain digits with the scale kept: `"12.50"`, `"-0.003"`, never an exponent. A format specifier rounds for display only, with `HalfEven`: `"{d:.2}"`. Use `d.round(2, mode)` when the rounded value matters (an invoice total), and format it after.
+`Show` writes the plain digits with the scale kept: `"12.50"`, `"-0.003"`, never an exponent. A format specifier rounds for display only, with `HalfEven`: `"{d:.2}"`. `d.to_str()` gives the same text as `"{d}"`. Use `d.round(2, mode)` when the rounded value matters (an invoice total), and format it after.
 
 In JSON, TOML and YAML, a `Decimal` is written as a number with its exact digits (`12.50`) and decoded from the number's text, never through a `Float`; a string such as `"12.50"` is accepted too ([json](json.md#the-data-derive)).
 
@@ -328,15 +329,21 @@ An integer with no size limit, for exact computations on very large numbers: big
 | an integer literal where a `BigInt` is expected | any size: `val n: BigInt = 340282366920938463463374607431768211457;` |
 | `BigInt.parse(s: Str, radix: Int = 10, max_digits: Int = 10_000) -> BigInt fails ParseBigIntError` | reads digits in `radix` (2 to 36), with an optional leading `-`; the digit limit protects against hostile input |
 | `BigInt.from(i: Int) -> BigInt` | from any integer type |
-| `BigInt.from_bytes_be(b: Bytes, signed: Bool = false) -> BigInt` | `fn to_bytes_be(self) -> Bytes` is the reverse |
+| `BigInt.from_bytes_be(b: Bytes, signed: Bool = false) -> BigInt` | the number whose bytes are `b`, the highest first; with `signed: true` as two's complement, where the highest bit is the sign |
+| `fn to_bytes_be(self, signed: Bool = false) -> Bytes` | the reverse, with as few bytes as possible and at least one; panics on a negative number without `signed: true` |
+| `BigInt.ZERO`, `BigInt.ONE` | 0 and 1 |
 | `fn to_str(self, radix: Int = 10) -> Str` | `Show` uses radix 10 |
-| `fn to_int(self) -> Option<Int>` | `none` if it doesn't fit |
+| `fn to_int(self) -> Option<Int>`, `fn to_float(self) -> Float` | `none` if it doesn't fit; the nearest float, which is an infinity for a number beyond `Float.MAX` |
+| `fn abs(self) -> BigInt`, `fn signum(self) -> Int`, `fn is_zero(self) -> Bool` | the value without its sign; `-1`, `0` or `1`; whether it is 0 |
+| `fn div_rem(self, b: BigInt) -> (BigInt, BigInt)` | the results of `/` and `%` with a single division |
 | `fn pow(self, e: Int) -> BigInt`, `fn isqrt(self) -> BigInt`, `fn gcd(self, b: BigInt) -> BigInt` | the same as on the fixed-size integers, without overflow |
-| `fn mod_pow(self, e: BigInt, m: BigInt) -> BigInt` | `self` to the power `e`, modulo `m`, without building the huge power |
-| `fn mod_inverse(self, m: BigInt) -> Option<BigInt>` | `x` with `self * x % m == 1`, if it exists |
-| `fn bits(self) -> Int` | the number of bits needed to write the value |
+| `fn mod_pow(self, e: BigInt, m: BigInt) -> BigInt` | `self` to the power `e`, modulo `m`, without building the huge power; the result is never negative. Panics unless `m` is positive and `e` at least 0 |
+| `fn mod_inverse(self, m: BigInt) -> Option<BigInt>` | the `x` from 0 to `m - 1` with `self * x % m == 1`, if it exists |
+| `fn bits(self) -> Int` | the number of bits needed to write the value without its sign; 0 for 0 |
 
-`+ - * / %` follow the integer rules (`/` truncates toward zero, division by zero panics) and never overflow. `BigInt` implements `Eq`, `Ord`, `Hash`, `Show`, `Debug` and `Data` (as a JSON number with all its digits).
+`+ - * / %` follow the integer rules (`/` truncates toward zero, division by zero panics) and never overflow. `BigInt` implements `Eq`, `Ord`, `Hash`, `Show`, `Debug`, `Copy`, `Default`, `Parse` and `Data` (as a JSON number with all its digits). The bit operators aren't available. `"{n:e}"` and zeros in front (`"{n:030}"`) work as for other integers; for another base, there is `to_str(16)`.
+
+Numbers that fit `Int` need no memory on the heap. Multiplying two numbers with `n` digits takes about n^1.6 steps for large ones, and dividing or writing them about n² steps: that is fast for thousands of digits and slow for millions.
 
 ```tsootr
 val big: BigInt = 2;
@@ -386,7 +393,7 @@ variant ParseDecimalError {
 }
 ```
 
-`ParseBigIntError` has the same cases, plus `BadRadix(radix: Int)`. `stats.EmptyInput` is a struct with no fields ("no values"). Overflow, division by zero and a `NAN` given to `stats` are bugs and panic ([08](https://github.com/tsootr/book/blob/main/08-errors.md)).
+`pos` is the number of the character that can't be there, counted from 0; it is the length of the text when something is missing at the end. `ParseBigIntError` has the same cases. A `radix` outside 2 to 36 is a bug and panics. `stats.EmptyInput` is a struct with no fields ("no values"). Overflow, division by zero and a `NAN` given to `stats` are bugs and panic ([08](https://github.com/tsootr/book/blob/main/08-errors.md)).
 
 ## Testing
 
@@ -395,10 +402,10 @@ Floats are compared with a tolerance, decimals exactly:
 ```tsootr
 import std/testing/gen;
 
-fn vat(net: Decimal) -> Decimal => (net * 0.20).round(2, .HalfUp);
+fn tax(net: Decimal) -> Decimal => (net * 0.20).round(2, .HalfUp);
 
 test "VAT is rounded half up to the cent" {
-    expect_eq(vat(net: 10.05), 2.01);                     // `Decimal` literals: exact
+    expect_eq(tax(net: 10.05), 2.01);                     // `Decimal` literals: exact
     expect_approx(try stats.stddev([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0], sample: false), 2.0);
 }
 

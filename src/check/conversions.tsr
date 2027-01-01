@@ -1,8 +1,8 @@
 import ~/base.{Id, Span};
 import ~/diag.{Diagnostic};
-import ~/syntax.{Node};
+import ~/syntax.{exact_number, MAX_DIGITS, Node};
 import ~/traits.{Answer, Group};
-import ~/types.{Part, Program, Simple, Type};
+import ~/types.{Part, Program, Simple, Type, WholeNumber};
 
 // The conversions that nobody writes: to an `Option`, to a trait type, to a function type, and
 // from a literal. Each one is an expression of the tree.
@@ -194,6 +194,7 @@ impl Checker {
             _ => return none,
         };
         val usual = try self.usual_type(p, n);
+        if self.exact_literal(p, n, usual, target, at, context) is some(e) { return some(e); }
         if self.solver.types[usual] is .Declared(other, _) && other == d { return none; }
         // R2111: `From<Int>` comes before those of the other types of numbers.
         mut source = usual;
@@ -230,6 +231,65 @@ impl Checker {
                 some(self.made(p, kind, target, at, context))
             }
         }
+    }
+
+    /// Whether a type takes number literals as they are written.
+    fn is_exact(self, p: Program, t: Id<Type>) -> Bool => match self.solver.types[
+        self.solver.open.outer(self.solver.types, t),
+    ] {
+        .Declared(d, _) => p.names.known.get(.Decimal) == some(d)
+            || p.names.known.get(.BigInt) == some(d),
+        _ => false,
+    };
+
+    /// A number as it is written, for a `Decimal` or a `BigInt` (R2104). `none` for every other
+    /// literal and type.
+    fn exact_literal(
+        mut self,
+        p: Program,
+        n: Id<Node>,
+        usual: Id<Type>,
+        target: Id<Type>,
+        at: Span,
+        context: Context,
+    ) -> Option<Id<Expr>> {
+        if !self.is_exact(p, target) { return none; }
+        val file = self.here.file;
+        val (written, negative) = match p[file].expr(n) {
+            .Number(digits) | .Float(digits) => (digits, false),
+            .Unary(.Negate, of) => match p[file].expr(of) {
+                .Number(digits) | .Float(digits) => (digits, true),
+                _ => return none,
+            }
+            _ => return none,
+        };
+        if self.has(p, target, .Literal, [usual]) != .Yes { return none; }
+        val (units, scale, digits) = match exact_number(written, negative) {
+            some(x) => x,
+            none => {
+                val message = "a literal has at most {MAX_DIGITS} digits";
+                return some(self.wrong(p, at, Diagnostic.error("E0219", "R2104", at, message)));
+            }
+        };
+        val (function, types) = try self.operator_function(p, target, .Literal, [usual], at);
+        val int = self.solver.types.known.int;
+        val text = self.type_known(p, .Str);
+        val plain = context.wants(.Any);
+        val whole = fn(x: Int) => ExprKind.Number(WholeNumber {
+            negative: x < 0,
+            size: UInt128(x.unsigned_abs()),
+        });
+        val first = self.made(p, whole(units), int, at, plain);
+        val second = self.made(p, whole(scale), int, at, plain);
+        val third = self.made(p, .Text([digits], []), text, at, plain);
+        val kind: ExprKind = .Call(
+            function,
+            types,
+            at,
+            receiver: none,
+            arguments: [(0, first), (1, second), (2, third)],
+        );
+        some(self.made(p, kind, target, at, context))
     }
 
     /// The type that a literal has if nothing else is wanted. `none` for every other expression.

@@ -1,0 +1,370 @@
+//! `Decimal`: exact numbers with a fraction.
+
+import std/runtime.{format_digits};
+
+/// Why a text isn't a `Decimal`.
+@derive(Error, Eq, Debug)
+export variant ParseDecimalError {
+    @{ msg: "invalid decimal at position {pos}" }
+    Invalid(pos: Int),
+
+    @{ msg: "decimal has more than {max} digits" }
+    TooLong(max: Int),
+}
+
+/// An exact number: `units` divided by 10 to the power `scale`, which isn't negative.
+@derive(Copy)
+export opaque struct Decimal { units: BigInt, scale: Int }
+
+impl Decimal {
+    val ZERO: Decimal = Decimal { units: BigInt.ZERO, scale: 0 };
+    val ONE: Decimal = Decimal { units: BigInt.ONE, scale: 0 };
+
+    /// Reads digits, with an optional `-`, point and exponent. The zeros that an exponent adds
+    /// count as digits.
+    fn parse(s: Str, max_digits: Int = 1000) -> Decimal fails ParseDecimalError {
+        val all = s.to_bytes();
+        val n = all.len();
+        mut at = if n > 0 && all[0] == b'-' { 1 } else { 0 };
+        val start = at;
+        while at < n && is_digit(all[at]) { at += 1; }
+        if at == start { fail .Invalid(pos: at); }
+        mut digits = all.slice(start..at);
+        mut scale = 0;
+        if at < n && all[at] == b'.' {
+            at += 1;
+            val first = at;
+            while at < n && is_digit(all[at]) { at += 1; }
+            if at == first { fail .Invalid(pos: at); }
+            scale = at - first;
+            digits = digits + all.slice(first..at);
+        }
+        if digits.len() > max_digits { fail .TooLong(max: max_digits); }
+        if at < n && (all[at] == b'e' || all[at] == b'E') {
+            at += 1;
+            val down = at < n && all[at] == b'-';
+            if at < n && (all[at] == b'-' || all[at] == b'+') { at += 1; }
+            val first = at;
+            mut power = 0;
+            while at < n && is_digit(all[at]) {
+                // Beyond every limit, it doesn't matter how large it is.
+                power = min(power * 10 + Int(all[at] - b'0'), 1_000_000_000_000);
+                at += 1;
+            }
+            if at == first { fail .Invalid(pos: at); }
+            scale += if down { power } else { -power };
+        }
+        if at < n { fail .Invalid(pos: at); }
+        // A scale below 0 stands for zeros behind the digits, and a large one for zeros in front.
+        if max(digits.len() - min(scale, 0), scale) > max_digits { fail .TooLong(max: max_digits); }
+        mut units = from_parts(start == 1, read_digits(digits, 10));
+        if scale < 0 { units = units * ten_to(-scale); }
+        Decimal { units, scale: max(scale, 0) }
+    }
+
+    /// The exact value of a float; `none` for `NAN` and infinities.
+    fn from_float(f: Float) -> Option<Decimal> {
+        if !f.is_finite() { return none; }
+        if f == 0.0 { return some(Decimal.ZERO); }
+        val bits = f.to_bits();
+        val power = Int(bits >> 52 & 2047);
+        mut size = bits & (1 << 52) - 1;
+        if power > 0 { size |= 1 << 52; }
+        mut exponent = max(power, 1) - 1075;
+        val zeros = size.trailing_zeros();
+        size = size >> zeros;
+        exponent += zeros;
+        val whole = from_parts(f < 0.0, limbs_of(size));
+        // Half of a unit is five units of the next digit.
+        some(
+            if exponent >= 0 {
+                Decimal { units: whole * BigInt.from(2).pow(exponent), scale: 0 }
+            } else {
+                Decimal { units: whole * BigInt.from(5).pow(-exponent), scale: -exponent }
+            },
+        )
+    }
+
+    /// The number of digits after the point.
+    fn scale(self) -> Int => self.scale;
+
+    /// Divides, and keeps `scale` digits after the point. Panics if `b` is 0.
+    fn div(
+        self,
+        b: Decimal,
+        scale: Int,
+        rounding: Rounding = .HalfEven,
+    ) -> Decimal => match self.checked_div(b, scale, rounding) {
+        some(x) => x,
+        none => panic("division by zero"),
+    };
+
+    /// The same, but `none` if `b` is 0.
+    fn checked_div(self, b: Decimal, scale: Int, rounding: Rounding = .HalfEven) -> Option<Decimal>
+        requires scale >= 0
+    {
+        if b.is_zero() { return none; }
+        val more = scale + b.scale - self.scale;
+        val units = if more >= 0 {
+            quotient(self.units * ten_to(more), b.units, rounding)
+        } else {
+            quotient(self.units, b.units * ten_to(-more), rounding)
+        };
+        some(Decimal { units, scale })
+    }
+
+    /// The whole quotient, rounded toward 0, and the exact rest.
+    fn div_rem(self, b: Decimal) -> (Decimal, Decimal) {
+        if b.is_zero() { panic("division by zero"); }
+        val scale = max(self.scale, b.scale);
+        val (q, r) = self.units_at(scale).div_rem(b.units_at(scale));
+        (Decimal { units: q, scale: 0 }, Decimal { units: r, scale })
+    }
+
+    /// The number with exactly `scale` digits after the point.
+    fn round(self, scale: Int, mode: Rounding = .HalfEven) -> Decimal
+        requires scale >= 0
+    {
+        val units = if scale >= self.scale {
+            self.units_at(scale)
+        } else {
+            quotient(self.units, ten_to(self.scale - scale), mode)
+        };
+        Decimal { units, scale }
+    }
+
+    /// The number without its fraction.
+    fn trunc(self) -> Decimal => self.round(0, .Down);
+
+    /// The same value without zeros at the end of its fraction.
+    fn normalize(self) -> Decimal {
+        if self.is_zero() { return Decimal.ZERO; }
+        val ten = BigInt.from(10);
+        mut units = self.units.copy();
+        mut scale = self.scale;
+        while scale > 0 {
+            val (q, r) = units.div_rem(ten);
+            if !r.is_zero() { break; }
+            units = q;
+            scale -= 1;
+        }
+        Decimal { units, scale }
+    }
+
+    /// `self` to the power `n`, exactly.
+    fn pow(self, n: Int) -> Decimal
+        requires n >= 0
+    {
+        Decimal { units: self.units.pow(n), scale: self.scale * n }
+    }
+
+    /// The value without its sign.
+    fn abs(self) -> Decimal => Decimal { units: self.units.abs(), scale: self.scale };
+
+    /// -1, 0 or 1.
+    fn signum(self) -> Int => self.units.signum();
+
+    /// Whether it is 0, at any scale.
+    fn is_zero(self) -> Bool => self.units.is_zero();
+
+    /// The number, if it is a whole one that fits.
+    fn to_int(self) -> Option<Int> {
+        val (q, r) = self.units.div_rem(ten_to(self.scale));
+        if r.is_zero() { q.to_int() } else { none }
+    }
+
+    /// The nearest float.
+    fn to_float(self) -> Float => Float.parse("{self.units}e-{self.scale}") catch {
+        _ => panic("digits and an exponent are a number"),
+    };
+
+    /// The digits with the scale kept: `12.50`.
+    fn to_str(self) -> Str => self.show();
+
+    /// Equal shares that add up to the amount; the first ones get what is left over.
+    fn allocate(self, parts: Int) -> List<Decimal>
+        requires parts >= 1
+    {
+        self.allocate_by(List.filled(1, parts))
+    }
+
+    /// Shares in proportion to `weights` that add up to the amount.
+    fn allocate_by(self, weights: List<Int>) -> List<Decimal> {
+        mut total = BigInt.ZERO;
+        for w in weights {
+            if w < 0 { panic("`allocate_by` with a negative weight"); }
+            total = total + BigInt.from(w);
+        }
+        if total.is_zero() { panic("`allocate_by` without a weight above 0"); }
+        mut left = self.units.copy();
+        mut shares: List<BigInt> = List.with_capacity(weights.len());
+        for w in weights {
+            val share = self.units * BigInt.from(w) / total;
+            left = left - share;
+            shares.push(share);
+        }
+        // Less than one unit for each weight above 0.
+        val one = BigInt.from(self.signum());
+        for i in 0..shares.len() {
+            if left.is_zero() { break; }
+            if weights[i] > 0 {
+                shares[i] = shares[i] + one;
+                left = left - one;
+            }
+        }
+        shares.map(fn(units) => Decimal { units: units.copy(), scale: self.scale })
+    }
+
+    /// The units at a scale that isn't smaller.
+    helper fn units_at(self, scale: Int) -> BigInt => if scale == self.scale {
+        self.units.copy()
+    } else {
+        self.units * ten_to(scale - self.scale)
+    };
+}
+
+fn is_digit(b: Byte) -> Bool => b >= b'0' && b <= b'9';
+
+fn ten_to(n: Int) -> BigInt => BigInt.from(10).pow(n);
+
+/// `a / b`, rounded to a whole number.
+fn quotient(a: BigInt, b: BigInt, mode: Rounding) -> BigInt {
+    val (q, r) = a.div_rem(b);
+    if r.is_zero() { return q; }
+    val negative = a.signum() != b.signum();
+    val size = r.abs();
+    if !mode.grows((size + size).cmp(b.abs()), q.is_odd(), negative) { return q; }
+    if negative { q - BigInt.ONE } else { q + BigInt.ONE }
+}
+
+impl Add for Decimal {
+    fn add(self, other: Decimal) -> Decimal {
+        val scale = max(self.scale, other.scale);
+        Decimal { units: self.units_at(scale) + other.units_at(scale), scale }
+    }
+}
+
+impl Sub for Decimal {
+    fn sub(self, other: Decimal) -> Decimal {
+        val scale = max(self.scale, other.scale);
+        Decimal { units: self.units_at(scale) - other.units_at(scale), scale }
+    }
+}
+
+impl Mul for Decimal {
+    fn mul(self, other: Decimal) -> Decimal => Decimal {
+        units: self.units * other.units,
+        scale: self.scale + other.scale,
+    };
+}
+
+impl Neg for Decimal {
+    fn neg(self) -> Decimal => Decimal { units: -self.units, scale: self.scale };
+}
+
+impl Eq for Decimal {
+    fn eq(self, other: Decimal) -> Bool => self.cmp(other) == .Equal;
+}
+
+impl Ord for Decimal {
+    fn cmp(self, other: Decimal) -> Ordering {
+        if self.signum() != other.signum() { return self.signum().cmp(other.signum()); }
+        val scale = max(self.scale, other.scale);
+        self.units_at(scale).cmp(other.units_at(scale))
+    }
+}
+
+/// Equal values have equal hashes, also at different scales.
+impl Hash for Decimal {
+    fn hash(self, mut h: Hasher) -> () {
+        val least = self.normalize();
+        least.units.hash(&h);
+        least.scale.hash(&h);
+    }
+}
+
+impl Default for Decimal {
+    fn default() -> Decimal => Decimal.ZERO;
+}
+
+impl Show for Decimal {
+    fn show(self) -> Str {
+        if self.scale == 0 { return self.units.to_str(); }
+        val sign = if self.signum() < 0 { "-" } else { "" };
+        mut digits = self.units.abs().to_str();
+        // At least one digit before the point.
+        val missing = self.scale + 1 - digits.len();
+        if missing > 0 { digits = "{"0".repeat(missing)}{digits}"; }
+        val point = digits.len() - self.scale;
+        "{sign}{digits.slice(0..point)}.{digits.slice(point..digits.len())}"
+    }
+    fn formatted(self, spec: Str) -> Str => format_digits(self.show(), spec);
+}
+
+impl Debug for Decimal {
+    fn debug(self) -> Str => self.show();
+}
+
+impl Parse for Decimal {
+    type Error = ParseDecimalError;
+    fn parse(s: Str) -> Decimal fails ParseDecimalError => try Decimal.parse(s, max_digits: 1000);
+}
+
+fn literal(units: Int, scale: Int, digits: Str) -> Decimal => Decimal {
+    units: if digits.is_empty() { BigInt.from(units) } else { whole_of(digits) },
+    scale,
+};
+
+impl Literal<Int> for Decimal {
+    fn of_literal(units: Int, scale: Int, digits: Str) -> Decimal => literal(units, scale, digits);
+}
+
+impl Literal<Float> for Decimal {
+    fn of_literal(units: Int, scale: Int, digits: Str) -> Decimal => literal(units, scale, digits);
+}
+
+// ---- From the whole numbers --------------------------------------------------
+
+impl From<Int> for Decimal {
+    fn from(own x: Int) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<Int8> for Decimal {
+    fn from(own x: Int8) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<Int16> for Decimal {
+    fn from(own x: Int16) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<Int32> for Decimal {
+    fn from(own x: Int32) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<Int128> for Decimal {
+    fn from(own x: Int128) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<UInt> for Decimal {
+    fn from(own x: UInt) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<UInt8> for Decimal {
+    fn from(own x: UInt8) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<UInt16> for Decimal {
+    fn from(own x: UInt16) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<UInt32> for Decimal {
+    fn from(own x: UInt32) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<UInt128> for Decimal {
+    fn from(own x: UInt128) -> Decimal => Decimal { units: BigInt.from(x), scale: 0 };
+}
+
+impl From<BigInt> for Decimal {
+    fn from(own x: BigInt) -> Decimal => Decimal { units: x, scale: 0 };
+}

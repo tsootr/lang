@@ -1,0 +1,212 @@
+//! Whole numbers of any size without a sign: lists of 32 bits each, the lowest first. The last one
+//! isn't 0, so 0 is the empty list.
+
+/// From this many limbs on, a product is made of smaller ones.
+val LARGE: Int = 40;
+
+val MASK: UInt = 0xFFFF_FFFF;
+
+fn trimmed(own a: List<UInt32>) -> List<UInt32> {
+    mut n = a.len();
+    while n > 0 && a[n - 1] == 0 { n -= 1; }
+    a.truncate(n);
+    a
+}
+
+fn limbs_of(x: UInt) -> List<UInt32> => trimmed([UInt32(x & MASK), UInt32(x >> 32)]);
+
+/// The lowest 64 bits.
+fn low_word(a: List<UInt32>) -> UInt {
+    val low = if a.len() > 0 { UInt(a[0]) } else { 0 };
+    if a.len() > 1 { low | UInt(a[1]) << 32 } else { low }
+}
+
+fn compare(a: List<UInt32>, b: List<UInt32>) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()); }
+    for i in (0..a.len()).rev() { if a[i] != b[i] { return a[i].cmp(b[i]); } }
+    .Equal
+}
+
+fn sum_of(a: List<UInt32>, b: List<UInt32>) -> List<UInt32> {
+    if a.len() < b.len() { return sum_of(b, a); }
+    mut out: List<UInt32> = List.with_capacity(a.len() + 1);
+    mut carry: UInt = 0;
+    for i in 0..a.len() {
+        carry += UInt(a[i]) + if i < b.len() { UInt(b[i]) } else { 0 };
+        out.push(UInt32(carry & MASK));
+        carry = carry >> 32;
+    }
+    if carry != 0 { out.push(UInt32(carry)); }
+    out
+}
+
+/// `a - b`, where `b` isn't larger.
+fn difference(a: List<UInt32>, b: List<UInt32>) -> List<UInt32> {
+    mut out: List<UInt32> = List.with_capacity(a.len());
+    mut borrow = 0;
+    for i in 0..a.len() {
+        val x = Int(a[i]) - borrow - if i < b.len() { Int(b[i]) } else { 0 };
+        borrow = if x < 0 { 1 } else { 0 };
+        out.push(UInt32(x + (borrow << 32)));
+    }
+    trimmed(out)
+}
+
+/// `a * by + plus`
+fn scaled(a: List<UInt32>, by: UInt32, plus: UInt32) -> List<UInt32> {
+    mut out: List<UInt32> = List.with_capacity(a.len() + 1);
+    mut carry = UInt(plus);
+    for x in a {
+        carry += UInt(x) * UInt(by);
+        out.push(UInt32(carry & MASK));
+        carry = carry >> 32;
+    }
+    if carry != 0 { out.push(UInt32(carry)); }
+    trimmed(out)
+}
+
+fn product(a: List<UInt32>, b: List<UInt32>) -> List<UInt32> {
+    if a.len() < b.len() { return product(b, a); }
+    if b.is_empty() { return []; }
+    if b.len() >= LARGE { return large_product(a, b); }
+    mut out: List<UInt32> = List.filled(0, a.len() + b.len());
+    for j in 0..b.len() {
+        val y = UInt(b[j]);
+        mut carry: UInt = 0;
+        for i in 0..a.len() {
+            carry += UInt(a[i]) * y + UInt(out[i + j]);
+            out[i + j] = UInt32(carry & MASK);
+            carry = carry >> 32;
+        }
+        out[j + a.len()] = UInt32(carry);
+    }
+    trimmed(out)
+}
+
+/// The same with three products of half the size, as Karatsuba found.
+fn large_product(a: List<UInt32>, b: List<UInt32>) -> List<UInt32> {
+    val half = (a.len() + 1) / 2;
+    val (low_a, high_a) = parts(a, half);
+    val (low_b, high_b) = parts(b, half);
+    val low = product(low_a, low_b);
+    val high = product(high_a, high_b);
+    val both = product(sum_of(low_a, high_a), sum_of(low_b, high_b));
+    val middle = difference(difference(both, low), high);
+    mut out: List<UInt32> = List.filled(0, a.len() + b.len() + 1);
+    add_at(&out, low, at: 0);
+    add_at(&out, middle, half);
+    add_at(&out, high, 2 * half);
+    trimmed(out)
+}
+
+/// The lowest `n` limbs, and the others.
+fn parts(a: List<UInt32>, n: Int) -> (List<UInt32>, List<UInt32>) {
+    val at = min(n, a.len());
+    (trimmed(a.slice(0..at)), a.slice(at..a.len()))
+}
+
+/// Adds `a` to a number from its limb `at` on. It has room for the sum.
+fn add_at(mut to: List<UInt32>, a: List<UInt32>, at: Int) -> () {
+    mut carry: UInt = 0;
+    mut i = 0;
+    while i < a.len() || carry != 0 {
+        carry += UInt(to[at + i]) + if i < a.len() { UInt(a[i]) } else { 0 };
+        to[at + i] = UInt32(carry & MASK);
+        carry = carry >> 32;
+        i += 1;
+    }
+}
+
+/// The quotient and the rest of a division by one limb.
+fn divided_small(a: List<UInt32>, by: UInt32) -> (List<UInt32>, UInt32) {
+    mut out: List<UInt32> = List.filled(0, a.len());
+    mut rest: UInt = 0;
+    for i in (0..a.len()).rev() {
+        val x = rest << 32 | UInt(a[i]);
+        out[i] = UInt32(x / UInt(by));
+        rest = x % UInt(by);
+    }
+    (trimmed(out), UInt32(rest))
+}
+
+/// The quotient and the rest. `b` isn't 0. This is algorithm D of Knuth's book.
+fn divided(a: List<UInt32>, b: List<UInt32>) -> (List<UInt32>, List<UInt32>) {
+    if compare(a, b) == .Less { return ([], a.copy()); }
+    if b.len() == 1 {
+        val (q, r) = divided_small(a, b[0]);
+        return (q, limbs_of(UInt(r)));
+    }
+    // With the highest bit of `v` set, an estimate is at most 2 too large.
+    val shift = b[b.len() - 1].leading_zeros();
+    val v = moved_up(b, shift);
+    mut u = moved_up(a, shift);
+    while u.len() <= a.len() { u.push(0); }
+    val n = v.len();
+    val (first, second) = (UInt(v[n - 1]), UInt(v[n - 2]));
+    mut out: List<UInt32> = List.filled(0, u.len() - n);
+    for j in (0..u.len() - n).rev() {
+        val top = UInt(u[j + n]) << 32 | UInt(u[j + n - 1]);
+        mut q = top / first;
+        mut r = top % first;
+        while q > MASK || q * second > (r << 32 | UInt(u[j + n - 2])) {
+            q -= 1;
+            r += first;
+            if r > MASK { break; }
+        }
+        mut carry: UInt = 0;
+        mut borrow = 0;
+        for i in 0..n {
+            carry += q * UInt(v[i]);
+            val x = Int(u[i + j]) - Int(carry & MASK) - borrow;
+            borrow = if x < 0 { 1 } else { 0 };
+            u[i + j] = UInt32(x + (borrow << 32));
+            carry = carry >> 32;
+        }
+        val x = Int(u[j + n]) - Int(carry) - borrow;
+        u[j + n] = UInt32(x & Int(MASK));
+        if x < 0 {
+            // It was 1 too large.
+            q -= 1;
+            mut back: UInt = 0;
+            for i in 0..n {
+                back += UInt(u[i + j]) + UInt(v[i]);
+                u[i + j] = UInt32(back & MASK);
+                back = back >> 32;
+            }
+            u[j + n] = UInt32(UInt(u[j + n]) + back & MASK);
+        }
+        out[j] = UInt32(q);
+    }
+    (trimmed(out), moved_down(trimmed(u), shift))
+}
+
+/// `a << n`
+fn moved_up(a: List<UInt32>, n: Int) -> List<UInt32> {
+    mut out: List<UInt32> = List.filled(0, n / 32);
+    mut carry: UInt = 0;
+    for x in a {
+        carry |= UInt(x) << n % 32;
+        out.push(UInt32(carry & MASK));
+        carry = carry >> 32;
+    }
+    out.push(UInt32(carry));
+    trimmed(out)
+}
+
+/// `a >> n`
+fn moved_down(a: List<UInt32>, n: Int) -> List<UInt32> {
+    val from = n / 32;
+    mut out: List<UInt32> = [];
+    for i in from..a.len() {
+        val high = if i + 1 < a.len() { UInt(a[i + 1]) } else { 0 };
+        out.push(UInt32((high << 32 | UInt(a[i])) >> n % 32 & MASK));
+    }
+    trimmed(out)
+}
+
+/// The number of bits without zeros in front.
+fn bits_of_limbs(a: List<UInt32>) -> Int => if a.is_empty() {
+    0
+} else {
+    a.len() * 32 - a[a.len() - 1].leading_zeros()
+};

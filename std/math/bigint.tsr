@@ -1,0 +1,477 @@
+//! `BigInt`: whole numbers of any size.
+
+import std/runtime.{format_digits};
+
+/// Why a text isn't a `BigInt`.
+@derive(Error, Eq, Debug)
+export variant ParseBigIntError {
+    @{ msg: "invalid integer at position {pos}" }
+    Invalid(pos: Int),
+
+    @{ msg: "integer has more than {max} digits" }
+    TooLong(max: Int),
+}
+
+/// A whole number without a size limit.
+///
+/// One that fits `Int` is in `small`, and `limbs` is empty then.
+@derive(Copy, Eq)
+export opaque struct BigInt { small: Int, negative: Bool, limbs: List<UInt32> }
+
+impl BigInt {
+    val ZERO: BigInt = BigInt { small: 0, negative: false, limbs: [] };
+    val ONE: BigInt = BigInt { small: 1, negative: false, limbs: [] };
+
+    /// Reads digits in a base from 2 to 36, with an optional `-` in front.
+    fn parse(s: Str, radix: Int = 10, max_digits: Int = 10_000) -> BigInt
+        fails    ParseBigIntError
+        requires radix >= 2 && radix <= 36
+    {
+        val all = s.to_bytes();
+        val start = if all.len() > 0 && all[0] == b'-' { 1 } else { 0 };
+        if all.len() == start { fail .Invalid(pos: start); }
+        for i in start..all.len() { if digit_of(all[i]) >= radix { fail .Invalid(pos: i); } }
+        if all.len() - start > max_digits { fail .TooLong(max: max_digits); }
+        from_parts(start == 1, read_digits(all.slice(start..all.len()), radix))
+    }
+
+    /// The number whose bytes are `b`, the highest first. With `signed`, the highest bit is the
+    /// sign, as in two's complement.
+    fn from_bytes_be(b: Bytes, signed: Bool = false) -> BigInt {
+        val n = b.len();
+        val limbs = trimmed(List.from_fn((n + 3) / 4, fn(i) {
+            mut x: UInt32 = 0;
+            for k in (0..4).rev() {
+                val at = n - 1 - 4 * i - k;
+                x = x << 8 | if at >= 0 { UInt32(b[at]) } else { 0 };
+            }
+            x
+        }));
+        val size = from_parts(false, limbs);
+        if signed && n > 0 && b[0] >= 128 { size - power_of_two(8 * n) } else { size }
+    }
+
+    /// The bytes, the highest first, as few as possible and at least one.
+    fn to_bytes_be(self, signed: Bool = false) -> Bytes {
+        if !signed && self.signum() < 0 {
+            panic("a negative number has no bytes without `signed: true`");
+        }
+        // With the sign, one bit more. -128 needs only 8 bits, like 127.
+        val bits = if signed && self.signum() < 0 {
+            (self + BigInt.ONE).bits() + 1
+        } else if signed {
+            self.bits() + 1
+        } else {
+            self.bits()
+        };
+        val n = max(1, (bits + 7) / 8);
+        val size = if self.signum() < 0 { self + power_of_two(8 * n) } else { self.copy() };
+        val limbs = size.size_of_it();
+        Bytes.from(List.from_fn(n, fn(i) {
+            val at = n - 1 - i;
+            if at / 4 < limbs.len() { Byte(limbs[at / 4] >> at % 4 * 8 & 255) } else { 0 }
+        }))
+    }
+
+    /// The digits in a base from 2 to 36.
+    fn to_str(self, radix: Int = 10) -> Str
+        requires radix >= 2 && radix <= 36
+    {
+        if self.limbs.is_empty() && radix == 10 { return "{self.small}"; }
+        val digits = write_digits(self.size_of_it(), radix);
+        if self.signum() < 0 { "-{digits}" } else { digits }
+    }
+
+    /// The number, if it fits.
+    fn to_int(self) -> Option<Int> => if self.limbs.is_empty() { some(self.small) } else { none };
+
+    /// The nearest float.
+    fn to_float(self) -> Float {
+        if self.limbs.is_empty() { return Float(self.small); }
+        val n = self.bits();
+        if n > 1024 { return if self.negative { -Float.INFINITY } else { Float.INFINITY }; }
+        // The highest 64 bits. If others aren't 0, the lowest of them says so, and the sum is
+        // rounded in the right direction.
+        val top = moved_down(self.limbs, n - 64);
+        val exact = compare(moved_up(top, n - 64), self.limbs) == .Equal;
+        val x = Float(low_word(top) | if exact { 0 } else { 1 }) * (2.0).pow(Float(n - 64));
+        if self.negative { -x } else { x }
+    }
+
+    /// The value without its sign.
+    fn abs(self) -> BigInt => if self.signum() < 0 { -self } else { self.copy() };
+
+    /// -1, 0 or 1.
+    fn signum(self) -> Int => if self.limbs.is_empty() {
+        self.small.signum()
+    } else if self.negative {
+        -1
+    } else {
+        1
+    };
+
+    /// Whether it is 0.
+    fn is_zero(self) -> Bool => self.limbs.is_empty() && self.small == 0;
+
+    /// Whether the lowest bit is 1.
+    helper fn is_odd(self) -> Bool => if self.limbs.is_empty() {
+        self.small & 1 == 1
+    } else {
+        self.limbs[0] & 1 == 1
+    };
+
+    /// The number of bits of the value without its sign.
+    fn bits(self) -> Int => if self.limbs.is_empty() {
+        64 - self.small.unsigned_abs().leading_zeros()
+    } else {
+        bits_of_limbs(self.limbs)
+    };
+
+    /// The results of `/` and `%`.
+    fn div_rem(self, b: BigInt) -> (BigInt, BigInt) {
+        if b.is_zero() { panic("division by zero"); }
+        if self.limbs.is_empty() && b.limbs.is_empty() && b.small != -1 {
+            return (BigInt.from(self.small / b.small), BigInt.from(self.small % b.small));
+        }
+        val (q, r) = divided(self.size_of_it(), b.size_of_it());
+        val negative = self.signum() < 0;
+        (from_parts(negative != (b.signum() < 0), q), from_parts(negative, r))
+    }
+
+    /// `self` to the power `e`.
+    fn pow(self, e: Int) -> BigInt
+        requires e >= 0
+    {
+        mut out = BigInt.ONE;
+        mut base = self.copy();
+        mut left = e;
+        while left > 0 {
+            if left & 1 == 1 { out = out * base; }
+            left = left >> 1;
+            if left > 0 { base = base * base; }
+        }
+        out
+    }
+
+    /// The largest `r` with `r * r <= self`.
+    fn isqrt(self) -> BigInt {
+        if self.signum() < 0 { panic("the square root of a negative number"); }
+        if self.limbs.is_empty() { return BigInt.from(self.small.isqrt()); }
+        // Newton's method from above.
+        mut x = power_of_two((self.bits() + 1) / 2);
+        loop {
+            val (half, _) = (x + self.div_rem(x).0).div_rem(BigInt.from(2));
+            if half >= x { return x; }
+            x = half;
+        }
+    }
+
+    /// The greatest common divisor, which is never negative.
+    fn gcd(self, b: BigInt) -> BigInt {
+        mut x = self.abs();
+        mut y = b.abs();
+        while !y.is_zero() {
+            val rest = x.div_rem(y).1;
+            x = y;
+            y = rest;
+        }
+        x
+    }
+
+    /// `self` to the power `e`, modulo `m`.
+    fn mod_pow(self, e: BigInt, m: BigInt) -> BigInt {
+        if m.signum() <= 0 { panic("`mod_pow` with a modulus that isn't positive"); }
+        if e.signum() < 0 { panic("`mod_pow` with a negative exponent"); }
+        val exponent = e.size_of_it();
+        mut out = BigInt.ONE.modulo(m);
+        val base = self.modulo(m);
+        for i in (0..e.bits()).rev() {
+            out = (out * out).modulo(m);
+            if exponent[i / 32] >> i % 32 & 1 == 1 { out = (out * base).modulo(m); }
+        }
+        out
+    }
+
+    /// The `x` from 0 to `m - 1` with `self * x % m == 1`.
+    fn mod_inverse(self, m: BigInt) -> Option<BigInt> {
+        if m.signum() <= 0 { panic("`mod_inverse` with a modulus that isn't positive"); }
+        mut (r, next_r) = (m.copy(), self.modulo(m));
+        mut (x, next_x) = (BigInt.ZERO, BigInt.ONE);
+        while !next_r.is_zero() {
+            val (q, rest) = r.div_rem(next_r);
+            val following = x - q * next_x;
+            r = next_r;
+            next_r = rest;
+            x = next_x;
+            next_x = following;
+        }
+        if r == BigInt.ONE { some(x.modulo(m)) } else { none }
+    }
+
+    /// The rest from 0 to `m - 1`.
+    helper fn modulo(self, m: BigInt) -> BigInt {
+        val rest = self.div_rem(m).1;
+        if rest.signum() < 0 { rest + m } else { rest }
+    }
+
+    /// The limbs of the value without its sign.
+    helper fn size_of_it(self) -> List<UInt32> => if self.limbs.is_empty() {
+        limbs_of(self.small.unsigned_abs())
+    } else {
+        self.limbs.copy()
+    };
+}
+
+/// A number with this sign and these limbs.
+fn from_parts(negative: Bool, own limbs: List<UInt32>) -> BigInt {
+    if limbs.len() <= 2 {
+        val x = low_word(limbs);
+        if x <= UInt(Int.MAX) {
+            return BigInt {
+                small: if negative { -Int(x) } else { Int(x) },
+                negative: false,
+                limbs: [],
+            };
+        }
+        if negative && x == 1 << 63 {
+            return BigInt { small: Int.MIN, negative: false, limbs: [] };
+        }
+    }
+    BigInt { small: 0, negative, limbs }
+}
+
+fn power_of_two(n: Int) -> BigInt => from_parts(false, moved_up([1], n));
+
+/// The sum of a number and another one, whose sign can be turned.
+fn added(a: BigInt, b: BigInt, turned: Bool) -> BigInt {
+    val (x, y) = (a.size_of_it(), b.size_of_it());
+    val negative = a.signum() < 0;
+    val other = (b.signum() < 0) != turned;
+    if negative == other { return from_parts(negative, sum_of(x, y)); }
+    if compare(x, y) == .Less {
+        from_parts(other, difference(y, x))
+    } else {
+        from_parts(negative, difference(x, y))
+    }
+}
+
+impl Add for BigInt {
+    fn add(self, other: BigInt) -> BigInt {
+        if self.limbs.is_empty()
+            && other.limbs.is_empty()
+            && self.small.checked_add(other.small) is some(x) {
+            return BigInt.from(x);
+        }
+        added(self, other, turned: false)
+    }
+}
+
+impl Sub for BigInt {
+    fn sub(self, other: BigInt) -> BigInt {
+        if self.limbs.is_empty()
+            && other.limbs.is_empty()
+            && self.small.checked_sub(other.small) is some(x) {
+            return BigInt.from(x);
+        }
+        added(self, other, turned: true)
+    }
+}
+
+impl Mul for BigInt {
+    fn mul(self, other: BigInt) -> BigInt {
+        if self.limbs.is_empty()
+            && other.limbs.is_empty()
+            && self.small.checked_mul(other.small) is some(x) {
+            return BigInt.from(x);
+        }
+        from_parts(
+            (self.signum() < 0) != (other.signum() < 0),
+            product(self.size_of_it(), other.size_of_it()),
+        )
+    }
+}
+
+impl Div for BigInt {
+    fn div(self, other: BigInt) -> BigInt => self.div_rem(other).0;
+}
+
+impl Rem for BigInt {
+    fn rem(self, other: BigInt) -> BigInt => self.div_rem(other).1;
+}
+
+impl Neg for BigInt {
+    fn neg(self) -> BigInt => from_parts(self.signum() > 0, self.size_of_it());
+}
+
+impl Ord for BigInt {
+    fn cmp(self, other: BigInt) -> Ordering {
+        if self.limbs.is_empty() && other.limbs.is_empty() { return self.small.cmp(other.small); }
+        val (a, b) = (self.signum(), other.signum());
+        if a != b { return a.cmp(b); }
+        val (x, y) = (self.size_of_it(), other.size_of_it());
+        if a < 0 { compare(y, x) } else { compare(x, y) }
+    }
+}
+
+impl Hash for BigInt {
+    fn hash(self, mut h: Hasher) -> () {
+        self.small.hash(&h);
+        self.negative.hash(&h);
+        self.limbs.hash(&h);
+    }
+}
+
+impl Default for BigInt {
+    fn default() -> BigInt => BigInt.ZERO;
+}
+
+impl Show for BigInt {
+    fn show(self) -> Str => self.to_str();
+    fn formatted(self, spec: Str) -> Str => format_digits(self.show(), spec);
+}
+
+impl Debug for BigInt {
+    fn debug(self) -> Str => self.to_str();
+}
+
+impl Parse for BigInt {
+    type Error = ParseBigIntError;
+    fn parse(s: Str) -> BigInt fails ParseBigIntError => try BigInt.parse(s, radix: 10);
+}
+
+impl Literal<Int> for BigInt {
+    fn of_literal(units: Int, scale: Int, digits: Str) -> BigInt => if digits.is_empty() {
+        BigInt.from(units)
+    } else {
+        whole_of(digits)
+    };
+}
+
+/// The value of a literal, such as `-0xFF`.
+fn whole_of(digits: Str) -> BigInt {
+    val negative = digits.starts_with("-");
+    val size = if negative { digits.slice(1..digits.len()) } else { digits.copy() };
+    val radix = if size.starts_with("0x") {
+        16
+    } else if size.starts_with("0o") {
+        8
+    } else if size.starts_with("0b") {
+        2
+    } else {
+        10
+    };
+    val from = if radix == 10 { 0 } else { 2 };
+    from_parts(negative, read_digits(size.slice(from..size.len()).to_bytes(), radix))
+}
+
+// ---- Digits ------------------------------------------------------------------
+
+val DIGITS: List<Char> = "0123456789abcdefghijklmnopqrstuvwxyz".chars().collect();
+
+/// The value of a digit, and 99 for another character.
+fn digit_of(b: Byte) -> Int => match b {
+    b'0'..=b'9' => Int(b - b'0'),
+    b'a'..=b'z' => Int(b - b'a') + 10,
+    b'A'..=b'Z' => Int(b - b'A') + 10,
+    _ => 99,
+};
+
+/// The largest power of a base that fits into a limb, and its exponent.
+fn group_of(radix: Int) -> (Int, Int) {
+    mut size = radix;
+    mut count = 1;
+    while size * radix <= 0xFFFF_FFFF {
+        size *= radix;
+        count += 1;
+    }
+    (size, count)
+}
+
+fn read_digits(all: Bytes, radix: Int) -> List<UInt32> {
+    val (_, count) = group_of(radix);
+    mut out: List<UInt32> = [];
+    mut at = 0;
+    while at < all.len() {
+        // The first group can be shorter.
+        val end = at + if at == 0 && all.len() % count > 0 { all.len() % count } else { count };
+        mut x = 0;
+        mut size = 1;
+        for i in at..end {
+            x = x * radix + digit_of(all[i]);
+            size *= radix;
+        }
+        // The size of a whole group can be 2 to the power 32 only for no base: see `group_of`.
+        out = scaled(out, UInt32(size), UInt32(x));
+        at = end;
+    }
+    out
+}
+
+fn write_digits(own a: List<UInt32>, radix: Int) -> Str {
+    if a.is_empty() { return "0"; }
+    val (size, count) = group_of(radix);
+    // The lowest digit first.
+    mut out: List<Char> = [];
+    mut left = a;
+    while !left.is_empty() {
+        val (q, r) = divided_small(left, UInt32(size));
+        mut x = Int(r);
+        for _ in 0..count {
+            if x == 0 && q.is_empty() { break; }
+            val d = x % radix;
+            out.push(DIGITS[d]);
+            x = x / radix;
+        }
+        left = q;
+    }
+    out.reverse();
+    Str.from_chars(out)
+}
+
+// ---- From the other whole numbers --------------------------------------------
+
+impl From<Int> for BigInt {
+    fn from(own x: Int) -> BigInt => BigInt { small: x, negative: false, limbs: [] };
+}
+
+impl From<Int8> for BigInt {
+    fn from(own x: Int8) -> BigInt => BigInt.from(Int(x));
+}
+
+impl From<Int16> for BigInt {
+    fn from(own x: Int16) -> BigInt => BigInt.from(Int(x));
+}
+
+impl From<Int32> for BigInt {
+    fn from(own x: Int32) -> BigInt => BigInt.from(Int(x));
+}
+
+impl From<UInt> for BigInt {
+    fn from(own x: UInt) -> BigInt => from_parts(false, limbs_of(x));
+}
+
+impl From<UInt8> for BigInt {
+    fn from(own x: UInt8) -> BigInt => BigInt.from(Int(x));
+}
+
+impl From<UInt16> for BigInt {
+    fn from(own x: UInt16) -> BigInt => BigInt.from(Int(x));
+}
+
+impl From<UInt32> for BigInt {
+    fn from(own x: UInt32) -> BigInt => BigInt.from(Int(x));
+}
+
+impl From<UInt128> for BigInt {
+    fn from(own x: UInt128) -> BigInt => from_parts(
+        false,
+        trimmed(List.from_fn(4, fn(i) => UInt32(x >> 32 * i & 0xFFFF_FFFF))),
+    );
+}
+
+impl From<Int128> for BigInt {
+    fn from(own x: Int128) -> BigInt {
+        val size = BigInt.from(x.unsigned_abs());
+        if x < 0 { -size } else { size }
+    }
+}
