@@ -1,6 +1,6 @@
 # Structs, enums and methods
 
-How a program declares its own types. This page explains the rules and shows one example for each idea. The exact rules are in [structs, enums and methods](../rules/05-types.md) (`R05xx`). To learn the subject from the beginning, read [chapter 5](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md) of the book.
+How a program declares its own types. This page explains the rules and shows one example for each idea. The exact rules are in [structs, enums and methods](../rules/README.md#types). To learn the subject from the beginning, read [chapter 5](https://github.com/tsootr/book/blob/main/05-structs-and-enums.md) of the book.
 
 ## Structs
 

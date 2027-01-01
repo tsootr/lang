@@ -1,6 +1,6 @@
 # The runtime
 
-What a program contains besides its own code. This page explains it. The exact rules are in [runtime](../rules/28-runtime.md) (`R28xx`).
+What a program contains besides its own code. This page explains it. The exact rules are in [runtime](../rules/README.md#runtime).
 
 Every program has a small runtime, which is written in Tsootr: it runs tasks, waits for input and output, gives out memory and reports panics. There is no virtual machine and no garbage collector.
 

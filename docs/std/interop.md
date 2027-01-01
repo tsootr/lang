@@ -97,7 +97,7 @@ A handle can't be copied, so exactly one struct has it, and the object is releas
 
 ## Testing
 
-The interpreter can't call C, so `tsootr test` compiles the tests of code that does ([calling C](../rules/25-calling-c.md#running-and-testing)).
+The interpreter can't call C, so `tsootr test` compiles the tests of code that does ([calling C](../rules/README.md#calling-c--running-and-testing)).
 
 ## See also
 

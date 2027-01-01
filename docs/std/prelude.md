@@ -33,7 +33,7 @@ Guide: [10 — Import rules](https://github.com/tsootr/book/blob/main/10-modules
 | `assert(cond: Bool, msg: Str = "") -> ()` | panics if `cond` is false; for invariants in production code |
 | `panic(msg: Str) -> Never` | stops the current task with a panic: for bugs, never for expected failures ([08](https://github.com/tsootr/book/blob/main/08-errors.md#panics)) |
 | `todo(msg: Str = "") -> Never` | marks unfinished code; `tsootr build --release` warns about it (*planned*) |
-| `ident(text: Str) -> Code` | only during compilation: the code of a name, for a `quote`; panics if `text` isn't an identifier ([attributes](../rules/13-compile-time.md#code-in-a-quote)) |
+| `ident(text: Str) -> Code` | only during compilation: the code of a name, for a `quote`; panics if `text` isn't an identifier ([attributes](../rules/README.md#compile-time--code-in-a-quote)) |
 | `unreachable(msg: Str = "") -> Never` | marks code that can't run; panics if it does |
 | `discard(own x: T) -> ()` | destroys a value now instead of at the end of its scope |
 | `sleep(d: Duration) -> () with Clock` | pauses the current task for `d`; other tasks keep running |
@@ -68,5 +68,5 @@ In tests, the `expect…` functions are also in scope ([testing](testing.md#asse
 ## Design rationale
 
 - **A small prelude.** Every name in the prelude is a name a reader must know without seeing an import. Keeping it to the types and functions nearly every file uses means that any other name can be traced to an `import` line at the top of the file.
-- **Your names win.** A declaration or import named like a prelude item (`max`, `log`, `Path`) hides it in its scope, with no error or warning. So adding a name to the prelude never breaks existing code; new names also arrive only with a new edition ([modules](../rules/12-modules.md#editions)).
+- **Your names win.** A declaration or import named like a prelude item (`max`, `log`, `Path`) hides it in its scope, with no error or warning. So adding a name to the prelude never breaks existing code; new names also arrive only with a new edition ([modules](../rules/README.md#modules--editions)).
 - **Capabilities by name, implementations by import.** `Clock` and `fs` are in the prelude because signatures mention them everywhere; the real and fake implementations (`SystemClock`, `FakeClock`) are imported where they are wired in.

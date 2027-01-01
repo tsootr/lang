@@ -1,6 +1,6 @@
 # Capabilities
 
-What code may do outside the program. This page explains the rules and shows one example for each idea. The exact rules are in [capabilities](../rules/10-capabilities.md) (`R10xx`). To learn the subject from the beginning, read [chapter 12](https://github.com/tsootr/book/blob/main/12-capabilities.md) of the book.
+What code may do outside the program. This page explains the rules and shows one example for each idea. The exact rules are in [capabilities](../rules/README.md#capabilities). To learn the subject from the beginning, read [chapter 12](https://github.com/tsootr/book/blob/main/12-capabilities.md) of the book.
 
 ## The signature says it
 

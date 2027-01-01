@@ -1,6 +1,6 @@
 # Names, statements and scopes
 
-How a program is written down and how things in it are named. This page explains the rules and shows one example for each idea. The exact rules are in [names](../rules/01-names.md) (`R01xx`). To learn the subject from the beginning, read [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md) of the book.
+How a program is written down and how things in it are named. This page explains the rules and shows one example for each idea. The exact rules are in [names](../rules/README.md#names). To learn the subject from the beginning, read [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md) of the book.
 
 ## Statements
 

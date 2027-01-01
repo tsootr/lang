@@ -1,6 +1,6 @@
 # Traits
 
-What types have in common. This page explains the rules and shows one example for each idea. The exact rules are in [traits](../rules/06-traits.md) (`R06xx`). To learn the subject from the beginning, read [chapter 9](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md) of the book.
+What types have in common. This page explains the rules and shows one example for each idea. The exact rules are in [traits](../rules/README.md#traits). To learn the subject from the beginning, read [chapter 9](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md) of the book.
 
 ## Declaring and implementing
 

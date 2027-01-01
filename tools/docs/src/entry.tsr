@@ -1,0 +1,198 @@
+import std/fs.{Path};
+
+/// A page about one rule, one error, one part of the reference or one optimisation.
+@derive(Copy)
+pub struct Entry {
+    /// Such as `R0312`.
+    pub id: Str,
+    /// The heading after the number.
+    pub title: Str,
+    pub file: Path,
+    /// The lines `- Name: text` below the heading.
+    pub fields: List<(Str, Str)>,
+    /// The parts of the page, each with the lines below its heading.
+    pub sections: List<(Str, List<Line>)>,
+}
+
+/// What the pages of one folder look like.
+pub struct Kind {
+    /// The first letter of a number.
+    pub letter: Str,
+    /// The folder in `docs`.
+    pub folder: Str,
+    /// The fields that a page can have, in their order.
+    pub fields: List<Str>,
+    /// Those of them that each page has.
+    pub needed: List<Str>,
+    /// The sections that a page can have, in their order.
+    pub sections: List<Str>,
+    /// The section that each page has.
+    pub main: Str,
+}
+
+/// All kinds of pages. `conventions.md` explains the fields and the sections.
+pub fn kinds() -> List<Kind> => [
+    Kind {
+        letter: "R",
+        folder: "rules",
+        fields: ["Topic", "Stability", "Status", "Since", "Errors", "Lint"],
+        needed: ["Topic", "Stability"],
+        sections: [
+            "Rule",
+            "Exceptions",
+            "Examples",
+            "Verification",
+            "Notes",
+            "Rationale",
+            "See also",
+            "History",
+        ],
+        main: "Rule",
+    },
+    Kind {
+        letter: "E",
+        folder: "errors",
+        fields: ["Topic", "Stability", "Status", "Since", "Rules"],
+        needed: ["Topic", "Stability"],
+        sections: ["Message", "Description", "Wrong", "Corrected", "Notes", "See also", "History"],
+        main: "Description",
+    },
+    Kind {
+        letter: "L",
+        folder: "reference",
+        fields: ["Topic", "Stability", "Status", "Since", "Rules"],
+        needed: ["Topic", "Stability"],
+        sections: ["Synopsis", "Description", "Examples", "Notes", "See also", "History"],
+        main: "Description",
+    },
+    Kind {
+        letter: "Z",
+        folder: "optimizations",
+        fields: [
+            "Topic",
+            "Name",
+            "Stability",
+            "Status",
+            "Since",
+            "Level",
+            "Guarantee",
+            "Targets",
+            "Rules",
+        ],
+        needed: ["Topic", "Name", "Stability", "Level", "Guarantee", "Targets"],
+        sections: [
+            "Transformation",
+            "Conditions",
+            "When it must not apply",
+            "Preserved behaviour",
+            "Example",
+            "Verification",
+            "Notes",
+            "Measurements",
+            "References",
+            "History",
+        ],
+        main: "Transformation",
+    },
+];
+
+/// How safe it is to rely on a page.
+val STABILITIES: List<Str> = ["draft", "stable", "deprecated", "removed"];
+
+impl Entry {
+    /// The entry on a page, if its heading begins with a number.
+    pub fn of(page: Page) -> Option<Entry> {
+        val (id, title) = try (try heading(try page.lines.first())).split_once(" ");
+        if numbers(id) != [id] { return none; }
+        mut fields: List<(Str, Str)> = [];
+        mut sections: List<(Str, List<Line>)> = [];
+        for l in page.lines.slice(1..page.lines.len()) {
+            if !l.code && l.text.starts_with("## ") {
+                sections.push((l.text.skip(3), []));
+            } else if !sections.is_empty() {
+                val at = sections.len() - 1;
+                sections[at].1.push(l.copy());
+            } else if (l.text.strip_prefix("- ") ?? "").split_once(": ") is some(field) {
+                fields.push(field);
+            }
+        }
+        some(Entry { id, title, file: page.file.copy(), fields, sections })
+    }
+
+    /// The text of a field, or an empty one.
+    pub fn field(self, name: Str) -> Str => (
+        self.fields.filter(fn(f) => f.0 == name).map(fn(f) => f.1.copy()).first() ?? ""
+    );
+
+    /// The text of a section, or an empty one.
+    pub fn section(self, name: Str) -> Str => (
+        self.sections
+            .filter(fn(s) => s.0 == name)
+            .map(fn(s) => s.1.map(fn(l) => l.text).join("\n").trim().to_str())
+            .first()
+            ?? ""
+    );
+
+    /// Whether it has an example in Tsootr.
+    pub fn has_example(self) -> Bool => self.sections.any(
+        fn(s) => s.1.any(fn(l) => l.code && l.text.starts_with("{FENCE}tsootr")),
+    );
+
+    /// What binds a compiler: the title, the rule, its exceptions and its errors.
+    pub fn binding(self) -> Str => without_targets(
+        "{self.title}\n{self.field("Errors")}\n{self.section("Rule")}\n{self.section("Exceptions")}",
+    ).split_whitespace().join(" ");
+
+    /// What is wrong with its form: with its name, its fields and its sections.
+    pub fn form(self, kind: Kind) -> List<Str> {
+        mut out: List<Str> = [];
+        if self.file.file_name() != some("{self.id}.md") {
+            out.push("{self.id} is on a page with another name");
+        }
+        if self.title.ends_with(".") { out.push("a title has no full stop"); }
+        in_order("field", self.fields.map(fn(f) => f.0.copy()), kind.fields, &out);
+        in_order("section", self.sections.map(fn(s) => s.0.copy()), kind.sections, &out);
+        for name in kind.needed {
+            if self.field(name).is_empty() { out.push("the field `{name}` is missing"); }
+        }
+        if self.section(kind.main).is_empty() { out.push("the section `{kind.main}` is missing"); }
+        for (name, lines) in self.sections {
+            if lines.all(fn(l) => l.text.is_empty()) { out.push("the section `{name}` is empty"); }
+        }
+        val stability = self.field("Stability");
+        if !stability.is_empty() && !STABILITIES.contains(stability) {
+            out.push("`{stability}` is no stability: {STABILITIES.join(", ")}");
+        }
+        if !["", "planned"].contains(self.field("Status")) {
+            out.push("the only status is `planned`; a page without one is built");
+        }
+        out
+    }
+}
+
+/// Looks for names that are unknown, too late, or there twice.
+fn in_order(what: Str, names: List<Str>, known: List<Str>, mut out: List<Str>) -> () {
+    mut last = -1;
+    for name in names {
+        val at = known.index_of(name)
+            ?? {
+                out.push("unknown {what} `{name}`");
+                continue;
+            };
+        if at <= last { out.push("the {what} `{name}` comes too late, or is there twice"); }
+        last = at;
+    }
+}
+
+/// The text with `](…)` left out.
+fn without_targets(text: Str) -> Str {
+    mut out = "";
+    for i, part in text.split("](").enumerate() {
+        if i == 0 {
+            out.push_str(part);
+        } else {
+            out.push_str((part.split_once(")") ?? ("", part)).1);
+        }
+    }
+    out
+}

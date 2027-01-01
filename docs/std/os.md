@@ -141,7 +141,7 @@ The HTTP server already handles `Interrupt` and `Terminate` (graceful shutdown);
 | `os.hostname() -> Str` | the machine's name |
 | `os.cpus() -> Int` | logical CPUs available to the process |
 
-`main` returning normally exits with code 0, a failure from `main` with code 1, and a panic with code 101 ([runtime](../rules/28-runtime.md#the-end-of-a-program)).
+`main` returning normally exits with code 0, a failure from `main` with code 1, and a panic with code 101 ([runtime](../rules/README.md#runtime--the-end-of-a-program)).
 
 ## Errors
 

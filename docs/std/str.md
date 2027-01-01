@@ -260,7 +260,7 @@ print(report);
 | `BytesBuilder.new() -> BytesBuilder`, `BytesBuilder.with_capacity(n: Int) -> BytesBuilder` | an empty builder; one with room for `n` bytes. `fn len(self) -> Int` is the number of bytes written so far |
 | `fn write(mut self, b: Bytes) -> ()`, `fn write_byte(mut self, b: Byte) -> ()` | appends bytes; appends one byte |
 | `fn put_u16_le(mut self, x: UInt16) -> ()`, `put_u32_le`, `put_u64_le` | appends a number in little-endian order; also `_be`, `put_i32_le`…, `put_f64_le`… |
-| `BytesBuilder.zeros(n: Int) -> BytesBuilder` | a builder that holds `n` zero bytes, for something else to fill, such as a [C function](../rules/25-calling-c.md#types) |
+| `BytesBuilder.zeros(n: Int) -> BytesBuilder` | a builder that holds `n` zero bytes, for something else to fill, such as a [C function](../rules/README.md#calling-c--types) |
 | `fn truncate(mut self, len: Int) -> ()` | keeps the first `len` bytes; nothing happens if there are fewer |
 | `fn finish(own self) -> Bytes` | the result, without copying |
 | `fn take(mut self) -> Bytes` | what was written so far; the builder is empty again |

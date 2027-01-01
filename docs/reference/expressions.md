@@ -1,6 +1,6 @@
 # Expressions and control flow
 
-Conditions, patterns, loops and indexing. This page explains the rules and shows one example for each idea. The exact rules are in [expressions and control flow](../rules/02-expressions.md) (`R02xx`). To learn the subject from the beginning, read [chapter 3](https://github.com/tsootr/book/blob/main/03-control-flow.md) of the book. The operators have [their own page](operators.md).
+Conditions, patterns, loops and indexing. This page explains the rules and shows one example for each idea. The exact rules are in [expressions and control flow](../rules/README.md#expressions). To learn the subject from the beginning, read [chapter 3](https://github.com/tsootr/book/blob/main/03-control-flow.md) of the book. The operators have [their own page](operators.md).
 
 ## Values
 

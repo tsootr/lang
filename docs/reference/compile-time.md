@@ -1,6 +1,6 @@
 # Compile-time code and attributes
 
-Code that runs while the program is compiled. This page explains the rules and shows one example for each idea. The exact rules are in [compile-time code and attributes](../rules/13-compile-time.md) (`R13xx`). To learn the subject from the beginning, read [chapter 15](https://github.com/tsootr/book/blob/main/15-metaprogramming.md) of the book.
+Code that runs while the program is compiled. This page explains the rules and shows one example for each idea. The exact rules are in [compile-time code and attributes](../rules/README.md#compile-time). To learn the subject from the beginning, read [chapter 15](https://github.com/tsootr/book/blob/main/15-metaprogramming.md) of the book.
 
 ## `comptime`
 

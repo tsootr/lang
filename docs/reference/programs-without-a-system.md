@@ -1,6 +1,6 @@
 # Programs without an operating system
 
-Kernels, boot loaders and programs of small devices. This page explains the rules and shows one example for each idea. The exact rules are in [programs without an operating system](../rules/26-programs-without-a-system.md) (`R26xx`). Such a program contains [system code](system-layer.md).
+Kernels, boot loaders and programs of small devices. This page explains the rules and shows one example for each idea. The exact rules are in [programs without an operating system](../rules/README.md#programs-without-a-system). Such a program contains [system code](system-layer.md).
 
 `tsootr build --target none-x64` builds one (R2601). It is ordinary Tsootr, but nothing answers a system call, gives memory or shows a panic. The program supplies that itself:
 

@@ -1,6 +1,6 @@
 # GPU: `std/gpu`
 
-> **Not frozen.** This module doesn't belong to [the core](../rules/30-versions.md#the-core), and can change with every version.
+> **Not frozen.** This module doesn't belong to [the core](../rules/README.md#versions--the-core), and can change with every version.
 
 Devices, memory, queues and launches for running [kernels](https://github.com/tsootr/book/blob/main/19-gpu-programming.md) on a graphics processor or an NPU. The same program runs on NVIDIA, AMD, Apple, Intel, Qualcomm and mobile GPUs, on Huawei Ascend NPUs (tile kernels), and in browsers with WebGPU. Ready-made operations for LLM inference are in [gpu/ops](gpu-ops.md).
 

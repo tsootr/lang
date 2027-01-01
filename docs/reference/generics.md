@@ -1,6 +1,6 @@
 # Generics
 
-Code that works for many types. This page explains the rules and shows one example for each idea. The exact rules are in [generics](../rules/23-generics.md) (`R23xx`). To learn the subject from the beginning, read [chapter 9](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md) of the book.
+Code that works for many types. This page explains the rules and shows one example for each idea. The exact rules are in [generics](../rules/README.md#generics). To learn the subject from the beginning, read [chapter 9](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md) of the book.
 
 ## Type parameters and bounds
 

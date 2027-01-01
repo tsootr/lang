@@ -276,7 +276,7 @@ Readable text, one record per line:
 
 - **Template.** The placeholders are `{time}`, `{level}` (upper case, padded to 5 characters), `{msg}`, `{fields}`, `{span}`, `{module}` and `{location}`. Any other text is copied as is. Write a template as a raw literal, `r"…"`, so that its braces aren't read as interpolation. `{span}` is empty outside a span; when the template doesn't contain `{span}`, the span appears as a `span=` field.
 - **Fields** are written `key=value`, separated by spaces. A value containing a space, `=` or `"` is quoted: `user="Ada Lovelace"`. `Json` values are written as compact JSON; an `Error` is written as its message followed by `(caused by: …)` for each source.
-- **One record, one line.** Newlines, tabs and other control characters in the message and the values are written as [visible escapes](../rules/22-built-in-types.md#how-values-are-shown) (`\n`, `\t`, `\u{1b}`). A user who types a newline into a form field therefore can't add a fake line to the log.
+- **One record, one line.** Newlines, tabs and other control characters in the message and the values are written as [visible escapes](../rules/README.md#built-in-types--how-values-are-shown) (`\n`, `\t`, `\u{1b}`). A user who types a newline into a form field therefore can't add a fake line to the log.
 - **`time_format`** is `"rfc3339"` (UTC with milliseconds: `2026-03-01T09:30:00.000Z`), `"unix_ms"`, or a pattern of [time](time.md#format-patterns).
 - **`color`** is `.Never`, `.Always`, or `.Auto` (colors only when the sink writes to a terminal). Colors mark the level only; the text is the same. While a progress bar of [term](term.md#progress-bars-and-spinners) is visible, lines written to stderr appear above it instead of breaking it.
 

@@ -8,10 +8,8 @@ pub struct Docs {
     pub pages: List<Page>,
     /// The source of the compiler. Its comments and errors name rules.
     pub sources: List<Page>,
-    pub rules: Map<Str, Entry>,
-    pub errors: Map<Str, Entry>,
-    /// The tests of each rule.
-    pub tests: Map<Str, Entry>,
+    /// The pages with a number.
+    pub entries: Map<Str, Entry>,
     /// Entries whose number another entry has already.
     pub twice: List<Entry>,
 }
@@ -28,106 +26,109 @@ impl Show for Problem {
 /// The repositories whose pages are checked.
 val REPOSITORIES: List<Str> = ["lang", "tests", "book", "examples", "tsootr"];
 
-/// The lines that can follow the text of a rule, in their order.
-val FIELDS: List<Str> = ["Error", "Lint", "Except", "See", "Planned", "Why"];
-
-/// How an entry of the tests begins that has no example.
+/// How the section `Verification` of a rule without an example begins.
 val REASONS: List<Str> = ["Shown by ", "Tested by ", "Not testable: ", "Planned.", "No test yet"];
 
 impl Docs {
     /// Reads the documentation of all repositories below `root`.
     pub fn read(root: Path) -> Docs fails Error with Fs {
-        mut twice: List<Entry> = [];
-        val rules = by_id(try entries_in(root / "lang/docs/rules"), &twice);
-        val errors = by_id(try entries_in(root / "lang/docs/errors"), &twice);
-        val tests = by_id(try entries_in(root / "tests/rules"), &twice);
         mut pages: List<Page> = [];
         for folder in REPOSITORIES {
             for file in try files_in(root / folder, "md") { pages.push(try Page.read(file)); }
         }
         mut sources: List<Page> = [];
         for file in try files_in(root / "lang/src", "tsr") { sources.push(try Page.read(file)); }
-        Docs { root: root.copy(), pages, sources, rules, errors, tests, twice }
+        mut twice: List<Entry> = [];
+        val entries = try entries_below(root / "lang/docs", &twice);
+        Docs { root: root.copy(), pages, sources, entries, twice }
     }
 
     /// Everything that is wrong, in the order of the checks.
     pub fn problems(self) -> List<Problem> fails Error with Fs {
         mut out: List<Problem> = [];
         for e in self.twice { out.push(e.problem("{e.id} is there twice")); }
-        for rule in self.rules.values() { self.check_rule(rule, &out); }
-        for error in self.errors.values() { self.check_error(error, &out); }
-        for t in self.tests.values() { try self.check_test(t, &out); }
+        for kind in kinds() {
+            for e in self.entries.values() {
+                if !e.id.starts_with(kind.letter) { continue; }
+                for text in e.form(kind) { out.push(e.problem(text)); }
+                self.check_names(e, &out);
+                if kind.letter == "R" { try self.check_shown(e, &out); }
+            }
+            try self.check_list(kind, &out);
+        }
+        val list = self.root / SOURCE;
+        if fs.exists(list) && (try fs.read_to_str(list)) != source_of(self.entries) {
+            val text = "`tsootr explain` doesn't have all pages: run `docs lists`";
+            out.push(Problem { file: list, line: 1, text });
+        }
         for page in self.pages { self.check_numbers(page, &out); }
         for source in self.sources { self.check_numbers(source, &out); }
         out.extend(try dead_links(self.root, self.pages));
         out
     }
 
-    /// The form of a rule, its test, and the errors that it names.
-    fn check_rule(self, rule: Entry, mut out: List<Problem>) -> () {
-        if !(rule.file.file_name() ?? "").starts_with(rule.id.slice(1..3)) {
-            out.push(rule.problem("{rule.id} belongs to the page of another concern"));
+    /// A rule and its errors name each other. An error that names no rule says on which
+    /// page of the standard library its rules are.
+    fn check_names(self, e: Entry, mut out: List<Problem>) -> () {
+        val (there, back) = match e.id.take(1) {
+            "R" => ("Errors", "Rules"),
+            "E" => ("Rules", "Errors"),
+            _ => return,
+        };
+        // `Errors: E0204, without R0652` names a rule only to explain the case.
+        val named = numbers(e.field(there)).filter(fn(id) => id.starts_with(there.take(1)));
+        for id in named {
+            val other = self.entries.get(id).map(fn(o) => o.field(back)) ?? "";
+            if !numbers(other).contains(e.id) { out.push(e.problem("{id} doesn't name {e.id}")); }
         }
-        if rule.title.ends_with(".") { out.push(rule.problem("a title has no full stop")); }
-        mut last = -1;
-        for l in rule.lines {
-            val (name, _) = (l.text.strip_prefix("- ") ?? "").split_once(":") ?? ("", "");
-            if l.code || FIELDS.index_of(name) is none { continue; }
-            val at = FIELDS.index_of(name) ?? 0;
-            if at <= last { out.push(rule.problem("`{name}:` comes too late, or is there twice")); }
-            last = at;
-        }
-        for code in numbers(rule.field("- Error:") ?? "").filter(fn(n) => n.starts_with("E")) {
-            val named = self.errors.get(code).and_then(fn(e) => e.field("- Rules:")) ?? "";
-            if !numbers(named).contains(rule.id) {
-                out.push(rule.problem("{code} doesn't name {rule.id}"));
-            }
-        }
-        match self.tests.get(rule.id) {
-            none => out.push(rule.problem("{rule.id} has no entry in the tests")),
-            some(t) => if !t.title.ends_with("`{mark(rule)}`") {
-                val text = "{rule.id} has changed: look at its tests, then write `{mark(rule)}`";
-                out.push(t.problem(text));
-            }
+        val elsewhere = e.section("Description").contains("](../std/");
+        if there == "Rules" && named.is_empty() && !elsewhere {
+            out.push(e.problem("{e.id} names no rule"));
         }
     }
 
-    /// An error names the rules behind it, and they name the error. The rules
-    /// of the formats are on pages of the standard library.
-    fn check_error(self, error: Entry, mut out: List<Problem>) -> () {
-        val rules = numbers(error.field("- Rules:") ?? "");
-        val elsewhere = error.lines.any(fn(l) => l.text.contains("](../std/"));
-        if rules.is_empty() && !elsewhere { out.push(error.problem("{error.id} names no rule")); }
-        for id in rules {
-            val named = self.rules.get(id).and_then(fn(r) => r.field("- Error:")) ?? "";
-            if !numbers(named).contains(error.id) {
-                out.push(error.problem("{id} doesn't name {error.id}"));
-            }
+    /// A rule has an example, or says where its test is or why there is none.
+    fn check_shown(self, rule: Entry, mut out: List<Problem>) -> () fails Error with Fs {
+        val said = rule.section("Verification");
+        if !rule.has_example() && !REASONS.any(fn(r) => said.starts_with(r)) {
+            out.push(rule.problem("{rule.id} has no example, and doesn't say why"));
         }
-    }
-
-    /// The tests of a rule have an example, or say where the test is or why
-    /// there is none.
-    fn check_test(self, t: Entry, mut out: List<Problem>) -> () fails Error with Fs {
-        if !self.rules.contains_key(t.id) { out.push(t.problem("no rule {t.id}")); }
-        val said = REASONS.any(fn(r) => t.field(r).is_some());
-        if !t.has_example() && !said {
-            out.push(t.problem("{t.id} has no test, and doesn't say why"));
-        }
-        for (name, file) in functions(t.field("Tested by ") ?? "") {
+        for (name, file) in functions(said) {
             val path = self.root / file;
             val text = if fs.exists(path) { try fs.read_to_str(path) } else { "" };
             if !text.contains("fn {name}(") && !text.contains("test \"{name}\"") {
-                out.push(t.problem("no `{name}` in `{file}`"));
+                out.push(rule.problem("no `{name}` in `{file}`"));
             }
         }
     }
 
-    /// Each number that a page names exists.
+    /// The list of a folder has each of its entries once, below its topic.
+    fn check_list(self, kind: Kind, mut out: List<Problem>) -> () fails Error with Fs {
+        val path = self.root / "lang/docs" / kind.folder / "README.md";
+        mut topics: Map<Str, List<Str>> = [:];
+        if fs.exists(path) {
+            for (id, topic) in listed(try Page.read(path)) {
+                mut all = topics.remove(id) ?? [];
+                all.push(topic);
+                topics.insert(id, all);
+            }
+        }
+        for e in self.entries.values() {
+            if !e.id.starts_with(kind.letter) { continue; }
+            if topics.get(e.id) != some([e.field("Topic")]) {
+                out.push(e.problem(
+                    "the list in README.md hasn't {e.id} once below its topic: run `docs lists`",
+                ));
+            }
+        }
+    }
+
+    /// Each number that a page names exists, and a line that leads to an entry has its
+    /// title.
     fn check_numbers(self, page: Page, mut out: List<Problem>) -> () {
         for l in page.lines {
             for id in numbers(l.text) {
-                if !self.rules.contains_key(id) && !self.errors.contains_key(id) {
+                if !self.entries.contains_key(id) {
                     out.push(Problem {
                         file: page.file.copy(),
                         line: l.number,
@@ -135,31 +136,57 @@ impl Docs {
                     });
                 }
             }
+            val to = leads_to(l).and_then(fn(id) => self.entries.get(id)) ?? continue;
+            if l.text != line_of(to) {
+                out.push(Problem {
+                    file: page.file.copy(),
+                    line: l.number,
+                    text: "{to.id} has another title: run `docs lists`",
+                });
+            }
         }
     }
 }
 
 impl Entry {
-    /// A problem at the heading of the entry.
+    /// A problem of the entry.
     pub fn problem(self, text: Str) -> Problem => Problem {
         file: self.file.copy(),
-        line: self.line,
+        line: 1,
         text: text.copy(),
     };
 }
 
-/// The entries of all pages in a folder.
-fn entries_in(folder: Path) -> List<Entry> fails Error with Fs {
-    mut out: List<Entry> = [];
-    for file in try files_in(folder, "md") { out.extend((try Page.read(file)).entries()); }
+/// The pages with a number in a folder. `twice` gets those whose number another one has.
+pub fn entries_below(folder: Path, mut twice: List<Entry>) -> Map<Str, Entry> fails Error with Fs {
+    mut out: Map<Str, Entry> = [:];
+    for file in try files_in(folder, "md") {
+        val e = Entry.of(try Page.read(file)) ?? continue;
+        if out.contains_key(e.id) { twice.push(e); } else { out.insert(e.id.copy(), e); }
+    }
     out
 }
 
-/// The entries by their number. `twice` gets those whose number another one has.
-fn by_id(own entries: List<Entry>, mut twice: List<Entry>) -> Map<Str, Entry> {
-    mut out: Map<Str, Entry> = [:];
-    for e in own entries {
-        if out.contains_key(e.id) { twice.push(e); } else { out.insert(e.id.copy(), e); }
+/// The rules that say something else than in an older copy of `docs`, without a new line
+/// in their history. So nobody changes a rule unnoticed.
+pub fn without_history(before: Path, now: Path) -> List<Problem> fails Error with Fs {
+    mut twice: List<Entry> = [];
+    val old = try entries_below(before, &twice);
+    val new = try entries_below(now, &twice);
+    mut out: List<Problem> = [];
+    for e in old.values() {
+        if !e.id.starts_with("R") { continue; }
+        match new.get(e.id) {
+            none => out.push(e.problem(
+                "{e.id} is gone: a rule that doesn't hold any more keeps its page, with `Stability: removed`",
+            )),
+            some(n) => {
+                val lines = n.section("History").lines().len();
+                if n.binding() != e.binding() && lines <= e.section("History").lines().len() {
+                    out.push(n.problem("{e.id} has changed, and its history doesn't say so"));
+                }
+            }
+        }
     }
     out
 }
@@ -170,34 +197,6 @@ fn functions(text: Str) -> List<(Str, Str)> {
     mut out: List<(Str, Str)> = [];
     for i in 1..parts.len() - 2 {
         if parts[i + 1] == " in " { out.push((parts[i].copy(), parts[i + 2].copy())); }
-    }
-    out
-}
-
-/// A short word made from the text of a rule. The tests of the rule have it in
-/// their heading, so that nobody changes a rule and forgets its tests. What a
-/// link points to doesn't matter, nor do the lines `Why:` and `See:`.
-pub fn mark(rule: Entry) -> Str {
-    val lines = rule.lines.filter(
-        fn(l) => !l.text.starts_with("- Why: ") && !l.text.starts_with("- See: "),
-    );
-    val text = "{rule.title} {lines.map(fn(l) => l.text).join("\n")}";
-    val shown = without_targets(text).split_whitespace().join(" ");
-    // FNV-1a.
-    mut hash: UInt32 = 0x811C9DC5;
-    for b in shown.to_bytes() { hash = (hash ^ UInt32(b)) *% 0x01000193; }
-    "{hash:08x}"
-}
-
-/// The text with `](…)` left out.
-fn without_targets(text: Str) -> Str {
-    mut out = "";
-    for i, part in text.split("](").enumerate() {
-        if i == 0 {
-            out.push_str(part);
-        } else {
-            out.push_str((part.split_once(")") ?? ("", part)).1);
-        }
     }
     out
 }

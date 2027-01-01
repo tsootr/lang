@@ -1,6 +1,6 @@
 # Contracts
 
-What a function needs and what it promises, checked while a program is developed. This page explains the rules and shows one example for each idea. The exact rules are in [contracts](../rules/17-contracts.md) (`R17xx`). To learn the subject from the beginning, read [chapter 16](https://github.com/tsootr/book/blob/main/16-contracts.md) of the book.
+What a function needs and what it promises, checked while a program is developed. This page explains the rules and shows one example for each idea. The exact rules are in [contracts](../rules/README.md#contracts). To learn the subject from the beginning, read [chapter 16](https://github.com/tsootr/book/blob/main/16-contracts.md) of the book.
 
 ## Three clauses
 

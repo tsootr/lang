@@ -1,6 +1,6 @@
 # Literals, numbers and operators
 
-How numbers are written, converted and computed, and how operators combine. This page explains the rules and shows one example for each idea. The exact rules are in [literals, numbers and operators](../rules/21-numbers-and-operators.md) (`R21xx`). To learn the subject from the beginning, read [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#arithmetic-and-overflow) of the book.
+How numbers are written, converted and computed, and how operators combine. This page explains the rules and shows one example for each idea. The exact rules are in [literals, numbers and operators](../rules/README.md#numbers-and-operators). To learn the subject from the beginning, read [chapter 2](https://github.com/tsootr/book/blob/main/02-basics.md#arithmetic-and-overflow) of the book.
 
 ## Literals
 

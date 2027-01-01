@@ -1,6 +1,6 @@
 # Errors
 
-How a program deals with what is missing and what goes wrong. This page explains the rules and shows one example for each idea. The exact rules are in [errors](../rules/07-errors.md) (`R07xx`). To learn the subject from the beginning, read [chapter 8](https://github.com/tsootr/book/blob/main/08-errors.md) of the book.
+How a program deals with what is missing and what goes wrong. This page explains the rules and shows one example for each idea. The exact rules are in [errors](../rules/README.md#errors). To learn the subject from the beginning, read [chapter 8](https://github.com/tsootr/book/blob/main/08-errors.md) of the book.
 
 ## Three kinds of trouble
 

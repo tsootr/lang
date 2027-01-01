@@ -1,6 +1,6 @@
 # The system layer
 
-Code that uses addresses and the operating system directly. This page explains the rules and shows one example for each idea. The exact rules are in [the system layer](../rules/19-system-layer.md) (`R19xx`), and the functions in the source of `std/sys`. Most programs never need it.
+Code that uses addresses and the operating system directly. This page explains the rules and shows one example for each idea. The exact rules are in [the system layer](../rules/README.md#system-layer), and the functions in the source of `std/sys`. Most programs never need it.
 
 The standard library and the runtime are written in Tsootr, without C or assembly. A small part of them talks to the kernel, and it needs what ordinary code can't do: addresses, fixed layouts and system calls. Drivers and kernels need the same.
 

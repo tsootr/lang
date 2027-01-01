@@ -34,7 +34,7 @@ Most code needs none of these: values are owned by one variable and passed by bo
 | a shared counter or flag | `SharedPtr<CheckedPtr<Int>>` | `SyncSharedPtr<Atomic<Int>>` |
 | a non-owning handle | `WeakPtr<T>` | none yet |
 
-All of them are safe: the compiler or the running program stops every wrong use. They have nothing to do with `Ptr` and `PtrMut` of [std/sys](../rules/19-system-layer.md), which are plain addresses for system code.
+All of them are safe: the compiler or the running program stops every wrong use. They have nothing to do with `Ptr` and `PtrMut` of [std/sys](../rules/README.md#system-layer), which are plain addresses for system code.
 
 The single-task types are not `Send`: the compiler refuses to let them cross into another task ([13](https://github.com/tsootr/book/blob/main/13-concurrency.md#send)).
 
@@ -77,7 +77,7 @@ println("{a.count()} {a.len()} {b.len()}");
 
 ### Reading the value inside
 
-`SinglePtr<T>`, `SharedPtr<T>` and `SyncSharedPtr<T>` are accepted wherever a `T` is only read, so the value inside needs no extra step ([memory](../rules/20-life-of-a-value.md#reading-through-singleptr-sharedptr-and-syncsharedptr)):
+`SinglePtr<T>`, `SharedPtr<T>` and `SyncSharedPtr<T>` are accepted wherever a `T` is only read, so the value inside needs no extra step ([memory](../rules/README.md#life-of-a-value--reading-through-singleptr-sharedptr-and-syncsharedptr)):
 
 ```tsootr
 fn total(xs: List<Int>) -> Int => xs.sum();
@@ -251,7 +251,7 @@ Code that shares state between tasks is tested with `@deterministic` tests, whic
 
 - [task](task.md) for tasks, scopes and channels.
 - [06](https://github.com/tsootr/book/blob/main/06-memory.md#shared-ownership) and [13](https://github.com/tsootr/book/blob/main/13-concurrency.md#shared-state) for when sharing is needed at all.
-- [concurrency](../rules/09-tasks.md#send) for which types can cross into another task.
+- [concurrency](../rules/README.md#tasks--send) for which types can cross into another task.
 
 ## Design rationale
 

@@ -30,7 +30,7 @@ Guide: [07 — Iteration and iterators](https://github.com/tsootr/book/blob/main
 
 ## Adapters (lazy, return a new iterator)
 
-Every method below is available on every `Iterator`. An adapter runs its closure later, so the closure can't change the variables around it. In a chain that is used up in place, it can read them without a copy ([closures in a chain](../rules/04-functions.md#closures-in-a-chain)).
+Every method below is available on every `Iterator`. An adapter runs its closure later, so the closure can't change the variables around it. In a chain that is used up in place, it can read them without a copy ([closures in a chain](../rules/README.md#functions--closures-in-a-chain)).
 
 | Signature | Description |
 |---|---|

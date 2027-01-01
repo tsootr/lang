@@ -91,7 +91,7 @@ Error types are shown as declarations with their `@{ msg: … }` attributes ([08
 
 ## Stability
 
-The prelude and `std/sync` belong to [the core](../rules/30-versions.md#the-core) of the language, which is frozen. All other modules can still change with every version. The [change log](../../CHANGELOG.md) lists each change, under *Standard library*.
+The prelude and `std/sync` belong to [the core](../rules/README.md#versions--the-core) of the language, which is frozen. All other modules can still change with every version. The [change log](../../CHANGELOG.md) lists each change, under *Standard library*.
 
 ## Tests
 

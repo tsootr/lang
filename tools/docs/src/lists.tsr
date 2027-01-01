@@ -1,0 +1,104 @@
+import std/fs;
+import std/fs.{Path};
+
+/// The line of a list that leads to an entry: `- [R0312](R0312.md) A title`.
+pub fn line_of(e: Entry) -> Str => "- [{e.id}]({e.id}.md) {e.title}";
+
+/// The number in a line that leads to an entry with its title.
+pub fn leads_to(l: Line) -> Option<Str> {
+    if l.code { return none; }
+    val (id, rest) = try (try l.text.strip_prefix("- [")).split_once("](");
+    if numbers(id) == [id] && rest.starts_with("{id}.md) ") { some(id) } else { none }
+}
+
+/// The topic of each entry in the list of a folder. A topic is a heading, such as
+/// `### Memory / Copies`.
+pub fn listed(list: Page) -> List<(Str, Str)> {
+    mut topic = "";
+    mut out: List<(Str, Str)> = [];
+    for l in list.lines {
+        if heading(l) is some(h) { topic = h; }
+        if leads_to(l) is some(id) { out.push((id, topic.copy())); }
+    }
+    out
+}
+
+/// Brings the lists of a folder up to date: new titles, entries that are new, gone or
+/// have another topic. The order of the others stays as it was written. Returns the entries
+/// whose topic isn't a heading.
+pub fn write_lists(root: Path, kind: Kind, entries: Map<Str, Entry>) -> List<Entry>
+    fails Error
+    with  Fs
+{
+    val path = root / "lang/docs" / kind.folder / "README.md";
+    if !fs.exists(path) { return []; }
+    val list = try Page.read(path);
+    mut left: List<Entry> = entries
+        .values()
+        .filter(fn(e) => e.id.starts_with(kind.letter))
+        .map(fn(e) => e.copy())
+        .collect();
+    mut topic = "";
+    mut out: List<Str> = [];
+    for l in list.lines {
+        if heading(l) is some(h) {
+            add_rest(topic, &left, &out);
+            topic = h;
+        }
+        if leads_to(l) is some(id) {
+            val at = left.position(fn(e) => e.id == id && e.field("Topic") == topic) ?? continue;
+            out.push(line_of(left.remove(at)));
+        } else {
+            out.push(l.text.copy());
+        }
+    }
+    add_rest(topic, &left, &out);
+    try write_new(path, "{out.join("\n")}\n");
+    for e in entries.values() {
+        if !e.id.starts_with(kind.letter) { continue; }
+        val page = try Page.read(e.file);
+        val lines = page.lines.map(
+            fn(l) => match leads_to(l).and_then(fn(id) => entries.get(id)) {
+                some(to) => line_of(to),
+                none => l.text.copy(),
+            },
+        );
+        try write_new(e.file, "{lines.join("\n")}\n");
+    }
+    left
+}
+
+/// The source file with all pages, from which `tsootr explain` prints them.
+pub fn source_of(entries: Map<Str, Entry>) -> Str {
+    mut out = "/// All pages with a number. `docs lists` writes this file.\npub val PAGES: List<(Str, Str)> = [\n";
+    for kind in kinds() {
+        val ids = entries.keys().filter(fn(id) => id.starts_with(kind.letter)).collect();
+        for id in ids.sorted() {
+            out.push_str("    (\"{id}\", comptime.embed_file(\"docs/{kind.folder}/{id}.md\")),\n");
+        }
+    }
+    out.push_str("];\n");
+    out
+}
+
+/// Where that file is.
+pub val SOURCE: Str = "lang/src/commands/pages.tsr";
+
+/// Puts the entries of a topic that the list doesn't have yet at its end.
+fn add_rest(topic: Str, mut left: List<Entry>, mut out: List<Str>) -> () {
+    mut ends = 0;
+    while out.last() == some("") {
+        _ = out.pop();
+        ends += 1;
+    }
+    while left.position(fn(e) => e.field("Topic") == topic) is some(at) {
+        if !(out.last() ?? "").starts_with("- [") { out.push(""); }
+        out.push(line_of(left.remove(at)));
+    }
+    for _ in 0..ends { out.push(""); }
+}
+
+/// Writes a file, unless it has this text already.
+pub fn write_new(path: Path, text: Str) -> () fails Error with Fs {
+    if (try fs.read_to_str(path)) != text { try fs.write_str(path, text); }
+}

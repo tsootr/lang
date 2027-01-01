@@ -166,7 +166,7 @@ For prompts, tables and progress bars in admin commands, see [term](term.md). Fo
 
 ## Exit codes
 
-`cli.parse_or_exit` exits with code 2 for a usage error, distinct from code 1 (`main` failed) ([runtime](../rules/28-runtime.md#the-end-of-a-program)). Scripts that call an admin command can tell "wrong arguments" from "the operation failed".
+`cli.parse_or_exit` exits with code 2 for a usage error, distinct from code 1 (`main` failed) ([runtime](../rules/README.md#runtime--the-end-of-a-program)). Scripts that call an admin command can tell "wrong arguments" from "the operation failed".
 
 ## Errors
 

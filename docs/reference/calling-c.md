@@ -1,6 +1,6 @@
 # Calling C
 
-How a package uses a C library. This page explains the rules and shows one example for each idea. The exact rules are in [calling C](../rules/25-calling-c.md) (`R25xx`), and the types for text and objects of C in [std/interop](../std/interop.md). [Chapter 18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#when-c-is-still-needed) of the book says when this is the right choice.
+How a package uses a C library. This page explains the rules and shows one example for each idea. The exact rules are in [calling C](../rules/README.md#calling-c), and the types for text and objects of C in [std/interop](../std/interop.md). [Chapter 18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#when-c-is-still-needed) of the book says when this is the right choice.
 
 ## Declaring a function
 

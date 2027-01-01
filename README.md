@@ -9,7 +9,8 @@ The compiler is at its beginning. It reads every form of the language, and goes 
 | [src/](src/main.tsr) | the compiler. `main.tsr` begins with a map of it, and each module with a chapter |
 | [std/](std/README.md) | the sources of the standard library |
 | [docs/std/](docs/std/README.md) | a page for each module of it |
-| [docs/rules/](docs/rules/README.md) | every rule of the language, with a number |
+| [docs/conventions.md](docs/conventions.md) | how these documents are written, and what of them is binding |
+| [docs/rules/](docs/rules/README.md) | every rule of the language, each on a page with examples |
 | [docs/errors/](docs/errors/README.md) | every error code, with the rules behind it |
 | [docs/reference/](docs/reference/README.md) | the explanation of the rules, with examples and tables |
 | [tools/docs/](tools/docs/) | the program that checks these documents |
@@ -49,7 +50,7 @@ A chapter says what a module is for, and how it is extended. A comment says why,
 
 The example is the lint `unread-variable`.
 
-1. **The rule** gets a number and an entry in `docs/rules` ([R2946](docs/rules/29-tool.md#r2946-what-unread-variable-reports)), and its test in the repository [tests](https://github.com/tsootr/tests). An error also needs an entry in `docs/errors`.
+1. **The rule** gets a number and a page in `docs/rules` ([R2946](docs/rules/R2946.md)), with examples that are its tests. An error also needs a page in `docs/errors`. The [conventions](docs/conventions.md) say how a page is written.
 2. **The pass** is a function in a file of its own ([unread.tsr](src/rules/unread.tsr)). It reads the typed tree and returns what it found. Its comment names the rule.
 3. **The list** in [rules.tsr](src/rules/rules.tsr) gets its name.
 4. **The comparison** gets a program that breaks the rule in every way you can think of, and that comes close without breaking it.
@@ -58,7 +59,7 @@ The example is the lint `unread-variable`.
 
 The example is `while`.
 
-1. **The rules**, as above, and the [grammar](docs/reference/grammar.md) ([R0252](docs/rules/02-expressions.md#r0252-while-tests-before-each-pass) and [R0254](docs/rules/02-expressions.md#r0254-for-and-while-have-the-value-)).
+1. **The rules**, as above, and the [grammar](docs/reference/grammar.md) ([R0252](docs/rules/R0252.md) and [R0254](docs/rules/R0254.md)).
 2. **The syntax:** its words in [token.tsr](src/syntax/token.tsr), its node in [node.tsr](src/syntax/node.tsr), and how it is read in the file beside it with similar forms, here [control.tsr](src/syntax/control.tsr). A form that contains itself is read through `nested`, so that its depth has a limit. `tsootr fmt` needs to know its layout: a row in `shape` of [layout.tsr](src/fmt/layout.tsr).
 3. **The two variants:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view_expressions.tsr](src/syntax/view_expressions.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr).
 4. **The errors of the compiler** now name every place that has to decide something: its type in `check`, its parts in `typed.tsr`, and its steps in `lower`. A form that SIR can already say needs nothing after that. `while` is made of blocks, so `lir` and `x64` didn't change, and in `own` only the words of an error.

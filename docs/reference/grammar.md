@@ -1,6 +1,6 @@
 # Grammar
 
-Every form of the language, in EBNF. What a form means is in the [rules](../rules/README.md). How its text is read, and what happens where it could mean two things, is in [the rules of the grammar](../rules/27-grammar.md) (`R27xx`).
+Every form of the language, in EBNF. What a form means is in the [rules](../rules/README.md). How its text is read, and what happens where it could mean two things, is in [the rules of the grammar](../rules/README.md#grammar).
 
 `X?` is optional, `X*` stands for zero or more, `X+` for one or more, `( )` is a group, `|` separates alternatives, and `'tok'` is written as it stands. `sep(X, S)` means `X (S X)* S?`. A line break is a space (R2702).
 

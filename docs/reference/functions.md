@@ -1,6 +1,6 @@
 # Functions and closures
 
-Declarations, arguments and closures. This page explains the rules and shows one example for each idea. The exact rules are in [functions and closures](../rules/04-functions.md) (`R04xx`). To learn the subject from the beginning, read [chapter 4](https://github.com/tsootr/book/blob/main/04-functions.md) of the book. What `mut` and `own` mean is in [memory](memory.md#parameter-conventions).
+Declarations, arguments and closures. This page explains the rules and shows one example for each idea. The exact rules are in [functions and closures](../rules/README.md#functions). To learn the subject from the beginning, read [chapter 4](https://github.com/tsootr/book/blob/main/04-functions.md) of the book. What `mut` and `own` mean is in [memory](memory.md#parameter-conventions).
 
 ## Declarations
 

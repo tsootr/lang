@@ -1,6 +1,6 @@
 # The tool `tsootr`
 
-One program is the compiler, the build system, the formatter and the test runner. This page lists its commands. The exact rules are in [the tool](../rules/29-tool.md) (`R29xx`).
+One program is the compiler, the build system, the formatter and the test runner. This page lists its commands. The exact rules are in [the tool](../rules/README.md#the-tool).
 
 ## Commands
 
@@ -13,7 +13,7 @@ One program is the compiler, the build system, the formatter and the test runner
 | `tsootr test [filter]` | runs the tests whose name contains `filter` (R2447) |
 | `tsootr test --docs [paths]` | tests the examples in documentation, of `docs/` and `examples/` without a path (R2926) |
 | `tsootr fmt [paths] [--check]` | formats files (R2928) |
-| `tsootr explain <code>` | explains an error |
+| `tsootr explain <number>` | prints the page of an error or a rule |
 | `tsootr expand <file>` | shows the code that derives generate |
 | `tsootr audit --system [path] [--std]` | lists the system code of a package and its dependencies (R2931) |
 | `tsootr audit --caps [path]` | lists the capabilities of a program (R2937) |

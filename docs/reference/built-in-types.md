@@ -1,6 +1,6 @@
 # Built-in types
 
-What is available in every file without an import. This page gives an overview. The exact rules are in [built-in types](../rules/22-built-in-types.md) (`R22xx`), and the methods of each type in the [standard library](../std/README.md).
+What is available in every file without an import. This page gives an overview. The exact rules are in [built-in types](../rules/README.md#built-in-types), and the methods of each type in the [standard library](../std/README.md).
 
 ## Overview
 

@@ -1,6 +1,6 @@
 # Memory
 
-How Tsootr knows who owns a value, who may use it, and when it is destroyed. This page explains the rules and shows one example for each idea. The exact rules are in [owning and borrowing](../rules/03-memory.md) (`R03xx`) and [the life of a value](../rules/20-life-of-a-value.md) (`R20xx`). To learn the subject from the beginning, read [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md) of the book. How the runtime gets memory is in [runtime](runtime.md).
+How Tsootr knows who owns a value, who may use it, and when it is destroyed. This page explains the rules and shows one example for each idea. The exact rules are in [owning and borrowing](../rules/README.md#memory) and [the life of a value](../rules/README.md#life-of-a-value). To learn the subject from the beginning, read [chapter 6](https://github.com/tsootr/book/blob/main/06-memory.md) of the book. How the runtime gets memory is in [runtime](runtime.md).
 
 ## Values
 

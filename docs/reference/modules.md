@@ -1,6 +1,6 @@
 # Modules and packages
 
-How code is divided, and what each part sees of the others. This page explains the rules and shows one example for each idea. The exact rules are in [modules and packages](../rules/12-modules.md) (`R12xx`). To learn the subject from the beginning, read [chapter 10](https://github.com/tsootr/book/blob/main/10-modules-and-packages.md) of the book.
+How code is divided, and what each part sees of the others. This page explains the rules and shows one example for each idea. The exact rules are in [modules and packages](../rules/README.md#modules). To learn the subject from the beginning, read [chapter 10](https://github.com/tsootr/book/blob/main/10-modules-and-packages.md) of the book.
 
 ## Modules
 

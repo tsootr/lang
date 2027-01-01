@@ -1,6 +1,6 @@
 # Vector instructions: `std/simd`
 
-> **Not frozen.** This module doesn't belong to [the core](../rules/30-versions.md#the-core), and can change with every version.
+> **Not frozen.** This module doesn't belong to [the core](../rules/README.md#versions--the-core), and can change with every version.
 
 Modern processors have instructions that work on several numbers at once: one addition instruction can add 8 pairs of 32-bit floats, or compare 32 bytes with 32 others. This is called SIMD ("single instruction, multiple data"). Code that processes large amounts of bytes or numbers (searching a buffer, checksums, image filters, statistics) can run several times faster with it.
 
