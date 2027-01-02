@@ -1,0 +1,179 @@
+// Lanes in turns, against single values. The program runs itself once for each level of processors, and
+// every level has to give the same.
+import std/os/env;
+import std/process.{Command, Programs};
+import std/simd.{Lane, Simd, U8x16};
+
+/// Values that are all different for bytes up to 256 of them.
+fn values<T: Lane>(n: Int) -> List<T> => List.from_fn(
+    n,
+    fn(i) => T.of_raw(UInt(i + 1) *% 0x9E37_79B9_7F4A_7C15 >> 64 - T.SIZE * 8),
+);
+
+/// Checks each lane of a channel: they are `step` values apart.
+fn check<T: Lane, comptime N: Int>(
+    name: Str,
+    v: Simd<T, N>,
+    all: List<T>,
+    first: Int,
+    step: Int,
+) -> () {
+    for i in 0..N {
+        if v.lane(i).raw() != all[first + i * step].raw() {
+            panic("{name}, {N} x {T.NAME}, lane {i}: {v:?}");
+        }
+    }
+}
+
+/// Checks that only the values from `at` on changed, and became those of `wanted`.
+fn check_list<T: Lane>(name: Str, all: List<T>, wanted: List<T>, at: Int, count: Int) -> () {
+    for i in 0..all.len() {
+        val x = if i >= at && i < at + count { wanted[i].raw() } else { T.of_raw(7).raw() };
+        if all[i].raw() != x { panic("{name} at {at}, {T.NAME}: value {i} is {all[i]:?}"); }
+    }
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn two<T: Lane, comptime N: Int>(all: List<T>, at: Int) -> () {
+    val (a, b) = Simd<T, N>.load_deinterleave2(all, at);
+    check("load 2, 0", a, all, first: at, step: 2);
+    check("load 2, 1", b, all, first: at + 1, step: 2);
+    val (x, y) = a.interleave(b);
+    check("interleave 0", x, all, first: at, step: 1);
+    check("interleave 1", y, all, first: at + N, step: 1);
+    val (c, d) = x.deinterleave(y);
+    assert(c == a && d == b, "deinterleave");
+    mut out = List.filled(T.of_raw(7), all.len());
+    Simd.store_interleave2((a, b), &out, at);
+    check_list("store 2", out, all, at, count: N * 2);
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn three<T: Lane, comptime N: Int>(all: List<T>, at: Int) -> () {
+    val (a, b, c) = Simd<T, N>.load_deinterleave3(all, at);
+    check("load 3, 0", a, all, first: at, step: 3);
+    check("load 3, 1", b, all, first: at + 1, step: 3);
+    check("load 3, 2", c, all, first: at + 2, step: 3);
+    mut out = List.filled(T.of_raw(7), all.len());
+    Simd.store_interleave3((a, b, c), &out, at);
+    check_list("store 3", out, all, at, count: N * 3);
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn four<T: Lane, comptime N: Int>(all: List<T>, at: Int) -> () {
+    val (a, b, c, d) = Simd<T, N>.load_deinterleave4(all, at);
+    check("load 4, 0", a, all, first: at, step: 4);
+    check("load 4, 1", b, all, first: at + 1, step: 4);
+    check("load 4, 2", c, all, first: at + 2, step: 4);
+    check("load 4, 3", d, all, first: at + 3, step: 4);
+    mut out = List.filled(T.of_raw(7), all.len());
+    Simd.store_interleave4((a, b, c, d), &out, at);
+    check_list("store 4", out, all, at, count: N * 4);
+}
+
+/// Bytes at the end of a builder that has some already.
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn appended<comptime N: Int>(all: List<UInt8>) -> () {
+    val bytes = Bytes.from(all.copy());
+    mut out = BytesBuilder.new();
+    out.write_byte(1);
+    val (a, b) = Simd<UInt8, N>.load_deinterleave2(bytes, 0);
+    Simd.append_interleave2((a, b), &out);
+    val (c, d, e) = Simd<UInt8, N>.load_deinterleave3(bytes, 0);
+    Simd.append_interleave3((c, d, e), &out);
+    val (f, g, h, i) = Simd<UInt8, N>.load_deinterleave4(bytes, 0);
+    Simd.append_interleave4((f, g, h, i), &out);
+    val found = out.finish();
+    assert(found.len() == N * 9 + 1 && found[0] == 1);
+    for n in 0..N * 2 { assert(found[1 + n] == all[n], "append 2"); }
+    for n in 0..N * 3 { assert(found[1 + N * 2 + n] == all[n], "append 3"); }
+    for n in 0..N * 4 { assert(found[1 + N * 5 + n] == all[n], "append 4"); }
+}
+
+/// Each function at the start, somewhere, and at the end of a list.
+fn all_of<T: Lane, comptime N: Int>() -> () {
+    for more in [0, 1, 5] {
+        two<T, N>(values(N * 2 + more), more);
+        three<T, N>(values(N * 3 + more), more);
+        four<T, N>(values(N * 4 + more), more);
+        two<T, N>(values(N * 2 + more), 0);
+        three<T, N>(values(N * 3 + more), 0);
+        four<T, N>(values(N * 4 + more), 0);
+    }
+}
+
+fn panic_of(f: fn() -> ()) -> Str => match isolate(f) {
+    ok(_) => "no panic",
+    err(e) => "{e}",
+};
+
+fn all() -> () with Stdio {
+    all_of<UInt8, 2>();
+    all_of<UInt8, 8>();
+    all_of<UInt8, 16>();
+    all_of<UInt8, 32>();
+    all_of<UInt8, 64>();
+    all_of<Int8, 16>();
+    all_of<Int8, 32>();
+    println("8 bits: fine");
+    all_of<UInt16, 4>();
+    all_of<UInt16, 8>();
+    all_of<UInt16, 16>();
+    all_of<UInt16, 32>();
+    all_of<Int16, 8>();
+    all_of<Int16, 16>();
+    println("16 bits: fine");
+    all_of<UInt32, 2>();
+    all_of<UInt32, 4>();
+    all_of<UInt32, 8>();
+    all_of<UInt32, 16>();
+    all_of<Int32, 8>();
+    all_of<Float32, 4>();
+    all_of<Float32, 8>();
+    println("32 bits: fine");
+    all_of<UInt, 2>();
+    all_of<UInt, 4>();
+    all_of<UInt, 8>();
+    all_of<Int, 4>();
+    all_of<Float, 2>();
+    all_of<Float, 4>();
+    println("64 bits: fine");
+    val bytes = values<UInt8>(256);
+    appended<8>(bytes);
+    appended<16>(bytes);
+    appended<32>(bytes);
+    appended<64>(bytes);
+    println("bytes at the end of others: fine");
+    // One value is missing, at the end and at the start.
+    val few = values<UInt8>(47);
+    println(panic_of(fn() { _ = Simd<UInt8, 16>.load_deinterleave3(few, 0); }));
+    println(panic_of(fn() { _ = Simd<UInt8, 16>.load_deinterleave2(few, 16); }));
+    println(panic_of(fn() { _ = Simd<UInt8, 16>.load_deinterleave4(bytes, -1); }));
+    println(panic_of(fn() {
+        val v = U8x16.splat(9);
+        mut out = values<UInt8>(47);
+        Simd.store_interleave3((v.copy(), v.copy(), v), &out, at: 0);
+    }));
+    val v = U8x16.splat(9);
+    mut small = [UInt8(7); 64];
+    Simd.store_interleave4((v.copy(), v.copy(), v.copy(), v), &small, at: 0);
+    println(small.iter().all(fn(x) => x == 9));
+}
+
+/// What this program writes with a value of `TSOOTR_CPU`.
+fn with_cpu(name: Str) -> Str with Env, Programs {
+    val out = Command.new("/proc/self/exe").env("TSOOTR_CPU", name).output() catch {
+        .Failed(_, code, _, stderr) => return "{code}: {stderr.lines()[0]}",
+        e => panic("{e}"),
+    };
+    Str.from_utf8_lossy(out.stdout)
+}
+
+fn main() -> () with Stdio, Env, Programs {
+    all();
+    if env.var("TSOOTR_CPU").is_some() { return; }
+    val usual = with_cpu("baseline");
+    for level in ["x86-64-v2", "x86-64-v3"] {
+        println("{level}: {if with_cpu(level) == usual { "the same" } else { "different" }}");
+    }
+}

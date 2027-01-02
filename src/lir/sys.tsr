@@ -354,6 +354,17 @@ impl Translator {
                     );
                     return some(.Nothing);
                 }
+                ("vector_at_steps", [_, .Word(from)]) => {
+                    val there = Address { base: .Word(from), offset: 0 };
+                    try self.check_steps(all, there, lengths[0] * 16, layout.size, READS, at);
+                    return some(.At(self.load_steps(there, lengths[0] * 16, layout)));
+                }
+                ("vector_to_steps", [_, .Word(to), .At(from)]) => {
+                    val there = Address { base: .Word(to), offset: 0 };
+                    try self.check_steps(all, there, lengths[0] * 16, layout.size, WRITES, at);
+                    self.store_steps(there, lengths[0] * 16, from, layout.size);
+                    return some(.Nothing);
+                }
                 ("vector_from", [.Word(x)]) => {
                     val to = self.new_slot(layout);
                     val half = self.pair(x, x);
@@ -615,6 +626,24 @@ impl Translator {
         self.run(all, .CheckedAccess, [to, size, what], some(at))
     }
 
+    /// The same for a vector of `size` bytes, each 16 of them `step` bytes after the last ones.
+    fn check_steps(
+        mut self,
+        all: Collected,
+        there: Address,
+        step: Int,
+        size: Int,
+        how: Int,
+        at: Span,
+    ) -> Option<()> {
+        if !self.now.is_checked { return some(()); }
+        for n in 0..size / 16 {
+            val (to, count) = (self.address_word(there.plus(step * n)), self.number(16));
+            try self.check_access(all, to, count, how, at);
+        }
+        some(())
+    }
+
     /// Runs code that changes the stack, and gives its result.
     fn fixed_call(mut self, which: Fixed, arguments: List<Id<Word>>) -> Id<Word> {
         val to = self.new_word(.Whole);
@@ -669,6 +698,38 @@ impl Translator {
         for n in 0..size / piece {
             val w = self.load_vector(from.plus(piece * n), piece);
             self.store_vector(to.plus(piece * n), w, piece);
+        }
+    }
+
+    /// `vector_at_steps`: 16 bytes after every `step` bytes.
+    fn load_steps(mut self, from: Address, step: Int, layout: Layout) -> Address {
+        val to = self.new_slot(layout);
+        val piece = self.piece(layout.size);
+        for n in 0..layout.size / piece {
+            val first = self.load_vector(from.plus(step * n * piece / 16), 16);
+            val w = if piece == 32 {
+                val second = self.load_vector(from.plus(step * (2 * n + 1)), 16);
+                self.both(first, second)
+            } else {
+                first
+            };
+            self.store_vector(to.plus(piece * n), w, piece);
+        }
+        to
+    }
+
+    /// `vector_to_steps`: the reverse, for a vector with `size` bytes.
+    fn store_steps(mut self, to: Address, step: Int, from: Address, size: Int) -> () {
+        val piece = self.piece(size);
+        for n in 0..size / piece {
+            val w = self.load_vector(from.plus(piece * n), piece);
+            // The lower half of a register with 32 bytes can be stored alone.
+            self.store_vector(to.plus(step * n * piece / 16), w, piece: 16);
+            if piece == 32 {
+                // VPERMQ: the upper half
+                val upper = self.vector_word(34, [w], .Wide, part: 0xEE);
+                self.store_vector(to.plus(step * (2 * n + 1)), upper, piece: 16);
+            }
         }
     }
 

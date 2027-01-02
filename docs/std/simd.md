@@ -35,7 +35,7 @@ Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-wr
 
 1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
 2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
-3. `dot_pairs`, `dot_quads`, `mul_high` and `average`. Later: `interleave` and the functions for pixels, and the functions only for floats.
+3. `dot_pairs`, `dot_quads`, `mul_high` and `average`; `interleave` and the functions for pixels. Later: the functions only for floats.
 
 ## The `Simd` type
 
@@ -237,9 +237,6 @@ println(data.lookup(U8x16.splat(7)).max());        // no letter is less than 16
 | `fn min(self) -> T`, `fn max(self) -> T` | the smallest or largest lane. As for single numbers, a `NAN` loses |
 | `fn shuffle(self, comptime idx: [Int; N]) -> Simd<T, N>` | lane `i` of the result is lane `idx[i]` of `self`; `idx` is a compile-time parameter ([04](https://github.com/tsootr/book/blob/main/04-functions.md#compile-time-parameters)), which lets the compiler pick the cheapest instruction. A lane can be there several times or not at all. An index that isn't a lane is an error during compilation (E1302). For indices computed at run time, use `permute` |
 | `fn reverse(self) -> Simd<T, N>` | the lanes in reverse order |
-| `fn interleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>)` | `(a0, b0, a1, b1, …)` split into two vectors; `deinterleave` does the reverse |
-| `Simd.load_deinterleave3(src: S, at: Int) -> (Simd<T, N>, Simd<T, N>, Simd<T, N>)` | reads `3 × N` values stored as `r0, g0, b0, r1, …` into one vector per channel: RGB pixels. Also `load_deinterleave2` and `load_deinterleave4` (RGBA) |
-| `fn store_interleave3(v: (Simd<T, N>, Simd<T, N>, Simd<T, N>), mut dst: List<T>, at: Int) -> ()` | the reverse; also `store_interleave2`, `store_interleave4`, and `append_interleave3` into a `BytesBuilder` |
 
 ```tsootr
 val v = U32x4.from_array([10, 20, 30, 40]);
@@ -251,6 +248,49 @@ println(v.permute(Simd.from_array([3, 0, 9, 1])).to_array());        // there is
 // [40, 30, 20, 10]
 // [40, 10, 0, 20]
 ```
+
+## Interleaving and pixels
+
+An image in memory has the channels of each pixel side by side: `r0, g0, b0, r1, g1, b1, …`. A filter computes with one vector per channel. These functions change between the two orders:
+
+| Signature | Description |
+|---|---|
+| `fn interleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>)` | the lanes of both in turns: `a0, b0, a1, b1, …`. The first vector has the first `N` of them, and the second one the others |
+| `fn deinterleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>)` | the reverse: of the lanes of `self` and then `b`, those with even numbers, and those with odd ones |
+| `Simd.load_deinterleave3(src: S, at: Int) -> (Simd<T, N>, Simd<T, N>, Simd<T, N>)` | reads `3 * N` values from index `at` on, such as RGB pixels, into one vector per channel. `src` is the same as for `load` |
+| `Simd.store_interleave3(v: (Simd<T, N>, Simd<T, N>, Simd<T, N>), mut dst: D, at: Int) -> ()` | the reverse: writes `3 * N` values. `dst` is the same as for `store` |
+| `Simd.append_interleave3(v: (Simd<T, N>, Simd<T, N>, Simd<T, N>), mut out: BytesBuilder) -> ()` | for `T = Byte`: appends them instead |
+
+The last three also exist for two channels, such as the left and the right side of sound (`load_deinterleave2`, `store_interleave2`, `append_interleave2`), and for four, such as RGBA (`load_deinterleave4`, `store_interleave4`, `append_interleave4`).
+
+They work with every type of lane. If a part of the values would be out of bounds, `load_…` and `store_…` panic, and nothing is written. So a loop ends before the last pixels that don't fill the vectors, and these follow one by one:
+
+```tsootr
+/// Changes the order of the channels from RGB to BGR.
+fn to_bgr(rgb: Bytes) -> Bytes {
+    mut out = BytesBuilder.new();
+    val full = rgb.len() - rgb.len() % 48;        // 16 pixels at a time
+    for at in (0..full).step_by(48) {
+        val (r, g, b): (U8x16, U8x16, U8x16) = Simd.load_deinterleave3(rgb, at);
+        Simd.append_interleave3((b, g, r), &out);
+    }
+    for at in (full..rgb.len()).step_by(3) {        // the last, shorter part
+        for channel in [2, 1, 0] { out.write_byte(rgb[at + channel]); }
+    }
+    out.finish()
+}
+
+val pixels = Bytes.from("rgb".repeat(15) + "RGB" + "xyz");
+println(Str.from_utf8_lossy(to_bgr(pixels)).skip(42));
+
+val (low, high) = U32x4.from_array([1, 2, 3, 4]).interleave(U32x4.from_array([10, 20, 30, 40]));
+println("{low.to_array()} {high.to_array()}");
+// Output:
+// bgrBGRzyx
+// [1, 10, 2, 20] [3, 30, 4, 40]
+```
+
+`interleave` and `deinterleave`, and the functions for two and four channels, use instructions on every processor. Three channels need table lookup for lanes of 8 and 16 bits. So for these, use `@multiversion` with `x86-64-v2` at least; without it, they are a loop over the lanes.
 
 ## Processor levels and `@multiversion`
 

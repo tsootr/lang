@@ -1,0 +1,321 @@
+//! Lanes in turns: two vectors as one sequence, and images with the channels of a pixel side by side.
+
+import std/sys.{bits_of, vector_at_steps, vector_half, vector_to, vector_to_steps};
+
+/// The lanes of both in turns: the first half of them, or the second one if `half` is 1.
+fn in_turns<T: Lane, comptime N: Int>(comptime half: Int, a: [T; N], b: [T; N]) -> [T; N] {
+    if T.SIZE * N == 16 {
+        if half == 0 { return two_as(MIX_LOW, T.SIZE, a, b); }
+        return two_as(MIX_HIGH, T.SIZE, a, b);
+    }
+    // Safety: the callers know that these are vectors. Every 16 bytes have the lanes for 16 bytes of
+    // the result now.
+    val (x, y): ([T; N], [T; N]) = @system { (vector_half(half, a), vector_half(half, b)) };
+    two_as(MIX_LOW, T.SIZE, x, y)
+}
+
+/// The lanes of `a` and then `b` with even numbers, or those with odd ones if `odd` is 1.
+fn every_second<T: Lane, comptime N: Int>(comptime odd: Int, a: [T; N], b: [T; N]) -> [T; N] {
+    if T.SIZE == 8 {
+        if odd == 0 { return packed(MIX_LOW, AS_64, a, b); }
+        return packed(MIX_HIGH, AS_64, a, b);
+    }
+    if T.SIZE == 4 {
+        if odd == 0 { return packed(EVEN, AS_64, a, b); }
+        val half = words(32);
+        return packed(EVEN, AS_64, two_as(DOWN, AS_64, a, half), two_as(DOWN, AS_64, b, half));
+    }
+    if T.SIZE == 2 {
+        if odd == 0 { return packed(STOP_HALF, AS_32, signed_halves(a), signed_halves(b)); }
+        // As numbers with a sign, all of them fit.
+        val half = words(16);
+        val (x, y) = (two_as(DOWN_SIGNED, AS_32, a, half), two_as(DOWN_SIGNED, AS_32, b, half));
+        return packed(STOP_HALF, AS_32, x, y);
+    }
+    if odd == 0 {
+        val low = words(0x00FF_00FF_00FF_00FF);
+        return packed(STOP_HALF_NO_SIGN, AS_16, two(AND, a, low), two(AND, b, low));
+    }
+    val eight = words(8);
+    packed(STOP_HALF_NO_SIGN, AS_16, two_as(DOWN, AS_16, a, eight), two_as(DOWN, AS_16, b, eight))
+}
+
+// Three channels. In 48 bytes, a channel has one lane at each place of 16 bytes, because 3 and the
+// number of these places have no common divisor. So masks bring all its lanes into 16 bytes, and
+// then they only need another order.
+
+/// Whether the processor can do that.
+fn can_take_thirds<T: Lane, comptime N: Int>() -> Bool => is_fast<T, N>()
+    && (T.SIZE >= 4 || can_look());
+
+/// The bytes of a channel in the 16 bytes with the number `part` of 48.
+fn bytes_of_channel(size: Int, part: Int, channel: Int) -> [UInt8; 64] => each(
+    fn(i) => if (part * 16 + i % 16) / size % 3 == channel { 0xFF } else { 0 },
+);
+
+/// Where the lanes of a channel are after the masks. Every 16 bytes have `n` lanes. Shorter vectors
+/// never use it, but `shuffle` wants lanes for them, too.
+fn places_of_channel<comptime N: Int>(n: Int, channel: Int) -> [Int; N] => each(
+    fn(i) => (i / n * n + (i % n * 3 + channel) % n) % N,
+);
+
+/// The reverse: which lane of the channel belongs to each place.
+fn lanes_for_places<comptime N: Int>(n: Int, channel: Int) -> [Int; N] => each(fn(i) {
+    mut lane = 0;
+    while (lane * 3 + channel) % n != i % n { lane += 1; }
+    (i / n * n + lane) % N
+});
+
+/// The bits of `v` in the lanes of a channel.
+fn only<T: Lane, comptime N: Int>(comptime part: Int, comptime channel: Int, v: [T; N]) -> [
+    T; N
+] => two(AND, v, constant<T, N>(comptime bytes_of_channel(T.SIZE, part, channel)));
+
+/// A channel of pixels. `a` has the first 16 bytes of every 48, and then `b` and `c`.
+fn channel_of<T: Lane, comptime N: Int>(
+    comptime channel: Int,
+    a: [T; N],
+    b: [T; N],
+    c: [T; N],
+) -> Simd<T, N> {
+    val all = Simd {
+        lanes: two(OR, only(0, channel, a), two(OR, only(1, channel, b), only(2, channel, c))),
+    };
+    all.shuffle(comptime places_of_channel<N>(T.EACH, channel))
+}
+
+/// Writes pixels with three channels.
+///
+/// Safety: the memory at `to` has room for three vectors, and `can_take_thirds`.
+@system
+fn put_thirds<T: Lane, comptime N: Int>(
+    to: UInt,
+    first: Simd<T, N>,
+    second: Simd<T, N>,
+    third: Simd<T, N>,
+) -> () {
+    val a = first.shuffle(comptime lanes_for_places<N>(T.EACH, 0));
+    val b = second.shuffle(comptime lanes_for_places<N>(T.EACH, 1));
+    val c = third.shuffle(comptime lanes_for_places<N>(T.EACH, 2));
+    // Safety: the caller answers for the memory.
+    @system {
+        vector_to_steps(3, to, mixed_part(0, a.lanes, b.lanes, c.lanes));
+        vector_to_steps(3, to + 16, mixed_part(1, a.lanes, b.lanes, c.lanes));
+        vector_to_steps(3, to + 32, mixed_part(2, a.lanes, b.lanes, c.lanes));
+    }
+}
+
+/// The 16 bytes with the number `part` of 48, from channels whose lanes are at their places.
+fn mixed_part<T: Lane, comptime N: Int>(comptime part: Int, a: [T; N], b: [T; N], c: [T; N]) -> [
+    T; N
+] => two(OR, only(part, 0, a), two(OR, only(part, 1, b), only(part, 2, c)));
+
+/// The lane `i` of both in turns.
+fn turn<T: Lane, comptime N: Int>(a: [T; N], b: [T; N], i: Int) -> T {
+    if i % 2 == 0 { a[i / 2].copy() } else { b[i / 2].copy() }
+}
+
+/// The lane `i` of `a` and then `b`.
+fn one_of<T: Lane, comptime N: Int>(a: [T; N], b: [T; N], i: Int) -> T {
+    if i < N { a[i].copy() } else { b[i - N].copy() }
+}
+
+/// Writes two vectors, one after the other.
+///
+/// Safety: the memory at `to` has room for them, and `is_fast`.
+@system
+fn put_two<T: Lane, comptime N: Int>(to: UInt, a: Simd<T, N>, b: Simd<T, N>) -> () {
+    // Safety: the caller answers for the memory.
+    @system {
+        vector_to(to, a.lanes);
+        vector_to(to + UInt(N * T.SIZE), b.lanes);
+    }
+}
+
+/// Panics unless there are `count` values from `at` on.
+fn check_values(at: Int, count: Int, len: Int) -> () {
+    if at < 0 || at > len - count { no_part(at, count, len); }
+}
+
+impl<T: Lane, comptime N: Int> Simd<T, N> {
+    /// The lanes of both in turns, as two vectors: `a0, b0, a1, b1, …`.
+    fn interleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>) {
+        if is_fast<T, N>() {
+            return (
+                Simd { lanes: in_turns(0, self.lanes, b.lanes) },
+                Simd { lanes: in_turns(1, self.lanes, b.lanes) },
+            );
+        }
+        (
+            Simd { lanes: each(fn(i) => turn(self.lanes, b.lanes, i)) },
+            Simd { lanes: each(fn(i) => turn(self.lanes, b.lanes, N + i)) },
+        )
+    }
+
+    /// Of the lanes of `self` and then `b`, those with even numbers and those with odd ones.
+    fn deinterleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>) {
+        if is_fast<T, N>() {
+            return (
+                Simd { lanes: every_second(0, self.lanes, b.lanes) },
+                Simd { lanes: every_second(1, self.lanes, b.lanes) },
+            );
+        }
+        (
+            Simd { lanes: each(fn(i) => one_of(self.lanes, b.lanes, i * 2)) },
+            Simd { lanes: each(fn(i) => one_of(self.lanes, b.lanes, i * 2 + 1)) },
+        )
+    }
+
+    /// Reads values for two channels in turns, from `at` on; panics if they are out of bounds.
+    fn load_deinterleave2<S: Lanes<T>>(src: S, at: Int) -> (Simd<T, N>, Simd<T, N>) {
+        check_values(at, N * 2, src.lane_count());
+        val (a, b): (Simd<T, N>, Simd<T, N>) = (
+            Simd.read_from(src, at),
+            Simd.read_from(src, at + N),
+        );
+        a.deinterleave(b)
+    }
+
+    /// The same for three channels.
+    fn load_deinterleave3<S: Lanes<T>>(src: S, at: Int) -> (Simd<T, N>, Simd<T, N>, Simd<T, N>) {
+        check_shape<T, N>();
+        check_values(at, N * 3, src.lane_count());
+        if !can_take_thirds<T, N>() {
+            return (
+                Simd { lanes: each(fn(i) => src.lane_at(at + i * 3)) },
+                Simd { lanes: each(fn(i) => src.lane_at(at + i * 3 + 1)) },
+                Simd { lanes: each(fn(i) => src.lane_at(at + i * 3 + 2)) },
+            );
+        }
+        // Safety: the values are there, and `src` keeps them.
+        val (a, b, c): ([T; N], [T; N], [T; N]) = @system {
+            val from = src.first_lane() +% bits_of<Int, UInt>(at *% T.SIZE);
+            (vector_at_steps(3, from), vector_at_steps(3, from + 16), vector_at_steps(3, from + 32))
+        };
+        (channel_of(0, a, b, c), channel_of(1, a, b, c), channel_of(2, a, b, c))
+    }
+
+    /// The same for four channels.
+    fn load_deinterleave4<S: Lanes<T>>(src: S, at: Int) -> (
+        Simd<T, N>,
+        Simd<T, N>,
+        Simd<T, N>,
+        Simd<T, N>,
+    ) {
+        check_values(at, N * 4, src.lane_count());
+        val (a, b) = Simd<T, N>.load_deinterleave2(src, at);
+        val (c, d) = Simd<T, N>.load_deinterleave2(src, at + N * 2);
+        // `a` and `c` have the channels 0 and 2 in turns, and `b` and `d` the others.
+        val (first, third) = a.deinterleave(c);
+        val (second, fourth) = b.deinterleave(d);
+        (first, second, third, fourth)
+    }
+
+    /// Writes two channels in turns to `dst` from `at` on; panics if they don't fit there.
+    fn store_interleave2<D: LanesMut<T>>(v: (Simd<T, N>, Simd<T, N>), mut dst: D, at: Int) -> () {
+        check_values(at, N * 2, dst.lane_count());
+        val (a, b) = v.0.interleave(v.1);
+        if is_fast<T, N>() {
+            // Safety: the places are there, and belong to `dst` only.
+            @system { put_two(dst.first_to_fill() + UInt(at * T.SIZE), a, b); }
+            return;
+        }
+        a.store(&dst, at);
+        b.store(&dst, at + N);
+    }
+
+    /// The same for three channels.
+    fn store_interleave3<D: LanesMut<T>>(
+        v: (Simd<T, N>, Simd<T, N>, Simd<T, N>),
+        mut dst: D,
+        at: Int,
+    ) -> () {
+        check_values(at, N * 3, dst.lane_count());
+        if can_take_thirds<T, N>() {
+            // Safety: the places are there, and belong to `dst` only.
+            @system { put_thirds(dst.first_to_fill() + UInt(at * T.SIZE), v.0, v.1, v.2); }
+            return;
+        }
+        for i in 0..N {
+            dst.set_lane(at + i * 3, v.0.lane(i));
+            dst.set_lane(at + i * 3 + 1, v.1.lane(i));
+            dst.set_lane(at + i * 3 + 2, v.2.lane(i));
+        }
+    }
+
+    /// The same for four channels.
+    fn store_interleave4<D: LanesMut<T>>(
+        v: (Simd<T, N>, Simd<T, N>, Simd<T, N>, Simd<T, N>),
+        mut dst: D,
+        at: Int,
+    ) -> () {
+        check_values(at, N * 4, dst.lane_count());
+        val (a, c) = v.0.interleave(v.2);
+        val (b, d) = v.1.interleave(v.3);
+        val ((w, x), (y, z)) = (a.interleave(b), c.interleave(d));
+        if is_fast<T, N>() {
+            // Safety: as for two channels.
+            @system {
+                val to = dst.first_to_fill() + UInt(at * T.SIZE);
+                put_two(to, w, x);
+                put_two(to + UInt(N * 2 * T.SIZE), y, z);
+            }
+            return;
+        }
+        w.store(&dst, at);
+        x.store(&dst, at + N);
+        y.store(&dst, at + N * 2);
+        z.store(&dst, at + N * 3);
+    }
+}
+
+impl<comptime N: Int> Simd<UInt8, N> {
+    /// Adds two channels in turns at the end of `out`.
+    fn append_interleave2(v: (Simd<UInt8, N>, Simd<UInt8, N>), mut out: BytesBuilder) -> () {
+        val (a, b) = v.0.interleave(v.1);
+        if is_fast<UInt8, N>() {
+            // Safety: there is room for both vectors, and they fill it.
+            @system { put_two(out.room_for(N * 2), a, b); }
+            return;
+        }
+        a.append_to(&out);
+        b.append_to(&out);
+    }
+
+    /// The same for three channels.
+    fn append_interleave3(
+        v: (Simd<UInt8, N>, Simd<UInt8, N>, Simd<UInt8, N>),
+        mut out: BytesBuilder,
+    ) -> () {
+        if can_take_thirds<UInt8, N>() {
+            // Safety: there is room for three vectors, and they fill it.
+            @system { put_thirds(out.room_for(N * 3), v.0, v.1, v.2); }
+            return;
+        }
+        for i in 0..N {
+            out.write_byte(v.0.lane(i));
+            out.write_byte(v.1.lane(i));
+            out.write_byte(v.2.lane(i));
+        }
+    }
+
+    /// The same for four channels.
+    fn append_interleave4(
+        v: (Simd<UInt8, N>, Simd<UInt8, N>, Simd<UInt8, N>, Simd<UInt8, N>),
+        mut out: BytesBuilder,
+    ) -> () {
+        val (a, c) = v.0.interleave(v.2);
+        val (b, d) = v.1.interleave(v.3);
+        val ((w, x), (y, z)) = (a.interleave(b), c.interleave(d));
+        if is_fast<UInt8, N>() {
+            // Safety: as for two channels.
+            @system {
+                val to = out.room_for(N * 4);
+                put_two(to, w, x);
+                put_two(to + UInt(N * 2), y, z);
+            }
+            return;
+        }
+        for part in [w, x, y, z] { part.append_to(&out); }
+    }
+}

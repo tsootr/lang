@@ -64,6 +64,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - `widen_low`, `widen_high`, `narrow` and `narrow_saturating` of `Simd` change lanes to a type twice or half as wide, as image filters need ([std/simd](docs/std/simd.md#widening-and-narrowing)).
 - `dot_pairs` and `dot_quads` of `Simd` multiply lanes and add the products in pairs or in fours, as filters and matrices need ([std/simd](docs/std/simd.md#sums-of-products)).
 - `mul_high` of `Simd` gives the upper half of each product, and `average` the number in the middle of two lanes ([std/simd](docs/std/simd.md#arithmetic)).
+- `interleave` and `deinterleave` of `Simd` put the lanes of two vectors in turns and separate them again. `load_deinterleave3`, `store_interleave3` and `append_interleave3` do it for the channels of pixels, and exist for two and four channels, too ([std/simd](docs/std/simd.md#interleaving-and-pixels)).
 - `TSOOTR_CPU` also takes `x86-64-v2` and `x86-64-v3` ([R3157](docs/rules/R3157.md)). With an unknown value, a program that asks for the level ends with an error now, where it ignored the value before.
 - `tsootr test --cpu=all` runs the tests once for each level that the processor has, and `--cpu=baseline` or another level runs them only there ([R3158](docs/rules/R3158.md)). With `--json`, each test has the new field `cpu`.
 - `Uuid` of the new module [std/uuid](docs/std/uuid.md): versions 4, 5 and 7, also as `rand.uuid()` and in JSON and TOML.
