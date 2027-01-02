@@ -1,0 +1,463 @@
+//! Signing in with an account from elsewhere: OpenID Connect
+//! (`https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#signing-in-with-an-identity-provider-openid-connect`).
+
+import std/crypto.{equal, sha256};
+import std/crypto/jwt;
+import std/crypto/jwt.{JwtKey};
+import std/crypto/token;
+import std/data.{Data, DecodeError, Decoder, Encoder};
+import std/encoding/base64;
+import std/json;
+import std/json.{Json};
+import std/net/http;
+import std/net/http.{Problem};
+import std/net/url;
+import std/net/url.{Url};
+import std/secret.{Secret};
+import std/sync.{Mutex};
+
+/// How long somebody can take to sign in.
+val PATIENCE: Duration = 10m;
+
+/// How far the clock of a provider may be off.
+val LEEWAY: Duration = 1m;
+
+/// The keys are read again at most this often.
+val KEYS_REST: Duration = 1m;
+
+/// What `authorize` adds to the address itself.
+val ADDED: List<Str> = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "scope",
+    "state",
+    "nonce",
+    "code_challenge",
+    "code_challenge_method",
+];
+
+/// Why somebody couldn't sign in.
+@derive(Error, Problem, Debug)
+export variant Error {
+    @{ status: 400, msg: "no sign-in in progress for this session" }
+    NoPendingLogin,
+
+    @{ status: 400, msg: "this sign-in was begun by another browser, or too long ago" }
+    StateMismatch,
+
+    @{ status: 401, msg: "the identity provider refused the sign-in: {error}" }
+    Denied(error: Str, description: Option<Str>),
+
+    @{ status: 401, msg: "can't trust the statement of the identity provider: {reason}" }
+    InvalidToken(reason: Str),
+
+    @{ status: 502, msg: "could not reach the identity provider: {cause}", source: cause }
+    Unreachable(cause: http.Error),
+
+    @{ status: 502, msg: "can't use this identity provider: {reason}" }
+    Unusable(reason: Str),
+}
+
+/// Who signed in.
+@derive(Copy, Debug)
+export readonly struct Identity {
+    /// The name of the account at this provider. It never changes.
+    subject: Str,
+    email: Option<Str>,
+    /// The provider knows that the address belongs to this person.
+    email_verified: Bool,
+    name: Option<Str>,
+    /// Everything that the provider says.
+    claims: Json,
+    tokens: Tokens,
+}
+
+/// What opens the services of a provider.
+@derive(Copy, Debug)
+export readonly struct Tokens {
+    access: Secret,
+    /// Gets a new access token.
+    refresh: Option<Secret>,
+    expires_at: Option<Time>,
+}
+
+/// What a session keeps until the browser comes back. It is hidden wherever it is shown.
+@derive(Copy)
+export opaque struct Pending { state: Str, nonce: Str, verifier: Str, since: Time }
+
+impl Show for Pending {
+    fn show(self) -> Str => "***";
+}
+
+impl Debug for Pending {
+    fn debug(self) -> Str => "***";
+}
+
+/// One text, such as `state.nonce.verifier.1772355600`.
+impl Data for Pending {
+    fn encode(self, mut to: Encoder) -> () {
+        to.str("{self.state}.{self.nonce}.{self.verifier}.{self.since.unix()}");
+    }
+
+    fn decode(mut from: Decoder) -> Pending fails DecodeError {
+        val text = try from.str();
+        val parts = text.split(".");
+        val since = if parts.len() == 4 {
+            some(parts[3].parse<Int>() catch { _ => -1 })
+        } else {
+            none
+        };
+        match since {
+            some(secs) if secs >= 0 && secs < 9_000_000_000 => Pending {
+                state: parts[0].copy(),
+                nonce: parts[1].copy(),
+                verifier: parts[2].copy(),
+                since: Time.from_unix(secs),
+            },
+            _ => fail .WrongType(
+                path: from.path(),
+                expected: "sign-in in progress",
+                found: "another text",
+            ),
+        }
+    }
+}
+
+/// A program that lets people sign in with one provider. A copy is the same client.
+@derive(Copy)
+export opaque struct Client { shared: SyncSharedPtr<Common> }
+
+struct Common {
+    http: http.Client,
+    issuer: Str,
+    id: Str,
+    secret: Option<Secret>,
+    redirect: Str,
+    start: Url,
+    exchange: Str,
+    /// The secret goes into the form, and not into a header.
+    in_form: Bool,
+    keys_at: Str,
+    keys: Mutex<Known>,
+}
+
+/// The keys of the provider, and when they were read.
+struct Known { keys: List<JwtKey>, at: Time }
+
+impl Client {
+    /// Reads how the provider `issuer` works.
+    fn discover(
+        issuer: Str,
+        client_id: Str,
+        client_secret: Option<Secret>,
+        redirect: Url,
+        http: http.Client = http.Client.default(),
+    ) -> Client
+        fails Error
+        with  Net, Clock
+    {
+        _ = try safe(issuer, "its address");
+        val base = issuer.strip_suffix("/") ?? issuer;
+        val about = try read(http, "{base}/.well-known/openid-configuration");
+        val own_name = text_in(about, "issuer") ?? "";
+        if own_name.contains("\{") {
+            fail .Unusable(reason: "{issuer} stands for many issuers: use the address of one");
+        }
+        if own_name != issuer {
+            fail .Unusable(reason: "{issuer} calls itself {own_name:?}: use exactly this name");
+        }
+        val start = try safe(try needed(about, "authorization_endpoint"), "where people sign in");
+        val exchange = try safe(try needed(about, "token_endpoint"), "where codes are exchanged");
+        val keys_at = try safe(try needed(about, "jwks_uri"), "where its keys are");
+        val ways: List<Str> = match member(about, "token_endpoint_auth_methods_supported") {
+            some(.Array(all)) => all.iter().filter_map(fn(w) => w.as_str()).collect(),
+            _ => ["client_secret_basic"],
+        };
+        val in_form = !ways.contains("client_secret_basic");
+        if client_secret.is_some() && in_form && !ways.contains("client_secret_post") {
+            fail .Unusable(reason: "it doesn't accept a client secret, but only {ways.join(", ")}");
+        }
+        val at = Clock.now();
+        val keys = try read_keys(http, "{keys_at}");
+        Client {
+            shared: SyncSharedPtr.new(Common {
+                http: http.copy(),
+                issuer: issuer.copy(),
+                id: client_id.copy(),
+                secret: client_secret.copy(),
+                redirect: "{redirect}",
+                start,
+                exchange: "{exchange}",
+                in_form,
+                keys_at: "{keys_at}",
+                keys: Mutex.new(Known { keys, at }),
+            }),
+        }
+    }
+
+    /// Where to send the browser, and what to keep until it comes back. `extra` adds to the query.
+    /// Panics if it has a name that is there already.
+    fn authorize(self, scopes: List<Str>, extra: Map<Str, Str> = [:]) -> (Url, Pending)
+        with Rand, Clock
+    {
+        val c = self.shared;
+        val pending = Pending {
+            state: token.url_safe(),
+            nonce: token.url_safe(),
+            verifier: token.url_safe(),
+            since: Clock.now(),
+        };
+        mut all = ["openid"];
+        for s in scopes { if !all.contains(s) { all.push(s.copy()); } }
+        val challenge = base64.url_encode(sha256(pending.verifier.to_bytes()).to_bytes());
+        mut to = c.start
+            .copy()
+            .with_query("response_type", "code")
+            .with_query("client_id", c.id)
+            .with_query("redirect_uri", c.redirect)
+            .with_query("scope", all.join(" "))
+            .with_query("state", pending.state)
+            .with_query("nonce", pending.nonce)
+            .with_query("code_challenge", challenge)
+            .with_query("code_challenge_method", "S256");
+        for (name, value) in extra {
+            assert(!ADDED.contains(name), "`authorize` adds `{name}` itself");
+            to = to.with_query(name, value);
+        }
+        (to, pending)
+    }
+
+    /// Checks the query with which the browser came back, and asks the provider who it is.
+    fn finish(self, query: Map<Str, List<Str>>, pending: Pending) -> Identity
+        fails Error
+        with  Net, Clock
+    {
+        val c = self.shared;
+        // Before anything else: whoever can't show this may have made up all of it.
+        val state = only(query, "state") ?? "";
+        val age = Clock.now() - pending.since;
+        if !equal(state.to_bytes(), pending.state.to_bytes()) || age > PATIENCE {
+            fail .StateMismatch;
+        }
+        if query.contains_key("iss") && only(query, "iss") != some(c.issuer.copy()) {
+            fail .InvalidToken(reason: "the answer is from another provider");
+        }
+        if only(query, "error") is some(error) {
+            fail .Denied(error, description: only(query, "error_description"));
+        }
+        val code = only(query, "code") ?? fail .InvalidToken(reason: "the answer has no code");
+        val answer = try c.ask([
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": c.redirect.copy(),
+            "code_verifier": pending.verifier.copy(),
+        ]);
+        val tokens = try tokens_of(answer, none);
+        val statement = text_in(answer, "id_token")
+            ?? fail .InvalidToken(reason: "there is none in the answer");
+        val claims = try c.checked(statement);
+        if text_in(claims, "nonce") != some(pending.nonce.copy()) {
+            fail .InvalidToken(reason: "it was made for another sign-in");
+        }
+        val subject = text_in(claims, "sub") ?? "";
+        if subject.is_empty() { fail .InvalidToken(reason: "it names nobody"); }
+        Identity {
+            subject,
+            email: text_in(claims, "email"),
+            email_verified: match member(claims, "email_verified") {
+                // Apple writes it as a text.
+                some(.Bool(true)) => true,
+                some(.Str(text)) => text == "true",
+                _ => false,
+            },
+            name: text_in(claims, "name"),
+            claims,
+            tokens,
+        }
+    }
+
+    /// A new access token for an old `refresh` token.
+    fn refresh(self, token: Secret) -> Tokens fails Error with Net, Clock {
+        val answer = try self.shared.ask([
+            "grant_type": "refresh_token",
+            "refresh_token": token.reveal(),
+        ]);
+        // Without a new one, the old one stays good.
+        try tokens_of(answer, some(token.copy()))
+    }
+}
+
+/// An access token for a program that calls a service without any user.
+export fn client_credentials(
+    token_url: Url,
+    client_id: Str,
+    client_secret: Secret,
+    scopes: List<Str>,
+    http: http.Client = http.Client.default(),
+) -> Tokens
+    fails Error
+    with  Net, Clock
+{
+    val to = try safe("{token_url}", "its address");
+    mut form = ["grant_type": "client_credentials"];
+    if !scopes.is_empty() { discard(form.insert("scope", scopes.join(" "))); }
+    val answer = try ask(
+        http,
+        "{to}",
+        client_id,
+        some(client_secret.copy()),
+        in_form: false,
+        form: form,
+    );
+    try tokens_of(answer, none)
+}
+
+impl Common {
+    fn ask(self, form: Map<Str, Str>) -> Json fails Error with Net, Clock {
+        try ask(self.http, self.exchange, self.id, self.secret, self.in_form, form)
+    }
+
+    /// What a signed statement says, if it is right.
+    fn checked(self, statement: Str) -> Json fails Error with Net, Clock {
+        val known = self.keys.lock(fn(mut k) => k.keys.copy());
+        val claims = self.verified(statement, known) catch {
+            .BadSignature if self.may_read_keys() => {
+                // The provider may have a new key.
+                val new = try read_keys(self.http, self.keys_at);
+                self.keys.lock(fn(mut k) => { k.keys = new.copy(); });
+                self.verified(statement, new) catch { e => fail .InvalidToken(reason: "{e}") }
+            }
+            e => fail .InvalidToken(reason: "{e}"),
+        };
+        // If it is for several programs, it names the one that asked.
+        val many = match claims.get("aud") {
+            some(.Array(all)) => all.len() > 1,
+            _ => false,
+        };
+        val asked = claims.get("azp").and_then(fn(a) => a.as_str());
+        if asked != some(self.id.copy()) && (many || claims.contains_key("azp")) {
+            fail .InvalidToken(reason: "another program asked for it");
+        }
+        .Object(claims)
+    }
+
+    fn verified(self, statement: Str, keys: List<JwtKey>) -> Map<Str, Json>
+        fails jwt.JwtError
+        with  Clock => try jwt.verify_any<Map<Str, Json>>(
+        statement,
+        keys,
+        issuer: some(self.issuer.copy()),
+        audience: some(self.id.copy()),
+        leeway: LEEWAY,
+    );
+
+    /// Whether the keys are old enough to be read again. Then this task does it.
+    fn may_read_keys(self) -> Bool with Clock {
+        val now = Clock.now();
+        self.keys.lock(fn(mut k) {
+            if now - k.at < KEYS_REST { return false; }
+            k.at = now;
+            true
+        })
+    }
+}
+
+/// Sends a form to the provider, and gives its answer.
+fn ask(
+    client: http.Client,
+    to: Str,
+    id: Str,
+    secret: Option<Secret>,
+    in_form: Bool,
+    form: Map<Str, Str>,
+) -> Json
+    fails Error
+    with  Net, Clock
+{
+    mut whole = form.copy();
+    mut request = client.post(to).header("Accept", "application/json");
+    if secret is some(s) && !in_form {
+        val both = "{url.encode(id)}:{url.encode(s.reveal())}";
+        request = request.header("Authorization", "Basic {base64.encode(both.to_bytes())}");
+    } else {
+        discard(whole.insert("client_id", id.copy()));
+        if secret is some(s) { discard(whole.insert("client_secret", s.reveal())); }
+    }
+    val r = request.form(whole).send() catch { e => fail .Unreachable(e) };
+    val (status, at) = (r.status(), r.url());
+    val text = r.text() catch { e => fail .Unreachable(e) };
+    val answer = json.parse(text) catch { _ => Json.Null };
+    if status.code() >= 400 {
+        // A refusal has a reason. Everything else is a disturbance.
+        val error = text_in(answer, "error")
+            ?? fail .Unreachable(.Status(url: at, status, body: text));
+        fail .Denied(error, description: text_in(answer, "error_description"));
+    }
+    answer
+}
+
+fn tokens_of(answer: Json, old: Option<Secret>) -> Tokens fails Error with Clock {
+    val access = text_in(answer, "access_token")
+        ?? fail .Unusable(reason: "its answer has no access token");
+    val lasts = match member(answer, "expires_in") {
+        some(.Num(n)) if n >= 0.0 && n < 1e9 => some(Int(n)),
+        // Some write it as a text.
+        some(.Str(text)) => some((text.parse<Int>() catch { _ => 0 }).clamp(0, 1_000_000_000)),
+        _ => none,
+    };
+    val now = Clock.now();
+    Tokens {
+        access: Secret.new(access),
+        refresh: match text_in(answer, "refresh_token") {
+            some(text) => some(Secret.new(text)),
+            none => old.copy(),
+        },
+        expires_at: lasts.map(fn(secs) => now + 1s * secs),
+    }
+}
+
+fn read_keys(client: http.Client, at: Str) -> List<JwtKey> fails Error with Net, Clock {
+    val text = json.encode(try read(client, at));
+    JwtKey.from_jwks(text) catch { e => fail .Unusable(reason: "its keys: {e}") }
+}
+
+/// A document of the provider.
+fn read(client: http.Client, at: Str) -> Json fails Error with Net, Clock {
+    val r = client.get(at).header("Accept", "application/json").send() catch {
+        e => fail .Unreachable(e),
+    };
+    r.error_for_status() catch { e => fail .Unreachable(e) };
+    r.json<Json>() catch { e => fail .Unreachable(e) }
+}
+
+/// An address that nobody on the way can read or change.
+fn safe(text: Str, what: Str) -> Url fails Error {
+    val to = Url.parse(text, schemes: ["https", "http"]) catch {
+        e => fail .Unusable(reason: "{what} is wrong: {e}"),
+    };
+    val is_here = to.host() in ["localhost", "127.0.0.1", "[::1]", "::1"];
+    if !(to.scheme() == "https" || to.scheme() == "http" && is_here) {
+        fail .Unusable(reason: "{what} isn't an address with `https`: {text:?}");
+    }
+    to
+}
+
+/// The value of a name that occurs once.
+fn only(query: Map<Str, List<Str>>, name: Str) -> Option<Str> {
+    val all = query.get(name) ?? return none;
+    if all.len() == 1 { some(all[0].copy()) } else { none }
+}
+
+fn needed(about: Json, name: Str) -> Str fails Error {
+    text_in(about, name) ?? fail .Unusable(reason: "it doesn't say its `{name}`")
+}
+
+fn text_in(whole: Json, name: Str) -> Option<Str> {
+    member(whole, name).and_then(fn(value) => value.as_str())
+}
+
+fn member(whole: Json, name: Str) -> Option<Json> => match whole {
+    .Object(all) => all.get(name).copy(),
+    _ => none,
+};

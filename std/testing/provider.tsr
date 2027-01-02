@@ -1,0 +1,177 @@
+//! An identity provider for tests (`https://github.com/tsootr/lang/blob/main/docs/std/crypto.md#testing-sign-ins`).
+
+import std/crypto.{sha256};
+import std/crypto/jwt;
+import std/crypto/jwt.{JwtKey};
+import std/crypto/signature.{SigningKey};
+import std/encoding/base64;
+import std/io.{Write};
+import std/json;
+import std/json.{Json};
+import std/net/http.{Method, read_request, rendered, Response, route_of};
+import std/net/tcp.{TcpStream};
+import std/net/url;
+import std/net/url.{Url};
+import std/sync.{Mutex};
+
+/// A provider of OpenID Connect in memory. It accepts every program and every secret. A copy is the
+/// same provider.
+@derive(Copy)
+export opaque struct FakeProvider { shared: SyncSharedPtr<Desk> }
+
+struct Desk { issuer: Str, state: Mutex<Books> }
+
+struct Books {
+    /// How many keys there were before this one.
+    changes: Int,
+    /// The sign-ins whose code nobody has used, by the code.
+    open: Map<Str, Visit>,
+    /// How many codes and access tokens there were.
+    codes: Int,
+    accesses: Int,
+}
+
+@derive(Copy)
+struct Visit { challenge: Str, client: Str, redirect: Str, statement: Str }
+
+impl FakeProvider {
+    /// A provider with a key of its own, such as `"https://id.test"`.
+    fn new(issuer: Str) -> FakeProvider {
+        val state = Books { changes: 0, open: [:], codes: 0, accesses: 0 };
+        FakeProvider {
+            shared: SyncSharedPtr.new(Desk { issuer: issuer.copy(), state: Mutex.new(state) }),
+        }
+    }
+
+    /// Makes it reachable in this network.
+    fn on(self, own net: FakeNet) -> FakeNet {
+        val desk = self.shared;
+        val (_, addr, secure) = route_of("GET {desk.issuer}");
+        val run = fn[desk, secure](own conn: TcpStream) => {
+            val (method, to, _, body) = read_request(conn, secure) ?? return;
+            mut out = conn.writer();
+            out.write(rendered(desk.answer(method, to, body))) catch { _ => {} };
+            out.flush() catch { _ => {} };
+        };
+        net.serving(addr, Handler { run, secure })
+    }
+
+    /// Somebody signs in on the page `to`. Gives the address with which the browser comes back.
+    fn sign_in(self, to: Url, subject: Str, email: Option<Str> = none) -> Url with Clock {
+        val asked = to.pairs();
+        val client = one(asked, "client_id");
+        assert(one(asked, "response_type") == "code", "the page is asked for a code");
+        assert(one(asked, "code_challenge_method") == "S256", "the code is protected with PKCE");
+        mut claims: Map<Str, Json> = [
+            "sub": .Str(subject.copy()),
+            "nonce": .Str(one(asked, "nonce")),
+        ];
+        if email is some(address) {
+            discard(claims.insert("email", .Str(address.copy())));
+            discard(claims.insert("email_verified", .Bool(true)));
+        }
+        val desk = self.shared;
+        val key = desk.state.lock(fn(mut s) => desk.key(s.changes));
+        val statement = jwt.sign(
+            claims,
+            key,
+            ttl: 1h,
+            issuer: some(desk.issuer.copy()),
+            audience: some(client),
+        );
+        val redirect = one(asked, "redirect_uri");
+        val visit = Visit { challenge: one(asked, "code_challenge"), client, redirect, statement };
+        val code = desk.state.lock(fn(mut s) {
+            s.codes += 1;
+            val code = "code-{s.codes}";
+            discard(s.open.insert(code.copy(), visit.copy()));
+            code
+        });
+        back(redirect).with_query("code", code).with_query("state", one(asked, "state"))
+    }
+
+    /// Somebody says no on the page `to`.
+    fn refuse(self, to: Url, error: Str = "access_denied") -> Url {
+        val asked = to.pairs();
+        back(one(asked, "redirect_uri")).with_query("error", error).with_query(
+            "state",
+            one(asked, "state"),
+        )
+    }
+
+    /// From now on, it signs with another key.
+    fn change_key(self) -> () {
+        self.shared.state.lock(fn(mut s) => { s.changes += 1; });
+    }
+}
+
+impl Desk {
+    /// The key of this provider after some changes.
+    fn key(self, changes: Int) -> JwtKey {
+        val seed = sha256("{self.issuer} {changes}".to_bytes()).to_bytes();
+        val key = SigningKey.from_bytes(seed) catch { _ => unreachable() };
+        JwtKey.ed25519(key).with_id("key-{changes}")
+    }
+
+    fn answer(self, method: Method, to: Str, body: Bytes) -> Response {
+        val at = self.issuer.strip_suffix("/") ?? self.issuer;
+        if to == "{at}/.well-known/openid-configuration" {
+            return Response.json([
+                "issuer": self.issuer.copy(),
+                "authorization_endpoint": "{at}/authorize",
+                "token_endpoint": "{at}/token",
+                "jwks_uri": "{at}/keys",
+            ]);
+        }
+        if to == "{at}/keys" {
+            val key = self.state.lock(fn(mut s) => self.key(s.changes));
+            return Response.bytes(jwt.to_jwks([key]).to_bytes(), "application/json");
+        }
+        if to != "{at}/token" || method != .Post { return Response.status(.NotFound); }
+        val text = Str.from_utf8(body) catch { _ => "" };
+        val form = url.parse_query(text) catch { _ => [:] };
+        val visit = match one(form, "grant_type") {
+            "authorization_code" => {
+                // A code is good once.
+                val v = self.state.lock(fn(mut s) => s.open.remove(one(form, "code")))
+                    ?? return refusal("invalid_grant", "the code is unknown or used");
+                val proof = sha256(one(form, "code_verifier").to_bytes()).to_bytes();
+                if base64.url_encode(proof) != v.challenge
+                    || one(form, "redirect_uri") != v.redirect {
+                    return refusal("invalid_grant", "the code belongs to another sign-in");
+                }
+                some(v)
+            }
+            "refresh_token" | "client_credentials" => none,
+            _ => return refusal("unsupported_grant_type", "this provider doesn't know it"),
+        };
+        val n = self.state.lock(fn(mut s) {
+            s.accesses += 1;
+            s.accesses
+        });
+        mut out: Map<Str, Json> = [
+            "access_token": .Str("access-{n}"),
+            "token_type": .Str("Bearer"),
+            "expires_in": .Num(3600.0),
+        ];
+        if visit is some(v) {
+            discard(out.insert("id_token", .Str(v.statement)));
+            discard(out.insert("refresh_token", .Str("refresh-{n}")));
+        }
+        Response.json(out)
+    }
+}
+
+fn refusal(error: Str, why: Str) -> Response {
+    Response.json(["error": error.copy(), "error_description": why.copy()], status: .BadRequest)
+}
+
+/// The value of a name, or an empty text.
+fn one(pairs: Map<Str, List<Str>>, name: Str) -> Str {
+    val all = pairs.get(name) ?? return "";
+    if all.len() == 1 { all[0].copy() } else { "" }
+}
+
+fn back(redirect: Str) -> Url => Url.parse(redirect) catch {
+    e => panic("the address to come back to: {e}"),
+};

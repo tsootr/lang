@@ -52,7 +52,7 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | encrypt data that is stored | `aead.encrypt`, `aead.decrypt` | XChaCha20-Poly1305 |
 | a token that another service checks without asking you | `jwt.sign`, `jwt.verify` | short-lived; a shared key between your own services, Ed25519 or ES256 when others check it |
 | two-factor codes from an authenticator app | `TotpSecret.generate`, `totp.verify` | 6 digits, 30 seconds |
-| "sign in with" an identity provider | `oidc.Client` (*planned*) | OpenID Connect, with PKCE |
+| "sign in with" an identity provider | `oidc.Client` | OpenID Connect, with PKCE |
 
 ## Hashing
 
@@ -464,11 +464,9 @@ Six digits, 30 seconds and SHA-1 are fixed, because many apps ignore other setti
 
 ## Signing in with an identity provider (OpenID Connect)
 
-*Planned.*
-
 `std/crypto/oidc` lets people sign in to your website with an account they have elsewhere: with their company, or with a service such as Google. Your server never sees their password. The browser goes to the provider, and comes back with a code. The server exchanges the code for a signed statement about who it is.
 
-```tsootr fragment
+```tsootr
 import std/crypto/oidc;
 import std/net/url.{url};
 import std/secret.{Secret};
@@ -550,16 +548,15 @@ fn callback(req: Request, mut session: Session<Auth>) -> Response fails oidc.Err
 |---|---|
 | `FakeProvider.new(issuer: Str) -> FakeProvider` | a provider with a key of its own. It accepts every `client_id` and secret |
 | `fn on(self, own net: FakeNet) -> FakeNet` | makes it reachable in this network |
-| `fn sign_in(self, to: Url, subject: Str, email: Option<Str> = none) -> Url` | what the person does in the browser: the address with which they come back |
+| `fn sign_in(self, to: Url, subject: Str, email: Option<Str> = none) -> Url with Clock` | what the person does in the browser: the address with which they come back |
 | `fn refuse(self, to: Url, error: Str = "access_denied") -> Url` | the same for somebody who says no |
+| `fn change_key(self) -> ()` | from now on, it signs with another key, as real providers do from time to time |
 
 ## Building blocks
 
 Everything in this module is written in Tsootr. The few processor instructions it needs (AES, and carry-less multiplication for GCM) come from [crypto/raw](crypto-raw.md), which only the library can use for now.
 
 ## Errors
-
-`CryptoError` has `DecryptFailed`, `InvalidKey` and `BadHash`. `oidc.Error` is *planned*.
 
 ```tsootr fragment
 // declared in std/crypto

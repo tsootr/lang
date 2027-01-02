@@ -1,0 +1,240 @@
+// Signing in with an identity provider, and providers and browsers that lie.
+import std/crypto/jwt;
+import std/crypto/jwt.{JwtKey};
+import std/crypto/oidc;
+import std/crypto/oidc.{Identity, Pending};
+import std/crypto/signature.{SigningKey};
+import std/json;
+import std/json.{Json};
+import std/net/http.{Response, Status};
+import std/net/url.{url};
+import std/secret.{Secret};
+import std/testing.{FakeClock, FakeNet, FakeProvider, SeededRand};
+
+fn show(name: Str, finish: fn() -> Identity fails oidc.Error) -> () with Stdio {
+    val w = finish() catch {
+        e => {
+            println("{name}: {e}");
+            return;
+        }
+    };
+    println("{name}: {w.subject}, {w.email}, {w.email_verified}, {w.name}, {w.tokens:?}");
+}
+
+fn found(name: Str, issuer: Str) -> () with Net, Clock, Stdio {
+    _ = oidc.Client.discover(issuer, "shop", none, url"https://shop.test/back") catch {
+        e => {
+            println("{name}: {e}");
+            return;
+        }
+    };
+    println("{name}: fine");
+}
+
+/// With a provider that follows the rules.
+fn honest(clock: FakeClock, provider: FakeProvider) -> () fails Error with Net, Clock, Rand, Stdio {
+    val client = try oidc.Client.discover(
+        "https://id.test",
+        client_id: "shop",
+        client_secret: some(Secret.new("s3cret")),
+        redirect: url"https://shop.test/back",
+    );
+    val (to, pending) = client.authorize(["email", "openid"], extra: ["prompt": "login"]);
+    println("{to.host()}{to.path()}");
+    for (name, values) in to.pairs() {
+        // The others are random.
+        if name in ["scope", "prompt", "redirect_uri", "response_type"] {
+            println("  {name} {values}");
+        }
+    }
+    println("{pending:?} {pending}");
+    val kept = try json.decode<Pending>(json.encode(pending));
+    _ = json.decode<Pending>("\"a.b.c\"") catch {
+        e => {
+            println("{e}");
+            kept.copy()
+        }
+    };
+
+    val back = provider.sign_in(to, subject: "user-7", email: "ana@shop.test");
+    show("signs in", fn() => try client.finish(back.pairs(), kept));
+    show("again", fn() => try client.finish(back.pairs(), pending));
+    val (other, other_pending) = client.authorize([]);
+    val other_back = provider.sign_in(other, subject: "mallory");
+    show("another browser", fn() => try client.finish(other_back.pairs(), pending));
+    // Somebody puts the code of their own sign-in into the answer for another one.
+    mut mixed = other_back.pairs();
+    discard(mixed.insert("state", back.pairs()["state"] ?? []));
+    show("another code", fn() => try client.finish(mixed, pending));
+    show("says no", fn() => try client.finish(provider.refuse(other).pairs(), other_pending));
+    mut twice = other_back.pairs();
+    discard(twice.insert("state", ["a", "b"]));
+    show("two states", fn() => try client.finish(twice, other_pending));
+    show("nothing", fn() => try client.finish([:], other_pending));
+    show(
+        "other issuer",
+        fn() => try client.finish(
+            other_back.copy().with_query("iss", "https://x.test").pairs(),
+            other_pending,
+        ),
+    );
+
+    val (slow, slow_pending) = client.authorize([]);
+    val slow_back = provider.sign_in(slow, subject: "user-7");
+    val named = provider.sign_in(slow, subject: "user-7").with_query("iss", "https://id.test");
+    show("this issuer", fn() => try client.finish(named.pairs(), slow_pending));
+    clock.advance(10m + 1s);
+    show("too late", fn() => try client.finish(slow_back.pairs(), slow_pending));
+
+    for wait in [0s, 10s, 1m] {
+        provider.change_key();
+        clock.advance(wait);
+        val (next, next_pending) = client.authorize([]);
+        val next_back = provider.sign_in(next, subject: "user-7");
+        show("a new key after {wait}", fn() => try client.finish(next_back.pairs(), next_pending));
+    }
+    val t = try client.refresh(Secret.new("old"));
+    println("{t.access.reveal()} {t.refresh.map(fn(s) => s.reveal())} {t.expires_at}");
+}
+
+fn signed(claims: Map<Str, Json>, key: JwtKey) -> Str with Clock {
+    jwt.sign(claims, key, ttl: 1h, issuer: some("https://lie.test/a"), audience: some("shop & co"))
+}
+
+/// The same claims, but one of them is another.
+fn with_one(claims: Map<Str, Json>, key: JwtKey, name: Str, value: Json) -> Str with Clock {
+    mut c = claims.copy();
+    discard(c.insert(name.copy(), value.copy()));
+    signed(c, key)
+}
+
+/// With a provider whose answers are made here.
+fn lying(net: FakeNet) -> () fails Error with Net, Clock, Rand, Stdio {
+    val key = JwtKey.ed25519(SigningKey.generate());
+    val about = [
+        "issuer": "https://lie.test/a",
+        "authorization_endpoint": "https://lie.test/go?x=1",
+        "token_endpoint": "https://lie.test/token",
+        "jwks_uri": "https://lie.test/keys",
+    ];
+    discard(net.copy().respond(
+        "GET https://lie.test/a/.well-known/openid-configuration",
+        [Response.json(about)],
+    ).respond(
+        "GET https://lie.test/keys",
+        [Response.json(try json.parse(jwt.to_jwks([key.copy()])))],
+    ));
+    val client = try oidc.Client.discover(
+        "https://lie.test/a",
+        "shop & co",
+        some(Secret.new("a:b")),
+        url"https://shop.test/back",
+    );
+    val (to, pending) = client.authorize([]);
+    println(to.query().map(fn(q) => q.starts_with("x=1&")));
+    val nonce = (to.pairs()["nonce"] ?? [""])[0].copy();
+    val state = (to.pairs()["state"] ?? [""])[0].copy();
+    val good: Map<Str, Json> = [
+        "sub": .Str("user-7"),
+        "nonce": .Str(nonce),
+        "email": .Str("a@b.c"),
+        "email_verified": .Str("true"),
+        "name": .Str("Ana"),
+    ];
+    val iss = some("https://lie.test/a");
+    val aud = some("shop & co");
+    val fine = signed(good, key);
+    val answers: List<(Str, Str, Str)> = [
+        ("fine", fine.copy(), "\"expires_in\":\"60\","),
+        ("another nonce", with_one(good, key, "nonce", .Str("x")), ""),
+        ("no nonce", with_one(good, key, "nonce", .Null), ""),
+        ("nobody", with_one(good, key, "sub", .Str("")), ""),
+        ("another azp", with_one(good, key, "azp", .Str("x")), ""),
+        ("its own azp", with_one(good, key, "azp", .Str("shop & co")), ""),
+        (
+            "other audience",
+            jwt.sign(good, key, ttl: 1h, issuer: iss.copy(), audience: some("x")),
+            "",
+        ),
+        (
+            "other issuer",
+            jwt.sign(good, key, ttl: 1h, issuer: some("https://lie.test"), audience: aud.copy()),
+            "",
+        ),
+        ("no issuer", jwt.sign(good, key, ttl: 1h, audience: aud.copy()), ""),
+        (
+            "other key",
+            jwt.sign(
+                good,
+                JwtKey.ed25519(SigningKey.generate()),
+                ttl: 1h,
+                issuer: iss.copy(),
+                audience: aud.copy(),
+            ),
+            "",
+        ),
+        ("not signed", "eyJhbGciOiJub25lIn0.{fine.split(".")[1]}.", ""),
+        ("no token", "", ""),
+    ];
+    val query = ["code": ["c"], "state": [state]];
+    for (name, statement, more) in answers {
+        val body = "\{{more}\"access_token\":\"secret\",\"id_token\":\"{statement}\"\}";
+        discard(net.copy().respond(
+            "POST https://lie.test/token",
+            [Response.bytes(body.to_bytes(), "application/json")],
+        ));
+        show(name, fn() => try client.finish(query, pending));
+    }
+    val bad: List<(Str, Int, Str)> = [
+        ("no access", 200, "\{\"id_token\":\"x\"\}"),
+        ("refused", 401, "\{\"error\":\"invalid_client\"\}"),
+        ("down", 502, "sorry"),
+        ("no JSON", 200, "sorry"),
+    ];
+    for (name, status, body) in bad {
+        val r = Response.text(Status.from_int(status) ?? .Ok, body);
+        discard(net.copy().respond("POST https://lie.test/token", [r]));
+        show(name, fn() => try client.finish(query, pending));
+    }
+    if net.requests().last() is some(r) {
+        println("{r.headers.get("Authorization")}");
+        for part in (try Str.from_utf8(r.body)).split("&") {
+            if !part.starts_with("code_verifier") { println("  {part}"); }
+        }
+    }
+    discard(net.copy().respond("GET https://lie.test/none", [Response.text(.Ok, "\{\}")]));
+    for (name, change, value) in [
+        ("without https", "token_endpoint", "http://lie.test/token"),
+        ("another name", "issuer", "https://lie.test/a/"),
+        ("a script", "authorization_endpoint", "javascript:alert(1)"),
+        ("no keys", "jwks_uri", "https://lie.test/none"),
+    ] {
+        mut wrong = about.copy();
+        discard(wrong.insert(change, value));
+        discard(net.copy().respond(
+            "GET https://lie.test/a/.well-known/openid-configuration",
+            [Response.json(wrong)],
+        ));
+        found(name, "https://lie.test/a");
+    }
+    found("unknown", "https://nobody.test");
+    found("no encryption", "http://id.test");
+    found("here", "http://localhost:1");
+}
+
+fn main() -> () fails Error {
+    val net = FakeNet.new();
+    val provider = FakeProvider.new("https://id.test");
+    val clock = FakeClock.at("2027-03-01T12:00:00Z");
+    using Net = provider.on(net.copy()), Clock = clock, Rand = SeededRand.new(1) {
+        try honest(clock, provider);
+        try lying(net);
+        val t = try oidc.client_credentials(
+            url"https://id.test/token",
+            "job",
+            Secret.new("x"),
+            ["read"],
+        );
+        println("{t.access.reveal()} {t.refresh.is_some()} {t.expires_at}");
+    }
+}
