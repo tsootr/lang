@@ -7,7 +7,7 @@ Modern processors have instructions that work on several numbers at once: one ad
 `std/simd` gives a portable vector type, `Simd`: the same code compiles to the vector instructions of the processor, or to several narrower ones where it has none that wide. Like everything else in Tsootr, it is checked: loads and stores are bounds-checked and integer lanes follow the overflow rules.
 
 ```tsootr
-import std/simd.{F32x4, Mask, Simd, U32x4, U8x16, U8x32};
+import std/simd.{F32x4, I16x8, Mask, Simd, U32x4, U8x16, U8x32};
 ```
 
 ```tsootr
@@ -31,7 +31,7 @@ println(count_byte(Bytes.from("a,b,c\n".repeat(20)), b','));
 
 Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md) for fast, checked library code.
 
-**What is built:** the first step, and the second one without widening and narrowing. The rest is *planned*:
+**What is built:** the first two steps. The third one is *planned*:
 
 1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
 2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
@@ -110,9 +110,38 @@ Image and audio code reads 8-bit samples, computes in 16 or 32 bits so sums don'
 | Signature | Description |
 |---|---|
 | `fn widen_low<U, comptime M: Int>(self) -> Simd<U, M>`, `widen_high` | the lower or upper half of the lanes, converted to a type twice as wide (`U8x32` → `Simd<UInt16, 16>`); `M` is `N / 2` |
-| `fn narrow<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the lanes of `self` then `b`, each converted to a type half as wide; panics if a value doesn't fit. `M` is `N * 2` |
+| `fn narrow<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the lanes of `self` then `b`, each converted to a type half as wide; panics if a value doesn't fit, as `cast` does. `M` is `N * 2` |
 | `fn narrow_saturating<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the same, clamping values that don't fit: the last step of an image filter |
-| `fn dot_pairs<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | for 8- and 16-bit integers: multiplies lane by lane and adds neighbouring pairs into lanes twice as wide; also `dot_quads` for 8-bit lanes into 32-bit lanes. Matrix code and image convolutions on the CPU |
+| *Planned:* `fn dot_pairs<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | for 8- and 16-bit integers: multiplies lane by lane and adds neighbouring pairs into lanes twice as wide; also `dot_quads` for 8-bit lanes into 32-bit lanes. Matrix code and image convolutions on the CPU |
+
+The result has as many bits as `self`. Which types go together:
+
+| From | `widen_low`, `widen_high` | `narrow`, `narrow_saturating` |
+|---|---|---|
+| `UInt8`, `UInt16`, `UInt32` | the unsigned or the signed type twice as wide | the unsigned or the signed type half as wide |
+| `Int8`, `Int16`, `Int32` | the signed type twice as wide | the unsigned or the signed type half as wide |
+| `UInt64`, `Int` | none | the unsigned or the signed type half as wide |
+| `Float32` | `Float` | none |
+| `Float` | none | `Float32`, rounded. Both functions do the same |
+
+`UInt8` and `Int8` have no type half as wide. So widening always keeps the value, and can't panic. Other types, and a wrong `M`, are errors during compilation (E1302).
+
+```tsootr
+/// Makes each byte of an image brighter or darker by `by`.
+fn brighter(pixels: U8x16, by: Int16) -> U8x16 {
+    val (low, high): (I16x8, I16x8) = (pixels.widen_low(), pixels.widen_high());
+    low.wrapping_add(I16x8.splat(by)).narrow_saturating(high.wrapping_add(I16x8.splat(by)))
+}
+
+val pixels = U8x16.splat(100).with_lane(1, 250).with_lane(15, 3);
+println(brighter(pixels, 20).to_array());
+println(brighter(pixels, -20).lane(15));
+// Output:
+// [120, 255, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 23]
+// 0
+```
+
+These use instructions on every processor. Clamping is the cheapest for `Int16`, and for `Int32` to `Int16`; for other types, it takes several instructions.
 
 The result length is written as a parameter because types can't compute with lengths; the compiler checks it ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)) and the aliases make it rarely needed: `val lo: U16x16 = px.widen_low();`.
 

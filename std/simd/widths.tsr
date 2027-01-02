@@ -1,0 +1,163 @@
+//! Lanes that become twice or half as wide.
+
+import std/sys.{has_vector, place_of, vector_at, vector_half, vector_of_one, vector_pack};
+
+/// The same bytes as other lanes.
+fn seen_as<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(v: [T; N]) -> [U; M] {
+    // Safety: both have the same size, which the callers check, and lanes can have any bits.
+    @system { vector_at(place_of(v)) }
+}
+
+/// Whether every `T` is a `U`, which is twice as wide.
+fn is_wider<T: Lane, U: Lane>() -> Bool {
+    U.SIZE == T.SIZE * 2 && U.FLOAT == T.FLOAT && (U.SIGNED || !T.SIGNED)
+}
+
+/// Whether the shapes go together for that.
+fn check_wider<T: Lane, comptime N: Int, U: Lane, comptime M: Int>() -> () {
+    comptime assert(
+        is_wider<T, U>(),
+        "the new lanes are twice as wide, and can hold every value of the old ones",
+    );
+    comptime assert(M * 2 == N, "the result has half as many lanes");
+    check_shape<U, M>();
+}
+
+fn check_narrower<T: Lane, comptime N: Int, U: Lane, comptime M: Int>() -> () {
+    comptime assert(
+        U.SIZE * 2 == T.SIZE && U.FLOAT == T.FLOAT,
+        "the new lanes are half as wide, and both are integers or both are floats",
+    );
+    comptime assert(M == N * 2, "the result has twice as many lanes");
+    check_shape<U, M>();
+}
+
+/// The lower half of the lanes, or the upper one if `half` is 1, twice as wide.
+fn widened<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(comptime half: Int, v: [T; N]) -> [
+    U; M
+] {
+    if T.FLOAT {
+        // Safety: every processor has the operation, and lanes can have any bits.
+        return @system { vector_of_one(CONVERT, T.LANE, part: half, a: v) };
+    }
+    // Safety: as above. Every 16 bytes have the lanes for 16 bytes of the result now.
+    val these: [T; N] = @system { vector_half(half, v) };
+    // The upper half of each new lane is 0, or copies of the sign.
+    if T.SIGNED { return seen_as(two(MIX_LOW, these, below_signed(these, words(0)))); }
+    seen_as(two(MIX_LOW, these, words(0)))
+}
+
+/// The lanes of `a`, and then those of `b`, by an operation that makes them half as wide.
+fn packed<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(
+    comptime what: Int,
+    comptime lane: Int,
+    a: [T; N],
+    b: [T; N],
+) -> [U; M] {
+    // Safety: as for `two`.
+    @system { vector_pack(what, lane, a, b) }
+}
+
+/// The lower half of each lane.
+fn lower_halves<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(a: [T; N], b: [T; N]) -> [
+    U; M
+] {
+    if T.SIZE == 8 { return packed(EVEN, AS_64, a, b); }
+    if T.SIZE == 2 {
+        val low = words(0x00FF_00FF_00FF_00FF);
+        return packed(STOP_HALF_NO_SIGN, AS_16, two(AND, a, low), two(AND, b, low));
+    }
+    // As numbers with a sign, all of them fit.
+    packed(STOP_HALF, AS_32, signed_halves(a), signed_halves(b))
+}
+
+/// The lower 16 bits of lanes with 32, as numbers with a sign.
+fn signed_halves<T: Lane, comptime N: Int>(v: [T; N]) -> [T; N] {
+    val half = words(16);
+    two_as(DOWN_SIGNED, AS_32, two_as(UP, AS_32, v, half), half)
+}
+
+/// Whether every lane of `a` and `b` is a `U`, half as wide.
+fn all_fit<T: Lane, comptime N: Int, U: Lane>(a: [T; N], b: [T; N]) -> Bool {
+    val bits = U.SIZE * 8;
+    if T.SIGNED && U.SIGNED {
+        // The smallest `U` becomes 0.
+        val more = words((UInt(1) << bits - 1) * T.ONES);
+        val sums = two(OR, two(ADD, a, more), two(ADD, b, more));
+        return is_same(two(AND, sums, words(top_half(T.SIZE))), words(0));
+    }
+    // A number below 0 has the highest bit.
+    val above = words(top_half(T.SIZE) | if U.SIGNED { (UInt(1) << bits - 1) * T.ONES } else { 0 });
+    is_same(two(AND, two(OR, a, b), above), words(0))
+}
+
+/// The upper half of every lane with so many bytes.
+fn top_half(size: Int) -> UInt => match size {
+    2 => 0xFF00_FF00_FF00_FF00,
+    4 => 0xFFFF_0000_FFFF_0000,
+    _ => 0xFFFF_FFFF_0000_0000,
+};
+
+/// The nearest lanes that are a `U`.
+fn limited<T: Lane, comptime N: Int, U: Lane>(v: Simd<T, N>) -> Simd<T, N> {
+    val low = v.lanes_min(Simd.splat(U.MOST.cast_to<T>() ?? T.MOST));
+    if !T.SIGNED { return low; }
+    low.lanes_max(Simd.splat(U.LEAST.cast_to<T>() ?? T.LEAST))
+}
+
+/// Whether the processor packs 32 bits into 16 without a sign.
+fn can_pack_no_sign() -> Bool => has_vector(STOP_HALF_NO_SIGN, AS_32);
+
+impl<T: Lane, comptime N: Int> Simd<T, N> {
+    /// The lower half of the lanes, twice as wide.
+    fn widen_low<U: Lane, comptime M: Int>(self) -> Simd<U, M> {
+        check_wider<T, N, U, M>();
+        if is_fast<T, N>() { return Simd { lanes: widened(0, self.lanes) }; }
+        Simd { lanes: each(fn(i) => self.lanes[i].nearest()) }
+    }
+
+    /// The upper half of the lanes, twice as wide.
+    fn widen_high<U: Lane, comptime M: Int>(self) -> Simd<U, M> {
+        check_wider<T, N, U, M>();
+        if is_fast<T, N>() { return Simd { lanes: widened(1, self.lanes) }; }
+        Simd { lanes: each(fn(i) => self.lanes[M + i].nearest()) }
+    }
+
+    /// The lanes of `self` and then those of `b`, half as wide; panics if one doesn't fit.
+    fn narrow<U: Lane, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M> {
+        check_narrower<T, N, U, M>();
+        if is_fast<T, N>() {
+            if T.FLOAT { return Simd { lanes: packed(CONVERT, T.LANE, self.lanes, b.lanes) }; }
+            if all_fit<T, N, U>(self.lanes, b.lanes) {
+                return Simd { lanes: lower_halves(self.lanes, b.lanes) };
+            }
+        }
+        Simd {
+            lanes: each(fn(i) {
+                val x = if i < N { self.lanes[i].copy() } else { b.lanes[i - N].copy() };
+                x.cast_to() ?? panic("{x:?} doesn't fit `{U.NAME}`")
+            }),
+        }
+    }
+
+    /// The same, but what doesn't fit becomes the smallest or the largest value.
+    fn narrow_saturating<U: Lane, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M> {
+        check_narrower<T, N, U, M>();
+        if !is_fast<T, N>() {
+            return Simd {
+                lanes: each(
+                    fn(i) => if i < N { self.lanes[i].nearest() } else { b.lanes[i - N].nearest() },
+                ),
+            };
+        }
+        if T.FLOAT { return Simd { lanes: packed(CONVERT, T.LANE, self.lanes, b.lanes) }; }
+        if T.SIGNED && T.SIZE < 8 {
+            if U.SIGNED { return Simd { lanes: packed(STOP_HALF, T.LANE, self.lanes, b.lanes) }; }
+            if T.SIZE == 2 || can_pack_no_sign() {
+                return Simd { lanes: packed(STOP_HALF_NO_SIGN, T.LANE, self.lanes, b.lanes) };
+            }
+        }
+        val (first, second) = (limited<T, N, U>(self), limited<T, N, U>(b));
+        Simd { lanes: lower_halves(first.lanes, second.lanes) }
+    }
+}

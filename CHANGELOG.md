@@ -61,6 +61,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - The new module [std/simd](docs/std/simd.md) computes with several numbers at once, with the instructions of the processor for vectors: `Simd`, `Mask`, and names such as `U8x16` and `F32x4`. Integers that overflow still panic.
 - [`@multiversion(levels: ["x86-64-v3"])`](docs/rules/R3155.md) on a function gives it a second version for newer processors, with instructions for 256 bits. The program looks once which one the processor can run. All versions give the same results.
 - `Simd` has `lookup`, `lookup32` and `lookup64`, which look up bytes in a table, and `permute`, `shuffle` and `reverse` for lanes in another order ([std/simd](docs/std/simd.md#table-lookup)). They and `count_ones` use instructions of `x86-64-v2` in a function with `@multiversion`.
+- `widen_low`, `widen_high`, `narrow` and `narrow_saturating` of `Simd` change lanes to a type twice or half as wide, as image filters need ([std/simd](docs/std/simd.md#widening-and-narrowing)).
 - `TSOOTR_CPU` also takes `x86-64-v2` and `x86-64-v3` ([R3157](docs/rules/R3157.md)). With an unknown value, a program that asks for the level ends with an error now, where it ignored the value before.
 - `Uuid` of the new module [std/uuid](docs/std/uuid.md): versions 4, 5 and 7, also as `rand.uuid()` and in JSON and TOML.
 - A number literal is a `Decimal` or a `BigInt` where one is wanted, with exactly the digits that are written ([R2104](docs/rules/R2104.md)).

@@ -371,6 +371,17 @@ impl Translator {
                     val whole = self.layouts.of(all, ty);
                     return some(.At(self.repeat(from, layout.size, lengths[0], whole)));
                 }
+                ("vector_half", [_, .At(from)]) => {
+                    return some(.At(self.half_vector(from, lengths[0], layout)));
+                }
+                ("vector_pack", [_, _, .At(a), .At(b)]) => {
+                    val whole = self.layouts.of(all, ty);
+                    return some(.At(self.pack_vector(lengths[0], lengths[1], a, b, whole)));
+                }
+                ("vector_of_one", _) if lengths[0] == CONVERT => {
+                    val whole = self.layouts.of(all, ty);
+                    return some(.At(self.converted_vector(lengths[1], lengths[2], held, whole)));
+                }
                 ("vector_of_one" | "vector_of_two" | "vector_bits", _) => {
                     return some(self.vector(all, name, lengths, layout, held, ty));
                 }
@@ -678,6 +689,109 @@ impl Translator {
         to
     }
 
+    /// The word that an operation makes.
+    fn vector_word(
+        mut self,
+        what: Int,
+        of: List<Id<Word>>,
+        kind: Kind,
+        lane: Int = 8,
+        part: Int = -1,
+    ) -> Id<Word> {
+        val to = self.new_word(kind);
+        val how = VectorCode { what, lane, part, level: self.now.level };
+        self.push(.Vector(to, of: of.copy(), how));
+        to
+    }
+
+    /// `vector_half`: the next 8 bytes of a half, twice in every 16 bytes.
+    fn half_vector(mut self, from: Address, half: Int, layout: Layout) -> Address {
+        val to = self.new_slot(layout);
+        val piece = self.piece(layout.size);
+        for n in 0..layout.size / piece {
+            // The number of the first 8 bytes that this piece needs.
+            val first = (half * layout.size / 2 + n * piece / 2) / 8;
+            val here = self.load_vector(from.plus(first * 8 / piece * piece), piece);
+            val w = if piece == 32 {
+                // VPERMQ: twice the first ones, and twice the next ones
+                val at = first % 4;
+                val order = at | at << 2 | at + 1 << 4 | at + 1 << 6;
+                self.vector_word(34, [here], .Wide, part: order)
+            } else {
+                // PUNPCKLQDQ or PUNPCKHQDQ
+                self.vector_word(if first % 2 == 0 { 27 } else { 31 }, [here, here], .Vector)
+            };
+            self.store_vector(to.plus(piece * n), w, piece);
+        }
+        to
+    }
+
+    /// `vector_pack`: what an operation makes of two vectors has the size of one.
+    fn pack_vector(
+        mut self,
+        what: Int,
+        lane: Int,
+        a: Address,
+        b: Address,
+        whole: Layout,
+    ) -> Address {
+        val to = self.new_slot(whole);
+        val piece = self.piece(whole.size);
+        val kind = vector_kind(piece);
+        mut all: List<Id<Word>> = [];
+        for from in [a, b] {
+            for n in 0..whole.size / piece {
+                val w = self.load_vector(from.plus(piece * n), piece);
+                // The result of a conversion is in the lower half, and the upper one is 0.
+                all.push(if what == CONVERT { self.vector_word(what, [w], kind, lane) } else { w });
+            }
+        }
+        for n in 0..whole.size / piece {
+            val of = [all[2 * n], all[2 * n + 1]];
+            val w = match (what == CONVERT, piece == 32) {
+                (true, true) => self.both(of[0], of[1]),
+                (true, false) => self.vector_word(27, of, kind),
+                // The operation works on each half alone, so the 8 bytes in the middle change.
+                (false, true) => {
+                    val mixed = self.vector_word(what, of, kind, lane);
+                    self.vector_word(34, [mixed], kind, part: 0xD8)
+                }
+                (false, false) => self.vector_word(what, of, kind, lane),
+            };
+            self.store_vector(to.plus(piece * n), w, piece);
+        }
+        to
+    }
+
+    /// Floats of 32 bits that become 64: those of the lower half, or of the upper one.
+    fn converted_vector(
+        mut self,
+        lane: Int,
+        half: Int,
+        held: List<Held>,
+        whole: Layout,
+    ) -> Address {
+        val to = self.new_slot(whole);
+        val piece = self.piece(whole.size);
+        for h in held {
+            if h is .At(from) {
+                for n in 0..whole.size / piece {
+                    // The conversion needs half as many bytes as it makes, in the lower half.
+                    val first = half * whole.size / 2 + n * piece / 2;
+                    val here = self.load_vector(from.plus(first / piece * piece), piece);
+                    val w = match (first % piece == 0, piece == 32) {
+                        (true, _) => here,
+                        (false, true) => self.vector_word(34, [here], .Wide, part: 0xEE),
+                        (false, false) => self.vector_word(31, [here, here], .Vector),
+                    };
+                    val made = self.vector_word(CONVERT, [w], vector_kind(piece), lane);
+                    self.store_vector(to.plus(piece * n), made, piece);
+                }
+            }
+        }
+        to
+    }
+
     /// `vector_spread`: every 8 bytes have so many lanes.
     fn spread(mut self, bits: Id<Word>, lanes: Int, layout: Layout) -> Address {
         val to = self.new_slot(layout);
@@ -971,6 +1085,9 @@ val OPERATORS: Map<Str, Arithmetic> = [
     "wrapping_sub": .WrapSubtract,
     "wrapping_mul": .WrapMultiply,
 ];
+
+/// The operation for floats that become wider or narrower, as in `std/simd/operations.tsr`.
+val CONVERT: Int = 35;
 
 /// The kind of word for so many bytes of a vector.
 fn vector_kind(piece: Int) -> Kind => if piece == 32 { .Wide } else { .Vector };
