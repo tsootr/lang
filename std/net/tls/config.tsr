@@ -1,0 +1,201 @@
+//! What a program sets for encrypted connections.
+
+import std/crypto/raw.{read_secret_key};
+import std/crypto/signature.{SigningKey};
+import std/encoding/pem;
+import std/fs;
+import std/fs.{Path};
+import std/sync.{Mutex, Once};
+
+/// The secret key of a certificate. It is hidden wherever it is shown.
+@derive(Copy)
+export opaque struct PrivateKey { kind: PrivateKind }
+
+@derive(Copy)
+variant PrivateKind { P256(secret: Bytes, public: Bytes), Ed25519(SigningKey) }
+
+impl PrivateKey {
+    /// From a file with one key.
+    fn from_pem(text: Str) -> PrivateKey fails TlsError {
+        val blocks = pem.decode_all(text) catch { e => fail .BadKey(reason: "{e}") };
+        // OpenSSL writes the name of the curve before a key, as a block of its own.
+        val keys = blocks.iter().filter(fn(b) => b.label.ends_with("PRIVATE KEY")).collect();
+        if keys.len() != 1 {
+            fail .BadKey(reason: "the text has {keys.len()} secret keys, and needs exactly one");
+        }
+        if keys[0].label == "ENCRYPTED PRIVATE KEY" {
+            fail .BadKey(reason: "it is protected by a password");
+        }
+        val found = read_secret_key(keys[0].label, keys[0].data)
+            ?? fail .BadKey(reason: "its data is damaged");
+        match found {
+            .P256(secret, public) => PrivateKey { kind: .P256(secret, public) },
+            .Ed25519(seed) => {
+                val key = SigningKey.from_bytes(seed) catch { e => fail .BadKey(reason: "{e}") };
+                PrivateKey { kind: .Ed25519(key) }
+            }
+            .Rsa => fail .BadKey(
+                reason: "it is for RSA. Use a certificate with a P-256 key (`certbot --key-type ecdsa`)",
+            ),
+            .Other => fail .BadKey(reason: "it isn't for P-256 or Ed25519"),
+        }
+    }
+
+    /// The number and its point belong together.
+    helper fn p256(secret: Bytes, public: Bytes) -> PrivateKey {
+        PrivateKey { kind: .P256(secret: secret.copy(), public: public.copy()) }
+    }
+
+    /// Whether the certificate is for this key.
+    helper fn belongs_to(self, c: Certificate) -> Bool => match self.kind {
+        .P256(_, public) => c.key is .P256(other) && public == other,
+        .Ed25519(key) => c.key is .Ed25519(other) && key.public_key().to_bytes() == other,
+    };
+}
+
+impl Show for PrivateKey {
+    fn show(self) -> Str => "***";
+}
+
+impl Debug for PrivateKey {
+    fn debug(self) -> Str => "***";
+}
+
+/// Certificates, one's own first, and the key of that one.
+@derive(Copy)
+export(package) struct Identity { certs: List<Certificate>, key: PrivateKey }
+
+fn identity(certs: List<Certificate>, key: PrivateKey) -> Identity fails TlsError {
+    val first = certs.first() ?? fail .BadCertificate(reason: "the list is empty");
+    if !key.belongs_to(first) {
+        fail .BadKey(reason: "it belongs to another certificate than that of {first.subject()}");
+    }
+    Identity { certs: certs.copy(), key: key.copy() }
+}
+
+/// How a client connects, and whom it trusts.
+@derive(Copy)
+export opaque struct ClientConfig {
+    /// Trusted besides those of the computer, or instead of them.
+    own_roots: List<Certificate>,
+    only_own: Bool,
+    /// Those of the computer, once somebody needed them.
+    roots: SyncSharedPtr<Once<List<Certificate>>>,
+    identity: Option<Identity>,
+    min_version: TlsVersion,
+    alpn: List<Str>,
+}
+
+impl ClientConfig {
+    /// Trusts the authorities that the computer trusts.
+    fn new() -> ClientConfig => ClientConfig {
+        own_roots: [],
+        only_own: false,
+        roots: SyncSharedPtr.new(Once<List<Certificate>>.new()),
+        identity: none,
+        min_version: .Tls12,
+        alpn: [],
+    };
+
+    /// Also trusts this authority, or this one server.
+    fn add_root(own self, cert: Certificate) -> ClientConfig {
+        self.own_roots.push(cert.copy());
+        self
+    }
+
+    /// Trusts only these, and not the authorities of the computer.
+    fn only_roots(own self, certs: List<Certificate>) -> ClientConfig {
+        self.own_roots = certs.copy();
+        self.only_own = true;
+        self
+    }
+
+    /// Checks these certificates, the server's own first, as `TlsStream.connect` does for `host`.
+    fn check(self, certs: List<Certificate>, host: Str) -> () fails TlsError with Net, Clock {
+        val roots = try self.trusted(host);
+        try check_chain(certs, roots, FOR_SERVERS, host, Time.now());
+        if !certs[0].is_for(host) {
+            fail .WrongHost(host: host.copy(), names: certs[0].all_names().join(", "));
+        }
+    }
+
+    /// Everybody who is trusted.
+    fn trusted(self, host: Str) -> List<Certificate> fails TlsError with Net {
+        if self.only_own { return self.own_roots.copy(); }
+        val found = self.roots.get_or_init(fn() {
+            val all = try Net.trusted_roots();
+            // A system has many, and one that can't be read must not stop all others.
+            all.iter().filter_map(
+                fn(b) => some(Certificate.from_der(b) catch { _ => return none }),
+            ).collect()
+        }) catch { e => fail .Untrusted(host: host.copy(), reason: "{e}") };
+        mut out = self.own_roots.copy();
+        for c in found { out.push(c.copy()); }
+        out
+    }
+}
+
+impl Debug for ClientConfig {
+    fn debug(self) -> Str => "ClientConfig";
+}
+
+/// How a server shows who it is. A copy is the same one.
+@derive(Copy)
+export opaque struct ServerConfig {
+    identity: SyncSharedPtr<Mutex<Identity>>,
+    files: Option<(Path, Path)>,
+    client_roots: Option<List<Certificate>>,
+    min_version: TlsVersion,
+    alpn: List<Str>,
+}
+
+impl ServerConfig {
+    /// Shows these certificates, the server's own first.
+    fn new(certs: List<Certificate>, key: PrivateKey) -> ServerConfig fails TlsError {
+        ServerConfig {
+            identity: SyncSharedPtr.new(Mutex.new(try identity(certs, key))),
+            files: none,
+            client_roots: none,
+            min_version: .Tls12,
+            alpn: [],
+        }
+    }
+
+    /// The same from two PEM files.
+    fn from_pem_files(certs: Path, key: Path) -> ServerConfig fails TlsError with Fs {
+        val found = try read_identity(certs, key);
+        mut out = try ServerConfig.new(found.certs, found.key);
+        out.files = some((certs.copy(), key.copy()));
+        out
+    }
+
+    /// Reads the files again, for connections from now on. If that fails, the old ones stay. Panics
+    /// if the certificates aren't from files.
+    fn reload(self) -> () fails TlsError with Fs {
+        val (certs, key) = self.files.copy()
+            ?? panic("`reload` needs a `ServerConfig.from_pem_files`");
+        val found = try read_identity(certs, key);
+        self.identity.lock(fn(mut i) => { i = found.copy(); });
+    }
+
+    /// What it shows now.
+    fn certificates(self) -> List<Certificate> => self.identity.lock(fn(mut i) => i.certs.copy());
+}
+
+impl Debug for ServerConfig {
+    fn debug(self) -> Str => "ServerConfig";
+}
+
+fn read_identity(certs: Path, key: Path) -> Identity fails TlsError with Fs {
+    val text = fs.read_to_str(certs) catch { e => fail .BadCertificate(reason: "{e}") };
+    val all = Certificate.from_pem(text) catch {
+        .BadCertificate(reason) => fail .BadCertificate(reason: "{certs}: {reason}"),
+        e => fail e,
+    };
+    val secret = fs.read_to_str(key) catch { e => fail .BadKey(reason: "{e}") };
+    val read = PrivateKey.from_pem(secret) catch {
+        .BadKey(reason) => fail .BadKey(reason: "{key}: {reason}"),
+        e => fail e,
+    };
+    try identity(all, read)
+}

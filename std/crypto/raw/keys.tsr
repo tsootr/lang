@@ -1,0 +1,98 @@
+// Keys as files and certificates have them (RFC 5280, RFC 5208, RFC 5915).
+
+/// A key that checks signatures.
+@derive(Copy)
+export(package) variant PublicKeyOf {
+    /// 4 and both coordinates, a point on the curve.
+    P256(Bytes),
+    /// The same form, but nobody has checked that the point is on the curve.
+    P384(Bytes),
+    /// 32 bytes, which can be a key that must not be used.
+    Ed25519(Bytes),
+    Rsa(RsaKey),
+    /// A kind or a size that isn't supported.
+    Other,
+}
+
+/// A key that signs.
+export(package) variant SecretKeyOf {
+    /// The number of 32 bytes, and its point.
+    P256(secret: Bytes, public: Bytes),
+    /// The 32 bytes from which the key is made.
+    Ed25519(Bytes),
+    Rsa,
+    Other,
+}
+
+// The names of the algorithms in DER.
+val EC_KEY: Bytes = b"\x2a\x86\x48\xce\x3d\x02\x01";
+val EC_P256: Bytes = b"\x2a\x86\x48\xce\x3d\x03\x01\x07";
+val EC_P384: Bytes = b"\x2b\x81\x04\x00\x22";
+val RSA_KEY: Bytes = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
+val ED25519_KEY: Bytes = b"\x2b\x65\x70";
+
+/// From a whole `SubjectPublicKeyInfo`. `none` if the bytes are damaged.
+export(package) fn read_public_key(data: Bytes) -> Option<PublicKeyOf> {
+    mut whole = Der.new(data);
+    mut parts = whole.sequence() ?? return none;
+    mut algorithm = parts.sequence() ?? return none;
+    val name = algorithm.next(0x06) ?? return none;
+    val key = parts.bits() ?? return none;
+    if !whole.is_done() || !parts.is_done() { return none; }
+    if name == ED25519_KEY {
+        return if algorithm.is_done() && key.len() == 32 { some(.Ed25519(key)) } else { none };
+    }
+    if name == EC_KEY {
+        val curve = algorithm.next(0x06) ?? return some(.Other);
+        if !algorithm.is_done() { return none; }
+        if curve == EC_P256 { return if p256_usable(key) { some(.P256(key)) } else { none }; }
+        return some(if curve == EC_P384 { .P384(key) } else { .Other });
+    }
+    if name != RSA_KEY { return some(.Other); }
+    mut rsa = Der.new(key);
+    mut numbers = rsa.sequence() ?? return none;
+    val modulus = numbers.number() ?? return none;
+    val exponent = numbers.number() ?? return none;
+    if !rsa.is_done() || !numbers.is_done() { return none; }
+    some(.Rsa(RsaKey.new(modulus, exponent) ?? return some(.Other)))
+}
+
+/// From a block of a file with this label. `none` if the bytes are damaged.
+export(package) fn read_secret_key(label: Str, data: Bytes) -> Option<SecretKeyOf> {
+    if label == "RSA PRIVATE KEY" { return some(.Rsa); }
+    if label == "EC PRIVATE KEY" { return p256_secret(data, is_named: false); }
+    if label != "PRIVATE KEY" { return some(.Other); }
+    mut whole = Der.new(data);
+    mut parts = whole.sequence() ?? return none;
+    val _version = parts.number() ?? return none;
+    mut algorithm = parts.sequence() ?? return none;
+    val name = algorithm.next(0x06) ?? return none;
+    val key = parts.next(0x04) ?? return none;
+    if !whole.is_done() { return none; }
+    if name == ED25519_KEY && algorithm.is_done() {
+        mut inner = Der.new(key);
+        val seed = inner.next(0x04) ?? return none;
+        return if inner.is_done() && seed.len() == 32 { some(.Ed25519(seed)) } else { none };
+    }
+    if name == RSA_KEY { return some(.Rsa); }
+    if name != EC_KEY { return some(.Other); }
+    if algorithm.next(0x06) != some(EC_P256) { return some(.Other); }
+    p256_secret(key, is_named: true)
+}
+
+/// From an `ECPrivateKey`. It names its curve itself unless something around it does.
+fn p256_secret(data: Bytes, is_named: Bool) -> Option<SecretKeyOf> {
+    mut whole = Der.new(data);
+    mut parts = whole.sequence() ?? return none;
+    val _version = parts.number() ?? return none;
+    val secret = parts.next(0x04) ?? return none;
+    if !whole.is_done() { return none; }
+    if parts.tag() == some(0xa0) {
+        mut curve = Der.new(parts.next(0xa0) ?? return none);
+        if curve.next(0x06) != some(EC_P256) { return some(.Other); }
+    } else if !is_named {
+        return none;
+    }
+    val public = p256_public(secret) ?? return none;
+    some(.P256(secret, public))
+}

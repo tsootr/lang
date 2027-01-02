@@ -79,6 +79,8 @@ Each standard capability has a fake. Provide them with `using`; a test that reac
 | `CpuGpu` | `Gpu` | `CpuGpu.new(subgroup: 32)`: runs kernels on the CPU with bounds, race and barrier checks ([gpu](gpu.md#implementations)) |
 | `CaptureMetrics` | `Metrics` | `counter(name, labels)`, `observations(name, labels)` ([metrics](metrics.md#testing)) |
 
+`TestAuthority` makes certificates for the tests of encrypted connections ([tls](tls.md#testing)).
+
 Your own capability traits get a generated fake with `@derive(Fake)`: `FakeX.new()`, an `on_<method>(fn(…) => …)` setter per method, and a `calls.<method>` list recording every call ([11](https://github.com/tsootr/book/blob/main/11-testing.md#fakes-through-capabilities)).
 
 ### Fake time

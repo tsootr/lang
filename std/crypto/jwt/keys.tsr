@@ -2,7 +2,14 @@
 
 import std/crypto.{CryptoError, SecretKey, sha256};
 import std/crypto/hmac;
-import std/crypto/raw.{Der, p256_public, p256_sign, p256_usable, p256_verify, RsaKey};
+import std/crypto/raw.{
+    p256_sign,
+    p256_usable,
+    p256_verify,
+    read_public_key,
+    read_secret_key,
+    RsaKey,
+};
 import std/crypto/signature;
 import std/crypto/signature.{PublicKey, SigningKey};
 import std/encoding/base64;
@@ -25,12 +32,6 @@ variant Kind {
     Rsa(RsaKey),
 }
 
-// The names of the algorithms in DER.
-val EC_KEY: Bytes = b"\x2a\x86\x48\xce\x3d\x02\x01";
-val EC_P256: Bytes = b"\x2a\x86\x48\xce\x3d\x03\x01\x07";
-val RSA_KEY: Bytes = b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01";
-val ED25519_KEY: Bytes = b"\x2b\x65\x70";
-
 impl JwtKey {
     /// One secret key for both sides.
     fn hs256(key: SecretKey) -> JwtKey => of(.Shared(key.reveal()));
@@ -51,8 +52,7 @@ impl JwtKey {
         };
         val kind = match block.label {
             "PUBLIC KEY" => public_kind(block.data),
-            "PRIVATE KEY" => secret_kind(block.data),
-            "EC PRIVATE KEY" => p256_secret(block.data, is_named: false),
+            "PRIVATE KEY" | "EC PRIVATE KEY" => secret_kind(block.label, block.data),
             "ENCRYPTED PRIVATE KEY" => fail .InvalidKey("it is protected by a password"),
             _ => fail .InvalidKey("the file has a {block.label}"),
         };
@@ -120,63 +120,21 @@ impl Debug for JwtKey {
 
 fn of(own kind: Kind) -> JwtKey => JwtKey { kind, id: none };
 
-/// From a `SubjectPublicKeyInfo` (RFC 5280).
-fn public_kind(data: Bytes) -> Option<Kind> {
-    mut whole = Der.new(data);
-    mut parts = whole.sequence() ?? return none;
-    mut algorithm = parts.sequence() ?? return none;
-    val name = algorithm.next(0x06) ?? return none;
-    val key = parts.bits() ?? return none;
-    if !whole.is_done() || !parts.is_done() { return none; }
-    if name == ED25519_KEY && algorithm.is_done() { return ed25519_public(key); }
-    if name == EC_KEY {
-        val curve = algorithm.next(0x06) ?? return none;
-        return if curve == EC_P256 && algorithm.is_done() { p256_point(key) } else { none };
-    }
-    if name != RSA_KEY { return none; }
-    mut rsa = Der.new(key);
-    mut numbers = rsa.sequence() ?? return none;
-    val modulus = numbers.number() ?? return none;
-    val exponent = numbers.number() ?? return none;
-    if !rsa.is_done() || !numbers.is_done() { return none; }
-    some(.Rsa(RsaKey.new(modulus, exponent) ?? return none))
-}
+/// From a file with a public key.
+fn public_kind(data: Bytes) -> Option<Kind> => match read_public_key(data) ?? return none {
+    .P256(point) => some(.P256Public(point)),
+    .Ed25519(b) => ed25519_public(b),
+    .Rsa(key) => some(.Rsa(key)),
+    .P384(_) | .Other => none,
+};
 
-/// From a `PrivateKeyInfo` (RFC 5208).
-fn secret_kind(data: Bytes) -> Option<Kind> {
-    mut whole = Der.new(data);
-    mut parts = whole.sequence() ?? return none;
-    val _version = parts.number() ?? return none;
-    mut algorithm = parts.sequence() ?? return none;
-    val name = algorithm.next(0x06) ?? return none;
-    val key = parts.next(0x04) ?? return none;
-    if !whole.is_done() { return none; }
-    if name == ED25519_KEY && algorithm.is_done() {
-        mut inner = Der.new(key);
-        val seed = inner.next(0x04) ?? return none;
-        if !inner.is_done() { return none; }
-        return some(.Ed25519(SigningKey.from_bytes(seed) catch { _ => return none }));
-    }
-    val curve = algorithm.next(0x06) ?? return none;
-    if name == EC_KEY && curve == EC_P256 { p256_secret(key, is_named: true) } else { none }
-}
-
-/// From an `ECPrivateKey` (RFC 5915). It names its curve itself unless something around it does.
-fn p256_secret(data: Bytes, is_named: Bool) -> Option<Kind> {
-    mut whole = Der.new(data);
-    mut parts = whole.sequence() ?? return none;
-    val _version = parts.number() ?? return none;
-    val secret = parts.next(0x04) ?? return none;
-    if !whole.is_done() { return none; }
-    if parts.tag() == some(0xa0) {
-        mut curve = Der.new(parts.next(0xa0) ?? return none);
-        if curve.next(0x06) != some(EC_P256) { return none; }
-    } else if !is_named {
-        return none;
-    }
-    val public = p256_public(secret) ?? return none;
-    some(.P256(secret, public))
-}
+/// From a file with a secret key.
+fn secret_kind(label: Str, data: Bytes) -> Option<Kind> => match read_secret_key(label, data)
+    ?? return none {
+    .P256(secret, public) => some(.P256(secret, public)),
+    .Ed25519(seed) => some(.Ed25519(SigningKey.from_bytes(seed) catch { _ => return none })),
+    .Rsa | .Other => none,
+};
 
 fn ed25519_public(b: Bytes) -> Option<Kind> => some(
     .Ed25519Public(PublicKey.from_bytes(b) catch { _ => return none }),

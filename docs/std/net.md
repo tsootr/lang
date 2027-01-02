@@ -69,6 +69,7 @@ capability trait Net {
     fn lookup(self, host: Str) -> List<IpAddr> fails NetError;
     /// The entries of one kind that DNS has for a name, as bytes (RFC 1035). Names in them are complete.
     fn records(self, name: Str, kind: UInt16) -> List<Bytes> fails NetError => [];
+    fn trusted_roots(self) -> List<Bytes> fails NetError => [];
 }
 ```
 

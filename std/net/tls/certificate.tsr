@@ -1,0 +1,436 @@
+//! Reading certificates (X.509, RFC 5280).
+
+import std/crypto.{sha256};
+import std/crypto/raw.{Der, PublicKeyOf, read_public_key};
+import std/encoding/pem;
+import std/net/ip.{IpAddr};
+import std/time.{Date};
+
+/// Says for whom a key is, with the signature of an authority.
+@derive(Copy)
+export opaque struct Certificate {
+    data: Bytes,
+    /// What the signature is for.
+    signed: Bytes,
+    algorithm: Option<SignatureOf>,
+    signature: Bytes,
+    // The names as they are in DER: they are compared byte by byte.
+    issuer: Bytes,
+    subject: Bytes,
+    not_before: Time,
+    not_after: Time,
+    key: PublicKeyOf,
+    dns_names: List<Str>,
+    ip_addrs: List<IpAddr>,
+    is_authority: Bool,
+    /// How many authorities can be below this one.
+    most_below: Option<Int>,
+    /// The bits of the key usage, the first one highest.
+    usage: Option<UInt16>,
+    purposes: Option<List<Bytes>>,
+    limits: Option<NameLimits>,
+    /// The first extension that is critical and not known here.
+    unknown: Option<Str>,
+}
+
+/// How a certificate is signed.
+@derive(Plain, Eq, Debug)
+export(package) variant SignatureOf {
+    EcdsaSha256,
+    EcdsaSha384,
+    EcdsaSha512,
+    Ed25519,
+    RsaSha256,
+    RsaSha384,
+    RsaSha512,
+    PssSha256,
+    PssSha384,
+    PssSha512,
+}
+
+/// The names for which an authority can sign.
+@derive(Copy)
+export(package) struct NameLimits { allowed: List<NameLimit>, forbidden: List<NameLimit> }
+
+@derive(Copy)
+export(package) variant NameLimit {
+    /// The name itself and everything below it, or only what is below it if it begins with a dot.
+    Dns(Str),
+    /// An address and a mask, 4 or 16 bytes each.
+    Ip(Bytes),
+}
+
+impl Certificate {
+    /// Every certificate in a PEM text, in order.
+    fn from_pem(text: Str) -> List<Certificate> fails TlsError {
+        val blocks = pem.decode_all(text) catch { e => fail .BadCertificate(reason: "{e}") };
+        mut out: List<Certificate> = [];
+        for b in blocks {
+            if b.label == "CERTIFICATE" { out.push(try Certificate.from_der(b.data)); }
+        }
+        if out.is_empty() { fail .BadCertificate(reason: "the text has none"); }
+        out
+    }
+
+    /// One certificate in its binary form.
+    fn from_der(data: Bytes) -> Certificate fails TlsError {
+        read(data) ?? fail .BadCertificate(reason: "its data is damaged")
+    }
+
+    /// The names for which it is. A `*` at the start stands for one part.
+    fn dns_names(self) -> List<Str> => self.dns_names.copy();
+
+    /// The addresses for which it is.
+    fn ip_addrs(self) -> List<IpAddr> => self.ip_addrs.copy();
+
+    /// The first moment at which it is valid.
+    fn not_before(self) -> Time => self.not_before;
+
+    /// The last moment at which it is valid.
+    fn not_after(self) -> Time => self.not_after;
+
+    /// The name of its owner, for people.
+    fn subject(self) -> Str => shown_name(self.subject);
+
+    /// The name of the authority that signed it, for people.
+    fn issuer(self) -> Str => shown_name(self.issuer);
+
+    /// Its fingerprint.
+    fn sha256(self) -> Bytes => sha256(self.data).to_bytes();
+
+    /// The binary form.
+    fn to_der(self) -> Bytes => self.data.copy();
+}
+
+impl Eq for Certificate {
+    fn eq(self, other: Self) -> Bool => self.data == other.data;
+}
+
+impl Show for Certificate {
+    fn show(self) -> Str => self.subject();
+}
+
+impl Debug for Certificate {
+    fn debug(self) -> Str => "Certificate({self.subject():?})";
+}
+
+// The names of extensions in DER.
+val KEY_USAGE: Bytes = b"\x55\x1d\x0f";
+val OTHER_NAMES: Bytes = b"\x55\x1d\x11";
+val BASIC: Bytes = b"\x55\x1d\x13";
+val LIMITS: Bytes = b"\x55\x1d\x1e";
+val POLICIES: Bytes = b"\x55\x1d\x20";
+val PURPOSES: Bytes = b"\x55\x1d\x25";
+
+fn read(data: Bytes) -> Option<Certificate> {
+    mut outside = Der.new(data);
+    mut whole = outside.sequence() ?? return none;
+    val signed = whole.whole(0x30) ?? return none;
+    val algorithm = whole.whole(0x30) ?? return none;
+    val signature = whole.bits() ?? return none;
+    if !outside.is_done() || !whole.is_done() { return none; }
+
+    mut again = Der.new(signed);
+    mut parts = again.sequence() ?? return none;
+    mut version: Byte = 0;
+    if parts.next(0xa0) is some(b) {
+        mut inner = Der.new(b);
+        val n = inner.number() ?? return none;
+        if !inner.is_done() || n.len() != 1 || n[0] > 2 { return none; }
+        version = n[0];
+    }
+    // Some old authorities have a serial number that the standard forbids. It isn't used here.
+    val _serial = parts.next(0x02) ?? return none;
+    if (parts.whole(0x30) ?? return none) != algorithm { return none; }
+    val issuer = parts.whole(0x30) ?? return none;
+    mut validity = parts.sequence() ?? return none;
+    val not_before = read_time(&validity) ?? return none;
+    val not_after = read_time(&validity) ?? return none;
+    if !validity.is_done() { return none; }
+    val subject = parts.whole(0x30) ?? return none;
+    val key = read_public_key(parts.whole(0x30) ?? return none) ?? return none;
+    // Two numbers that nobody uses.
+    val _first = parts.next(0x81);
+    val _second = parts.next(0x82);
+
+    mut out = Certificate {
+        data: data.copy(),
+        signed,
+        algorithm: signature_of(algorithm),
+        signature,
+        issuer,
+        subject,
+        not_before,
+        not_after,
+        key,
+        dns_names: [],
+        ip_addrs: [],
+        is_authority: false,
+        most_below: none,
+        usage: none,
+        purposes: none,
+        limits: none,
+        unknown: none,
+    };
+    if parts.next(0xa3) is some(b) {
+        if version != 2 { return none; }
+        mut inner = Der.new(b);
+        mut all = inner.sequence() ?? return none;
+        if !inner.is_done() || all.is_done() { return none; }
+        mut seen: Set<Bytes> = Set<Bytes>.new();
+        while !all.is_done() {
+            mut one = all.sequence() ?? return none;
+            val name = one.next(0x06) ?? return none;
+            val critical = one.next(0x01);
+            if critical.is_some() && critical != some(b"\xff") { return none; }
+            val content = one.next(0x04) ?? return none;
+            if !one.is_done() || !seen.insert(name.copy()) { return none; }
+            if !(out.take(name, content) ?? return none) && critical.is_some() {
+                out.unknown = some(out.unknown ?? shown_id(name));
+            }
+        }
+    }
+    if !parts.is_done() { return none; }
+    some(out)
+}
+
+impl Certificate {
+    /// Reads an extension. Gives `false` if it isn't known, and `none` if it is damaged.
+    fn take(mut self, name: Bytes, content: Bytes) -> Option<Bool> {
+        mut whole = Der.new(content);
+        if name == KEY_USAGE {
+            val b = whole.next(0x03) ?? return none;
+            // The number of unused bits, and one or two bytes.
+            if b.len() < 2 || b.len() > 3 || b[0] > 7 { return none; }
+            self.usage = some(UInt16(b[1]) << 8 | if b.len() == 3 { UInt16(b[2]) } else { 0 });
+        } else if name == BASIC {
+            mut parts = whole.sequence() ?? return none;
+            if parts.next(0x01) is some(b) {
+                if b != b"\xff" { return none; }
+                self.is_authority = true;
+            }
+            if !parts.is_done() {
+                val n = parts.number() ?? return none;
+                // Without an authority, or above this, the number says nothing.
+                if self.is_authority && n.len() == 1 { self.most_below = some(Int(n[0])); }
+            }
+            if !parts.is_done() { return none; }
+        } else if name == OTHER_NAMES {
+            mut parts = whole.sequence() ?? return none;
+            while parts.tag() is some(tag) {
+                val b = parts.next(tag) ?? return none;
+                if tag == 0x82 {
+                    self.dns_names.push(ascii(b) ?? return none);
+                } else if tag == 0x87 {
+                    self.ip_addrs.push(ip_of(b) ?? return none);
+                }
+            }
+        } else if name == PURPOSES {
+            mut parts = whole.sequence() ?? return none;
+            mut all: List<Bytes> = [];
+            while !parts.is_done() { all.push(parts.next(0x06) ?? return none); }
+            self.purposes = some(all);
+        } else if name == LIMITS {
+            mut parts = whole.sequence() ?? return none;
+            mut known = true;
+            mut limits = NameLimits { allowed: [], forbidden: [] };
+            if parts.next(0xa0) is some(b) {
+                known = read_limits(b, &limits.allowed) ?? return none;
+            }
+            if parts.next(0xa1) is some(b) {
+                val others = read_limits(b, &limits.forbidden) ?? return none;
+                known = known && others;
+            }
+            if !parts.is_done() || !whole.is_done() { return none; }
+            self.limits = some(limits);
+            return some(known);
+        } else {
+            // Policies name the rules by which an authority works. No rule is asked for here.
+            return some(name == POLICIES);
+        }
+        if whole.is_done() { some(true) } else { none }
+    }
+}
+
+/// Reads limits for names. Gives `false` if there is one for a kind of name that isn't known.
+fn read_limits(data: Bytes, mut out: List<NameLimit>) -> Option<Bool> {
+    mut all = Der.new(data);
+    mut known = true;
+    while !all.is_done() {
+        mut one = all.sequence() ?? return none;
+        val tag = one.tag() ?? return none;
+        val b = one.next(tag) ?? return none;
+        match tag {
+            0x82 => out.push(.Dns((ascii(b) ?? return none).to_lower())),
+            0x87 => {
+                if b.len() != 8 && b.len() != 32 { return none; }
+                out.push(.Ip(b));
+            }
+            // Addresses of mail and of pages: nothing here looks at such names.
+            0x81 | 0x86 => {}
+            _ => { known = false; }
+        }
+        // The two numbers after it have only one allowed value, which isn't written.
+        if !one.is_done() { known = false; }
+    }
+    some(known)
+}
+
+/// The text of a name in the network: only visible ASCII.
+fn ascii(b: Bytes) -> Option<Str> {
+    if !b.iter().all(fn(c) => c > 32 && c < 127) { return none; }
+    some(Str.from_utf8_lossy(b))
+}
+
+fn ip_of(b: Bytes) -> Option<IpAddr> => match b.len() {
+    4 => some(IpAddr.v4(b[0], b[1], b[2], b[3])),
+    16 => some(IpAddr.v6(UInt(b.u64_be(0)), UInt(b.u64_be(8)))),
+    _ => none,
+};
+
+/// The last second that a `Time` has. Some certificates are valid up to the year 9999.
+val LAST: Int = 9_223_372_036;
+
+/// `YYMMDDHHMMSSZ` or `YYYYMMDDHHMMSSZ`.
+fn read_time(mut from: Der) -> Option<Time> {
+    val is_short = from.tag() == some(0x17);
+    val b = from.next(if is_short { 0x17 } else { 0x18 }) ?? return none;
+    val size = if is_short { 13 } else { 15 };
+    if b.len() != size || b[size - 1] != b'Z' { return none; }
+    mut numbers: List<Int> = [];
+    for at in (0..size - 1).step_by(2) {
+        val (high, low) = (b[at], b[at + 1]);
+        if high < b'0' || high > b'9' || low < b'0' || low > b'9' { return none; }
+        numbers.push(Int(high - b'0') * 10 + Int(low - b'0'));
+    }
+    val year = if is_short {
+        val n = numbers.remove(0);
+        if n < 50 { 2000 + n } else { 1900 + n }
+    } else {
+        numbers.remove(0) * 100 + numbers.remove(0)
+    };
+    val day = Date.new(year, numbers[0], numbers[1]) ?? return none;
+    val (hour, minute, second) = (numbers[2], numbers[3], numbers[4]);
+    if hour > 23 || minute > 59 || second > 59 { return none; }
+    val days = (Date.new(1970, 1, 1) ?? return none).days_until(day);
+    val seconds = days * 86400 + hour * 3600 + minute * 60 + second;
+    some(Time.from_unix(seconds.clamp(-LAST, LAST)))
+}
+
+/// How a signature is made, from a whole `AlgorithmIdentifier`. `none` for kinds that aren't supported.
+fn signature_of(data: Bytes) -> Option<SignatureOf> {
+    mut outside = Der.new(data);
+    mut parts = outside.sequence() ?? return none;
+    val name = parts.next(0x06) ?? return none;
+    val rest = data.slice(data.len() - (parts.data.len() - parts.at)..data.len());
+    if name == b"\x2b\x65\x70" { return if rest.is_empty() { some(.Ed25519) } else { none }; }
+    // ecdsa-with-SHA2
+    if name.len() == 8 && name.slice(0..7) == b"\x2a\x86\x48\xce\x3d\x04\x03" {
+        if !rest.is_empty() { return none; }
+        return match name[7] {
+            2 => some(.EcdsaSha256),
+            3 => some(.EcdsaSha384),
+            4 => some(.EcdsaSha512),
+            _ => none,
+        };
+    }
+    // PKCS #1
+    if name.len() != 9 || name.slice(0..8) != b"\x2a\x86\x48\x86\xf7\x0d\x01\x01" { return none; }
+    if name[8] == 10 {
+        for (kind, number, size) in [
+            (SignatureOf.PssSha256, 1, 32),
+            (SignatureOf.PssSha384, 2, 48),
+            (SignatureOf.PssSha512, 3, 64),
+        ] { if rest == pss_rest(Byte(number), Byte(size)) { return some(kind); } }
+        return none;
+    }
+    if !rest.is_empty() && rest != b"\x05\x00" { return none; }
+    match name[8] {
+        11 => some(.RsaSha256),
+        12 => some(.RsaSha384),
+        13 => some(.RsaSha512),
+        _ => none,
+    }
+}
+
+/// The only settings of PSS that are in use: the same hash for the mask, and a salt of its size.
+fn pss_rest(number: Byte, size: Byte) -> Bytes {
+    val hash = b"\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02"
+        + Bytes.from([number])
+        + b"\x05\x00";
+    b"\x30\x34\xa0\x0f"
+        + hash
+        + b"\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08"
+        + hash
+        + b"\xa2\x03\x02\x01"
+        + Bytes.from([size])
+}
+
+/// `1.2.840` from the form in DER.
+fn shown_id(b: Bytes) -> Str {
+    mut parts: List<Str> = [];
+    mut n: UInt64 = 0;
+    for c in b {
+        // Longer numbers aren't in use, and only people read this.
+        n = (n & 0xffffffffffffff) << 7 | UInt64(c & 127);
+        if c >= 128 { continue; }
+        if parts.is_empty() {
+            val first = min(n / 40, 2);
+            parts.push("{first}");
+            n -= first * 40;
+        }
+        parts.push("{n}");
+        n = 0;
+    }
+    parts.join(".")
+}
+
+/// The parts of a name that people know, such as `CN=example.com, O=Example`.
+fn shown_name(data: Bytes) -> Str {
+    mut out: List<Str> = [];
+    mut outside = Der.new(data);
+    mut all = outside.sequence() ?? return "";
+    while !all.is_done() {
+        mut group = Der.new(all.next(0x31) ?? break);
+        while !group.is_done() {
+            mut one = group.sequence() ?? break;
+            val id = one.next(0x06) ?? break;
+            val tag = one.tag() ?? break;
+            val b = one.next(tag) ?? break;
+            if id.len() != 3 || id[0] != 0x55 || id[1] != 4 { continue; }
+            val label = match id[2] {
+                3 => "CN",
+                6 => "C",
+                7 => "L",
+                8 => "ST",
+                10 => "O",
+                11 => "OU",
+                _ => continue,
+            };
+            out.push("{label}={text_of(tag, b)}");
+        }
+    }
+    out.join(", ")
+}
+
+/// A text in one of the forms of DER, without characters that could disturb a log.
+fn text_of(tag: Byte, b: Bytes) -> Str {
+    val text = if tag == 0x1e {
+        mut wide = StrBuilder.new();
+        for at in (0..b.len() - b.len() % 2).step_by(2) {
+            wide.write_char(Char.from_int(Int(b.u16_be(at))) ?? '\u{fffd}');
+        }
+        wide.finish()
+    } else {
+        Str.from_utf8_lossy(b)
+    };
+    mut out = StrBuilder.new();
+    for c in text.chars() { out.write_char(if disturbs(c) { '\u{fffd}' } else { c }); }
+    out.finish()
+}
+
+/// Control characters, and those that change the direction of a line.
+fn disturbs(c: Char) -> Bool {
+    val n = c.to_int();
+    n < 32 || n >= 127 && n < 160 || n >= 0x2028 && n <= 0x202e || n >= 0x2066 && n <= 0x2069
+}

@@ -1,0 +1,175 @@
+//! Making certificates, for tests.
+
+import std/crypto.{sha256};
+import std/crypto/raw.{p256_public, p256_sign};
+import std/net/ip.{IpAddr, read_ip};
+import std/os.{SystemRand};
+
+/// Who signs: a name and a P-256 key.
+export(package) struct Issuer { name: Str, secret: Bytes, public: Bytes }
+
+impl Issuer {
+    /// With a new key from the system.
+    fn new(name: Str) -> Issuer {
+        loop {
+            val secret = SystemRand.bytes(32);
+            // Hardly ever, the number is too large.
+            val public = p256_public(secret) ?? continue;
+            return Issuer { name: name.copy(), secret, public };
+        }
+    }
+
+    /// The key as a `PrivateKey`.
+    fn key(self) -> PrivateKey => PrivateKey.p256(self.secret, self.public);
+
+    /// A certificate for `owner`, signed by this one. Without names it is for an authority.
+    fn certificate(
+        self,
+        owner: Issuer,
+        names: List<Str>,
+        purpose: Bytes,
+        from: Time,
+        until: Time,
+    ) -> Certificate {
+        val algorithm = der(0x30, [der(0x06, [b"\x2a\x86\x48\xce\x3d\x04\x03\x02"])]);
+        // Positive, and without a zero at the start.
+        mut serial = BytesBuilder.new();
+        serial.write_byte(64);
+        serial.write(SystemRand.bytes(15));
+        mut extras: List<Bytes> = [];
+        if purpose.is_empty() {
+            extras.push(extension(
+                is_critical: true,
+                number: 0x13,
+                content: der(0x30, [der(0x01, [b"\xff"])]),
+            ));
+            // May sign certificates.
+            extras.push(extension(
+                is_critical: true,
+                number: 0x0f,
+                content: der(0x03, [b"\x02\x04"]),
+            ));
+        } else {
+            extras.push(extension(
+                is_critical: true,
+                number: 0x0f,
+                content: der(0x03, [b"\x07\x80"]),
+            ));
+            extras.push(extension(
+                is_critical: false,
+                number: 0x25,
+                content: der(0x30, [der(0x06, [purpose])]),
+            ));
+            val all = names.map(
+                fn(n) => match read_ip(n) {
+                    some(ip) => der(0x87, [bytes_of(ip)]),
+                    none => der(0x82, [n.to_bytes()]),
+                },
+            );
+            if !all.is_empty() {
+                extras.push(extension(is_critical: false, number: 0x11, content: der(0x30, all)));
+            }
+        }
+        val signed = der(
+            0x30,
+            [
+                der(0xa0, [der(0x02, [b"\x02"])]),
+                der(0x02, [serial.finish()]),
+                algorithm,
+                name_of(self.name),
+                der(0x30, [time_of(from), time_of(until)]),
+                name_of(owner.name),
+                der(
+                    0x30,
+                    [
+                        der(
+                            0x30,
+                            [
+                                der(0x06, [b"\x2a\x86\x48\xce\x3d\x02\x01"]),
+                                der(0x06, [b"\x2a\x86\x48\xce\x3d\x03\x01\x07"]),
+                            ],
+                        ),
+                        der(0x03, [b"\x00", owner.public]),
+                    ],
+                ),
+                der(0xa3, [der(0x30, extras)]),
+            ],
+        );
+        val signature = signed_by(self.secret, signed);
+        Certificate.from_der(der(
+            0x30,
+            [signed, algorithm, der(0x03, [b"\x00", signature])],
+        )) catch { e => panic("a certificate for {owner.name:?} with {names:?}: {e}") }
+    }
+}
+
+/// The ECDSA signature with P-256 in the form of DER.
+export(package) fn signed_by(secret: Bytes, data: Bytes) -> Bytes {
+    val both = p256_sign(secret, digest: sha256(data).to_bytes()) ?? panic("the key was checked");
+    der(0x30, [whole_number(both.slice(0..32)), whole_number(both.slice(32..64))])
+}
+
+/// A positive number in DER: as short as possible, and with a zero before a high bit.
+fn whole_number(b: Bytes) -> Bytes {
+    mut start = 0;
+    while start < b.len() - 1 && b[start] == 0 { start += 1; }
+    val rest = b.slice(start..b.len());
+    der(0x02, [if rest[0] >= 128 { b"\x00" } else { b"" }, rest])
+}
+
+/// A value in DER, with these parts as its content.
+fn der(tag: Byte, parts: List<Bytes>) -> Bytes {
+    val size = parts.iter().map(fn(p) => p.len()).sum();
+    mut out = BytesBuilder.with_capacity(size + 4);
+    out.write_byte(tag);
+    if size < 128 {
+        out.write_byte(Byte(size));
+    } else if size < 256 {
+        out.write_byte(0x81);
+        out.write_byte(Byte(size));
+    } else {
+        out.write_byte(0x82);
+        out.put_u16_be(UInt16(size));
+    }
+    for p in parts { out.write(p); }
+    out.finish()
+}
+
+/// One of the extensions `2.5.29.…`.
+fn extension(is_critical: Bool, number: Byte, content: Bytes) -> Bytes => der(
+    0x30,
+    [
+        der(0x06, [b"\x55\x1d", Bytes.from([number])]),
+        if is_critical { der(0x01, [b"\xff"]) } else { b"" },
+        der(0x04, [content]),
+    ],
+);
+
+fn name_of(name: Str) -> Bytes => der(
+    0x30,
+    [der(0x31, [der(0x30, [der(0x06, [b"\x55\x04\x03"]), der(0x0c, [name.to_bytes()])])])],
+);
+
+/// Up to 2049 a year has two digits (RFC 5280).
+fn time_of(t: Time) -> Bytes {
+    val text = t.truncate(1s).to_rfc3339();
+    val digits = text.replace("-", "").replace("T", "").replace(":", "");
+    val year = text.slice(0..4);
+    if year < "2050" {
+        der(0x17, [digits.slice(2..digits.len()).to_bytes()])
+    } else {
+        der(0x18, [digits.to_bytes()])
+    }
+}
+
+fn bytes_of(ip: IpAddr) -> Bytes {
+    val (high, low) = ip.words();
+    mut out = BytesBuilder.with_capacity(16);
+    if ip.is_v4() {
+        out.put_u32_be(UInt32(low));
+    } else {
+        out.put_u64_be(UInt64(high));
+        out.put_u64_be(UInt64(low));
+    }
+    out.finish()
+}
