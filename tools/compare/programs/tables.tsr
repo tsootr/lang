@@ -1,0 +1,180 @@
+// Table lookup and lanes in another order, against single numbers. The program runs itself once for
+// each level of processors, and every level has to give the same.
+import std/os/env;
+import std/process.{Command, Programs};
+import std/simd.{Lane, Simd, U8x16, U8x32, U8x64, WholeLane};
+
+/// Numbers that look random, and are the same in each run.
+struct Numbers { state: UInt }
+
+impl Numbers {
+    fn next(mut self) -> UInt {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    /// Lanes with any bits.
+    fn lanes<T: Lane, comptime N: Int>(mut self) -> Simd<T, N> {
+        Simd.load(List.from_fn(N, fn(_) => T.of_raw(self.next() >> 3)), 0)
+    }
+
+    /// Indices, most of them less than `end`.
+    fn indices<comptime N: Int>(mut self, end: Int) -> Simd<UInt8, N> {
+        Simd.load(
+            List.from_fn(N, fn(_) {
+                val n = self.next() >> 5;
+                UInt8(if n & 7 == 0 { n >> 8 & 0xFF } else { (n >> 8) % UInt(end) })
+            }),
+            0,
+        )
+    }
+}
+
+/// Checks a vector against what `f` gives for each lane.
+fn check<T: Lane, comptime N: Int>(name: Str, v: Simd<T, N>, f: fn(Int) -> T) -> () {
+    for i in 0..N {
+        val (found, wanted) = (v.lane(i), f(i));
+        if found.raw() != wanted.raw() {
+            panic("{name} of {N} x {T.NAME}, lane {i}: {found:?}, not {wanted:?}");
+        }
+    }
+}
+
+/// An order of lanes that looks random.
+fn mixed<comptime N: Int>(seed: Int) -> [Int; N] {
+    mut all = [0; N];
+    mut now = seed;
+    for i in 0..N {
+        now = (now * 1103 + 12345) % 65536;
+        all[i] = now / 16 % N;
+    }
+    all
+}
+
+/// One in which each group of `size` lanes has the order of `mixed`, in its own group.
+fn grouped<comptime N: Int>(seed: Int, size: Int) -> [Int; N] {
+    val order = mixed<N>(seed);
+    mut all = [0; N];
+    for i in 0..N { all[i] = i / size * size + order[i % size] % size; }
+    all
+}
+
+/// Only lanes of the last group, which are never in the first one.
+fn from_the_end<comptime N: Int>() -> [Int; N] {
+    mut all = [0; N];
+    for i in 0..N { all[i] = N - 1 - i % 2; }
+    all
+}
+
+fn check_order<T: Lane, comptime N: Int>(v: Simd<T, N>, comptime idx: [Int; N]) -> () {
+    check("shuffle {idx}", v.shuffle(idx), fn(i) => v.lane(idx[i]));
+}
+
+/// What every type has.
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn orders<T: Lane, comptime N: Int>(mut r: Numbers) -> () {
+    val zero = T.of_raw(0);
+    for _ in 0..8 {
+        val v: Simd<T, N> = r.lanes();
+        val idx: Simd<UInt8, N> = r.indices(N);
+        check("permute", v.permute(idx), fn(i) {
+            val from = Int(idx.lane(i));
+            if from < N { v.lane(from) } else { zero.copy() }
+        });
+        check("reverse", v.reverse(), fn(i) => v.lane(N - 1 - i));
+        check_order(v, comptime mixed<N>(1));
+        check_order(v, comptime mixed<N>(7));
+        check_order(v, comptime grouped<N>(3, 2));
+        check_order(v, comptime grouped<N>(5, 4));
+        check_order(v, comptime grouped<N>(9, 8));
+        check_order(v, comptime grouped<N>(11, 16));
+        check_order(v, comptime from_the_end<N>());
+    }
+    // Every index, in each lane.
+    val v: Simd<T, N> = r.lanes();
+    for n in 0..256 {
+        val idx = Simd<UInt8, N>.splat(UInt8(n)).bit_xor(Simd.splat(0).with_lane(n % N, 1));
+        check("permute by {n}", v.permute(idx), fn(i) {
+            val from = Int(idx.lane(i));
+            if from < N { v.lane(from) } else { zero.copy() }
+        });
+    }
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn ones<T: WholeLane, comptime N: Int>(mut r: Numbers) -> () {
+    for v in [r.lanes(), r.lanes(), Simd.splat(T.of_raw(UInt.MAX)), Simd<T, N>.splat(T.of_raw(0))] {
+        check("count_ones", v.count_ones(), fn(i) => {
+            T.of_raw(UInt(v.lane(i).raw().count_ones()))
+        });
+    }
+}
+
+/// What a table gives for an index.
+fn one(at: UInt8, end: Int, table: fn(Int) -> UInt8) -> UInt8 {
+    if Int(at) < end { table(Int(at)) } else { 0 }
+}
+
+fn in_tables<comptime N: Int>(at: Simd<UInt8, N>, t16: U8x16, t32: U8x32, t64: U8x64) -> () {
+    check("lookup", at.lookup(t16), fn(i) => one(at.lane(i), 16, fn(n) => t16.lane(n)));
+    check("lookup32", at.lookup32(t32), fn(i) => one(at.lane(i), 32, fn(n) => t32.lane(n)));
+    check("lookup64", at.lookup64(t64), fn(i) => one(at.lane(i), 64, fn(n) => t64.lane(n)));
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn lookups<comptime N: Int>(mut r: Numbers) -> () {
+    val (t16, t32, t64): (U8x16, U8x32, U8x64) = (r.lanes(), r.lanes(), r.lanes());
+    for end in [16, 32, 64, 256] { in_tables<N>(r.indices(end), t16, t32, t64); }
+    for n in 0..256 { in_tables<N>(Simd.splat(UInt8(n)), t16, t32, t64); }
+}
+
+fn whole<T: WholeLane, comptime N: Int>(mut r: Numbers) -> () {
+    orders<T, N>(&r);
+    ones<T, N>(&r);
+}
+
+fn all() -> () with Stdio {
+    mut r = Numbers { state: 0x9E37_79B9_7F4A_7C15 };
+    whole<Int8, 8>(&r);
+    whole<Int8, 16>(&r);
+    whole<UInt8, 32>(&r);
+    whole<UInt8, 64>(&r);
+    whole<Int16, 4>(&r);
+    whole<Int16, 8>(&r);
+    whole<UInt16, 16>(&r);
+    whole<UInt16, 32>(&r);
+    whole<Int32, 2>(&r);
+    whole<Int32, 4>(&r);
+    whole<UInt32, 8>(&r);
+    whole<UInt32, 16>(&r);
+    whole<Int, 2>(&r);
+    whole<UInt, 4>(&r);
+    whole<Int, 8>(&r);
+    orders<Float32, 8>(&r);
+    orders<Float, 2>(&r);
+    lookups<8>(&r);
+    lookups<16>(&r);
+    lookups<32>(&r);
+    lookups<64>(&r);
+    println("fine, {r.next()}");
+}
+
+/// What this program writes with a value of `TSOOTR_CPU`.
+fn with_cpu(name: Str) -> Str with Env, Programs {
+    val out = Command.new("/proc/self/exe").env("TSOOTR_CPU", name).output() catch {
+        .Failed(_, code, _, stderr) => return "{code}: {stderr.lines()[0]}",
+        e => panic("{e}"),
+    };
+    Str.from_utf8_lossy(out.stdout)
+}
+
+fn main() -> () with Stdio, Env, Programs {
+    all();
+    if env.var("TSOOTR_CPU").is_some() { return; }
+    val usual = with_cpu("baseline");
+    for level in ["x86-64-v2", "x86-64-v3"] {
+        println("{level}: {if with_cpu(level) == usual { "the same" } else { "different" }}");
+    }
+}

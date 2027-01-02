@@ -7,7 +7,7 @@ Modern processors have instructions that work on several numbers at once: one ad
 `std/simd` gives a portable vector type, `Simd`: the same code compiles to the vector instructions of the processor, or to several narrower ones where it has none that wide. Like everything else in Tsootr, it is checked: loads and stores are bounds-checked and integer lanes follow the overflow rules.
 
 ```tsootr
-import std/simd.{F32x4, Mask, Simd, U8x32};
+import std/simd.{F32x4, Mask, Simd, U32x4, U8x16, U8x32};
 ```
 
 ```tsootr
@@ -31,7 +31,7 @@ println(count_byte(Bytes.from("a,b,c\n".repeat(20)), b','));
 
 Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md) for fast, checked library code.
 
-**What is built:** the first step, and of the second one `@multiversion` with 256-bit instructions. The rest is *planned*:
+**What is built:** the first step, and the second one without widening and narrowing. The rest is *planned*:
 
 1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
 2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
@@ -41,7 +41,7 @@ Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-wr
 
 A `Simd<T, N>` holds `N` values of the number type `T`, called *lanes*. `T` is an integer type with 8 to 64 bits, `Float32` or `Float` (the trait `Lane`), `N` is 2, 4, 8, 16, 32 or 64, and the whole vector is at most 512 bits. It is a plain value, like a `[T; N]` array. `N` is a length parameter ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)), so a function can be generic over the width: `fn count_eq<comptime N: Int>(a: Simd<UInt8, N>, b: Simd<UInt8, N>) -> Int`.
 
-Every operation has an ordinary version, written in Tsootr as a loop over the lanes. A compiled program uses instructions instead, and the vector lives in a register of the processor. Some operations stay loops: `shl_lanes`, `shr_lanes`, `count_ones`, `cast`, `cast_saturating`, and those that combine all lanes, such as `sum`. So do products of integers with 64 bits, except `wrapping_mul`. Vectors with less than 16 bytes are always loops. The interpreter runs the loops, so vectors are slow there, but give the same results.
+Every operation has an ordinary version, written in Tsootr as a loop over the lanes. A compiled program uses instructions instead, and the vector lives in a register of the processor. Some operations stay loops: `shl_lanes`, `shr_lanes`, `cast`, `cast_saturating`, and those that combine all lanes, such as `sum`. So do products of integers with 64 bits, except `wrapping_mul`. Vectors with less than 16 bytes are always loops. The interpreter runs the loops, so vectors are slow there, but give the same results.
 
 A program uses the instructions for 128 bits now, and a wider vector is several of them. *Planned:* those for 256 bits, where the processor has them.
 
@@ -73,7 +73,7 @@ Operators work lane by lane: `a + b` adds lane 0 to lane 0, lane 1 to lane 1, an
 | `shl_lanes(b)`, `shr_lanes(b)` | integers | lane `i` shifted by lane `i` of `b` |
 | `mul_high(b)` | integers | the upper half of each double-width product: division by a constant, fixed-point scaling |
 | `average(b)` | unsigned integers | `(a + b + 1) / 2` per lane, without overflow: image scaling |
-| `count_ones()` | integers | per lane |
+| `count_ones()` | integers | per lane: how many of its bits are 1. The result has the same type, so it is a vector, too |
 | `lanes_min(b)`, `lanes_max(b)`, `abs()`, `saturating_add(b)`, `saturating_sub(b)` | all | lane by lane: the smaller, the larger, the absolute value, addition and subtraction that stop at the type's limits (integers only) |
 | `sqrt()`, `floor()`, `ceil()`, `round()`, `fma(a, b)` | floats | lane by lane, for float vectors, with the same results as the scalar methods ([math](math.md#floats)) |
 
@@ -123,8 +123,25 @@ Parsers and encoders classify bytes by looking each one up in a small table: "is
 | Signature | Description |
 |---|---|
 | `fn lookup(self, table: U8x16) -> Simd<Byte, N>` | for byte lanes: lane `i` of the result is `table.lane(self.lane(i))`, or 0 if that index is 16 or more. The indices come from the data, at run time |
-| `fn lookup32(self, table: U8x32) -> Simd<Byte, N>`, `lookup64(table: U8x64)` | the same with larger tables |
-| `fn permute(self, idx: Simd<Byte, N>) -> Simd<T, N>` | rearranges the lanes with indices known only at run time; an index of `N` or more gives 0 |
+| `fn lookup32(self, table: U8x32) -> Simd<Byte, N>`, `lookup64(table: U8x64)` | the same with larger tables: 0 if the index is 32 or more, or 64 or more |
+| `fn permute(self, idx: Simd<Byte, N>) -> Simd<T, N>` | rearranges the lanes with indices known only at run time: lane `i` of the result is lane `idx.lane(i)` of `self`, or 0 if that index is `N` or more |
+
+An index that is too large is never an error, and gives 0 on every processor.
+
+```tsootr
+/// The lower four bits of each byte as a hexadecimal digit.
+fn low_digits(data: U8x16) -> U8x16 {
+    val digits = U8x16.load(b"0123456789abcdef", 0);
+    data.bit_and(U8x16.splat(15)).lookup(digits)
+}
+
+val data = U8x16.load(b"Tsootr is simple", 0);
+println(low_digits(data).lane(0));        // `T` is 0x54
+println(data.lookup(U8x16.splat(7)).max());        // no letter is less than 16
+// Output:
+// 52
+// 0
+```
 
 ## Reductions and rearranging
 
@@ -132,11 +149,22 @@ Parsers and encoders classify bytes by looking each one up in a small table: "is
 |---|---|
 | `fn sum(self) -> T`, `fn product(self) -> T` | all lanes combined; integers panic on overflow, `wrapping_sum()` wraps. Float sums are added in a fixed tree order, so the result is the same on every target |
 | `fn min(self) -> T`, `fn max(self) -> T` | the smallest or largest lane. As for single numbers, a `NAN` loses |
-| `fn shuffle(self, comptime idx: [Int; N]) -> Simd<T, N>` | lane `i` of the result is lane `idx[i]` of `self`; `idx` is a compile-time parameter ([04](https://github.com/tsootr/book/blob/main/04-functions.md#compile-time-parameters)), which lets the compiler pick the cheapest instruction. For indices computed at run time, use `permute` |
+| `fn shuffle(self, comptime idx: [Int; N]) -> Simd<T, N>` | lane `i` of the result is lane `idx[i]` of `self`; `idx` is a compile-time parameter ([04](https://github.com/tsootr/book/blob/main/04-functions.md#compile-time-parameters)), which lets the compiler pick the cheapest instruction. A lane can be there several times or not at all. An index that isn't a lane is an error during compilation (E1302). For indices computed at run time, use `permute` |
 | `fn reverse(self) -> Simd<T, N>` | the lanes in reverse order |
 | `fn interleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>)` | `(a0, b0, a1, b1, …)` split into two vectors; `deinterleave` does the reverse |
 | `Simd.load_deinterleave3(src: S, at: Int) -> (Simd<T, N>, Simd<T, N>, Simd<T, N>)` | reads `3 × N` values stored as `r0, g0, b0, r1, …` into one vector per channel: RGB pixels. Also `load_deinterleave2` and `load_deinterleave4` (RGBA) |
 | `fn store_interleave3(v: (Simd<T, N>, Simd<T, N>, Simd<T, N>), mut dst: List<T>, at: Int) -> ()` | the reverse; also `store_interleave2`, `store_interleave4`, and `append_interleave3` into a `BytesBuilder` |
+
+```tsootr
+val v = U32x4.from_array([10, 20, 30, 40]);
+println(v.shuffle([1, 1, 0, 3]).to_array());
+println(v.reverse().to_array());
+println(v.permute(Simd.from_array([3, 0, 9, 1])).to_array());        // there is no lane 9
+// Output:
+// [20, 20, 10, 40]
+// [40, 30, 20, 10]
+// [40, 10, 0, 20]
+```
 
 ## Processor levels and `@multiversion`
 
@@ -159,8 +187,18 @@ println(count_newlines(b"one\ntwo\nthree\n"));
 
 | Level | New instructions | Processors |
 |---|---|---|
-| `x86-64-v2` | *planned:* table lookup, `count_ones` | nearly all since 2009 |
+| `x86-64-v2` | table lookup: `lookup`, `permute`, `shuffle` and `count_ones` | nearly all since 2009 |
 | `x86-64-v3` | 256 bits | most since 2013 |
+
+The oldest processors have no instruction for table lookup. So these operations depend on the level more than others:
+
+| Operation | Every processor | `x86-64-v2` and newer |
+|---|---|---|
+| `lookup`, `lookup32`, `lookup64`, `permute` | a loop over the lanes | instructions |
+| `shuffle`, `reverse` | instructions for lanes of 32 and 64 bits that stay within their 16 bytes, otherwise a loop | instructions |
+| `count_ones` | several instructions | fewer |
+
+A function that looks up many bytes should have `@multiversion` with `x86-64-v2` at least.
 
 Another level is an error. *Planned:* `x86-64-v4` with 512 bits, the levels of `arm64`, and `[build] cpu` in `tsootr.toml` for programs that need a newer processor.
 

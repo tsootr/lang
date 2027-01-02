@@ -1,0 +1,244 @@
+//! Lanes in another order, and tables of bytes.
+//!
+//! One instruction looks up 16 bytes in a table of 16 bytes: `LOOKUP`. All of this is made of it. It
+//! gives 0 for an index with the highest bit, and otherwise looks at the lowest 4 bits only.
+
+import std/sys.{has_vector, place_of, vector_at, vector_part};
+
+// Bytes stand in lanes of any type here, so that all vectors of an operation have the same one.
+
+/// A 1 in each byte.
+val BYTES: UInt = 0x0101_0101_0101_0101;
+/// Lanes of bytes without a sign.
+val AS_BYTES: Int = 33;
+/// In a pattern, a byte that becomes 0.
+val NOTHING: UInt8 = 0x80;
+
+/// Whether the processor looks up bytes.
+fn can_look() -> Bool => has_vector(LOOKUP, 1);
+
+/// The first bytes of a constant.
+fn constant<T: Lane, comptime N: Int>(comptime bytes: [UInt8; 64]) -> [T; N] {
+    // Safety: no vector has more than 64 bytes, and lanes can have any bits.
+    @system { vector_at(place_of(bytes)) }
+}
+
+/// Every 16 bytes are those with the number `part` of `table`.
+fn repeated<A, T: Lane, comptime N: Int>(comptime part: Int, table: A) -> [T; N] {
+    // Safety: both are lanes, which can have any bits. Only code that doesn't run asks for a part
+    // that isn't there.
+    @system { vector_part(part, table) }
+}
+
+/// The bytes of `table` that are in its 16 bytes with the number `part`, and 0 for other indices.
+fn from_part<A, T: Lane, comptime N: Int>(comptime part: Int, table: A, at: [T; N]) -> [T; N] {
+    // Without a copy of `at`, which would take the vector out of its register.
+    if part == 0 { return two_as(LOOKUP, 1, repeated<A, T, N>(part, table), marked(at)); }
+    // An index of this part is less than 16 now, and any other one is not.
+    val here = two_as(XOR, AS_BYTES, at, words(comptime UInt(part * 16) * BYTES));
+    two_as(LOOKUP, 1, repeated<A, T, N>(part, table), marked(here))
+}
+
+/// The highest bit of each byte is set if it isn't less than 16. The lowest 4 bits stay.
+fn marked<T: Lane, comptime N: Int>(at: [T; N]) -> [T; N] => two_as(
+    STOP_ADD,
+    AS_BYTES,
+    at,
+    words(0x7070_7070_7070_7070),
+);
+
+/// The bytes of a table with `PARTS` times 16 bytes, and 0 for an index behind its end.
+fn looked_up<A, T: Lane, comptime N: Int, comptime PARTS: Int>(table: A, at: [T; N]) -> [T; N] {
+    val first = from_part(0, table, at);
+    if PARTS == 1 { return first; }
+    val two_parts = two(OR, first, from_part(1, table, at));
+    if PARTS == 2 { return two_parts; }
+    val third = from_part(2, table, at);
+    val fourth = from_part(3, table, at);
+    two(OR, two_parts, two(OR, third, fourth))
+}
+
+/// The number of the lane in which each byte is.
+fn lanes_of_bytes(size: Int) -> [UInt8; 64] => each(fn(i) => UInt8(i / size));
+
+/// The places of the bytes of each lane, if `idx` has the number of the lane.
+fn places<T: Lane, comptime N: Int>(idx: [UInt8; N]) -> [T; N] {
+    // Safety: for lanes of one byte, both are the same bytes. Otherwise this doesn't run.
+    if T.SIZE == 1 { return @system { vector_at(place_of(idx)) }; }
+    // Each byte of a lane gets its index.
+    val numbers = constant<T, N>(comptime lanes_of_bytes(T.SIZE));
+    mut all: [T; N] = if N <= 16 {
+        two_as(LOOKUP, 1, repeated<[UInt8; N], T, N>(0, idx), numbers)
+    } else {
+        looked_up<[UInt8; N], T, N, 2>(idx, numbers)
+    };
+    // What is too large stays so, because the additions stop at 255.
+    all = two_as(STOP_ADD, AS_BYTES, all, all);
+    if T.SIZE > 2 { all = two_as(STOP_ADD, AS_BYTES, all, all); }
+    if T.SIZE > 4 { all = two_as(STOP_ADD, AS_BYTES, all, all); }
+    val within = if T.SIZE == 2 {
+        0x0100_0100_0100_0100
+    } else if T.SIZE == 4 {
+        0x0302_0100_0302_0100
+    } else {
+        0x0706_0504_0302_0100
+    };
+    two_as(STOP_ADD, AS_BYTES, all, words(within))
+}
+
+/// Whether every index is a lane.
+fn are_lanes<comptime N: Int>(idx: [Int; N]) -> Bool => idx.iter().all(fn(i) => i >= 0 && i < N);
+
+/// The lanes from the last one to the first one.
+fn backwards<comptime N: Int>() -> [Int; N] => each(fn(i) => N - 1 - i);
+
+/// Where each byte comes from: its place in the 16 bytes with the number `part`, or `NOTHING` if it
+/// is in others. Each lane has `size` bytes.
+fn pattern<comptime N: Int>(idx: [Int; N], size: Int, part: Int) -> [UInt8; 64] => each(fn(i) => {
+    if i >= N * size { return NOTHING; }
+    val from = idx[i / size] * size + i % size;
+    if from / 16 == part { UInt8(from % 16) } else { NOTHING }
+});
+
+/// The same if every byte stays in its 16 bytes.
+fn pattern_within<comptime N: Int>(idx: [Int; N], size: Int) -> [UInt8; 64] => each(
+    fn(i) => if i >= N * size { NOTHING } else { UInt8((idx[i / size] * size + i % size) % 16) },
+);
+
+/// Whether a lane comes from the 16 bytes with the number `part`.
+fn uses<comptime N: Int>(idx: [Int; N], size: Int, part: Int) -> Bool => idx.iter().any(
+    fn(i) => i * size / 16 == part,
+);
+
+/// Whether all lanes stay in their 16 bytes.
+fn stays<comptime N: Int>(idx: [Int; N], size: Int) -> Bool {
+    for i in 0..N { if idx[i] * size / 16 != i * size / 16 { return false; } }
+    true
+}
+
+/// What `ORDER` needs to know if it can do this alone, or -1: lanes of 4 or 8 bytes stay in their 16
+/// bytes, and have the same order in all of them.
+fn order_of<comptime N: Int>(idx: [Int; N], size: Int) -> Int {
+    if size < 4 || N * size < 16 || !stays(idx, size) { return -1; }
+    val each_has = 16 / size;
+    for i in 0..N { if idx[i] % each_has != idx[i % each_has] { return -1; } }
+    mut order = 0;
+    for i in 0..4 {
+        val from = idx[i * 4 / size] * size / 4 + i % (size / 4);
+        order |= from << 2 * i;
+    }
+    order
+}
+
+/// The lanes that `idx` names. A function of its own, so that only this needs `idx` in memory.
+fn one_by_one<T: Lane, comptime N: Int>(comptime idx: [Int; N], v: [T; N]) -> [T; N] => each(
+    fn(i) => v[idx[i]].copy(),
+);
+
+/// The lanes of `v` that are in a part of it, where `idx` wants them, and 0 elsewhere.
+fn picked<T: Lane, comptime N: Int>(comptime idx: [Int; N], comptime part: Int, v: [T; N]) -> [
+    T; N
+] => two_as(
+    LOOKUP,
+    1,
+    repeated<[T; N], T, N>(part, v),
+    constant<T, N>(comptime pattern(idx, T.SIZE, part)),
+);
+
+impl<T: Lane, comptime N: Int> Simd<T, N> {
+    /// The lanes with the numbers in `idx`, which is known during compilation.
+    fn shuffle(self, comptime idx: [Int; N]) -> Simd<T, N> {
+        comptime assert(are_lanes(idx), "every index of `shuffle` is a lane of the vector");
+        val order = comptime order_of(idx, T.SIZE);
+        if is_fast<T, N>() && order >= 0 {
+            return Simd { lanes: moved(comptime order_of(idx, T.SIZE).max(0), self.lanes) };
+        }
+        if !is_fast<T, N>() || !can_look() { return Simd { lanes: one_by_one(idx, self.lanes) }; }
+        if comptime stays(idx, T.SIZE) {
+            val from = constant<T, N>(comptime pattern_within(idx, T.SIZE));
+            return Simd { lanes: two_as(LOOKUP, 1, self.lanes, from) };
+        }
+        mut all: [T; N] = words(0);
+        if comptime uses(idx, T.SIZE, 0) { all = picked(idx, 0, self.lanes); }
+        if comptime uses(idx, T.SIZE, 1) { all = two(OR, all, picked(idx, 1, self.lanes)); }
+        if comptime uses(idx, T.SIZE, 2) { all = two(OR, all, picked(idx, 2, self.lanes)); }
+        if comptime uses(idx, T.SIZE, 3) { all = two(OR, all, picked(idx, 3, self.lanes)); }
+        Simd { lanes: all }
+    }
+
+    /// The lanes from the last one to the first one.
+    fn reverse(self) -> Simd<T, N> => self.shuffle(comptime backwards<N>());
+
+    /// The lanes with the numbers in `idx`, and 0 for a number that no lane has.
+    fn permute(self, idx: Simd<UInt8, N>) -> Simd<T, N> {
+        if !is_fast<T, N>() || !can_look() {
+            return Simd {
+                lanes: each(fn(i) {
+                    val from = Int(idx.lanes[i]);
+                    if from < N { self.lanes[from].copy() } else { T.of_raw(0) }
+                }),
+            };
+        }
+        val at = places<T, N>(idx.lanes);
+        if T.SIZE * N == 16 { return Simd { lanes: looked_up<[T; N], T, N, 1>(self.lanes, at) }; }
+        if T.SIZE * N == 32 { return Simd { lanes: looked_up<[T; N], T, N, 2>(self.lanes, at) }; }
+        Simd { lanes: looked_up<[T; N], T, N, 4>(self.lanes, at) }
+    }
+}
+
+/// The bytes of a table, one after the other.
+fn by_loop<comptime N: Int, comptime M: Int>(table: [UInt8; M], at: [UInt8; N]) -> Simd<UInt8, N> {
+    Simd { lanes: each(fn(i) => if Int(at[i]) < M { table[Int(at[i])] } else { 0 }) }
+}
+
+impl<comptime N: Int> Simd<UInt8, N> {
+    /// The bytes of `table` with these numbers, and 0 for a number that is too large.
+    fn lookup(self, table: U8x16) -> Simd<UInt8, N> {
+        if !is_fast<UInt8, N>() || !can_look() { return by_loop(table.lanes, self.lanes); }
+        Simd { lanes: looked_up<[UInt8; 16], UInt8, N, 1>(table.lanes, self.lanes) }
+    }
+
+    /// The same with a table of 32 bytes.
+    fn lookup32(self, table: U8x32) -> Simd<UInt8, N> {
+        if !is_fast<UInt8, N>() || !can_look() { return by_loop(table.lanes, self.lanes); }
+        Simd { lanes: looked_up<[UInt8; 32], UInt8, N, 2>(table.lanes, self.lanes) }
+    }
+
+    /// The same with a table of 64 bytes.
+    fn lookup64(self, table: U8x64) -> Simd<UInt8, N> {
+        if !is_fast<UInt8, N>() || !can_look() { return by_loop(table.lanes, self.lanes); }
+        Simd { lanes: looked_up<[UInt8; 64], UInt8, N, 4>(table.lanes, self.lanes) }
+    }
+}
+
+/// The number of one bits of every 4 bits.
+val ONES_OF_FOUR: [UInt8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+/// The number of one bits of each byte.
+fn ones_of_bytes<T: Lane, comptime N: Int>(v: [T; N]) -> [T; N] {
+    val fours = words(0x0F0F_0F0F_0F0F_0F0F);
+    if can_look() {
+        val table = constant<T, N>(comptime each(fn(i) => ONES_OF_FOUR[i % 16]));
+        val low = two(AND, v, fours);
+        val high = two(AND, two_as(DOWN, AS_64, v, words(4)), fours);
+        return two_as(ADD, 1, two_as(LOOKUP, 1, table, low), two_as(LOOKUP, 1, table, high));
+    }
+    // The ones of 2, then 4, then 8 bits together, as in `ones` of `std/runtime`.
+    val (one, two_bits) = (words(0x5555_5555_5555_5555), words(0x3333_3333_3333_3333));
+    val a = two_as(SUB, 1, v, two(AND, two_as(DOWN, AS_64, v, words(1)), one));
+    val upper = two(AND, two_as(DOWN, AS_64, a, words(2)), two_bits);
+    val b = two_as(ADD, 1, two(AND, a, two_bits), upper);
+    val both = two_as(ADD, 1, b, two(AND, two_as(DOWN, AS_64, b, words(4)), fours));
+    two(AND, both, fours)
+}
+
+/// The number of one bits of each lane.
+fn ones_of_lanes<T: Lane, comptime N: Int>(v: [T; N]) -> [T; N] {
+    mut all = ones_of_bytes(v);
+    if T.SIZE == 1 { return all; }
+    // The highest byte becomes the sum of all. None is larger than 64.
+    all = two(ADD, all, moved_up(all, 8));
+    if T.SIZE > 2 { all = two(ADD, all, moved_up(all, 16)); }
+    if T.SIZE > 4 { all = two(ADD, all, moved_up(all, 32)); }
+    moved_down(all, T.SIZE * 8 - 8)
+}
