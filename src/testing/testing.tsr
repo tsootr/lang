@@ -17,6 +17,7 @@ import ~/base.{Id, Span};
 import ~/names.{DeclaredTest};
 import ~/package.{File};
 import ~/syntax.{nanoseconds, Node, text_in_quotes, whole_number};
+import ~/traits.{LEVELS};
 import ~/types.{Program};
 
 /// A test, and what its attributes say (R2437).
@@ -52,6 +53,27 @@ export(package) struct Options {
     /// Stores the snapshots that changed (R2444).
     updates_snapshots: Bool = false,
     on_ci: Bool = false,
+    /// The level of processors that the tests run at, or `all` (R3158).
+    cpu: Option<Str> = none,
+}
+
+/// The levels that the tests run at, one after the other, or `none` without `--cpu`. It is an error
+/// if the processor doesn't have the one that was asked for.
+fn levels_to_test(program: Path, asked: Option<Str>) -> Result<List<Option<Str>>, Str>
+    with Programs
+{
+    val name = asked ?? return ok([none]);
+    // Every processor has it.
+    if name == "baseline" { return ok([some(name)]); }
+    val highest = match level_of_processor(program) {
+        ok(n) => n,
+        err(why) => return err(why),
+    };
+    mut those = ["baseline"];
+    for (level, number) in LEVELS { if number <= highest { those.push(level.copy()); } }
+    if name == "all" { return ok(those.map(fn(l) => some(l.copy()))); }
+    if those.contains(name) { return ok([some(name)]); }
+    err("this processor doesn't have the level `{name}`, only `{those.last() ?? ""}`")
 }
 
 /// The tests of the first package that this run is about, in the order in which they run. The
@@ -154,13 +176,23 @@ export(package) struct Runner {
     snapshots: Snapshots,
     /// Why some tests can't run, by their number in the program.
     refused: Map<Int, Str>,
+    /// The level of processors that they run at now (R3158).
+    cpu: Option<Str>,
 }
 
 impl Runner {
     /// A runner for this program.
     fn new(own program: Path, own directory: Path, own root: Path, options: Options) -> Runner {
         val snapshots = Snapshots.new(updates: options.updates_snapshots, on_ci: options.on_ci);
-        Runner { program, directory, root, options: options.copy(), snapshots, refused: [:] }
+        Runner {
+            program,
+            directory,
+            root,
+            options: options.copy(),
+            snapshots,
+            refused: [:],
+            cpu: none,
+        }
     }
 
     /// Its tests don't store what `expect_snapshot` gets, and every text is right.
@@ -187,6 +219,7 @@ impl Runner {
                     cases: 0,
                     seed: 0,
                     has_flag: false,
+                    cpu: self.cpu.copy(),
                 },
             ];
         }
@@ -239,6 +272,7 @@ impl Runner {
             number,
             directory: self.directory.copy(),
             limit: t.timeout,
+            cpu: self.cpu.copy(),
         };
         val start = Instant.now();
         val (ending, written) = process.run(&now, fn(place) => assertion_at(p, place));
@@ -299,6 +333,7 @@ impl Runner {
             cases: self.cases(t),
             seed: self.options.seed,
             has_flag: self.options.cases.is_some(),
+            cpu: self.cpu.copy(),
         }
     }
 }
@@ -350,20 +385,36 @@ fn assertion_at(p: Program, line: Str) -> Option<(Span, Str)> {
 }
 
 impl Runner {
-    /// Runs the tests, which have these numbers in the program, and writes the report. The result
-    /// says whether none failed.
-    fn run_all(mut self, p: Program, tests: List<Test>, as_json: Bool) -> Bool
+    /// Runs the tests, which have these numbers in the program, once for each level that is asked
+    /// for, and writes the report. The result says whether none failed. The error says why they
+    /// can't run.
+    fn run_all(mut self, p: Program, tests: List<Test>, as_json: Bool) -> Result<Bool, Str>
         with Clock, Env, Fs, Programs, Stdio
     {
         val start = Instant.now();
         val width = (tests.map(fn(t) => t.name.chars().count()).max() ?? 0).min(60);
 
-        mut all: List<Outcome> = [];
-        for i, t in tests.enumerate() {
-            for o in self.run(p, t, i) {
-                println(if as_json { o.to_json(p.packages.sources) } else { o.line(width) });
-                all.push(o.copy());
+        // Without a test there is no program to ask.
+        val levels = if tests.is_empty() {
+            [none]
+        } else {
+            match levels_to_test(self.program, self.options.cpu) {
+                ok(those) => those,
+                err(why) => return err(why),
             }
+        };
+        mut all: List<Outcome> = [];
+        for level in levels {
+            self.cpu = level.copy();
+            if levels.len() > 1 && !as_json { println(level ?? ""); }
+            for i, t in tests.enumerate() {
+                for o in self.run(p, t, i) {
+                    println(if as_json { o.to_json(p.packages.sources) } else { o.line(width) });
+                    all.push(o.copy());
+                }
+            }
+            // The other levels are compared with what the first one has stored.
+            self.snapshots.updates = false;
         }
         val time = start.elapsed();
         if !as_json {
@@ -386,6 +437,6 @@ impl Runner {
             1 => eprintln("stored 1 snapshot"),
             n => eprintln("stored {n} snapshots"),
         }
-        all.all(fn(o) => o.status != .Failed)
+        ok(all.all(fn(o) => o.status != .Failed))
     }
 }

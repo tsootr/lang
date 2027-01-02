@@ -1524,6 +1524,7 @@ How a package tests itself: `test`, assertions, tables, properties and snapshots
 - [R2448](R2448.md) The clock of a test is virtual
 - [R2449](R2449.md) An `@integration` test with `Clock` has the real clock
 - [R2450](R2450.md) The exit status of `tsootr test`
+- [R3158](R3158.md) `tsootr test --cpu` runs the tests at a processor level
 
 ## Calling C
 

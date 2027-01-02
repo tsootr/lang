@@ -233,8 +233,8 @@ Another level is an error. *Planned:* `x86-64-v4` with 512 bits, the levels of `
 
 ## Testing
 
-- *Planned:* `tsootr test --cpu=all` runs the tests once for each level that the processor has, so every version is tested and not only the fastest.
-- *Planned:* `tsootr test --cpu=baseline` runs them as on the oldest processor. For a finished program, the environment variable [`TSOOTR_CPU`](../rules/R3157.md) does the same. It takes `baseline` or a level.
+- `tsootr test --cpu=all` runs the tests once for each level that the processor has, so every version is tested and not only the fastest ([R3158](../rules/R3158.md)).
+- `tsootr test --cpu=baseline` runs them as on the oldest processor, and `--cpu=x86-64-v2` at that level. For a finished program, the environment variable [`TSOOTR_CPU`](../rules/R3157.md) does the same. It takes `baseline` or a level.
 - A property test that compares the vector code with a simple loop on random input is the usual way to test it ([11](https://github.com/tsootr/book/blob/main/11-testing.md#property-based-tests), [18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#worked-example-crc-32c)).
 
 ## What libraries build on it
