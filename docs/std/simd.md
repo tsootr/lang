@@ -31,11 +31,11 @@ println(count_byte(Bytes.from("a,b,c\n".repeat(20)), b','));
 
 Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md) for fast, checked library code.
 
-**What is built:** the first two steps. The third one is *planned*:
+**What is built:** the first two steps, and the beginning of the third one. The rest of it is *planned*:
 
 1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
 2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
-3. Later: `interleave` and the functions for pixels, `dot_pairs`, `mul_high`, `average`, and the functions only for floats.
+3. `dot_pairs` and `dot_quads`. Later: `interleave` and the functions for pixels, `mul_high`, `average`, and the functions only for floats.
 
 ## The `Simd` type
 
@@ -43,7 +43,7 @@ A `Simd<T, N>` holds `N` values of the number type `T`, called *lanes*. `T` is a
 
 Every operation has an ordinary version, written in Tsootr as a loop over the lanes. A compiled program uses instructions instead, and the vector lives in a register of the processor. Some operations stay loops: `shl_lanes`, `shr_lanes`, `cast`, `cast_saturating`, and those that combine all lanes, such as `sum`. So do products of integers with 64 bits, except `wrapping_mul`. Vectors with less than 16 bytes are always loops. The interpreter runs the loops, so vectors are slow there, but give the same results.
 
-A program uses the instructions for 128 bits now, and a wider vector is several of them. *Planned:* those for 256 bits, where the processor has them.
+A program uses the instructions for 128 bits, and a wider vector is several of them. A function with [`@multiversion`](#processor-levels-and-multiversion) also gets a version with instructions for 256 bits.
 
 Aliases name the common shapes: `U8x16`, `U8x32`, `U8x64`, `I8x16`, `I8x32`, `U16x8`, `U16x16`, `I16x8`, `I16x16`, `I32x4`, `I32x8`, `U32x4`, `U32x8`, `U64x2`, `U64x4`, `F32x4`, `F32x8`, `F32x16`, `F64x2`, `F64x4`, `F64x8`.
 
@@ -112,7 +112,6 @@ Image and audio code reads 8-bit samples, computes in 16 or 32 bits so sums don'
 | `fn widen_low<U, comptime M: Int>(self) -> Simd<U, M>`, `widen_high` | the lower or upper half of the lanes, converted to a type twice as wide (`U8x32` → `Simd<UInt16, 16>`); `M` is `N / 2` |
 | `fn narrow<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the lanes of `self` then `b`, each converted to a type half as wide; panics if a value doesn't fit, as `cast` does. `M` is `N * 2` |
 | `fn narrow_saturating<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the same, clamping values that don't fit: the last step of an image filter |
-| *Planned:* `fn dot_pairs<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | for 8- and 16-bit integers: multiplies lane by lane and adds neighbouring pairs into lanes twice as wide; also `dot_quads` for 8-bit lanes into 32-bit lanes. Matrix code and image convolutions on the CPU |
 
 The result has as many bits as `self`. Which types go together:
 
@@ -144,6 +143,49 @@ println(brighter(pixels, -20).lane(15));
 These use instructions on every processor. Clamping is the cheapest for `Int16`, and for `Int32` to `Int16`; for other types, it takes several instructions.
 
 The result length is written as a parameter because types can't compute with lengths; the compiler checks it ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)) and the aliases make it rarely needed: `val lo: U16x16 = px.widen_low();`.
+
+## Sums of products
+
+Filters, matrices and neural networks multiply many small numbers and add the products. These functions do both at once, and the result has wider lanes, which have room for the sums.
+
+| Signature | Description |
+|---|---|
+| `fn dot_pairs<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | multiplies lane by lane and adds the products in pairs: lane `i` of the result is `a[2i] * b[2i] + a[2i + 1] * b[2i + 1]`. For lanes of 8 and 16 bits; `U` is twice as wide, and `M` is `N / 2` |
+| `fn dot_quads<U, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M>` | the same with four products in each lane. For lanes of 8 bits; `U` has 32 bits, and `M` is `N / 4` |
+
+`U` has to hold every value of `T`, as for `widen_low`: for `UInt8` and `UInt16` it is unsigned or signed, and for `Int8` and `Int16` signed. Other types, and a wrong `M`, are errors during compilation (E1302).
+
+```tsootr
+import std/simd.{I32x4};
+
+/// The sum of all products of two lists of bytes, whose length is a multiple of 16.
+fn dot(a: Bytes, b: Bytes) -> Int {
+    mut sums = I32x4.splat(0);
+    for i in (0..a.len()).step_by(16) {
+        sums = sums + U8x16.load(a, i).dot_quads(U8x16.load(b, i));
+    }
+    Int(sums.sum())
+}
+
+val samples = I16x8.from_array([1, 2, 3, 4, 5, 6, 7, 8]);
+val weights = I16x8.from_array([10, 1, 10, 1, 10, 1, 10, 1]);
+val pairs: I32x4 = samples.dot_pairs(weights);
+println(pairs.to_array());
+println(dot(Bytes.from("a".repeat(32)), Bytes.from("b".repeat(32))));
+// Output:
+// [12, 34, 56, 78]
+// 304192
+```
+
+A sum that doesn't fit `U` is a panic, as with `+`:
+
+| Function and lanes | When a sum doesn't fit |
+|---|---|
+| `dot_quads` | never |
+| `dot_pairs` of `Int16` or `Int8` | only if all four numbers are the smallest one, such as -32768 |
+| `dot_pairs` of `UInt8` or `UInt16` | with large numbers: 200 * 200 + 200 * 200 is more than a `UInt16` holds. For bytes, `dot_quads` is the better choice |
+
+`dot_quads`, and `dot_pairs` of `Int16`, are the fastest, because processors have an instruction for pairs of `Int16`. The others take several instructions.
 
 ## Table lookup
 

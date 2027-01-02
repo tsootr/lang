@@ -1,0 +1,173 @@
+// Products added in pairs and in fours, against single numbers. The program runs itself once for each
+// level of processors, and every level has to give the same.
+import std/os/env;
+import std/process.{Command, Programs};
+import std/simd.{I16x8, I32x4, Lane, Simd, U8x16};
+
+/// Numbers that look random, and are the same in each run.
+struct Numbers { state: UInt }
+
+impl Numbers {
+    fn next(mut self) -> UInt {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    /// Lanes with any bits, or with the numbers of `of`.
+    fn lanes<T: Lane, comptime N: Int>(mut self, of: List<T>) -> Simd<T, N> {
+        Simd.load(
+            List.from_fn(N, fn(_) {
+                val n = self.next() >> 8;
+                if of.is_empty() { T.of_raw(n) } else { of[Int(n & 0xFFFF) % of.len()].copy() }
+            }),
+            0,
+        )
+    }
+}
+
+/// The sum of `count` products as an `Int`, which has room for all of them.
+fn sum_of<T: Lane, comptime N: Int>(a: Simd<T, N>, b: Simd<T, N>, first: Int, count: Int) -> Int {
+    mut sum = 0;
+    for i in first..first + count { sum += a.lane(i).nearest<Int>() * b.lane(i).nearest<Int>(); }
+    sum
+}
+
+/// Checks the pairs of two vectors. Whether they panicked.
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn pairs<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(a: Simd<T, N>, b: Simd<T, N>) -> Bool {
+    val wanted = List.from_fn(M, fn(i) => sum_of(a, b, i * 2, 2));
+    val fits = wanted.all(fn(x) => x.cast_to<U>().is_some());
+    match isolate(fn() => a.dot_pairs<U, M>(b)) {
+        ok(v) => {
+            assert(fits, "{a:?} and {b:?} give {v:?}, but a sum doesn't fit `{U.NAME}`");
+            for i in 0..M {
+                assert(v.lane(i).nearest<Int>() == wanted[i], "{a:?} and {b:?}: {v:?}, lane {i}");
+            }
+        }
+        err(e) => assert(!fits, "{a:?} and {b:?}: {e}"),
+    }
+    !fits
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn quads<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(a: Simd<T, N>, b: Simd<T, N>) -> () {
+    val v: Simd<U, M> = a.dot_quads(b);
+    for i in 0..M {
+        val wanted = sum_of(a, b, i * 4, 4);
+        assert(
+            v.lane(i).nearest<Int>() == wanted,
+            "{a:?} and {b:?}: {v:?}, lane {i}, not {wanted}",
+        );
+    }
+}
+
+/// The smallest and the largest numbers, and some in the middle.
+fn limits<T: Lane>() -> List<T> {
+    val top = UInt(1) << T.SIZE * 8 - 1;
+    [0, 1, 2, top - 2, top - 1, top, top + 1, 0 -% UInt(2), UInt.MAX].map(fn(x) => T.of_raw(x))
+}
+
+/// Numbers whose products are near the limits of a type twice as wide.
+fn roots<T: Lane>() -> List<T> {
+    val bits = T.SIZE * 8;
+    [(UInt(1) << bits) / 2 * 14142 / 10000, (UInt(1) << bits) / 2].flat_map(
+        fn(x) => [x - 1, x, x + 1],
+    ).map(fn(x) => T.of_raw(x))
+}
+
+/// How many vectors had a pair that doesn't fit.
+fn all_pairs<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(mut r: Numbers) -> Int {
+    mut panics = 0;
+    val small = List.from_fn(20, fn(n) => T.of_raw(UInt(n)));
+    for of in [[], limits<T>(), roots<T>(), small.copy()] {
+        for _ in 0..40 {
+            val (a, b): (Simd<T, N>, Simd<T, N>) = (r.lanes(of), r.lanes(of));
+            if pairs<T, N, U, M>(a, b) { panics += 1; }
+        }
+    }
+    // Two products near a limit, alone between others that are small.
+    val near = limits<T>().iter().chain(roots<T>().iter()).map(fn(x) => x.copy()).to_list();
+    for x in near {
+        for y in near {
+            val at = Int(r.next() >> 8 & 0xFFFF) % M * 2;
+            val (a, b): (Simd<T, N>, Simd<T, N>) = (r.lanes(small), r.lanes(small));
+            val (first, second) = (
+                a.with_lane(at, x).with_lane(at + 1, y),
+                b.with_lane(at, x).with_lane(at + 1, y),
+            );
+            if pairs<T, N, U, M>(first, second) { panics += 1; }
+        }
+    }
+    panics
+}
+
+fn all_quads<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(mut r: Numbers) -> () {
+    for of in [[], limits<T>(), [T.LEAST], [T.MOST]] {
+        for _ in 0..40 { quads<T, N, U, M>(r.lanes(of), r.lanes(of)); }
+    }
+}
+
+fn all() -> () with Stdio {
+    mut r = Numbers { state: 0x9E37_79B9_7F4A_7C15 };
+    println([
+        all_pairs<UInt8, 8, UInt16, 4>(&r),
+        all_pairs<UInt8, 16, UInt16, 8>(&r),
+        all_pairs<UInt8, 32, UInt16, 16>(&r),
+        all_pairs<UInt8, 64, UInt16, 32>(&r),
+        all_pairs<UInt8, 16, Int16, 8>(&r),
+        all_pairs<UInt8, 32, Int16, 16>(&r),
+        all_pairs<Int8, 8, Int16, 4>(&r),
+        all_pairs<Int8, 16, Int16, 8>(&r),
+        all_pairs<Int8, 32, Int16, 16>(&r),
+        all_pairs<Int8, 64, Int16, 32>(&r),
+    ]);
+    println([
+        all_pairs<UInt16, 4, UInt32, 2>(&r),
+        all_pairs<UInt16, 8, UInt32, 4>(&r),
+        all_pairs<UInt16, 16, UInt32, 8>(&r),
+        all_pairs<UInt16, 32, UInt32, 16>(&r),
+        all_pairs<UInt16, 8, Int32, 4>(&r),
+        all_pairs<UInt16, 16, Int32, 8>(&r),
+        all_pairs<Int16, 4, Int32, 2>(&r),
+        all_pairs<Int16, 8, Int32, 4>(&r),
+        all_pairs<Int16, 16, Int32, 8>(&r),
+        all_pairs<Int16, 32, Int32, 16>(&r),
+    ]);
+    all_quads<UInt8, 8, UInt32, 2>(&r);
+    all_quads<UInt8, 16, UInt32, 4>(&r);
+    all_quads<UInt8, 32, UInt32, 8>(&r);
+    all_quads<UInt8, 64, UInt32, 16>(&r);
+    all_quads<UInt8, 16, Int32, 4>(&r);
+    all_quads<UInt8, 32, Int32, 8>(&r);
+    all_quads<Int8, 8, Int32, 2>(&r);
+    all_quads<Int8, 16, Int32, 4>(&r);
+    all_quads<Int8, 32, Int32, 8>(&r);
+    all_quads<Int8, 64, Int32, 16>(&r);
+    println(r.next());
+    val least = I16x8.splat(-32768);
+    println(isolate(fn() => least.dot_pairs<Int32, 4>(least).lane(0)));
+    val most = U8x16.splat(200);
+    println(isolate(fn() => most.dot_pairs<UInt16, 8>(most).lane(0)));
+    val sums: I32x4 = most.dot_quads(most);
+    println(sums.to_array());
+}
+
+/// What this program writes with a value of `TSOOTR_CPU`.
+fn with_cpu(name: Str) -> Str with Env, Programs {
+    val out = Command.new("/proc/self/exe").env("TSOOTR_CPU", name).output() catch {
+        .Failed(_, code, _, stderr) => return "{code}: {stderr.lines()[0]}",
+        e => panic("{e}"),
+    };
+    Str.from_utf8_lossy(out.stdout)
+}
+
+fn main() -> () with Stdio, Env, Programs {
+    all();
+    if env.var("TSOOTR_CPU").is_some() { return; }
+    val usual = with_cpu("baseline");
+    for level in ["x86-64-v2", "x86-64-v3"] {
+        println("{level}: {if with_cpu(level) == usual { "the same" } else { "different" }}");
+    }
+}

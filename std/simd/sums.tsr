@@ -1,0 +1,92 @@
+//! Products of lanes, added to wider lanes.
+
+/// Checks the shapes for sums of `count` products. The lanes of the result are `count` times as wide.
+fn check_sums<T: Lane, comptime N: Int, U: Lane, comptime M: Int>(comptime count: Int) -> () {
+    comptime assert(
+        !T.FLOAT && T.SIZE * count <= 4,
+        "the lanes are integers with 8 bits, or for `dot_pairs` also with 16",
+    );
+    comptime assert(
+        !U.FLOAT && U.SIZE == T.SIZE * count && (U.SIGNED || !T.SIGNED),
+        "the new lanes are integers that are wide enough, and can hold every value of the old ones",
+    );
+    comptime assert(M * count == N, "the result has one lane for each sum");
+    check_shape<U, M>();
+}
+
+/// The sum of the products of `count` lanes, which panics as the operators do.
+fn sum_at<T: Lane, comptime N: Int, U: Lane>(a: [T; N], b: [T; N], first: Int, count: Int) -> U {
+    mut sum: U = a[first].nearest<U>().times(b[first].nearest());
+    for i in first + 1..first + count { sum = sum.plus(a[i].nearest<U>().times(b[i].nearest())); }
+    sum
+}
+
+/// The bytes with even numbers as 16 bits, and those with odd ones.
+fn bytes_apart<T: Lane, comptime N: Int>(a: [T; N]) -> ([T; N], [T; N]) {
+    val eight = words(8);
+    if T.SIGNED { return (signed_even(a), two_as(DOWN_SIGNED, AS_16, a, eight)); }
+    (two(AND, a, words(0x00FF_00FF_00FF_00FF)), two_as(DOWN, AS_16, a, eight))
+}
+
+/// The products of the lanes with even numbers and of those with odd ones, twice as wide. They fit.
+fn products_apart<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> ([T; N], [T; N]) {
+    if T.SIZE == 1 {
+        val (even_a, odd_a) = bytes_apart(a);
+        val (even_b, odd_b) = bytes_apart(b);
+        return (two_as(TIMES, AS_16, even_a, even_b), two_as(TIMES, AS_16, odd_a, odd_b));
+    }
+    val low = two_as(TIMES, AS_16, a, b);
+    val high = two_as(TIMES_HIGH, AS_16_NO_SIGN, a, b);
+    val (half, lower) = (words(16), words(0x0000_FFFF_0000_FFFF));
+    val even = two(OR, two(AND, low, lower), two_as(UP, AS_32, high, half));
+    (even, two(OR, two_as(DOWN, AS_32, low, half), two(AND_NOT, lower, high)))
+}
+
+/// The products added in pairs, if every sum is a `U`.
+fn pairs<T: Lane, comptime N: Int, U: Lane>(a: [T; N], b: [T; N]) -> Option<[T; N]> {
+    val top = words(U.TOPS);
+    if T.SIGNED {
+        val sums = if T.SIZE == 2 {
+            two_as(TIMES_PAIRS, AS_16, a, b)
+        } else {
+            val (even, odd) = products_apart(a, b);
+            two_as(ADD, AS_16, even, odd)
+        };
+        // Only the largest sum doesn't fit, by one. It becomes the smallest number, which is no sum.
+        val wrong = two_as(EQUAL, U.LANE, sums, top);
+        return if is_same(wrong, words(0)) { some(sums) } else { none };
+    }
+    val (even, odd) = products_apart(a, b);
+    val sums = two_as(ADD, U.LANE, even, odd);
+    // Both have the highest bit, or one of them does and the sum doesn't.
+    val over = two(OR, two(AND, even, odd), two(AND_NOT, sums, two(OR, even, odd)));
+    // For a `U` with a sign, the sum can't have that bit.
+    val wrong = two(AND, if U.SIGNED { two(OR, over, sums) } else { over }, top);
+    if is_same(wrong, words(0)) { some(sums) } else { none }
+}
+
+impl<T: Lane, comptime N: Int> Simd<T, N> {
+    /// Multiplies lane by lane and adds the products in pairs; panics if a sum doesn't fit.
+    fn dot_pairs<U: Lane, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M> {
+        check_sums<T, N, U, M>(2);
+        if is_fast<T, N>() {
+            if pairs<T, N, U>(self.lanes, b.lanes) is some(sums) {
+                return Simd { lanes: seen_as(sums) };
+            }
+        }
+        Simd { lanes: each(fn(i) => sum_at(self.lanes, b.lanes, i * 2, 2)) }
+    }
+
+    /// The same with four products of bytes in each sum, which always fit.
+    fn dot_quads<U: Lane, comptime M: Int>(self, b: Simd<T, N>) -> Simd<U, M> {
+        check_sums<T, N, U, M>(4);
+        if !is_fast<T, N>() {
+            return Simd { lanes: each(fn(i) => sum_at(self.lanes, b.lanes, i * 4, 4)) };
+        }
+        val (even_a, odd_a) = bytes_apart(self.lanes);
+        val (even_b, odd_b) = bytes_apart(b.lanes);
+        val even = two_as(TIMES_PAIRS, AS_16, even_a, even_b);
+        val odd = two_as(TIMES_PAIRS, AS_16, odd_a, odd_b);
+        Simd { lanes: seen_as(two_as(ADD, AS_32, even, odd)) }
+    }
+}
