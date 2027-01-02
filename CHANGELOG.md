@@ -62,6 +62,11 @@ What changed in the language, the standard library and the compiler, for each [v
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).
 - The lint `unflushed-writer` reports a stream that nothing finishes or flushes ([R3153](docs/rules/R3153.md)).
 
+### Corrected
+
+- The compiler no longer ends with a stack overflow at a chain with more than about 800 parts, such as `1 + 1 + …`, at about 190 loops inside each other, or at a constant with about 400 values inside each other. All of this is allowed.
+- A function needs less of the stack in a release build ([Z0001](docs/optimizations/Z0001.md)).
+
 ## 0.0.2
 
 1 January 2027.

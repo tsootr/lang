@@ -9,7 +9,7 @@ curl -fsSL https://tsootr.org/install.sh | sh
 tsootr new hello && cd hello && tsootr run
 ```
 
-Large parts of the standard library are still planned. [bootstrap](https://github.com/tsootr/bootstrap), which is written in Rust, builds this compiler for the first time, and both are compared with each other.
+Large parts of the standard library are still planned. An earlier version of this compiler builds it: the [seed](tools/seed/README.md). The first one was built by [bootstrap](https://github.com/tsootr/bootstrap), a compiler in Rust that isn't developed any more.
 
 | Folder | What is in it |
 |---|---|
@@ -22,27 +22,38 @@ Large parts of the standard library are still planned. [bootstrap](https://githu
 | [docs/reference/](docs/reference/README.md) | the explanation of the rules, with examples and tables |
 | [editors/](editors/README.md) | colours and more for Neovim, Sublime Text, Visual Studio Code and Zed |
 | [tools/docs/](tools/docs/) | the program that checks these documents |
-| [tools/compare/](tools/compare/) | the program that compares this compiler with `bootstrap` |
+| [tools/compare/](tools/compare/) | the program that compares two compilers, or this one with stored answers |
+| [tools/seed/](tools/seed/README.md) | the earlier compiler that builds this one |
 | [tools/zones/](tools/zones/) | the program that makes the time zone data of `std/time` |
 | [tools/release/](tools/release/install.sh) | the installer, and the script that packs a release |
 
 ## Building and testing
 
-`tsootr` is the one of `bootstrap` here. `TSOOTR_STD` tells both compilers to use the library of this repository. The work folder of `compare` is outside every package.
+The first two lines make this compiler from the seed. `TSOOTR_STD` tells it to use the library of this repository.
 
 ```bash
-export TSOOTR_STD="$PWD/std"
+tools/seed/get.sh /tmp/seed
+tools/seed/build.sh /tmp/seed     # target/release/tsootr
+export TSOOTR_STD="$PWD/std" PATH="$PWD/target/release:$PATH"
 
 tsootr build                      # target/debug/tsootr
 tsootr test                       # the tests of each stage
 target/debug/tsootr check a.tsr   # the errors of a program
 target/debug/tsootr check .       # the errors of a package or workspace
 target/debug/tsootr build a.tsr   # target/debug/a
-
-cd tools/compare
-tsootr build
-target/debug/compare "$(command -v tsootr)" ../../target/debug/tsootr programs /tmp/compare
 ```
+
+`tools/compare/programs` has small programs for everything that a program can do or do wrong. What each of them has to do is in `tools/compare/expected`. The first answers were those on which this compiler and `bootstrap` agreed. The work folder is outside every package.
+
+```bash
+cd tools/compare
+tsootr build --release
+new=../../target/debug/tsootr
+target/release/compare expected/debug.txt $new programs /tmp/compare
+target/release/compare expected/release.txt $new programs /tmp/compare --release
+```
+
+`--store` writes the answers of the compiler into the file instead: first `debug.txt`, then `release.txt`, which has only the programs that do something else in a release build. Read every line that changes. With another compiler in place of the file, both are compared with each other.
 
 ## The code
 
@@ -63,7 +74,7 @@ The example is the lint `unread-variable`.
 1. **The rule** gets a number and a page in `docs/rules` ([R2946](docs/rules/R2946.md)), with examples that are its tests. An error also needs a page in `docs/errors`. The [conventions](docs/conventions.md) say how a page is written.
 2. **The pass** is a function in a file of its own ([unread.tsr](src/rules/unread.tsr)). It reads the typed tree and returns what it found. Its comment names the rule.
 3. **The list** in [rules.tsr](src/rules/rules.tsr) gets its name.
-4. **The comparison** gets a program that breaks the rule in every way you can think of, and that comes close without breaking it.
+4. **The programs of `tools/compare`** get one that breaks the rule in every way you can think of, and that comes close without breaking it.
 
 ## Adding a form of the language
 
@@ -74,7 +85,7 @@ The example is `while`.
 3. **The two cases:** one in `Expr` of [forms.tsr](src/syntax/forms.tsr), which [view_expressions.tsr](src/syntax/view_expressions.tsr) makes from the node, and one in `ExprKind` of [typed.tsr](src/check/typed.tsr).
 4. **The errors of the compiler** now name every place that has to decide something: its type in `check`, its parts in `typed.tsr`, and its steps in `lower`. A form that SIR can already say needs nothing after that. `while` is made of blocks, so `lir` and `x64` didn't change, and in `own` only the words of an error.
 5. **The tests of the syntax:** [view_expressions_test.tsr](src/syntax/view_expressions_test.tsr) writes the form again from its case, and [syntax_test.tsr](src/syntax/syntax_test.tsr) shows that each mistake in it is one error.
-6. **The comparison** gets one program that runs, and one for each kind of mistake.
+6. **The programs of `tools/compare`** get one that runs, and one for each kind of mistake.
 
 The [change log](CHANGELOG.md) says what each version changed.
 

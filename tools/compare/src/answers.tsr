@@ -1,0 +1,123 @@
+import std/fs;
+import std/fs.{Fs, Path};
+import std/os;
+import std/os.{Env};
+import std/process.{Programs};
+
+/// What stands at the start of a file with answers.
+val ABOUT: Str = """
+    # What the programs beside this folder do: each error and warning with its place, the exit code,
+    # and what the program writes (| to its output, ! to its error output). `compare` makes this file
+    # with `--store`. Read every line that changes before you commit it.
+
+    """;
+
+/// Compares what a compiler makes of the programs with the answers in the file `args.old`, or
+/// stores them there.
+///
+/// An answer of a release build stands in the file only if it isn't that of a debug build: this
+/// file is `release.txt`, and the one for both is `debug.txt` beside it.
+fn against_answers(args: Args, cases: List<(Str, Case)>) -> ()
+    fails Error
+    with  Env, Fs, Programs, Process, Stdio
+{
+    mut parts: List<List<(Str, Str)>> = [[], [], [], [], [], [], [], []];
+    parallel for i in 0..8 { parts[i] = try some_answers(args, cases, first: i); }
+    val found = parts.flat_map(fn(p) => p.copy()).sorted_by_key(fn(a) => a.0.copy());
+    val of_debug: Map<Str, Str> = if args.release {
+        try read_answers((args.old.parent() ?? Path.new(".")) / "debug.txt")
+    } else {
+        [:]
+    };
+    for i, (name, _) in found.enumerate() {
+        if i > 0 && found[i - 1].0 == name { panic("two programs have the name {name}"); }
+    }
+    if args.store {
+        val new = found.filter(fn(a) => of_debug.get(a.0) != some(a.1.copy()));
+        val text = new.map(fn((name, answer)) => "== {name}\n{answer}").join("");
+        try fs.write(args.old, "{ABOUT}{text}".to_bytes());
+        println("{new.len()} answers of {found.len()} programs are stored");
+        return;
+    }
+    val stored = try read_answers(args.old);
+    mut wrong = 0;
+    for (name, answer) in found {
+        val right = stored.get(name) ?? of_debug.get(name) ?? "nothing is stored\n";
+        if right == answer { continue; }
+        println("{name} differs\n{changes(right, answer)}");
+        wrong += 1;
+    }
+    for name in stored.keys() {
+        if found.any(fn(a) => a.0 == name) { continue; }
+        println("{name} has an answer, and there is no such program");
+        wrong += 1;
+    }
+    println("{found.len()} programs, {wrong} problems");
+    if wrong > 0 { os.exit(1); }
+}
+
+/// The answers of every eighth program, from the one with the number `first` on.
+fn some_answers(args: Args, cases: List<(Str, Case)>, first: Int) -> List<(Str, Str)>
+    fails Error
+    with  Env, Fs, Programs
+{
+    mut found: List<(Str, Str)> = [];
+    for i, (name, case) in cases.enumerate() {
+        if i % 8 != first { continue; }
+        val folder = name.replace(" ", "-").replace(":", "");
+        val o = try outcome(args, args.new, none, case, args.work / "new/{folder}");
+        found.push((name.copy(), o.written()));
+    }
+    found
+}
+
+/// The answers in a file, by the names of the programs.
+fn read_answers(p: Path) -> Map<Str, Str> fails Error with Fs {
+    mut found: Map<Str, Str> = [:];
+    val parts = "\n{try fs.read_to_str(p)}".split("\n== ");
+    for part in parts.slice(1..parts.len()) {
+        val (name, answer) = part.split_once("\n") ?? (part, "");
+        // The last one still has its line break.
+        found[name.to_str()] = if answer.is_empty() || answer.ends_with("\n") {
+            answer.to_str()
+        } else {
+            "{answer}\n"
+        };
+    }
+    found
+}
+
+/// The lines that only one of two answers has.
+fn changes(right: Str, found: Str) -> Str {
+    val (a, b) = (right.lines(), found.lines());
+    val shorter = a.len().min(b.len());
+    mut same = 0;
+    while same < shorter && a[same] == b[same] { same += 1; }
+    mut same_end = 0;
+    while same_end < shorter - same && a[a.len() - 1 - same_end] == b[b.len() - 1 - same_end] {
+        same_end += 1;
+    }
+    val show = fn(sign: Str, lines: List<Str>) => lines
+        .slice(same..(lines.len() - same_end).min(same + 12))
+        .map(fn(l) => "  {sign} {l}\n")
+        .join("");
+    "  from line {same + 1} on:\n{show("-", a)}{show("+", b)}"
+}
+
+impl Outcome {
+    /// The result as lines of a file with answers.
+    fn written(self) -> Str {
+        mut out = "";
+        for e in self.errors { out.push_str("error {e}\n"); }
+        for w in self.warnings { out.push_str("warning {w}\n"); }
+        if self.run is some(o) {
+            out.push_str("exit code {o.status}\n");
+            for (sign, text) in [("|", o.stdout_str()), ("!", o.stderr_str())] {
+                if text.is_empty() { continue; }
+                // The piece behind the last line break shows whether there is one.
+                for line in text.split("\n") { out.push_str("{sign}{line}\n"); }
+            }
+        }
+        out
+    }
+}

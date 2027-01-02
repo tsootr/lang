@@ -8,47 +8,86 @@ on:
 permissions:
   contents: read
 
+env:
+  TSOOTR_STD: ${{ github.workspace }}/lang/std
+
 jobs:
-  check:
+  compiler:
     runs-on: ubuntu-latest
-    env:
-      # A branch of the same name in another repository belongs to this change.
-      BRANCH: ${{ github.head_ref || github.ref_name }}
-      # Both compilers use the library of this commit.
-      TSOOTR_STD: ${{ github.workspace }}/lang/std
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
           path: lang
+      - name: the compiler that builds this one
+        run: lang/tools/seed/get.sh seed
+      - name: the seed builds this compiler, which builds itself
+        run: lang/tools/seed/build.sh seed
+      - name: a third build is the same
+        working-directory: lang
+        run: |
+          cp target/release/tsootr "$RUNNER_TEMP/tsootr"
+          "$RUNNER_TEMP/tsootr" build --release
+          cmp target/release/tsootr "$RUNNER_TEMP/tsootr"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler
+          path: lang/target/release/tsootr
+          retention-days: 3
+
+  tests:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: lang
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler
+          path: bin
+      - run: chmod +x bin/tsootr && echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: the form of the source
+        working-directory: lang
+        run: tsootr fmt --check src std tools/docs tools/zones/src tools/compare/src
+      - name: the tests of the compiler
+        working-directory: lang
+        run: tsootr test
+      - name: a debug build
+        working-directory: lang
+        run: tsootr build
+      - name: the declarations of the standard library
+        working-directory: lang
+        run: |
+          cp tools/compare/programs/arithmetic.tsr "$RUNNER_TEMP"
+          target/debug/tsootr check --std "$RUNNER_TEMP/arithmetic.tsr"
+
+  documents:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # A branch of the same name in another repository belongs to this change.
+      BRANCH: ${{ github.head_ref || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: lang
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler
+          path: bin
+      - run: chmod +x bin/tsootr && echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: the repositories that the documents name
         run: |
-          for r in tests book examples reference tsootr tsidy sdl; do
+          for r in tests book examples reference tsootr tsidy sdl bootstrap; do
             url=https://github.com/tsootr/$r
             git clone -q --depth 1 --branch "$BRANCH" $url 2>/dev/null || git clone -q --depth 1 $url
           done
-          git clone -q --depth 1 https://github.com/tsootr/bootstrap
-          # The compiler contains the library in `lang`, and the change log.
-          git -C bootstrap submodule update -q --init --depth 1 lang docs/reference
-          echo "compiler=$(git -C bootstrap rev-parse HEAD)" >> "$GITHUB_ENV"
-      - uses: actions/cache@v4
-        id: compiler
-        with:
-          path: bootstrap/target/release/tsootr
-          key: tsootr-${{ runner.os }}-${{ env.compiler }}
-      - name: build the compiler
-        if: steps.compiler.outputs.cache-hit != 'true'
-        working-directory: bootstrap
-        env:
-          # It is kept for other commits, so it gets the library that belongs to it.
-          TSOOTR_STD: ${{ github.workspace }}/bootstrap/lang/std
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          cargo build --release -p driver
-      - run: echo "$PWD/bootstrap/target/release" >> "$GITHUB_PATH"
       - name: the program that checks the documents
         working-directory: lang/tools/docs
         run: |
-          tsootr fmt --check
           tsootr test
           tsootr build --release
       - name: numbers, forms and links
@@ -64,34 +103,60 @@ jobs:
           fi
       - name: the examples of the documents
         run: tsootr test --docs lang/docs/rules lang/docs/errors lang/docs/reference lang/docs/optimizations
-      - name: the compiler
-        working-directory: lang
+
+  programs:
+    name: programs (${{ matrix.build }})
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: debug
+            option: ""
+          - build: release
+            option: --release
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: lang
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler
+          path: bin
+      - run: chmod +x bin/tsootr && echo "$PWD/bin" >> "$GITHUB_PATH"
+      - name: each program does what its stored answer says
+        working-directory: lang/tools/compare
         run: |
-          tsootr fmt --check src std
-          tsootr test
-          tsootr build
-      - name: the declarations of the standard library
-        working-directory: lang
-        run: |
-          cp tools/compare/programs/arithmetic.tsr "$RUNNER_TEMP"
-          code=0
-          target/debug/tsootr check --std "$RUNNER_TEMP/arithmetic.tsr" > "$RUNNER_TEMP/std.txt" 2>&1 || code=$?
-          cat "$RUNNER_TEMP/std.txt"
-          # A crash ends with a code above 1. Only derives written in Tsootr may be missing.
-          test "$code" -le 1
-          ! grep '^error' "$RUNNER_TEMP/std.txt" | grep -v "can't do derives written in Tsootr yet"
+          tsootr build --release
+          target/release/compare expected/${{ matrix.build }}.txt "$GITHUB_WORKSPACE/bin/tsootr" programs "$RUNNER_TEMP/work" ${{ matrix.option }}
+
+  secrets:
+    needs: compiler
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: lang
+      - uses: actions/download-artifact@v4
+        with:
+          name: compiler
+          path: bin
+      - run: chmod +x bin/tsootr && echo "$PWD/bin" >> "$GITHUB_PATH"
       - name: secrets don't change what a program does
         run: |
           cp lang/tools/constant-time/secrets.tsr "$RUNNER_TEMP"
           cd "$RUNNER_TEMP"
-          "$GITHUB_WORKSPACE/lang/target/debug/tsootr" build --release secrets.tsr
+          tsootr build --release secrets.tsr
           python3 "$GITHUB_WORKSPACE/lang/tools/constant-time/trace.py" target/release/secrets
           # A copy of the library whose internal building blocks a program can use.
           cp -r "$GITHUB_WORKSPACE/lang/std" open
           sed -i 's/^export(package)/export/' open/crypto/raw/*.tsr
           cp "$GITHUB_WORKSPACE"/lang/tools/constant-time/{raw.tsr,nist.tsr,nist.txt} .
           for program in raw nist; do
-            TSOOTR_STD="$PWD/open" "$GITHUB_WORKSPACE/lang/target/debug/tsootr" build --release $program.tsr
+            TSOOTR_STD="$PWD/open" tsootr build --release $program.tsr
           done
           ./target/release/raw > with.txt
           TSOOTR_CPU=baseline ./target/release/raw > without.txt
@@ -99,21 +164,5 @@ jobs:
           for cpu in all baseline; do
             TSOOTR_CPU=$cpu python3 "$GITHUB_WORKSPACE/lang/tools/constant-time/trace.py" target/release/raw
           done
-          # Cases that OpenSSL made. It takes too long here to follow the curves, which the tests of
-          # `bootstrap` do on a computer of ours.
+          # Cases that OpenSSL made. It takes too long here to follow the curves, so that runs locally.
           ./target/release/nist
-      - name: both formatters agree
-        run: |
-          mkdir "$RUNNER_TEMP/old"
-          cp -r lang/src lang/tools/compare/programs lang/std bootstrap/crates examples "$RUNNER_TEMP/old"
-          cp -r "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
-          # Some files have errors on purpose, and both leave them as they are.
-          bootstrap/target/release/tsootr fmt "$RUNNER_TEMP/old" > /dev/null 2>&1 || true
-          lang/target/debug/tsootr fmt "$RUNNER_TEMP/new" > /dev/null 2>&1 || true
-          diff -r "$RUNNER_TEMP/old" "$RUNNER_TEMP/new"
-      # It runs only locally, before a push: here it takes too long.
-      - name: the program that compares both compilers
-        working-directory: lang/tools/compare
-        run: |
-          tsootr fmt --check src
-          tsootr build

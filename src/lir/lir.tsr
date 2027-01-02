@@ -62,7 +62,7 @@
 //! `check.tsr` checks it after the translation, in every debug build: a word is made once, before
 //! all its uses, and nothing is read or written outside a slot.
 
-import ~/base.{Along, Id, Span, Table};
+import ~/base.{Along, Id, round_up, Span, Table};
 import ~/check.{Comparison};
 import ~/collect.{Collected, Helper, Instance};
 import ~/diag.{Diagnostic};
@@ -123,6 +123,10 @@ export(package) struct Function {
     variables: List<Variable>,
     alive: List<List<Int>>,
     slots: Table<Slot>,
+    /// The functions that were copied into it (Z0001). The entry of a copy is the number of the copy
+    /// that its call stands in, which is a smaller one, or 0 for the function itself. The first copy
+    /// has the number 1.
+    copies: List<Int> = [],
     words: Table<Word>,
     /// The first one is where the function begins.
     blocks: Table<Block>,
@@ -148,7 +152,13 @@ export(package) struct Function {
 }
 
 /// Memory with a size and an alignment, in the frame of a function.
-export(package) struct Slot { size: Int, align: Int }
+@derive(Plain)
+export(package) struct Slot {
+    size: Int,
+    align: Int,
+    /// The number of the copy that it belongs to, or 0. Nothing needs it when the copy has ended.
+    copy: Int = 0,
+}
 
 /// Memory that the program begins with.
 export(package) struct Data { align: Int, content: Content }
@@ -764,6 +774,27 @@ export(package) fn find_small(mut functions: List<(Id<Instance>, Function)>) -> 
 }
 
 impl Function {
+    /// Where each slot stands, as its distance from the start of the frame, and where the last one
+    /// ends. So many bytes are `taken` already.
+    ///
+    /// Copies of functions whose calls stand in the same one have the same places: when one begins,
+    /// the one before has ended, as with calls.
+    fn places_of_slots(self, taken: Int) -> (Along<Slot, Int>, Int) {
+        mut of_copy: List<List<Id<Slot>>> = [[]];
+        for _ in self.copies { of_copy.push([]); }
+        for s in self.slots.ids() { of_copy[self.slots[s].copy].push(s); }
+        mut ends = List.filled(taken, of_copy.len());
+        mut places = Along.new(self.slots, fn(_, _) => 0);
+        for n in 0..of_copy.len() {
+            if n > 0 { ends[n] = ends[self.copies[n - 1]]; }
+            for s in of_copy[n] {
+                ends[n] = round_up(ends[n] + self.slots[s].size, self.slots[s].align);
+                places[s] = -ends[n];
+            }
+        }
+        (places, ends.max() ?? taken)
+    }
+
     /// At least as many bytes as its frame can have.
     fn room(self) -> Int {
         val slots = self.slots.ids().map(fn(s) => self.slots[s].size + self.slots[s].align);
