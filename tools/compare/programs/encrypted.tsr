@@ -1,0 +1,184 @@
+import std/io.{Read, Reader, Write, Writer};
+import std/net/tcp.{TcpListener, TcpStream, TcpWriter};
+import std/net/tls.{ClientConfig, ServerConfig, TlsStream};
+import std/testing.{FakeNet, TestAuthority};
+
+/// Connects a client and a server, and shows what both say.
+fn meet(name: Str, client: ClientConfig, server: ServerConfig, host: Str) -> ()
+    fails Error
+    with  Net, Clock, Stdio
+{
+    val listener = try TcpListener.bind("here.test:4433");
+    val (here, there) = scope {
+        val accepted = spawn {
+            val (conn, _) = try listener.accept();
+            mut tls = TlsStream.accept(conn, server) catch { e => { return "{e}"; } };
+            // Everything goes back, in large letters.
+            val line = try tls.reader().read_line() ?? "";
+            try tls.write("{line.to_upper()}\n".to_bytes());
+            val protocol = tls.alpn();
+            tls.close();
+            "{protocol}"
+        };
+        val here = try talk(client, host);
+        (here, try accepted.join())
+    };
+    println("{name}\n  client: {here}\n  server: {there}");
+}
+
+fn talk(cfg: ClientConfig, host: Str) -> Str fails Error with Net, Clock {
+    val conn = try TcpStream.connect("here.test:4433");
+    mut tls = TlsStream.connect(conn, cfg, host) catch { e => { return "{e}"; } };
+    try tls.write(b"good morning\n");
+    val answer = try tls.reader().read_to_str();
+    "{tls.version():?}, {tls.alpn()}, {tls.peer_certificates()}, {answer:?}"
+}
+
+/// Much data in both directions at the same time, over the halves of the connection.
+fn much(client: ClientConfig, server: ServerConfig) -> () fails Error with Net, Clock, Stdio {
+    val listener = try TcpListener.bind("here.test:4433");
+    scope {
+        spawn {
+            val (conn, _) = try listener.accept();
+            val (mut from, mut to) = try TlsStream.accept(conn, server).split();
+            while try from.read_line() is some(line) { try to.write("{line}\n".to_bytes()); }
+            try to.flush();
+        };
+        // As the stream that other code takes.
+        val conn = try TcpStream.connect("here.test:4433");
+        val (mut from, mut to) = try TlsStream.connect(
+            conn,
+            client,
+            host: "here.test",
+        ).into_tcp().split();
+        spawn {
+            for i in 0..8000 { try to.write("line {i}\n".to_bytes()); }
+            try to.flush();
+        };
+        mut (n, mut same) = (0, true);
+        while n < 8000 && try from.read_line() is some(line) {
+            same = same && line == "line {n}";
+            n += 1;
+        }
+        println("{n} lines came back: {same}");
+    }
+}
+
+/// A side that doesn't follow the rules.
+fn strange(name: Str, server: ServerConfig, data: Bytes) -> () fails Error with Net, Clock, Stdio {
+    val listener = try TcpListener.bind("here.test:4433");
+    scope {
+        spawn {
+            val (conn, _) = try listener.accept();
+            TlsStream.accept(conn, server) catch {
+                e => {
+                    println("{name}: {e}");
+                    return;
+                }
+            };
+            println("{name}: accepted");
+        };
+        mut conn = try TcpStream.connect("here.test:4433");
+        // The connection ends with the block.
+        try conn.write(data);
+    }
+}
+
+/// Passes on what the client says.
+fn pass_on(mut from: Reader, mut to: Writer<TcpWriter>) -> () {
+    loop {
+        mut data = BytesBuilder.new();
+        val n = from.read(&data, 1000) catch { _ => 0 };
+        if n == 0 { return; }
+        to.write(data.finish()) catch { _ => return };
+        to.flush() catch { _ => return };
+    }
+}
+
+/// Somebody between the two sides, who sends `data` to the client after both agreed.
+fn between(name: Str, client: ClientConfig, server: ServerConfig, data: Bytes) -> ()
+    fails Error
+    with  Net, Clock, Stdio
+{
+    val listener = try TcpListener.bind("here.test:4433");
+    val middle = try TcpListener.bind("middle.test:4433");
+    val (give, take) = channel<Bytes>(capacity: 10);
+    scope {
+        spawn {
+            val (conn, _) = try listener.accept();
+            mut tls = try TlsStream.accept(conn, server);
+            // Until the client gives up.
+            _ = tls.reader().read_line() catch { _ => none };
+        };
+        spawn {
+            val (near, _) = try middle.accept();
+            val (mut from_client, mut to_client) = near.split();
+            val far = try TcpStream.connect("here.test:4433");
+            val (mut from_server, mut to_server) = far.split();
+            scope {
+                spawn { pass_on(&from_client, &to_server); };
+                spawn {
+                    loop {
+                        mut part = BytesBuilder.new();
+                        val n = from_server.read(&part, 1000) catch { _ => 0 };
+                        // An empty part is the end.
+                        give.send(part.finish()) catch { _ => break };
+                        if n == 0 { break; }
+                    }
+                };
+                while take.recv() is some(part) {
+                    if part.is_empty() { break; }
+                    to_client.write(part) catch { _ => break };
+                    to_client.flush() catch { _ => break };
+                }
+            }
+            // Both may be gone already.
+            _ = to_server.finish() catch { _ => return };
+        };
+        val conn = try TcpStream.connect("middle.test:4433");
+        mut tls = try TlsStream.connect(conn, client, host: "here.test");
+        give.send(data) catch { _ => {} };
+        val said = tls.reader().read_to_str() catch { e => "{e}" };
+        println("{name}: {said}");
+    }
+}
+
+fn main() -> () fails Error {
+    using Net = FakeNet.new() {
+        val ca = TestAuthority.new();
+        val server = ca.server(["here.test", "*.more.test"]);
+        val client = ClientConfig.new().only_roots([ca.root()]);
+        try meet("simple", client, server, "here.test");
+        try meet("star", client, server, "a.more.test");
+        try meet("other host", client, server, "other.test");
+        try meet(
+            "not trusted",
+            ClientConfig.new().only_roots([TestAuthority.new().root()]),
+            server,
+            "here.test",
+        );
+        try meet(
+            "protocols",
+            client.copy().alpn(["h2", "http/1.1"]),
+            server.copy().alpn(["http/1.1", "h2"]),
+            "here.test",
+        );
+        try meet(
+            "no common protocol",
+            client.copy().alpn(["h2"]),
+            server.copy().alpn(["http/1.1"]),
+            "here.test",
+        );
+        try meet("only the client has protocols", client.copy().alpn(["h2"]), server, "here.test");
+        try much(client, server);
+        try between("an end from somebody else", client, server, b"\x15\x03\x03\x00\x02\x01\x00");
+        try between("another record", client, server, b"\x14\x03\x03\x00\x01\x01");
+        try strange("http", server, b"GET / HTTP/1.1\r\n\r\n");
+        try strange("nothing", server, b"");
+        try strange("half a record", server, b"\x16\x03\x01\x00\x50\x01");
+        try strange("too long", server, b"\x16\x03\x01\xff\xff\x01");
+        try strange("damaged hello", server, b"\x16\x03\x01\x00\x06\x01\x00\x00\x02\x03\x03");
+        try strange("other message", server, b"\x16\x03\x01\x00\x04\x14\x00\x00\x00");
+        try strange("alert", server, b"\x15\x03\x01\x00\x02\x02\x28");
+    }
+}

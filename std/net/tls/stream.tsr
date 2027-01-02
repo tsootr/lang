@@ -1,0 +1,254 @@
+//! An encrypted connection that is open.
+
+import std/io.{IoError, Read, Reader, Write, Writer};
+import std/net.{StreamHandle};
+import std/net/ip.{SocketAddr};
+import std/net/tcp.{TcpStream, TcpWriter};
+import std/sync.{Atomic, Mutex};
+
+/// How long the two sides have to agree.
+val LIMIT: Duration = 10s;
+
+/// A connection that nobody between its ends can read or change.
+export opaque struct TlsStream { session: SyncSharedPtr<Session>, outside: TcpStream }
+
+impl TlsStream {
+    /// Encrypts a connection as its client, and checks that the other side is `host`.
+    fn connect(own conn: TcpStream, cfg: ClientConfig, host: Str) -> TlsStream
+        fails TlsError
+        with  Net, Clock
+    {
+        mut link = Link.new(conn);
+        val agreed = timeout(LIMIT) { try client_agrees(&link, cfg, host) } catch {
+            TimedOut => fail too_slow(&link),
+            f @ Fault => fail link.given_up(f),
+        };
+        opened(conn, link, agreed)
+    }
+
+    /// Encrypts a connection as its server.
+    fn accept(own conn: TcpStream, cfg: ServerConfig) -> TlsStream fails TlsError with Clock {
+        mut link = Link.new(conn);
+        val agreed = timeout(LIMIT) { try server_agrees(&link, cfg) } catch {
+            TimedOut => fail too_slow(&link),
+            f @ Fault => fail link.given_up(f),
+        };
+        opened(conn, link, agreed)
+    }
+
+    /// A buffered stream that reads from the connection.
+    fn reader(mut self) -> Reader => self.outside.reader();
+
+    /// A buffered stream that writes to the connection.
+    fn writer(mut self) -> Writer<TcpWriter> => self.outside.writer();
+
+    /// The reading and the writing half. The writing side is closed at the end of its half.
+    fn split(own self) -> (Reader, Writer<TcpWriter>) => self.outside.shared().split();
+
+    /// The address of this end.
+    fn local_addr(self) -> SocketAddr => self.session.conn.local_addr();
+
+    /// The address of the other end.
+    fn peer_addr(self) -> SocketAddr => self.session.conn.peer_addr();
+
+    /// Says that nothing more comes, and closes the connection.
+    fn close(own self) -> () {
+        self.session.finish();
+    }
+
+    /// The version of the protocol.
+    fn version(self) -> TlsVersion => .Tls13;
+
+    /// The protocol that both sides chose.
+    fn alpn(self) -> Option<Str> => self.session.agreed.protocol.copy();
+
+    /// What the other side showed, its own certificate first.
+    fn peer_certificates(self) -> List<Certificate> => self.session.agreed.certs.copy();
+
+    /// The same connection for code that takes a `TcpStream`. What goes through it stays encrypted.
+    fn into_tcp(own self) -> TcpStream => self.outside.shared();
+}
+
+/// The stream after both sides agreed.
+fn opened(own conn: TcpStream, own link: Link, own agreed: Agreed) -> TlsStream {
+    val session = SyncSharedPtr.new(Session {
+        conn,
+        reading: Mutex.new(Incoming { from: link.reading, plain: b"", end: none }),
+        writing: Mutex.new(link.writing),
+        is_stopped: Atomic<Bool>.new(false),
+        is_due: Atomic<Bool>.new(false),
+        agreed,
+    });
+    TlsStream { session, outside: TcpStream.over(Encrypted { session }) }
+}
+
+impl Read for TlsStream {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val data = try self.session.receive(max);
+        buf.write(data);
+        data.len()
+    }
+}
+
+impl Write for TlsStream {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        try self.session.send(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+fn too_slow(mut link: Link) -> TlsError {
+    link.writing.alert(90);
+    .Handshake(reason: "the other side took longer than {LIMIT}")
+}
+
+/// What all parts of a connection share.
+struct Session {
+    conn: TcpStream,
+    reading: Mutex<Incoming>,
+    writing: Mutex<Writing>,
+    /// Somebody ended the reading side here.
+    is_stopped: Atomic<Bool>,
+    /// The other side asked for a new key.
+    is_due: Atomic<Bool>,
+    agreed: Agreed,
+}
+
+struct Incoming {
+    from: Reading,
+    /// Data that nobody took yet.
+    plain: Bytes,
+    /// Nothing more comes, and why.
+    end: Option<End>,
+}
+
+@derive(Copy)
+variant End { Announced, Failed(IoError) }
+
+impl Session {
+    fn receive(self, max: Int) -> Bytes fails IoError => try self.reading.lock(fn(mut r) {
+        if max <= 0 { return b""; }
+        while r.plain.is_empty() {
+            match r.end.copy() {
+                some(.Announced) => return b"",
+                some(.Failed(e)) => fail e,
+                none => {}
+            }
+            r.plain = self.next_data(&r.from) catch {
+                f => {
+                    r.end = some(self.ended(f));
+                    continue;
+                }
+            };
+        }
+        val n = min(max, r.plain.len());
+        val out = r.plain.slice(0..n);
+        r.plain = r.plain.slice(n..r.plain.len());
+        out
+    });
+
+    /// The next data of the program. Answers messages between it.
+    fn next_data(self, mut from: Reading) -> Bytes fails Fault {
+        loop {
+            val (kind, content) = try from.record();
+            if kind == DATA {
+                if !from.part.is_empty() { try wrong(10, "data inside a message"); }
+                return content;
+            }
+            from.part = from.part + content;
+            while from.part.len() >= 4 {
+                val size = 4 + (Int(from.part[1]) << 16 | Int(from.part.u16_be(2)));
+                if size > MOST { try wrong(50, "a message is too long"); }
+                if from.part.len() < size { break; }
+                val whole = from.part.slice(0..size);
+                from.part = from.part.slice(size..from.part.len());
+                try self.hear(whole, &from);
+            }
+        }
+    }
+
+    /// A message after the handshake.
+    fn hear(self, whole: Bytes, mut from: Reading) -> () fails Fault {
+        // Only a server sends tickets for a later connection. They aren't used yet.
+        if whole[0] == NEW_TICKET && !self.agreed.certs.is_empty() { return; }
+        if whole[0] != KEY_UPDATE { try wrong(10, "message {whole[0]} after the handshake"); }
+        if whole.len() != 5 || whole[4] > 1 { try damaged("message about a new key"); }
+        if &from.keys is some(keys) {
+            val next = keys.next();
+            try from.change(next);
+        }
+        // The other side wants a new key in this direction, too. It comes with the next data: both
+        // sides could be busy with writing now, and would wait for each other.
+        if whole[4] == 1 { self.is_due.store(true); }
+    }
+
+    /// Why nothing more can be read.
+    fn ended(self, f: Fault) -> End => match f {
+        .Told(0) => .Announced,
+        .Io(.UnexpectedEof) if self.is_stopped.load() => .Announced,
+        .Io(e) => .Failed(e.copy()),
+        .Told(number) => .Failed(
+            .Other(
+                detail: "the other side ended the encrypted connection with `{alert_name(number)}`",
+            ),
+        ),
+        .Wrong(number, reason) => {
+            _ = self.writing.try_lock(fn(mut w) => { w.alert(number); });
+            .Failed(.Other(detail: "the encrypted connection is broken: {reason}"))
+        }
+        .Certificate(e, _) => .Failed(.Other(detail: "{e}")),
+    };
+
+    fn send(self, data: Bytes) -> () fails IoError {
+        try self.writing.lock(fn(mut w) {
+            if self.is_due.swap(false) { w.is_due = true; }
+            try w.put(DATA, data);
+        });
+    }
+
+    /// Says that nothing more comes.
+    fn finish(self) -> () {
+        // A task that writes at this moment can't be disturbed: then the end is missing.
+        _ = self.writing.try_lock(fn(mut w) => { w.alert(0); });
+        mut c = self.conn.shared();
+        c.shutdown();
+    }
+}
+
+impl Drop for Session {
+    fn drop(mut self) -> () {
+        self.finish();
+    }
+}
+
+/// The connection for everything that works with a `TcpStream`.
+struct Encrypted { session: SyncSharedPtr<Session> }
+
+impl StreamHandle for Encrypted {
+    fn read(self, max: Int) -> Bytes fails IoError => try self.session.receive(max);
+
+    fn write(self, data: Bytes) -> () fails IoError {
+        try self.session.send(data);
+    }
+
+    fn shutdown(self) -> () {
+        self.session.finish();
+    }
+
+    fn local_addr(self) -> SocketAddr => self.session.conn.local_addr();
+
+    fn peer_addr(self) -> SocketAddr => self.session.conn.peer_addr();
+
+    fn set_nodelay(self, on: Bool) -> () {
+        mut c = self.session.conn.shared();
+        c.set_nodelay(on);
+    }
+
+    fn stop_reading(self) -> () {
+        self.session.is_stopped.store(true);
+        self.session.conn.stop_reading();
+    }
+
+    fn is_secure(self) -> Bool => true;
+}

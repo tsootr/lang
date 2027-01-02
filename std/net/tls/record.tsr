@@ -1,0 +1,300 @@
+//! Records: how messages and data go over the connection (RFC 8446, section 5).
+
+import std/crypto/raw.{joined_bytes};
+import std/io.{IoError};
+import std/net/tcp.{TcpStream};
+import std/prelude.{SystemClock};
+
+// The kinds of records.
+val CHANGE: Byte = 20;
+val ALERT: Byte = 21;
+val HANDSHAKE: Byte = 22;
+val DATA: Byte = 23;
+
+/// The most that a record holds.
+val MOST: Int = 16384;
+
+/// The longest message of a handshake: chains of certificates are much shorter.
+val LONGEST: Int = 128 * 1024;
+
+/// How long an alert may wait for a side that doesn't read.
+val PATIENCE: Duration = 1s;
+
+/// After so many records a key is replaced. AES-GCM is safe for a few more.
+val MOST_RECORDS: UInt64 = 1 << 23;
+
+/// Why a connection can't go on.
+@derive(Error, Debug, Copy)
+variant Fault {
+    /// This side found something wrong, and says so with this number.
+    @{ msg: "{reason}" }
+    Wrong(number: Byte, reason: Str),
+    /// The other side said so.
+    @{ msg: "alert {number}" }
+    Told(number: Byte),
+    @{ msg: "{cause}", source: cause }
+    Io(cause: IoError),
+    /// The certificate isn't good.
+    @{ msg: "{cause}", source: cause }
+    Certificate(cause: TlsError, number: Byte),
+}
+
+impl From<IoError> for Fault {
+    fn from(own x: IoError) -> Self => .Io(cause: x);
+}
+
+/// What comes from the other side.
+struct Reading {
+    conn: TcpStream,
+    /// What arrived and isn't used yet.
+    waiting: Bytes,
+    /// The same with more after it, while a record isn't complete. A task that is cancelled then
+    /// loses nothing.
+    more: BytesBuilder,
+    keys: Option<Keys>,
+    /// The start of a message that isn't complete.
+    part: Bytes,
+    /// Nothing was read yet.
+    is_first: Bool,
+    /// Both sides agreed.
+    is_open: Bool,
+    /// How many records without a meaning came.
+    empty: Int,
+}
+
+impl Reading {
+    fn new(conn: TcpStream) -> Reading => Reading {
+        conn: conn.shared(),
+        waiting: b"",
+        more: BytesBuilder.new(),
+        keys: none,
+        part: b"",
+        is_first: true,
+        is_open: false,
+        empty: 0,
+    };
+
+    /// Waits until `n` bytes are there.
+    fn need(mut self, n: Int) -> () fails Fault {
+        if self.more.len() == 0 {
+            if self.waiting.len() >= n { return; }
+            self.more.write(self.waiting);
+        }
+        while self.more.len() < n {
+            val data = try self.conn.receive(MOST + 512);
+            if data.is_empty() { fail .Io(cause: .UnexpectedEof); }
+            self.more.write(data);
+        }
+        self.waiting = self.more.take();
+    }
+
+    /// The next record that isn't a mere `change_cipher_spec`: its kind and what is in it.
+    fn record(mut self) -> (Byte, Bytes) fails Fault {
+        loop {
+            try self.need(5);
+            val kind = self.waiting[0];
+            if kind < CHANGE || kind > DATA || self.waiting[1] != 3 {
+                val what = if self.is_first {
+                    "the other side doesn't speak TLS"
+                } else {
+                    "a record of an unknown kind"
+                };
+                fail .Wrong(number: 10, reason: what);
+            }
+            val size = Int(self.waiting.u16_be(3));
+            if size > MOST + (if self.keys.is_some() { 256 } else { 0 }) {
+                fail .Wrong(number: 22, reason: "a record is too long");
+            }
+            try self.need(5 + size);
+            self.is_first = false;
+            val (head, body) = (self.waiting.slice(0..5), self.waiting.slice(5..5 + size));
+            self.waiting = self.waiting.slice(5 + size..self.waiting.len());
+            if kind == CHANGE {
+                // Only for old devices in the network, and without a meaning.
+                if body != b"\x01" || self.is_open {
+                    fail .Wrong(number: 10, reason: "a record of an old kind");
+                }
+                try self.count_empty();
+                continue;
+            }
+            mut (inside, content) = (kind, body);
+            // A side that gives up during the handshake may not have a key yet. Later, an alert without
+            // one comes from somebody else.
+            val is_plain = kind == ALERT && !self.is_open;
+            if !is_plain && &self.keys is some(mut keys) {
+                if kind != DATA { fail .Wrong(number: 10, reason: "a record isn't encrypted"); }
+                val plain = keys.open(head, body)
+                    ?? fail .Wrong(number: 20, reason: "the data was changed on its way");
+                mut end = plain.len();
+                while end > 0 && plain[end - 1] == 0 { end -= 1; }
+                if end == 0 { fail .Wrong(number: 10, reason: "a record without a kind"); }
+                if end > MOST + 1 { fail .Wrong(number: 22, reason: "a record is too long"); }
+                inside = plain[end - 1];
+                content = plain.slice(0..end - 1);
+            }
+            if inside == ALERT && content.len() == 2 {
+                // 90: somebody gives up, and says it in the next one.
+                if content[1] != 90 { fail .Told(number: content[1]); }
+                try self.count_empty();
+                continue;
+            }
+            if inside == DATA && self.keys.is_some() && content.is_empty() {
+                try self.count_empty();
+                continue;
+            }
+            val fits = inside == HANDSHAKE || inside == DATA && self.keys.is_some();
+            if !fits || content.is_empty() {
+                fail .Wrong(number: 10, reason: "a record that doesn't belong here");
+            }
+            self.empty = 0;
+            return (inside, content);
+        }
+    }
+
+    /// Nobody needs many records without content.
+    fn count_empty(mut self) -> () fails Fault {
+        self.empty += 1;
+        if self.empty > 1000 { fail .Wrong(number: 10, reason: "too many empty records"); }
+    }
+
+    /// The next message of the handshake: its kind and all of it.
+    fn message(mut self) -> (Byte, Bytes) fails Fault {
+        while self.part.len() < 4 { try self.more_of_message(); }
+        val size = 4 + (Int(self.part[1]) << 16 | Int(self.part.u16_be(2)));
+        if size > LONGEST { fail .Wrong(number: 50, reason: "a message is too long"); }
+        if self.part.len() < size {
+            // At once, so that many short records don't take much time.
+            mut all = BytesBuilder.with_capacity(size);
+            all.write(self.part);
+            while all.len() < size { all.write(try self.handshake_record()); }
+            self.part = all.finish();
+        }
+        val whole = self.part.slice(0..size);
+        self.part = self.part.slice(size..self.part.len());
+        (whole[0], whole)
+    }
+
+    fn more_of_message(mut self) -> () fails Fault {
+        val content = try self.handshake_record();
+        self.part = joined_bytes(self.part, content);
+    }
+
+    fn handshake_record(mut self) -> Bytes fails Fault {
+        val (kind, content) = try self.record();
+        if kind != HANDSHAKE { fail .Wrong(number: 10, reason: "data before its time"); }
+        content
+    }
+
+    /// From now on, everything is encrypted with this key.
+    fn change(mut self, own keys: Keys) -> () fails Fault {
+        if !self.part.is_empty() {
+            fail .Wrong(number: 10, reason: "a message that goes on with another key");
+        }
+        self.keys = some(keys);
+    }
+}
+
+/// What goes to the other side.
+struct Writing {
+    conn: TcpStream,
+    keys: Option<Keys>,
+    /// The other side knows that nothing more comes.
+    has_ended: Bool,
+    /// A record went only partly over the connection.
+    is_broken: Bool,
+    /// The other side waits for a new key.
+    is_due: Bool,
+}
+
+impl Writing {
+    fn new(conn: TcpStream) -> Writing {
+        Writing {
+            conn: conn.shared(),
+            keys: none,
+            has_ended: false,
+            is_broken: false,
+            is_due: false,
+        }
+    }
+
+    /// Sends all of this in records of one kind.
+    fn put(mut self, kind: Byte, data: Bytes) -> () fails IoError {
+        if self.is_broken || self.has_ended { fail .BrokenPipe; }
+        mut at = 0;
+        while at < data.len() {
+            mut out = BytesBuilder.with_capacity(min(data.len() - at, 4 * MOST) + 128);
+            for _ in 0..4 {
+                if at == data.len() { break; }
+                val piece = data.slice(at..min(at + MOST, data.len()));
+                at += piece.len();
+                self.record(kind, piece, &out);
+            }
+            try self.send(out.finish());
+        }
+    }
+
+    /// Adds one record. Replaces the key before it is used up.
+    fn record(mut self, kind: Byte, data: Bytes, mut out: BytesBuilder) -> () {
+        if &self.keys is some(mut keys) {
+            if keys.count >= MOST_RECORDS || self.is_due {
+                self.is_due = false;
+                keys.seal(HANDSHAKE, b"\x18\x00\x00\x01\x00", &out);
+                val next = keys.next();
+                keys = next;
+            }
+            keys.seal(kind, data, &out);
+        } else {
+            out.write(header(kind, data.len()));
+            out.write(data);
+        }
+    }
+
+    /// Sends whole records.
+    fn send(mut self, records: Bytes) -> () fails IoError {
+        // It stays so if this fails, or if the task is cancelled meanwhile.
+        self.is_broken = true;
+        try self.conn.send(records);
+        self.is_broken = false;
+    }
+
+    /// Says what is wrong, or with 0 that nothing more comes. This is the last record.
+    fn alert(mut self, number: Byte) -> () {
+        if self.is_broken || self.has_ended { return; }
+        mut out = BytesBuilder.new();
+        self.record(ALERT, Bytes.from([if number == 0 { 1 } else { 2 }, number]), &out);
+        val records = out.finish();
+        // The other side may be gone already, or never read again.
+        using Clock = SystemClock {
+            timeout(PATIENCE) { try self.send(records) } catch { _ => {} };
+        }
+        self.has_ended = true;
+    }
+}
+
+/// The name of an alert in the standard.
+fn alert_name(number: Byte) -> Str => match number {
+    0 => "close_notify",
+    10 => "unexpected_message",
+    20 => "bad_record_mac",
+    22 => "record_overflow",
+    40 => "handshake_failure",
+    42 => "bad_certificate",
+    43 => "unsupported_certificate",
+    44 => "certificate_revoked",
+    45 => "certificate_expired",
+    46 => "certificate_unknown",
+    47 => "illegal_parameter",
+    48 => "unknown_ca",
+    49 => "access_denied",
+    50 => "decode_error",
+    51 => "decrypt_error",
+    70 => "protocol_version",
+    71 => "insufficient_security",
+    80 => "internal_error",
+    109 => "missing_extension",
+    110 => "unsupported_extension",
+    112 => "unrecognized_name",
+    116 => "certificate_required",
+    120 => "no_application_protocol",
+    n => "alert {n}",
+};

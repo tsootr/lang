@@ -4,9 +4,10 @@ TLS 1.3 and 1.2 for clients and servers, written in Tsootr: no system library is
 
 **No outside expert has reviewed this code yet.** The same holds for the [cryptography](crypto.md) below it.
 
-*Planned:* the connections themselves, so `TlsStream`, `client_cert`, `client_auth`, `min_version` and `alpn`. Certificates, keys, both configurations and `TestAuthority` exist.
+*Planned:* TLS 1.2, and with it `min_version`, and certificates for clients (`client_cert` and `client_auth`). Until then, both sides need TLS 1.3.
 
-```tsootr fragment
+```tsootr
+import std/io.{Write};
 import std/net/tcp.{TcpListener, TcpStream};
 import std/net/tls.{ClientConfig, ServerConfig, TlsStream};
 
@@ -38,13 +39,11 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 
 ## `TlsStream`
 
-*Planned.*
-
 | Signature | Description |
 |---|---|
 | `TlsStream.connect(own conn: TcpStream, cfg: ClientConfig, host: Str) -> TlsStream fails TlsError with Net, Clock` | encrypts a connection as its client, and checks that the other side is `host`: a name or an address |
 | `TlsStream.accept(own conn: TcpStream, cfg: ServerConfig) -> TlsStream fails TlsError with Clock` | the same as its server |
-| `reader()`, `writer()`, `split()`, `local_addr()`, `peer_addr()` | as for a [`TcpStream`](tcp.md). It also implements `Read` and `Write` |
+| `reader()`, `writer()`, `split()`, `local_addr()`, `peer_addr()` | as for a [`TcpStream`](tcp.md). It also implements `Read` and `Write` of [io](io.md) |
 | `fn close(own self) -> ()` | says that nothing more comes, and closes the connection. The end of the value does the same |
 | `fn version(self) -> TlsVersion` | `.Tls13` or `.Tls12` |
 | `fn alpn(self) -> Option<Str>` | the protocol that both sides chose, such as `"h2"` |
@@ -53,6 +52,8 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 
 - **Both sides have 10 seconds to agree.** After that, `connect` and `accept` fail, so a client that says nothing can't keep a task forever.
 - **Call `accept` in the task of the connection**, as above, and not in the loop. Otherwise one slow client holds up all others.
+- **Reading and writing at the same time** works with the two halves of `split()`, as with a `TcpStream`.
+- **A write that is cancelled ends the writing.** If a `timeout` stops it halfway, part of the data may be on its way already, so later writes fail with `IoError.BrokenPipe`.
 - **An end that nobody announced is an error.** If the connection ends without the other side's notice, reading fails with `IoError.UnexpectedEof`. Otherwise, somebody in the network could cut a message short and it would look complete.
 
 ## `ClientConfig`
@@ -63,9 +64,9 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | `fn add_root(own self, cert: Certificate) -> ClientConfig` | also trusts this one: a private authority, or a single server that signed its certificate itself |
 | `fn only_roots(own self, certs: List<Certificate>) -> ClientConfig` | trusts only these, and not those of the computer |
 | `fn check(self, certs: List<Certificate>, host: Str) -> () fails TlsError with Net, Clock` | checks the certificates of a server, its own first, as `connect` does ([below](#what-is-checked)) |
-| `fn client_cert(own self, certs: List<Certificate>, key: PrivateKey) -> ClientConfig` | what the client shows if the server asks for a certificate |
-| `fn min_version(own self, v: TlsVersion) -> ClientConfig` | `.Tls13` refuses TLS 1.2 |
-| `fn alpn(own self, protocols: List<Str>) -> ClientConfig` | the protocols that the program speaks, the best one first |
+| `fn client_cert(own self, certs: List<Certificate>, key: PrivateKey) -> ClientConfig` | *planned:* what the client shows if the server asks for a certificate |
+| `fn min_version(own self, v: TlsVersion) -> ClientConfig` | *planned:* `.Tls13` refuses TLS 1.2 |
+| `fn alpn(own self, protocols: List<Str>) -> ClientConfig` | the protocols that the program speaks, the best one first. Panics if a name is empty or longer than 255 bytes |
 
 **The authorities of the computer** come from the capability `Net`. `SystemNet` reads the file that `SSL_CERT_FILE` names, or else the usual one of the system, such as `/etc/ssl/certs/ca-certificates.crt`, once for each `ClientConfig` and its copies. So make one, and pass it on. A container image without such a file trusts nobody, and the error says so: install the package `ca-certificates`, or copy the file.
 
@@ -79,9 +80,9 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | `ServerConfig.from_pem_files(certs: Path, key: Path) -> ServerConfig fails TlsError with Fs` | the same from files, such as `fullchain.pem` and `privkey.pem` of Let's Encrypt |
 | `fn certificates(self) -> List<Certificate>` | what it shows now |
 | `fn reload(self) -> () fails TlsError with Fs` | reads the files again. Panics if the certificates aren't from files. Connections from then on get the new certificate. If it fails, the old one stays |
-| `fn client_auth(own self, roots: List<Certificate>) -> ServerConfig` | accepts only clients with a certificate from one of these authorities |
-| `fn min_version(own self, v: TlsVersion) -> ServerConfig` | `.Tls13` refuses TLS 1.2 |
-| `fn alpn(own self, protocols: List<Str>) -> ServerConfig` | the protocols that the program speaks, the best one first |
+| `fn client_auth(own self, roots: List<Certificate>) -> ServerConfig` | *planned:* accepts only clients with a certificate from one of these authorities |
+| `fn min_version(own self, v: TlsVersion) -> ServerConfig` | *planned:* `.Tls13` refuses TLS 1.2 |
+| `fn alpn(own self, protocols: List<Str>) -> ServerConfig` | the same for a server. If a client has names too, but none in common, they don't agree |
 
 A copy of a `ServerConfig` is the same one, so `reload` reaches a server that runs already. Certificates are renewed every few weeks; call it when the system sends `SIGHUP`, or from time to time:
 
@@ -125,7 +126,7 @@ Signatures with SHA-1 and MD5, and RSA keys below 2048 bits, are refused. So are
 
 ## What the two sides agree on
 
-| | TLS 1.3 | TLS 1.2 |
+| | TLS 1.3 | TLS 1.2 (*planned*) |
 |---|---|---|
 | Key exchange | X25519, P-256 | the same |
 | Encryption | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | the same |
@@ -197,7 +198,7 @@ Tests of an HTTPS client need none of this: `FakeNet.respond` answers at the lev
 
 ## Speed
 
-*Estimated from the [speed of the cryptography](crypto-raw.md).* Agreeing takes a server about 3 ms of processor time, and a client 2 to 12 ms, depending on the certificates. So one processor core can begin about 300 connections a second. Requests over a connection that is open already cost far less, so keep connections open, as the [HTTP client](http.md#http-client) does.
+Measured with TLS 1.3 in release builds on one computer. Agreeing takes a server with a P-256 key 5 to 6 ms of processor time, and a client 7 to 12 ms, depending on the certificates. So one processor core can begin about 170 connections a second. A server that sends back 200 MB needs 1.7 to 2 s of processor time for it with AES-128-GCM. Requests over a connection that is open already cost far less, so keep connections open, as the [HTTP client](http.md#http-client) does.
 
 ## See also
 
