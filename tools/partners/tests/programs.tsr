@@ -1,0 +1,123 @@
+//! Programs that start others, hear signals, or read pipes.
+import std/fs;
+import std/os.{Env, Signal};
+import std/process.{Command, Programs};
+
+import ~/partner.{expected, Program, quiet_pipe, text_of};
+
+/// The program says which signal it waits for, or got; then the next one is sent.
+@integration
+test "signals" for workers in ["1", "2", "8"] with Clock, Env, Fs, Programs {
+    val p = try Program.new("signals");
+    mut child = try p.command(workers).spawn();
+    val steps: List<(Str, Option<Signal>)> = [
+        ("starts", some(.User1)),
+        ("one task: User1", none),
+        ("waits", some(.User1)),
+        ("User1", some(.Hangup)),
+        ("a task: Hangup", some(.User1)),
+        ("User1", none),
+        ("deadline of 20ms exceeded", none),
+        ("Terminate", some(.Terminate)),
+        ("last: Terminate", none),
+    ];
+    for (says, next) in steps {
+        expect(try child.stdout.read_line() == some(says));
+        if next is some(signal) {
+            // Until the task waits, the signal would end the program.
+            sleep(60ms);
+            child.signal(signal);
+        }
+    }
+    expect(child.wait() == 0);
+}
+
+/// Other programs: their streams, codes, directories and errors.
+@integration
+test "programs" with Env, Fs, Programs {
+    // What started the tests can pass on open files of its own, as a CI machine does.
+    val files = try Command.new("sh").args(["-c", "ls /proc/self/fd | wc -l"]).output();
+    val p = try Program.new("programs");
+    for workers in ["1", "2", "8"] {
+        expect(try p.says(workers, [files.stdout_str().trim()]) == try expected("programs"));
+    }
+}
+
+/// Many programs at once, while other tasks use the memory and signals have a handler. A mistake in
+/// how they start once gave one wrong code in 4,000.
+@integration
+test "many programs" with Env, Fs, Programs {
+    val p = try Program.new("many");
+    for (workers, rounds) in [("1", 20), ("8", 250)] {
+        val says = try p.says(workers, ["{rounds}"]);
+        expect(says == "User1\n{rounds * 16} started, 0 wrong\n0\n");
+    }
+}
+
+/// Programs that were written just before.
+@integration
+test "fresh programs" with Env, Fs, Programs {
+    val p = try Program.new("fresh");
+    val dir = p.dir.path().to_str();
+    for workers in ["1", "8"] { expect(try p.says(workers, [dir]) == "160 new programs\n"); }
+}
+
+/// What starts this program may ignore the end of its programs. That is inherited, and the system
+/// would then forget their codes.
+@integration
+test "programs of one that ignores ends" with Env, Fs, Programs {
+    val source = try fs.read_to_str("../compare/programs/program-without-limits.tsr");
+    val p = try Program.of("limits", source);
+    val command = "trap '' CHLD; exec ./target/debug/limits";
+    val o = try Command.new("bash").args(["-c", command]).dir(p.dir.path()).output();
+    expect(text_of(o) == "root\n");
+}
+
+/// A task that is cancelled while it locks loses no lock.
+@integration
+test "locks of cancelled tasks" with Env, Fs, Programs {
+    val p = try Program.new("locks");
+    // A single worker needs a whole turn of the busy task for each round.
+    for (workers, rounds) in [("1", "50"), ("2", "4000"), ("8", "4000")] {
+        expect(try p.says(workers, [rounds]) == "lost: 0\n");
+    }
+}
+
+/// 800 reads that end at any moment. Nobody may write to their memory later.
+@integration
+test "cancelled" with Env, Fs, Programs {
+    val p = try Program.new("cancelled");
+    val keeps = try quiet_pipe(p);
+    for workers in ["1", "6"] { expect(try p.says(workers, ["pipe"]) == "right\n"); }
+    discard(keeps);
+}
+
+/// Calls for files in several tasks, and reads of a pipe that are cancelled.
+@integration
+test "files" with Env, Fs, Programs {
+    val p = try Program.new("files");
+    val keeps = try quiet_pipe(p);
+    for workers in ["1", "2", "8"] {
+        expect(try p.says(workers, ["pipe"]) == try expected("files"));
+    }
+    discard(keeps);
+}
+
+/// The file with the trusted certificates can be named.
+@integration
+test "trusted certificates" with Env, Fs, Programs {
+    val p = try Program.new("roots");
+    val one = "a\u{e9}\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+    try fs.write_str(p.at("two.pem"), one.repeat(2));
+    try fs.write_str(p.at("bad.pem"), "-----BEGIN CERTIFICATE-----\nAQID\n");
+    for (file, parts) in [
+        ("two.pem", ["2 [1, 2, 3]\n"]),
+        ("bad.pem", ["network error: can't read the trusted certificates", "bad.pem: "]),
+        ("none.pem", ["network error: can't read the trusted certificates", "none.pem"]),
+    ] {
+        val command = p.command("1").env("SSL_CERT_FILE", p.at(file).to_str());
+        val says = text_of(try command.output());
+        expect(says.starts_with(parts[0]));
+        for part in parts { expect_contains(says, part); }
+    }
+}

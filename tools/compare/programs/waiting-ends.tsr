@@ -1,0 +1,90 @@
+import std/io.{IoError, Read, Write};
+import std/net.{NetError};
+import std/net/tcp.{TcpListener, TcpStream};
+import std/net/udp.{UdpSocket};
+
+fn silent(own c: TcpStream) -> Str fails IoError, Utf8Error {
+    (try c.split().0.read_line()) ?? "end"
+}
+fn main() -> () fails Error {
+    val listener = try TcpListener.bind("127.0.0.1:0");
+    val addr = listener.local_addr().show();
+    // A deadline for accept, and for a read.
+    timeout(50ms) { _ = try listener.accept(); } catch {
+        TimedOut { .. } => println("no one came"),
+        e => println("{e}"),
+    };
+    val a = try TcpStream.connect(addr);
+    val (b, _) = try listener.accept();
+    timeout(50ms) { try silent(a) } catch {
+        e => {
+            println("{e}");
+            ""
+        }
+    };
+    // The other end sees the end now.
+    println(try silent(b));
+    // Cancelled by a failing neighbour.
+    scope_fails(listener) catch { e => println("{e}") };
+    // Bound twice.
+    println("{bind(addr) == "address {addr} already in use"}");
+    // Datagrams.
+    val u = try UdpSocket.bind("127.0.0.1:0");
+    val v = try UdpSocket.bind("127.0.0.1:0");
+    scope {
+        val got = spawn {
+            val (d, from) = try u.recv_from();
+            println("{d.len()} {from == v.local_addr()}");
+            try u.send_to(b"back", from);
+        };
+        try v.send_to(b"hello", u.local_addr());
+        val (d, _) = try v.recv_from();
+        println(try Str.from_utf8(d));
+        try got.join();
+    }
+    // Only one task: the thread waits itself.
+    try v.send_to(b"", u.local_addr());
+    println("{(try u.recv_from()).0.len()}");
+    // Much more than the buffers of the system hold.
+    val big = "0123456789".repeat(1000000);
+    scope {
+        val s = spawn {
+            val (c, _) = try listener.accept();
+            mut r = c.split().0;
+            (try r.read_all()).len()
+        };
+        mut c = try TcpStream.connect(addr);
+        try c.write_str(big);
+        c.shutdown();
+        println("{try s.join()}");
+    }
+    // Writing to an end that is gone.
+    val c = try TcpStream.connect(addr);
+    { val (_d, _) = try listener.accept(); }
+    println(gone(c));
+    println(connect("127.0.0.1:1"));
+    println(connect("nowhere"));
+    println(connect(":80"));
+}
+fn bind(a: Str) -> Str with Net {
+    val _l = TcpListener.bind(a) catch { e => return "{e}" };
+    "bound"
+}
+fn gone(own c: TcpStream) -> Str {
+    mut d = c;
+    for _ in 0..1000 { d.write_str("0123456789") catch { e => return "{e}" }; }
+    "sent"
+}
+fn scope_fails(l: TcpListener) -> () fails NetError, IoError {
+    scope {
+        spawn { _ = try l.accept(); };
+        spawn { fail IoError.BrokenPipe; };
+    }
+}
+
+fn connect(a: Str) -> Str with Net {
+    val c = TcpStream.connect(a) catch { e => return "{e}" };
+    "connected to {c.peer_addr()}"
+}
+
+// compare: with 1, 2 and 8 workers

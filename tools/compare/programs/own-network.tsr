@@ -1,0 +1,70 @@
+// A server that gets no more connections after the first one.
+import std/io.{Write};
+import std/net.{ListenerHandle, NetError, StreamHandle, UdpHandle};
+import std/net/http.{Router, Server};
+import std/net/ip.{IpAddr, SocketAddr};
+import std/net/tcp.{TcpStream};
+import std/sync.{Atomic};
+import std/testing.{FakeNet};
+
+/// A network whose listeners fail twice, then accept a connection, and break
+/// at the next one.
+struct Failing { net: FakeNet }
+
+impl Net for Failing {
+    fn listen(self, addr: Str) -> ListenerHandle fails NetError {
+        Door { inside: try self.net.listen(addr), tries: Atomic.new(0) }
+    }
+    fn connect(self, addr: Str) -> StreamHandle fails NetError => try self.net.connect(addr);
+    fn bind_udp(self, addr: Str) -> UdpHandle fails NetError => try self.net.bind_udp(addr);
+    fn lookup(self, host: Str) -> List<IpAddr> fails NetError => try self.net.lookup(host);
+}
+
+struct Door { inside: ListenerHandle, tries: Atomic<Int> }
+
+impl ListenerHandle for Door {
+    fn accept(self) -> StreamHandle fails NetError {
+        match self.tries.add(1) {
+            0 | 1 => fail .Exhausted(detail: "too many open files"),
+            2 => try self.inside.accept(),
+            _ => {
+                discard(try self.inside.accept());
+                fail .Other(detail: "the door is broken")
+            }
+        }
+    }
+    fn local_addr(self) -> SocketAddr => self.inside.local_addr();
+}
+
+fn slow(begun: Sender<Bool>) -> Str with Clock {
+    begun.send(true) catch { _ => {} };
+    sleep(50ms);
+    "slow"
+}
+
+fn main() -> () fails Error {
+    using Net = Failing { net: FakeNet.new() } {
+        val (tell, begun) = channel<Bool>(capacity: 1);
+        val server = try Server.bind(":80");
+        scope {
+            val asks = spawn {
+                mut c = try TcpStream.connect("localhost:80");
+                mut to = c.writer();
+                try to.write(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                try to.flush();
+                _ = begun.recv();
+                discard(try TcpStream.connect("localhost:80"));
+                mut from = c.reader();
+                mut last = "";
+                while try from.read_line() is some(line) { last = line; }
+                last
+            };
+            server.serve(Router.new().get("/", fn[tell]() => slow(tell))) catch {
+                e => println("no more: {e}"),
+            };
+            println(try asks.join());
+        }
+    }
+}
+
+// compare: with 1, 2 and 8 workers

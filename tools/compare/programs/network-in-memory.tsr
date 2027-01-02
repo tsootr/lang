@@ -1,0 +1,93 @@
+// A network in memory.
+import std/io.{IoError, Write};
+import std/net/dns;
+import std/net.{NetError};
+import std/net/ip.{SocketAddr};
+import std/net/tcp.{TcpListener, TcpStream};
+import std/net/udp.{UdpSocket};
+import std/testing.{FakeNet};
+
+fn ask(addr: Str, question: Str) -> Str fails NetError, IoError, Utf8Error with Net {
+    mut (input, output) = (try TcpStream.connect(addr)).split();
+    try output.write_str("{question}\n");
+    _ = try output.finish();
+    (try input.read_line()) ?? "nothing"
+}
+fn failure(addr: Str) -> Str with Net {
+    val c = TcpStream.connect(addr) catch { e => return "{e}" };
+    "{c.peer_addr()}"
+}
+fn hello(own c: TcpStream) -> () fails IoError, Utf8Error {
+    mut (input, output) = c.split();
+    try output.writeln("220 ready");
+    try output.flush();
+    while try input.read_line() is some(line) {
+        try output.writeln("250 {line}");
+        try output.flush();
+    }
+}
+fn main() -> () fails Error {
+    val fake = FakeNet.new()
+        .serve("time.test:13", fn(conn) => {
+            mut (input, output) = conn.split();
+            val q = input.read_line() catch { _ => return };
+            output.write_str("{q ?? "?"} 12:00\n") catch { _ => return };
+            _ = output.finish() catch { _ => return };
+        })
+        .serve("quiet.test:1", fn(conn) => {})
+        .fail("down.test", NetError.Reset);
+    using Net = fake {
+        println(try ask("time.test:13", "now?"));
+        println(try ask("TIME.test:13", "again?"));
+        println(try ask("quiet.test:1", "x"));
+        for a in [
+            "time.test:14",
+            "other.test:1",
+            "down.test:1",
+            "nowhere",
+            ":1",
+            "10.0.0.1:13",
+            "10.0.0.9:13",
+        ] { println("{a}: {failure(a)}"); }
+        println("{try dns.lookup("time.test")} {try dns.lookup("localhost")}");
+        val l = try TcpListener.bind("mail.test:25");
+        println("{l.local_addr()}");
+        _ = TcpListener.bind("mail.test:25") catch {
+            e => {
+                println("{e}");
+                try TcpListener.bind(":0")
+            }
+        };
+        scope {
+            spawn {
+                val (c, _peer) = try l.accept();
+                try hello(c);
+            };
+            mut (input, output) = (try TcpStream.connect("mail.test:25")).split();
+            println("{try input.read_line():?}");
+            for i in 0..3 {
+                try output.writeln("line {i}");
+                try output.flush();
+                println("{try input.read_line():?}");
+            }
+            _ = try output.finish();
+            println("{try input.read_line():?}");
+        }
+        val any = try TcpListener.bind(":80");
+        val c = try TcpStream.connect("time.test:80");
+        val (d, from) = try any.accept();
+        println("{c.local_addr() == from} {d.local_addr()}");
+        { val _gone = any; }
+        println(failure("time.test:80"));
+        val u = try UdpSocket.bind("localhost:53");
+        val v = try UdpSocket.bind(":0");
+        try v.send_to(b"q", u.local_addr());
+        try v.send_to(b"lost", try SocketAddr.parse("127.0.0.1:54"));
+        val (q, asker) = try u.recv_from();
+        try u.send_to(q + b"!", asker);
+        println("{(try v.recv_from()).0:?}");
+        timeout(1s) { _ = try u.recv_from(); } catch { e => println("{e}") };
+    }
+}
+
+// compare: with 1, 2 and 8 workers

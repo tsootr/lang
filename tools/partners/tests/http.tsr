@@ -1,0 +1,271 @@
+//! The server of `std/net/http`, and clients that send it anything.
+import std/fs;
+import std/fs.{Path};
+import std/io.{Read, Write};
+import std/net/tcp.{TcpStream};
+import std/os.{Env};
+import std/os/env;
+import std/process.{Child, Command, Programs};
+
+import ~/partner.{compiler, expected, Program};
+
+/// What a client sends, after a name for the answer. A `~` is a short pause, `~^` waits for the first
+/// answer, and `$` at the end closes the sending side.
+val CASES: List<(Str, Str)> = [
+    ("get", "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ("old", "GET / HTTP/1.0\r\n\r\n"),
+    ("old, stays", "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\nGET / HTTP/1.0\r\n\r\n"),
+    ("in pieces", "GE~T / HTT~P/1.1\r~\nHost: x\r\nConnection: close\r\n~\r\n"),
+    (
+        "one after the other",
+        "GET /items/1 HTTP/1.1\r\nHost: x\r\n\r\n\r\nPOST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhelloHEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET /items/2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "a body that nobody reads",
+        "POST /ignores HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhe~lloGET /items/2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "a large body that nobody reads",
+        "POST /ignores HTTP/1.1\r\nHost: x\r\nContent-Length: 500000\r\n\r\nhello",
+    ),
+    (
+        "chunks",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n5\r\nhello\r\n~A;x=\"y\"\r\n01234~56789\r\n0\r\nMore: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    ),
+    (
+        "chunks as a stream",
+        "POST /count HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+    ),
+    (
+        "a chunk without a size",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nx\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+        "a chunk with a sign",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+        "a chunk that is too long",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhello\r\n0\r\n\r\n",
+    ),
+    (
+        "chunks that are too much",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nfffffff\r\nhello",
+    ),
+    ("half a body", "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhello$"),
+    ("no host", "GET / HTTP/1.1\r\n\r\n"),
+    ("two hosts", "GET / HTTP/1.1\r\nHost: x\r\nHost: x\r\n\r\n"),
+    ("a wrong host", "GET / HTTP/1.1\r\nHost: x/y\r\n\r\n"),
+    ("a space before the colon", "GET / HTTP/1.1\r\nHost : x\r\n\r\n"),
+    ("a header in two lines", "GET / HTTP/1.1\r\nHost: x\r\nA: b\r\n c\r\n\r\n"),
+    ("a header without a colon", "GET / HTTP/1.1\r\nHost: x\r\nhello\r\n\r\n"),
+    ("a line feed alone", "GET / HTTP/1.1\r\nHost: x\nA: b\r\n\r\n"),
+    ("a zero", "GET / HTTP/1.1\r\nHost: x\r\nA: \0\r\n\r\n"),
+    (
+        "two lengths",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+    ),
+    (
+        "one length twice",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 5, 5\r\n\r\nhello",
+    ),
+    ("a length with a sign", "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\nhello"),
+    (
+        "a length and chunks",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n",
+    ),
+    (
+        "another coding",
+        "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+    ),
+    ("old chunks", "POST /upload HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+    ("a new version", "GET / HTTP/2.0\r\nHost: x\r\n\r\n"),
+    ("a wrong version", "GET / HTTX/1.1\r\nHost: x\r\n\r\n"),
+    ("another method", "BREW / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ("two spaces", "GET  / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ("a wrong path", "GET items HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ("a wrong code", "GET /items/%zz HTTP/1.1\r\nHost: x\r\n\r\n"),
+    (
+        "a whole address",
+        "GET http://x/items/a%20b?c HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    ),
+    ("not allowed", "DELETE /upload HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ("no HTTP", "\u{16}\u{3}\u{1} hello$"),
+    ("nothing", "$"),
+    ("a stream for an old client", "GET /stream HTTP/1.0\r\n\r\n"),
+    ("a panic", "GET /panic HTTP/1.1\r\nHost: x\r\nX-Request-Id: r-1\r\nConnection: close\r\n\r\n"),
+    ("a panic without an id", "GET /panic HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ("too slow", "GET / HTTP/1.1\r\nHost: x\r\n"),
+    ("silence", ""),
+    ("a handler that waits", "GET /waits HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+];
+
+/// Cases that are too long to write them out.
+fn long_cases() -> List<(Str, Str)> {
+    val get = fn(path: Str, more: Str) => "GET {path} HTTP/1.1\r\nHost: x\r\n{more}\r\n";
+    val close = "Connection: close\r\n";
+    val post = "HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 5\r\n";
+    [
+        ("a long path", get("/x".repeat(20000), "")),
+        ("a long header", get("/", "A: {"b".repeat(40000)}\r\n")),
+        ("a long header without an end", "x: {"b".repeat(40000)}"),
+        ("100 headers", get("/", "{"A: b\r\n".repeat(98)}{close}")),
+        ("101 headers", get("/", "A: b\r\n".repeat(100))),
+        ("a client that asks first", "POST /ignores {post}\r\n"),
+        ("a client that gets a word", "POST /upload {post}{close}\r\n~^hello"),
+    ]
+}
+
+/// A program that serves. Its first line says where.
+struct Service { child: Child, first: Str }
+
+impl Service {
+    fn start(own c: Command) -> Service fails Error with Programs {
+        mut child = try c.spawn();
+        val first = try child.stdout.read_line() ?? panic("the server says nothing");
+        Service { child, first }
+    }
+
+    /// Asks the program to end, and gives what it said and its code.
+    fn end(own self) -> Str fails Error {
+        mut child = self.child;
+        child.signal(.Terminate);
+        val out = try child.stdout.read_to_str();
+        val errors = try child.stderr.read_to_str();
+        "{out}{errors}exit code {child.wait()}\n"
+    }
+}
+
+/// Sends the text of a case, and gives everything that comes back.
+fn ask(addr: Str, text: Str) -> Str fails Error with Clock, Net {
+    mut conn = try TcpStream.connect(addr);
+    mut out = BytesBuilder.new();
+    val (whole, ends) = match text.strip_suffix("$") {
+        some(rest) => (rest.to_str(), true),
+        none => (text.copy(), false),
+    };
+    for i, piece in whole.split("~").enumerate() {
+        if i > 0 { sleep(20ms); }
+        val rest = match piece.strip_prefix("^") {
+            some(rest) => {
+                mut answer = "";
+                while !answer.ends_with("\r\n\r\n") {
+                    val b = try conn.read_exact(1);
+                    out.write(b);
+                    answer.push_str(Str.from_utf8_lossy(b));
+                }
+                rest.to_str()
+            }
+            none => piece.to_str(),
+        };
+        if !rest.is_empty() { try conn.write(rest.to_bytes()); }
+    }
+    if ends { conn.shutdown(); }
+    try timeout(20s) { while try conn.read(&out, 65536) > 0 {} };
+    val said = Str.from_utf8_lossy(out.finish()).replace("\r", "");
+    // The date isn't the same twice.
+    said.split("\n").filter(fn(l) => !l.starts_with("Date: ")).join("\n").trim_end().to_str()
+}
+
+/// What should come back, by the names of the cases.
+fn right_answers() -> Map<Str, Str> fails Error with Fs {
+    mut found: Map<Str, Str> = [:];
+    val parts = "\n{try expected("requests")}".split("\n## ");
+    for part in parts.slice(1..parts.len()) {
+        val (name, answer) = part.split_once("\n") ?? (part, "");
+        found[name] = answer.trim_end().to_str();
+    }
+    found
+}
+
+/// All cases at the same time, as many clients.
+@integration
+test "requests of any kind" for workers in ["1", "2", "8"] with Clock, Env, Fs, Net, Programs {
+    val p = try Program.new("web");
+    val service = try Service.start(p.command(workers));
+    val addr = service.first.copy();
+    val right = try right_answers();
+    val all = [CASES.copy(), long_cases()].flat_map(fn(c) => c.copy());
+    expect(all.len() == right.len());
+    scope {
+        for (name, text) in all {
+            spawn {
+                val said = try ask(addr, text);
+                expect((name, said) == (name, right.get(name) ?? "nothing is stored"));
+            }
+        }
+    };
+    val lines = (try service.end()).lines().map(fn(l) => l.to_str());
+    // The requests run at the same time, so the order of their errors can be any.
+    val errors = lines.filter(fn(l) => l.starts_with("error: ")).sorted();
+    val why = "the task panicked: index 6 is out of bounds for length 1";
+    expect(
+        errors
+            == [
+                "error: GET /panic (request d70d3259e4e1cb631c663cf4d73c4c04): {why}",
+                "error: GET /panic (request r-1): {why}",
+            ],
+    );
+    val others = lines.filter(fn(l) => !l.starts_with("error: "));
+    expect(others == ["waiting", "the handler ends", "bye", "exit code 0"]);
+}
+
+/// A client that goes away cancels its request, and a request that runs can finish after the signal.
+@integration
+test "the end of a server" for workers in ["1", "4"] with Clock, Env, Fs, Net, Programs {
+    val p = try Program.new("web");
+    val service = try Service.start(p.command(workers));
+    val addr = service.first.copy();
+    mut gone = try TcpStream.connect(addr);
+    try gone.write(b"GET /waits HTTP/1.1\r\nHost: x\r\n\r\n");
+    mut slow = try TcpStream.connect(addr);
+    try slow.write(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n");
+    // This one waits for nothing, and doesn't hold up the end.
+    mut idle = try TcpStream.connect(addr);
+    sleep(100ms);
+    discard(gone);
+    sleep(50ms);
+    scope {
+        val end = spawn { try service.end() };
+        val answer = try slow.read_to_str();
+        expect(answer.ends_with("\r\n\r\nslow"));
+        expect_contains(answer, "Connection: close");
+        expect((try idle.read_all()).is_empty());
+        expect(try end.join() == "waiting\nthe handler ends\nbye\nexit code 0\n");
+    }
+    expect(Result.of(fn() => try TcpStream.connect(addr)).is_err());
+}
+
+/// What a program writes that ends well.
+fn done(own c: Command) -> Str fails Error with Programs => (try c.output()).stdout_str();
+
+/// The example `notes`: its tests, then the service with its own client and with `curl`. `EXAMPLES`
+/// is the folder of the repository `examples`, or else it is beside that of this one.
+@integration
+test "an example with curl" with Env, Fs, Programs {
+    val from = Path.new(env.var("EXAMPLES") ?? "../../../examples") / "projects/notes";
+    val dir = try fs.temp_dir();
+    _ = try Command.new("cp").args(["-r", from.to_str(), "{dir.path()}/notes"]).output();
+    val home = dir.path() / "notes";
+    expect_contains(try done(compiler().arg("test").dir(home)), "8 passed");
+    _ = try done(compiler().arg("build").dir(home));
+    val notes = (home / "target/debug/notes").to_str();
+    val serve = Command.new(notes).args(["serve", "--listen", "127.0.0.1:0"]).dir(home);
+    val service = try Service.start(serve);
+    val url = service.first.strip_prefix("listening on ") ?? panic("{service.first}");
+    val own_client = fn(args: List<Str>) => try done(Command.new(notes)
+        .args(args)
+        .args(["--url", url.to_str()])
+        .dir(home));
+    val curl = fn(args: List<Str>, path: Str) => try done(Command.new("curl")
+        .arg("-s")
+        .args(args)
+        .arg("{url}{path}"));
+    expect(try own_client(["add", "Buy milk"]) == "1  Buy milk\n");
+    val json = ["-H", "Content-Type: application/json", "-d", "\{\"text\": \"a & ü\"\}"];
+    expect(try curl(json, "/notes") == "\{\"id\":2,\"text\":\"a & ü\"\}");
+    expect(try curl([], "/notes?q=milk") == "[\{\"id\":1,\"text\":\"Buy milk\"\}]");
+    expect(try curl(["-X", "DELETE", "-w", "%\{http_code\}"], "/notes/1") == "204");
+    expect(try own_client(["list", "-q", "& ü"]) == "2  a & ü\n");
+    expect(try service.end() == "stopped\nexit code 0\n");
+}

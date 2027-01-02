@@ -1,0 +1,111 @@
+import std/io.{Write};
+import std/process.{Command, ProcessError, shell};
+import std/sync.{Atomic};
+
+/// What a call gives, or how it fails.
+fn tell(what: Str, r: Result<Int, ProcessError>) -> () with Stdio {
+    match r {
+        ok(n) => println("{what}: {n}"),
+        err(e) => println("{what}: {e}"),
+    }
+}
+
+fn sh(script: Str) -> Command => Command.new("sh").arg("-c").arg(script);
+
+fn open_files() -> Int fails Error with Fs => (try fs.read_dir("/proc/self/fd")).len();
+
+/// The argument is the number of open files that a program sees if this one passes
+/// on none of its own.
+fn main(args: List<Str>) -> () fails Error {
+    val o = try Command.new("echo").args(["a", "b c", ""]).output();
+    println("{o.status} {o.stdout_str():?} {o.stderr_str():?}");
+    // Nothing is parsed by a shell.
+    println((try Command.new("printf").args(["%s|", "$HOME", "a;b", "é"]).output()).stdout_str());
+
+    // Input, and no input.
+    println((try Command.new("cat").stdin(b"to and fro").output()).stdout_str());
+    println((try Command.new("cat").output()).stdout.len());
+
+    // More on every stream than a pipe holds.
+    val big = "0123456789abcde\n".repeat(200000).to_bytes();
+    val copied = try sh("tee /dev/stderr").stdin(big).output();
+    println("{copied.stdout == big} {copied.stderr == big}");
+    // A program that doesn't read its input.
+    println((try Command.new("true").stdin(big).output()).status);
+
+    // Codes and signals.
+    tell("status", Result.of(fn() => try sh("exit 3").status()));
+    tell("signal", Result.of(fn() => try sh("kill -9 $$").status()));
+    tell("input", Result.of(fn() => try sh("read x; exit $x").stdin(b"7\n").status()));
+    tell("output", Result.of(fn() => (try sh("echo no >&2; exit 4").output()).status));
+    match Result.of(fn() => try sh("echo a; echo b; echo no >&2; exit 4").output()) {
+        err(.Failed(_, code, stdout, stderr)) => println("{code} {stdout:?} {stderr:?}"),
+        _ => println("it didn't fail"),
+    }
+
+    // Programs that don't start.
+    tell("missing", Result.of(fn() => try Command.new("no-such-program").status()));
+    tell("empty", Result.of(fn() => try Command.new("").status()));
+    tell("path", Result.of(fn() => try Command.new("./no").status()));
+    tell("a directory", Result.of(fn() => try Command.new("/tmp").status()));
+    tell("in no directory", Result.of(fn() => try Command.new("true").dir("/no/dir").status()));
+    tell("in a file", Result.of(fn() => try Command.new("true").dir("/etc/passwd").status()));
+    tell("name", Result.of(fn() => try Command.new("true").env("a=b", "c").status()));
+    tell("zero", Result.of(fn() => try Command.new("true").arg("a\0b").status()));
+
+    // The directory and the environment.
+    println((try Command.new("pwd").dir("/usr").output()).stdout_str().trim());
+    println((
+        try sh("echo $A,$B").env("A", "1").env("A", "2").env("B", "x y").output()
+    ).stdout_str().trim());
+    println((try Command.new("env").clear_env().env("ONLY", "this").output()).stdout_str().trim());
+    try fs.write_str("tool", "#!/bin/sh\necho \"$0 in $(pwd)\" | sed 's:/.*/tool:tool:'\n");
+    tell("not executable", Result.of(fn() => try Command.new("./tool").status()));
+    try fs.set_executable("tool", true);
+    println((try fs.metadata("tool")).executable);
+    println((try Command.new("./tool").dir("/").output()).stdout_str().trim());
+    try fs.set_executable("tool", false);
+    println((try fs.metadata("tool")).executable);
+    try fs.remove("tool");
+
+    // One that talks with this program.
+    mut c = try Command.new("cat").spawn();
+    for word in ["one", "two"] {
+        try c.stdin.writeln(word);
+        println(try c.stdout.read_line());
+    }
+    println("{c.wait()} {c.wait()}");
+    mut k = try Command.new("sleep").arg("100").spawn();
+    k.kill();
+    println(k.wait());
+
+    // Whether it has ended, and signals.
+    mut t = try sh(
+        "trap 'echo bye; exit 7' TERM; echo ready; while :; do sleep 0.01; done",
+    ).spawn();
+    println("{try t.stdout.read_line()} {t.try_wait()}");
+    t.signal(.Terminate);
+    println("{try t.stdout.read_line()} {t.wait()} {t.try_wait()}");
+    t.signal(.Hangup);
+    t.kill();
+    mut soon = try Command.new("sh").args(["-c", "exit 9"]).spawn();
+    while soon.try_wait().is_none() { sleep(1ms); }
+    println("{soon.try_wait()} {soon.wait()}");
+
+    // A command as in a shell.
+    val (odd, more) = ("a b'; $HOME", ["x y", ""]);
+    println((try shell"printf '%s|' {odd} {more} --n={1 + 1} 'it is' ''".output()).stdout_str());
+
+    // Many at once, a time limit, and nothing is left behind.
+    val before = try open_files();
+    val sum = Atomic.new(0);
+    try scope { for n in 0..40 { spawn { discard(sum.add(try sh("exit {n}").status())); }; } };
+    println(sum.load());
+    val slow = Result.of(
+        fn() => try timeout(50ms) { discard(try Command.new("sleep").arg("100").output()); },
+    );
+    println(slow is err(_));
+    discard(try Command.new("sleep").arg("100").spawn());
+    println((try open_files()) - before);
+    println((try sh("ls /proc/self/fd | wc -l").output()).stdout_str().trim() == args[0]);
+}

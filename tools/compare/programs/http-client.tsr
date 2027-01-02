@@ -1,0 +1,207 @@
+//! The client of `std/net/http`, against the server of `std/net/http` and against one
+//! that says whatever the test wants.
+
+import std/net/http;
+import std/net/http.{BadRequest, Client, Request, RequestBuilder, Response, Router, Server};
+import std/io;
+import std/io.{Read, Write};
+import std/net/tcp.{TcpListener};
+
+@derive(Data, Debug)
+struct Item { name: Str, count: Int }
+
+/// The whole answer to a request, or why there is none.
+fn told(own r: RequestBuilder) -> Str with Net, Clock {
+    val res = r.send() catch { e => return "{e}" };
+    val status = res.status();
+    val body = res.text() catch { e => return "{status}, then {e}" };
+    if body.len() > 200 { "{status}, {body.len()} bytes" } else { "{status}: {body}" }
+}
+
+/// Shows a request as the server sees it.
+fn seen(req: Request) -> Str fails BadRequest {
+    val names = ["content-type", "content-length", "authorization", "cookie", "x-more", "user-agent"];
+    mut out = "{req.method()} {req.path()} {req.query_all()} {(try req.text()):?}";
+    for n in names {
+        if req.header(n) is some(v) { out = "{out}\n    {n}: {v}"; }
+    }
+    out
+}
+
+fn item(req: Request) -> Response fails BadRequest {
+    val i = try req.json<Item>();
+    Response.json(Item { count: i.count + 1, ..i }, status: .Created)
+}
+
+fn routes() -> Router => Router.new()
+    .get("/hello", fn() => "hello")
+    .get("/port", fn(q: Request) => "{q.remote_addr().port()}")
+    .get("/big", fn() => "0123456789".repeat(100000))
+    .get("/stream", fn() => Response.stream(std_reader()))
+    .get("/raw", fn() => Response.bytes(Bytes.from([255, 254]), "text/plain"))
+    .get("/seen", seen)
+    .get("/seen/:id", seen)
+    .put("/seen", seen)
+    .post("/seen", seen)
+    .delete("/seen", seen)
+    .post("/item", item)
+    .get("/to-seen", fn() => Response.redirect("/seen?from=here"))
+    .post("/to-seen", fn() => Response.redirect("seen"))
+    .post("/again", fn() => Response.redirect("/seen", status: .TemporaryRedirect))
+    .get("/loop", fn() => Response.redirect("/loop"));
+
+fn std_reader() -> io.Reader => io.from_bytes("part ".repeat(20000).to_bytes());
+
+/// Against a real server.
+fn with_server(at: Str) -> () fails Error with Net, Clock, Stdio {
+    val c = Client.builder().base_url("http://{at}/").user_agent("test").build();
+    println(told(c.get("/hello")));
+    println(told(c.get("/big")));
+    println(told(c.get("/stream")));
+    println(told(c.get("/missing")));
+    println(told(c.get("/raw")).replace(at, "server"));
+    println(told(c.delete("/seen")));
+    println(told(c.get("/seen/a b?x=1#part").query(["q": "a&b = ü", "x": "2"]).header("X-More", "yes")));
+    println(told(c.post("/seen").form(["name": "Ann B", "k": "1+1"]).bearer("token")));
+    println(told(c.put("/seen").body(b"raw")));
+    val made = try (try c.post("/item").json(Item { name: "nut", count: 1 }).send()).json<Item>();
+    println("{made:?}");
+    val wrong = (try c.get("/hello").send()).json<Item>() catch {
+        e => {
+            println("{e}".replace(at, "server"));
+            Item { name: "", count: 0 }
+        }
+    };
+    println("{wrong:?}");
+
+    println("redirects");
+    val r = try c.get("/to-seen").send();
+    println("{r.status()} {r.url().replace(at, "server")}");
+    println(told(c.post("/to-seen").body(b"lost")));
+    println(told(c.post("/again").body(b"kept")));
+    println(told(c.get("/loop")).replace(at, "server"));
+    val still = Client.builder().max_redirects(0).build();
+    val stays = try still.get("http://{at}/loop").send();
+    println("{stays.status()} {stays.header("location"):?}");
+
+    println("connections");
+    val d = Client.default();
+    val port = fn(c1: Client) => try (try c1.get("http://{at}/port").send()).text();
+    val first = try port(d);
+    println("the same connection: {try port(d) == first}");
+    println("another client: {try port(Client.default()) == first}");
+    val head = try d.head("http://{at}/hello").send();
+    println("{head.status()} {head.header("Content-Length"):?} {(try head.text()):?}");
+    val res = try d.get("http://{at}/missing").send();
+    res.error_for_status() catch { e => println("{e}".replace(at, "server")) };
+    val small = Client.builder().max_body(1000).build();
+    println(told(small.get("http://{at}/big")).replace(at, "server"));
+    mut from = (try small.get("http://{at}/big").send()).reader();
+    println("{(try from.read_all()).len()} bytes from a reader");
+}
+
+/// What a server says to one connection, and whether it closes it then.
+@derive(Copy)
+struct Answer { data: Str, closes: Bool }
+
+/// Gives each connection the next answer, whatever it asks.
+fn serve_raw(l: TcpListener, answers: List<Answer>) -> () fails Error {
+    scope {
+        for a in answers {
+            val (accepted, _) = try l.accept();
+            spawn {
+                mut conn = accepted;
+                mut from = conn.reader();
+                while (from.read_line() catch { _ => none }) is some(line) && line != "" {}
+                mut to = conn.writer();
+                to.write(a.data.to_bytes()) catch { _ => {} };
+                to.flush() catch { _ => {} };
+                if !a.closes { while (from.read_line() catch { _ => none }) is some(_) {} }
+            };
+        }
+    }
+}
+
+/// Requests to a server that gives these answers.
+fn against(name: Str, answers: List<Answer>, ask: fn(Str) -> RequestBuilder) -> ()
+    fails Error
+    with Net, Clock, Stdio
+{
+    val l = try TcpListener.bind("127.0.0.1:0");
+    val at = "{l.local_addr()}";
+    scope {
+        val t = spawn { try serve_raw(l, answers) };
+        println("{name}: {told(ask("http://{at}/x")).replace(at, "server")}");
+        t.cancel();
+    }
+}
+
+fn once(data: Str, closes: Bool = true) -> List<Answer> => [Answer { data: data.copy(), closes }];
+
+fn odd_answers() -> () fails Error with Net, Clock, Stdio {
+    val get = fn(u: Str) => http.get(u).timeout(5s);
+    val ok = "HTTP/1.1 200 OK\r\n";
+    try against("until the end", once("{ok}\r\nall of it"), get);
+    try against("old", once("HTTP/1.0 200 OK\r\n\r\nold"), get);
+    try against("early hints", once("HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n{ok}Content-Length: 2\r\n\r\nhi"), get);
+    try against("without words", once("HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nhi"), get);
+    try against("unknown status", once("HTTP/1.1 299 New\r\nContent-Length: 0\r\n\r\n"), get);
+    try against("no content", once("HTTP/1.1 204 No Content\r\n\r\n", closes: false), get);
+    try against("chunks", once("{ok}Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nT: 1\r\n\r\n", closes: false), get);
+    try against("nothing", once(""), get);
+    try against("cut head", once("HTTP/1.1 200 O"), get);
+    try against("cut body", once("{ok}Content-Length: 10\r\n\r\nabc"), get);
+    try against("cut chunks", once("{ok}Transfer-Encoding: chunked\r\n\r\n5\r\nab"), get);
+    try against("not HTTP", once("SSH-2.0-x\r\n\r\n"), get);
+    try against("a wrong status", once("HTTP/1.1 abc OK\r\n\r\n"), get);
+    try against("two lengths", once("{ok}Content-Length: 1\r\nContent-Length: 2\r\n\r\nab"), get);
+    try against("a wrong place", once("HTTP/1.1 302 Found\r\nLocation: ftp://x/\r\nContent-Length: 0\r\n\r\n"), get);
+    try against("silent", once("", closes: false), fn(u) => http.get(u).timeout(80ms));
+    try against("slow body", once("{ok}Content-Length: 9\r\n\r\nabc", closes: false), fn(u) => http.get(u).timeout(80ms));
+    val busy = Answer { data: "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy", closes: true };
+    val fine = Answer { data: "{ok}Content-Length: 4\r\n\r\nfine", closes: true };
+    val lost = Answer { data: "", closes: true };
+    val all = [lost, busy, fine];
+    try against("two tries more", all, fn(u) => http.get(u).retry(2));
+    try against("one try more", all, fn(u) => http.get(u).retry(1));
+    try against("retries and time", all, fn(u) => http.get(u).retry(2).timeout(50ms));
+}
+
+/// The server closes each connection after one answer without saying so. The
+/// client notices with the next request, and connects again, unless the
+/// request can't be repeated.
+fn closed_meanwhile() -> () fails Error with Net, Clock, Stdio {
+    val l = try TcpListener.bind("127.0.0.1:0");
+    val at = "http://{l.local_addr()}/";
+    val answer = Answer {
+        data: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi",
+        closes: true,
+    };
+    val c = Client.default();
+    scope {
+        val t = spawn { try serve_raw(l, List.filled(answer, 3)) };
+        println("first: {told(c.get(at))}");
+        println("after the end: {told(c.get(at))}");
+        println("a post: {told(c.post(at))}");
+        try t.join();
+    }
+}
+
+fn main() -> () fails Error {
+    val s = try Server.bind("127.0.0.1:0");
+    val at = "{s.local_addr()}";
+    scope {
+        val t = spawn { try s.serve(routes()) };
+        try with_server(at);
+        t.cancel();
+    }
+    println("odd answers");
+    try odd_answers();
+    try closed_meanwhile();
+    println("addresses");
+    for url in ["https://127.0.0.1:1/", "ftp://a/", "nothing", "http://", "http://u:p@a/", "http://a:99999/", "http://a/\n"] {
+        println(told(http.get(url)));
+    }
+}
+
+// compare: with 1, 2 and 8 workers

@@ -1,0 +1,96 @@
+//! Connections with partners that wait, are silent, or speak for OpenSSL.
+import std/io.{Write};
+import std/net/tcp.{TcpListener};
+import std/os.{Env};
+import std/process.{Command, Programs};
+
+import ~/partner.{Program, text_of};
+
+/// A task that is the only one again after a deadline still hears from its connection. It did not,
+/// and the program never ended.
+@integration
+test "alone after a deadline" with Clock, Env, Fs, Net, Programs {
+    val p = try Program.new("alone");
+    val listener = try TcpListener.bind("127.0.0.1:0");
+    val addr = listener.local_addr().show();
+    try scope {
+        val server = spawn {
+            loop {
+                mut (conn, _) = try listener.accept();
+                for line in ["one\n", "two\n"] {
+                    sleep(200ms);
+                    try conn.write_str(line);
+                }
+            }
+        };
+        for workers in ["1", "8"] {
+            expect(try p.says(workers, [addr]) == "some(one)\nsome(two)\n");
+        }
+        server.cancel();
+    };
+}
+
+/// Many connections that nobody uses don't hold up one that is used.
+@integration
+test "silent connections" with Env, Fs, Programs {
+    val p = try Program.new("idle");
+    // Both ends of each connection are open files of the program.
+    val limit = (try Command.new("sh").args(["-c", "ulimit -Hn"]).output()).stdout_str().trim();
+    val most = limit.parse<Int>() catch { _ => Int.MAX };
+    val many = if most > 20100 { "10000" } else { "400" };
+    for workers in ["1", "8"] {
+        expect(
+            try p.says(workers, [many])
+                == "1000 answers next to {many} silent connections\neverybody got an answer\n",
+        );
+    }
+}
+
+/// OpenSSL with these arguments, which spaces separate.
+fn openssl(p: Program, args: Str) -> Command => Command.new("openssl").args(args.split(" ").map(
+    fn(a) => a.to_str(),
+)).dir(p.dir.path());
+
+/// TLS 1.2 with OpenSSL, as a client and as a server: two sides of this library would choose TLS 1.3.
+@integration
+test "old TLS" for suite in [
+    "AES128-GCM-SHA256",
+    "AES256-GCM-SHA384",
+    "CHACHA20-POLY1305",
+] with Env, Fs, Programs {
+    val p = try Program.new("old-tls");
+    _ = try openssl(
+        p,
+        "req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=both -addext subjectAltName=DNS:old.test -keyout both.key -out both.crt",
+    ).output();
+    val same = "-tls1_2 -cert both.crt -key both.key -CAfile both.crt -verify_return_error -cipher ECDHE-ECDSA-{suite}";
+
+    // OpenSSL is the server.
+    mut server = try openssl(
+        p,
+        "s_server -accept 127.0.0.1:0 {same} -rev -alpn x -Verify 1",
+    ).spawn();
+    mut addr = "";
+    while addr.is_empty() {
+        val line = try server.stdout.read_line() ?? panic("OpenSSL doesn't listen");
+        addr = (line.strip_prefix("ACCEPT ") ?? "").to_str();
+    }
+    val says = text_of(try p.command("1", ["connect", addr]).output());
+    expect(says == "client: Tls12, some(x), [CN=both], some(olleh)\n");
+    server.kill();
+
+    // OpenSSL is the client.
+    mut own_server = try p.command("1", ["listen"]).spawn();
+    val at = try own_server.stdout.read_line() ?? "";
+    for (say, shows) in [
+        ("one", "Tls12, some(x), [], some(one)"),
+        ("two", "Tls12, none, [CN=both], some(two)"),
+    ] {
+        mut client = try openssl(p, "s_client -connect {at} {same} -quiet -alpn x").spawn();
+        try client.stdin.writeln(say);
+        expect(try client.stdout.read_line() == some("{say} back"));
+        expect(try own_server.stdout.read_line() == some("server: {shows}"));
+        _ = client.wait();
+    }
+    expect(own_server.wait() == 0);
+}

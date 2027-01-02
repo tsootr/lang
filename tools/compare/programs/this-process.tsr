@@ -1,0 +1,66 @@
+//! This process: what the system says about it, and `FakeProcess`.
+import std/fs;
+import std/os;
+import std/os.{exit, Signal};
+import std/testing.{FakeProcess, MapEnv};
+
+/// Counts the signals until the request to stop.
+fn counted() -> Int with Process {
+    mut n = 0;
+    while os.next_signal([.Hangup, .Terminate]) == .Hangup { n += 1; }
+    n
+}
+
+/// The CPUs that the system lists for this process, such as `0-3,8`.
+fn allowed() -> Int fails Error with Fs {
+    val status = try fs.read_to_str("/proc/self/status");
+    val line = status.lines().find(fn(l) => l.starts_with("Cpus_allowed_list:")) ?? "";
+    mut n = 0;
+    for part in line.replace("Cpus_allowed_list:", "").trim().split(",") {
+        val ends = part.split("-");
+        val from = try ends[0].parse<Int>();
+        n += (try ends[ends.len() - 1].parse<Int>()) - from + 1;
+    }
+    n
+}
+
+fn main() -> () fails Error {
+    println("== system");
+    val stat = try fs.read_to_str("/proc/self/stat");
+    println(stat.starts_with("{os.pid()} "));
+    println(os.hostname() == (try fs.read_to_str("/proc/sys/kernel/hostname")).trim());
+    println(os.cpus() == try allowed());
+
+    println("== fake");
+    using Env = MapEnv.new(hostname: "web-1") { println(os.hostname()); }
+    using Env = MapEnv.new() { println(os.hostname()); }
+    val p = FakeProcess.new(pid: 7, cpus: 3);
+    using Process = p {
+        println("{os.pid()} {os.cpus()}");
+        // Two of a kind that nobody took count as one.
+        for s in [Signal.Hangup, .Hangup, .Terminate, .User1] { p.send(s); }
+        println("early: {counted()}");
+        scope {
+            val late = spawn counted();
+            val one = spawn os.next_signal([.User1, .User2]);
+            val two = spawn os.next_signal([.User1, .User2]);
+            sleep(5ms);
+            p.copy().send(.User2);
+            sleep(5ms);
+            p.send(.Hangup);
+            sleep(5ms);
+            p.send(.Terminate);
+            println("late: {late.join()}");
+            // Either of them can be the first.
+            println("others: {["{one.join():?}", "{two.join():?}"].sorted().join(" ")}");
+        }
+        // A task that stopped waiting takes no signal.
+        timeout(5ms) { discard(os.next_signal([.Interrupt])); } catch { e => println("{e}") };
+        p.send(.Interrupt);
+        println("{os.next_signal([.Interrupt]):?}");
+        val ended = isolate(fn() => { exit(3); });
+        println(if ended is err(e) { "{e}" } else { "goes on" });
+    }
+}
+
+// compare: with 1, 2 and 8 workers

@@ -1,0 +1,197 @@
+//! Two DNS servers that aren't always helpful.
+import std/fs;
+import std/io.{Read, Write};
+import std/net.{NetError};
+import std/net/tcp.{TcpListener};
+import std/net/udp.{UdpSocket};
+import std/os.{Env};
+import std/process.{Programs};
+
+import ~/partner.{expected, Program};
+
+/// The answer to `question` with these records: a kind and its data.
+fn answer(question: Bytes, records: List<(Byte, Bytes)>, code: Byte = 0) -> List<Byte> {
+    mut out = question.to_list();
+    out[2] |= 128;
+    out[3] = 128 | code;
+    out[6] = 0;
+    out[7] = Byte(records.len());
+    for (kind, data) in records {
+        // The name of the question, the class, and how long it is true.
+        out.extend([192, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, Byte(data.len())]);
+        out.extend(data.to_list());
+    }
+    out
+}
+
+/// The name and the kind that a question asks for.
+fn asked(q: Bytes) -> (Str, Byte) {
+    mut at = 12;
+    mut parts: List<Str> = [];
+    while q[at] != 0 {
+        val end = at + 1 + Int(q[at]);
+        parts.push(Str.from_utf8_lossy(q.slice(at + 1..end)));
+        at = end;
+    }
+    (parts.join("."), q[at + 2])
+}
+
+/// Answers over TCP, with a hundred addresses.
+fn serve_streams(tcp: TcpListener) -> () fails Error {
+    loop {
+        mut (conn, _) = try tcp.accept();
+        val size = Int((try conn.read_exact(2)).u16_be(0));
+        val q = try conn.read_exact(size);
+        val many: List<(Byte, Bytes)> = if asked(q).1 == 1 {
+            List.from_fn(100, fn(i) => (1, Bytes.from([10, 9, 8, Byte(i)])))
+        } else {
+            []
+        };
+        val a = Bytes.from(answer(q, many));
+        mut out = BytesBuilder.new();
+        out.put_u16_be(UInt16(a.len()));
+        out.write(a);
+        try conn.write(out.finish());
+    }
+}
+
+/// An address of the server `n`, if the question asks for one.
+fn v4(n: Byte, kind: Byte, last: Byte) -> List<(Byte, Bytes)> => if kind == 1 {
+    [(1, Bytes.from([10, 0, n, last]))]
+} else {
+    []
+};
+
+/// Answers over UDP. `n` is the number of the server.
+fn serve_datagrams(udp: UdpSocket, n: Byte) -> () fails NetError {
+    mut seen: Set<(Str, Byte)> = Set.new();
+    loop {
+        val (q, from) = try udp.recv_from();
+        val (name, kind) = asked(q);
+        val first = seen.insert((name.copy(), kind));
+        val replies: List<List<Byte>> = match name {
+            "both.test" if kind == 28 => {
+                [
+                    answer(
+                        q,
+                        [(28, b"\x20\x01\x0D\xB8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")],
+                    ),
+                ]
+            }
+            "both.test" | "found.search.test" => [answer(q, v4(n, kind, last: 1))],
+            // Another name first, and then its address.
+            "alias.test" => {
+                mut all: List<(Byte, Bytes)> = [(5, b"\x01x\xC0\x11")];
+                all.extend(v4(n, kind, last: 2));
+                [answer(q, all)]
+            }
+            "big.test" => {
+                mut a = answer(q, []);
+                a[2] |= 2;
+                [a]
+            }
+            "slow.test" if first => [],
+            "slow.test" => [answer(q, v4(n, kind, last: 3))],
+            // Answers to other questions, and none at all.
+            "liar.test" => {
+                mut a = answer(q, v4(n, kind, last: 66));
+                a[1] ^= 1;
+                mut b = answer(q, v4(n, kind, last: 66));
+                b[13] = 120;
+                [a, b, q.slice(0..5).to_list(), q.to_list(), answer(q, v4(n, kind, last: 4))]
+            }
+            "fail.test" if n == 1 => [answer(q, [], code: 2)],
+            "fail.test" => [answer(q, v4(n, kind, last: 5))],
+            "short.test" if n == 1 => {
+                val a = answer(q, [(1, b"\x01\x01\x01\x01")]);
+                [a.slice(0..a.len() - 3)]
+            }
+            "short.test" => [answer(q, v4(n, kind, last: 6))],
+            "silent.test" => [],
+            // The names end with the name of the question.
+            "mail.test" => {
+                val (near, whole) = (b"\x00\x05\x02mx\xC0\x0C", b"\x00\x09\x01a\x01b\x00");
+                [answer(q, [(15, near), (1, b"\x01\x01\x01\x01"), (15, whole)])]
+            }
+            // Names that lead to themselves, ahead, or nowhere.
+            "loops.test" => {
+                // Where the first name begins: after the record's twelve bytes and the priority.
+                val own_place = Byte(q.len() + 14);
+                [
+                    answer(
+                        q,
+                        [
+                            (15, Bytes.from([0, 1, 192, own_place])),
+                            (15, Bytes.from([0, 2, 1, 120, 192, own_place + 18])),
+                            (15, b"\x00\x03\xFF\xFF"),
+                            (15, b"\x00\x04\xC0"),
+                            (15, b"\x00\x05dx"),
+                            (15, b"\x00"),
+                            (15, b"\x00\x06\x02ok\x00"),
+                        ],
+                    ),
+                ]
+            }
+            // The first server's answer is too short.
+            "cut.test" if n == 1 => {
+                val a = answer(q, [(15, b"\x00\x05\x01x\x00")]);
+                [a.slice(0..a.len() - 1)]
+            }
+            "cut.test" => [answer(q, [(15, b"\x00\x07\x01y\x00")])],
+            "service.test" => { [answer(q, [(33, b"\x00\x01\x00\x02\x14\x66\x01s\xC0\x0C")])] }
+            "other.test" => [answer(q, [(5, b"\xC0\x0C")])],
+            "text.test" => [answer(q, [(16, b"\x02hi")])],
+            _ => [answer(q, [], code: 3)],
+        };
+        for r in replies { try udp.send_to(Bytes.from(r.copy()), from); }
+    }
+}
+
+/// The same port for both kinds of transport.
+fn sockets() -> (TcpListener, UdpSocket) fails NetError with Net {
+    loop {
+        val tcp = try TcpListener.bind("127.0.0.1:0");
+        val udp = UdpSocket.bind(tcp.local_addr().show()) catch { _ => continue };
+        return (tcp, udp);
+    }
+}
+
+/// The code that finds names is ordinary Tsootr. Here it gets the texts of the system's files and
+/// the servers from the test.
+@integration
+test "names" with Env, Fs, Net, Programs {
+    val dir = try fs.temp_dir();
+    try fs.create_dir_all(dir.path() / "src/names");
+    try fs.write_str(
+        dir.path() / "tsootr.toml",
+        "[package]\nname = \"names\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+    try fs.write_str(dir.path() / "src/main.tsr", try fs.read_to_str("programs/names.tsr"));
+    val code = try fs.read_to_str("../../std/net/names.tsr");
+    val types = "import std/net.\{NetError, StreamHandle\};\n";
+    try fs.write_str(
+        dir.path() / "src/names/names.tsr",
+        code.replacen("import std/io", "{types}import std/io", 1),
+    );
+    val p = try Program.package("names", dir);
+    for workers in ["1", "8"] {
+        for io in ["epoll", "uring"] {
+            // New servers for each run, because they remember what was asked.
+            val (tcp_1, udp_1) = try sockets();
+            val (tcp_2, udp_2) = try sockets();
+            val addresses = [tcp_1.local_addr().show(), tcp_2.local_addr().show()];
+            scope {
+                val a = spawn { serve_streams(tcp_1) catch { _ => {} }; };
+                val b = spawn { serve_streams(tcp_2) catch { _ => {} }; };
+                val c = spawn { serve_datagrams(udp_1, n: 1) catch { _ => {} }; };
+                val d = spawn { serve_datagrams(udp_2, n: 2) catch { _ => {} }; };
+                val o = try p.command(workers, addresses).env("TSOOTR_IO", io).output();
+                expect(o.stdout_str() == try expected("names"));
+                a.cancel();
+                b.cancel();
+                c.cancel();
+                d.cancel();
+            }
+        }
+    }
+}

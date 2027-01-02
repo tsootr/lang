@@ -1,0 +1,84 @@
+//! Programs that need a partner from outside, such as a server, a signal or OpenSSL. The tests in
+//! `tests` are the partners. Programs that need none are in `tools/compare/programs`.
+//!
+//! `tsootr test --integration` runs them. `TSOOTR` is the compiler, or else the one on the `PATH`.
+
+import std/fs;
+import std/fs.{Path, TempDir};
+import std/os.{Env};
+import std/os/env;
+import std/process.{Child, Command, Output, Programs};
+
+/// How many seconds a program may take.
+val LIMIT: Str = "120";
+
+/// A program that is built in a directory of its own.
+export struct Program { dir: TempDir, name: Str }
+
+impl Program {
+    /// The program in the file `programs/<name>.tsr`.
+    fn new(name: Str) -> Program fails Error with Env, Fs, Programs {
+        try Program.of(name, try fs.read_to_str("programs/{name}.tsr"))
+    }
+
+    /// A program with this source.
+    fn of(name: Str, source: Str) -> Program fails Error with Env, Fs, Programs {
+        val dir = try fs.temp_dir();
+        try fs.write_str(dir.path() / "{name}.tsr", source);
+        _ = try compiler().args(["build", "{name}.tsr"]).dir(dir.path()).output();
+        Program { dir, name: name.copy() }
+    }
+
+    /// A package with this name that is already in the directory.
+    fn package(name: Str, own dir: TempDir) -> Program fails Error with Env, Programs {
+        _ = try compiler().arg("build").dir(dir.path()).output();
+        Program { dir, name: name.copy() }
+    }
+
+    /// Where a file of the program is.
+    fn at(self, file: Str) -> Path => self.dir.path() / file;
+
+    /// The program with so many workers.
+    fn command(self, workers: Str, args: List<Str> = []) -> Command => Command.new(self.at(
+        "target/debug/{self.name}",
+    ).to_str())
+        .args(args)
+        .dir(self.dir.path())
+        .env("TSOOTR_WORKERS", workers);
+
+    /// What it writes with so many workers. It says the same over `epoll` and `io_uring`.
+    fn says(self, workers: Str, args: List<Str> = []) -> Str fails Error with Programs {
+        val path = self.at("target/debug/{self.name}").to_str();
+        val command = Command.new("timeout")
+            .args(["--kill-after=5", LIMIT, path])
+            .args(args)
+            .dir(self.dir.path())
+            .env("TSOOTR_WORKERS", workers);
+        val one = text_of(try command.copy().env("TSOOTR_IO", "epoll").output());
+        val other = text_of(try command.env("TSOOTR_IO", "uring").output());
+        assert(one == other, "the same over epoll and io_uring");
+        one
+    }
+}
+
+/// The compiler that is tested.
+export fn compiler() -> Command with Env => Command.new(env.var("TSOOTR") ?? "tsootr");
+
+/// All that a program wrote.
+export fn text_of(o: Output) -> Str => "{o.stdout_str()}{o.stderr_str()}";
+
+/// What a program should write, from `expected`.
+export fn expected(name: Str) -> Str fails Error with Fs => try fs.read_to_str(
+    "expected/{name}.txt",
+);
+
+/// A named pipe `pipe` beside the program. The result keeps it open for writing, and writes nothing.
+export fn quiet_pipe(p: Program) -> Child fails Error with Programs {
+    _ = try Command.new("mkfifo").arg(p.at("pipe").to_str()).output();
+    mut keeps = try Command.new("sh")
+        .args(["-c", "exec 3<>pipe; echo open; read x"])
+        .dir(p.dir.path())
+        .spawn();
+    assert((try keeps.stdout.read_line()) == some("open"), "the pipe is open");
+    keeps
+}

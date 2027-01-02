@@ -69,6 +69,10 @@ val MANIFEST: Str = """
 
     """;
 
+/// The comment of a program with tasks or sockets that says the same with any number of workers, over
+/// `epoll` and over `io_uring`. It runs in each of these ways.
+val IN_EACH_WAY: Str = "// compare: with 1, 2 and 8 workers\n";
+
 /// How many seconds a program or a compiler may take.
 val LIMIT: Str = "120";
 
@@ -385,7 +389,7 @@ fn outcome(args: Args, compiler: Path, seal: Option<UInt>, case: Case, work: Pat
         sealed,
         work,
         "ran",
-        fn() => try build_and_run(compiler, target, folder, args.release),
+        fn() => try build_and_run(compiler, target, folder, args.release, runs_in_each_way(case)),
     );
     // What the program does can't be compared if there is no machine code for it yet.
     if ran.stderr_str().contains("[not-yet]") {
@@ -393,6 +397,12 @@ fn outcome(args: Args, compiler: Path, seal: Option<UInt>, case: Case, work: Pat
     }
     Outcome { errors, warnings, checked: .All, run: some(ran) }
 }
+
+/// Whether a program has the comment `IN_EACH_WAY`.
+fn runs_in_each_way(case: Case) -> Bool => match case {
+    .Files(files) => files.any(fn(f) => f.1.contains(IN_EACH_WAY)),
+    .Package(_) | .Example(_, _) => false,
+};
 
 /// Whether a file has a test, which begins a line there.
 fn has_tests(text: Str) -> Bool => text.lines().any(
@@ -439,7 +449,13 @@ fn snapshots(folder: Path) -> Str fails Error with Fs {
 
 /// Builds a program and runs it. If it can't be built, only what this says and the exit
 /// code are there.
-fn build_and_run(compiler: Path, target: Str, folder: Path, release: Bool) -> Output
+fn build_and_run(
+    compiler: Path,
+    target: Str,
+    folder: Path,
+    release: Bool,
+    in_each_way: Bool,
+) -> Output
     fails Error
     with  Env, Fs, Programs
 {
@@ -467,6 +483,18 @@ fn build_and_run(compiler: Path, target: Str, folder: Path, release: Bool) -> Ou
     );
     val first = programs.map(fn(e) => e.path.copy()).sorted().first() ?? panic("nothing was built");
     val o = try run(first, [], folder);
+    if in_each_way {
+        for io in ["epoll", "uring"] {
+            for workers in ["1", "2", "8"] {
+                val other = try run(first, [], folder, workers, some(io));
+                if other == o { continue; }
+                return Output {
+                    stdout: "{workers} workers over {io}:\n{other.stdout_str()}".to_bytes(),
+                    ..other,
+                };
+            }
+        }
+    }
     try fs.remove_all(folder / "target");
     if !release { return o; }
     // A release build warns, and a check doesn't (R2915).
@@ -493,14 +521,26 @@ fn only_code(o: Output) -> Output => Output { status: o.status, stdout: b"", std
 /// Runs a program to its end, whatever its exit code is. Its path is made
 /// absolute, because it starts in another directory than this one. One that is
 /// wrong may never end: after `LIMIT`, `timeout` ends it, and the exit code is 124.
-fn run(program: Path, args: List<Str>, folder: Path) -> Output fails Error with Env, Programs {
+fn run(
+    program: Path,
+    args: List<Str>,
+    folder: Path,
+    workers: Str = "1",
+    io: Option<Str> = none,
+) -> Output
+    fails Error
+    with  Env, Programs
+{
     val path = if program.is_absolute() { program.copy() } else { env.cwd() / program.to_str() };
     // With one worker, tasks always run in the same order.
-    val command = Command.new("timeout")
-        .args(["--kill-after=5", LIMIT, path.to_str()])
+    // With the variable `CI`, `tsootr test` refuses what it accepts here, such as `@only`.
+    mut command = Command.new("env")
+        .args(["-u", "CI", "timeout", "--kill-after=5", LIMIT, path.to_str()])
         .args(args)
-        .dir(folder);
-    command.env("TSOOTR_WORKERS", "1").output() catch {
+        .dir(folder)
+        .env("TSOOTR_WORKERS", workers);
+    if io is some(way) { command = command.env("TSOOTR_IO", way); }
+    command.output() catch {
         .Failed(_, code, stdout, stderr) => {
             Output { status: code, stdout: stdout.to_bytes(), stderr: stderr.to_bytes() }
         }

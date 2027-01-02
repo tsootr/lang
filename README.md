@@ -23,6 +23,7 @@ Large parts of the standard library are still planned. An earlier version of thi
 | [editors/](editors/README.md) | colours and more for Neovim, Sublime Text, Visual Studio Code and Zed |
 | [tools/docs/](tools/docs/) | the program that checks these documents |
 | [tools/compare/](tools/compare/) | the program that compares two compilers, or this one with stored answers |
+| [tools/partners/](tools/partners/) | tests of programs that need a server, a signal, OpenSSL or `curl` |
 | [tools/seed/](tools/seed/README.md) | the earlier compiler that builds this one |
 | [tools/zones/](tools/zones/) | the program that makes the time zone data of `std/time` |
 | [tools/release/](tools/release/install.sh) | the installer, and the script that packs a release |
@@ -54,6 +55,10 @@ target/release/compare expected/release.txt $new programs /tmp/compare --release
 ```
 
 `--store` writes the answers of the compiler into the file instead: first `debug.txt`, then `release.txt`, which has only the programs that do something else in a release build. Read every line that changes. With another compiler in place of the file, both are compared with each other.
+
+A program with the comment `// compare: with 1, 2 and 8 workers` runs in six ways, over `epoll` and `io_uring`, and has to say the same each time.
+
+Programs that need somebody else are in `tools/partners`. Run `tsootr test --integration` there, with the compiler in `TSOOTR` or on the `PATH`. It needs `openssl`, `curl` and the repository `examples` beside this one.
 
 ## The code
 
