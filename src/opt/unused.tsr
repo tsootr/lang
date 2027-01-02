@@ -1,9 +1,10 @@
 import ~/base.{Along, Id};
-import ~/lir.{Address, Function, Rewritten, Step, Word};
+import ~/lir.{Address, Function, Rewritten, Slot, Step, Word};
 
 /// Leaves out the steps whose words nothing needs (Z0004).
 ///
-/// Applies to steps that only compute: numbers, addresses, comparisons, and loads.
+/// Applies to steps that only compute: numbers, addresses, comparisons, and loads. And to those that
+/// only fill a slot that nothing reads.
 ///
 /// Not to a division, which stops the program if a check before it is missing, nor to `LoadNow`,
 /// which another thread or a device can notice. Without a system, no load at an address goes: it can
@@ -11,6 +12,7 @@ import ~/lir.{Address, Function, Rewritten, Step, Word};
 ///
 /// No program notices it, because such a step changes nothing but its word.
 export(package) fn leave_out_unused(mut f: Function, is_bare: Bool) -> Bool {
+    val has_filled = leave_out_filling(&f, is_bare);
     mut uses = Along.new(f.words, fn(_, _) => 0);
     // For each word, the block and the position of its step, if this can go.
     mut made: Map<Id<Word>, Step> = [:];
@@ -22,8 +24,8 @@ export(package) fn leave_out_unused(mut f: Function, is_bare: Bool) -> Bool {
         for w in f.blocks[b].end.uses() { uses[w] += 1; }
     }
     mut waiting = f.words.ids().filter(fn(w) => uses[w] == 0 && made.contains_key(w));
-    if waiting.is_empty() { return false; }
-    mut has_changed = false;
+    if waiting.is_empty() { return has_filled; }
+    mut has_changed = has_filled;
     while waiting.pop() is some(w) {
         val s = made.get(w) ?? continue;
         // A step with two words stays as long as one of them is needed.
@@ -65,4 +67,48 @@ fn only_computes(s: Step, is_bare: Bool) -> Bool => match s {
         | .Frame(_)
         | .Local(_, _) => true,
     _ => false,
+};
+
+/// Leaves out the steps that only fill a slot that nothing reads.
+fn leave_out_filling(mut f: Function, is_bare: Bool) -> Bool {
+    mut is_read = Along.new(f.slots, fn(_, _) => false);
+    mut is_filled = false;
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            val filled = filled_slot(s, is_bare);
+            if filled.is_some() { is_filled = true; }
+            for n, a in s.addresses().enumerate() {
+                // The first address is the one that it fills.
+                if a.base is .Slot(slot) && (n > 0 || filled.is_none()) { is_read[slot] = true; }
+            }
+        }
+    }
+    if !is_filled || f.slots.ids().all(fn(s) => is_read[s]) { return false; }
+    mut has_changed = false;
+    for b in f.blocks.ids() {
+        if !f.blocks[b].steps.any(fn(s) => only_fills(s, is_read, is_bare)) { continue; }
+        val old = f.blocks[b].copy();
+        mut new = Rewritten.new(old);
+        for n, s in old.steps.enumerate() {
+            new.stands_for(n);
+            if !only_fills(s, is_read, is_bare) { new.steps.push(s.copy()); }
+        }
+        f.blocks[b] = new.block(old.params, old.end);
+        has_changed = true;
+    }
+    has_changed
+}
+
+/// Whether a step only fills a slot that nothing reads.
+fn only_fills(s: Step, is_read: Along<Slot, Bool>, is_bare: Bool) -> Bool {
+    filled_slot(s, is_bare) is some(slot) && !is_read[slot]
+}
+
+/// The slot that a step fills, if it does nothing else. Without a system, a copy from an address can
+/// cause a page fault.
+fn filled_slot(s: Step, is_bare: Bool) -> Option<Id<Slot>> => match s {
+    .Copy(_, Address { base: .Word(_), .. }, _) if is_bare => none,
+    .Store(Address { base: .Slot(slot), .. }, _, _)
+        | .Copy(Address { base: .Slot(slot), .. }, _, _) => some(slot),
+    _ => none,
 };
