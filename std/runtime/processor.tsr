@@ -1,6 +1,6 @@
 //! Which instructions the processor has (`docs/std/crypto-raw.md`).
 
-import std/sys.{atomic_load, atomic_store, cpuid, static_of};
+import std/sys.{atomic_load, atomic_store, cpuid, saved_registers, static_of};
 
 /// The answer of the processor, or 0 before the first question.
 struct Processor { found: UInt }
@@ -13,6 +13,15 @@ export val AES: UInt = 2;
 export val CARRYLESS: UInt = 4;
 /// SSE 4.2, with an instruction for CRC-32C.
 export val CRC: UInt = 8;
+
+/// All instructions of the levels `x86-64-v2` and `x86-64-v3` (R3157).
+val LEVEL_2: UInt = 16;
+val LEVEL_3: UInt = 32;
+
+/// The level of the processor: 0, 2 or 3.
+export fn processor_level() -> Int {
+    if has_instructions(LEVEL_3) { 3 } else if has_instructions(LEVEL_2) { 2 } else { 0 }
+}
 
 /// Whether the processor has these instructions, and the program may use them. It may not during
 /// compilation, without a system, and with the variable `TSOOTR_CPU=baseline`.
@@ -29,13 +38,41 @@ export fn has_instructions(which: UInt) -> Bool {
 /// Asks the processor, and remembers the answer.
 fn ask_processor() -> UInt {
     mut found = ASKED;
-    if variable_named("TSOOTR_CPU") != "baseline" {
+    val most = match variable_named("TSOOTR_CPU") {
+        none | some("x86-64-v3") => 3,
+        some("x86-64-v2") => 2,
+        some("baseline") => 0,
+        some(other) => {
+            panic("`TSOOTR_CPU` is `{other}`, and not `baseline`, `x86-64-v2` or `x86-64-v3`")
+        }
+    };
+    if most > 0 {
         val c = cpuid(1).c;
         if c >> 25 & 1 == 1 { found |= AES; }
         if c >> 1 & 1 == 1 && c >> 9 & 1 == 1 { found |= CARRYLESS; }
         if c >> 20 & 1 == 1 { found |= CRC; }
+        // SSE 3, SSSE 3, CMPXCHG16B, SSE 4.1, SSE 4.2 and POPCNT
+        if has_all(c, [0, 9, 13, 19, 20, 23]) {
+            found |= LEVEL_2;
+            if most == 3 && has_level_3(c) { found |= LEVEL_3; }
+        }
     }
     // Safety: as above.
     @system { atomic_store(static_of<Processor>(), found, .Relaxed); }
     found
+}
+
+/// Whether all these bits are set.
+fn has_all(x: UInt32, bits: List<Int>) -> Bool => bits.all(fn(n) => x >> n & 1 == 1);
+
+/// Whether the processor has the third level above the second one, and the system saves the wide
+/// registers. `c` is a part of its first answer.
+fn has_level_3(c: UInt32) -> Bool {
+    // FMA, MOVBE, OSXSAVE, AVX and F16C
+    if !has_all(c, [12, 22, 27, 28, 29]) { return false; }
+    // Safety: the system lets programs ask, which OSXSAVE says.
+    val saves = @system { saved_registers() };
+    if saves & 6 != 6 || cpuid(0).a < 7 || cpuid(0x8000_0000).a < 0x8000_0001 { return false; }
+    // BMI 1, AVX 2 and BMI 2, and then LZCNT
+    has_all(cpuid(7).b, [3, 5, 8]) && has_all(cpuid(0x8000_0001).c, [5])
 }

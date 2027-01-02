@@ -35,8 +35,9 @@ variant Spot {
     InFloat(FloatRegister),
     /// So far from `rbp`.
     Frame(Int),
-    /// The same for a vector.
+    /// The same for a vector of 16 bytes, and for one of 32.
     WideFrame(Int),
+    WidestFrame(Int),
     /// It is this number.
     Known(Int),
 }
@@ -87,13 +88,14 @@ export(package) fn compile_fast(
             || p.known.contains_key(w)
             || p.flags.contains(w);
         if !p.is_used[w] || is_elsewhere { continue; }
-        below += if f.words[w].kind == .Vector { 16 } else { 8 };
+        below += f.words[w].kind.room();
         homes[w] = -below;
     }
     val (slots, end) = f.places_of_slots(taken: below);
     mut a = Assembler.new();
     a.is_short = true;
     a.locals = locals;
+    a.is_wide = is_wide(f);
     a.is_alone = !has_threads;
     val blocks = Along.new(f.blocks, fn(_, _) => a.label());
     val size = round_up(end + most_on_stack(f) * 8, 16);
@@ -210,10 +212,10 @@ impl Fast {
     }
 
     /// The place of a word in the frame.
-    fn home(self, w: Id<Word>) -> Spot => if self.kind(w) == .Vector {
-        .WideFrame(self.homes[w])
-    } else {
-        .Frame(self.homes[w])
+    fn home(self, w: Id<Word>) -> Spot => match self.kind(w) {
+        .Vector => .WideFrame(self.homes[w]),
+        .Wide => .WidestFrame(self.homes[w]),
+        _ => .Frame(self.homes[w]),
     };
 
     /// The number that a word is, if an instruction can have it.
@@ -240,6 +242,16 @@ impl Fast {
             (.WideFrame(there), .WideFrame(here)) => {
                 for n in [0, 8] { self.bring(.Frame(there + n), .Frame(here + n)); }
             }
+            (.InFloat(r), .WidestFrame(at)) => self.a.thirty_two(r, .Rbp, at, is_load: true),
+            (.WidestFrame(at), .InFloat(x)) => self.a.thirty_two(x, .Rbp, at, is_load: false),
+            (.WidestFrame(there), .WidestFrame(here)) => {
+                for n in 0..4 { self.bring(.Frame(there + 8 * n), .Frame(here + 8 * n)); }
+            }
+            (.WidestFrame(at), .In(_) | .Known(_)) => {
+                self.bring(.Frame(at), from);
+                for n in 1..4 { self.bring(.Frame(at + 8 * n), .Known(0)); }
+            }
+            (.WidestFrame(_), _) | (_, .WidestFrame(_)) => panic("a vector among numbers"),
             // A number is the lower half of a vector, and the upper one is 0, as in a register.
             (.WideFrame(at), .In(_) | .Known(_)) => {
                 self.bring(.Frame(at), from);
@@ -274,7 +286,10 @@ impl Fast {
                 continue;
             }
             val from = moves[0].1;
-            val free: Spot = if from is .InFloat(_) { .InFloat(WAITING) } else { .In(.Rax) };
+            val free: Spot = match from {
+                .InFloat(_) | .WideFrame(_) | .WidestFrame(_) => .InFloat(WAITING),
+                _ => .In(.Rax),
+            };
             self.bring(free, from);
             for n in 0..moves.len() { if moves[n].1 == from { moves[n].1 = free; } }
         }
@@ -379,7 +394,9 @@ impl Fast {
                     self.made(to, .In(r));
                 } else {
                     val r = self.float_target(to);
-                    if width == .Sixteen {
+                    if width == .ThirtyTwo {
+                        self.a.thirty_two(r, base, offset, is_load: true);
+                    } else if width == .Sixteen {
                         self.a.sixteen(r, base, offset, is_load: true);
                     } else {
                         self.a.load_float(r, base, offset, wide: width == .Eight);
@@ -391,7 +408,9 @@ impl Fast {
                 val (base, offset) = self.reach(to, .Rcx);
                 if self.kind(from) != .Whole {
                     val x = self.float(from, X0);
-                    if width == .Sixteen {
+                    if width == .ThirtyTwo {
+                        self.a.thirty_two(x, base, offset, is_load: false);
+                    } else if width == .Sixteen {
                         self.a.sixteen(x, base, offset, is_load: false);
                     } else {
                         self.a.store_float(base, offset, x, wide: width == .Eight);
@@ -822,15 +841,20 @@ impl Fast {
         val x = self.float(of[0], X0);
         if self.kind(to) == .Whole {
             val r = self.target(to, .Rax);
-            self.a.vector(how, r.number(), x);
+            self.a.vector(how, r.number(), x, is_wide: self.kind(of[0]) == .Wide);
             return self.made(to, .In(r));
         }
         val target = self.float_target(to);
+        val is_wide = self.kind(to) == .Wide;
         if of.len() == 1 {
-            self.a.vector(how, target.0, x);
+            self.a.vector(how, target.0, x, is_wide: is_wide);
             return self.made(to, .InFloat(target));
         }
         val y = self.float(of[1], X1);
+        if how.level >= 3 {
+            self.a.vector(how, target.0, y, left: some(x), is_wide: is_wide);
+            return self.made(to, .InFloat(target));
+        }
         // In its own register, unless that still holds the other side.
         val r = if target != y { target } else { X0 };
         if r != x { self.a.move_float(r, x); }
@@ -844,7 +868,7 @@ impl Fast {
             .Bits => {
                 if self.kind(of) == .Whole {
                     val r = self.whole(of, .Rax);
-                    if self.kind(to) == .Vector {
+                    if self.kind(to) is .Vector | .Wide {
                         val x = self.float_target(to);
                         self.a.bits_to_float(x, r);
                         return self.made(to, .InFloat(x));
@@ -898,6 +922,13 @@ impl Fast {
         mut done = 0;
         while done < size {
             val left = size - done;
+            // A vector that comes back from the frame as a whole is much slower after two halves.
+            if left >= 32 && self.a.is_wide {
+                self.a.thirty_two(X0, from_base, from_offset + done, is_load: true);
+                self.a.thirty_two(X0, to_base, to_offset + done, is_load: false);
+                done += 32;
+                continue;
+            }
             if left >= 16 {
                 self.a.sixteen(X0, from_base, from_offset + done, is_load: true);
                 self.a.sixteen(X0, to_base, to_offset + done, is_load: false);

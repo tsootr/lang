@@ -62,12 +62,13 @@ fn passed(kinds: List<Kind>) -> (List<Passed>, Int) {
 export(package) fn compile(f: Function, has_tasks: Bool, locals: Option<Id<Data>> = none) -> Piece {
     mut below = 0;
     val words = Along.new(f.words, fn(_, w) {
-        below += if w.kind == .Vector { 16 } else { 8 };
+        below += w.kind.room();
         -below
     });
     val (slots, end) = f.places_of_slots(taken: below);
     mut a = Assembler.new();
     a.locals = locals;
+    a.is_wide = is_wide(f);
     val blocks = Along.new(f.blocks, fn(_, _) => a.label());
     val kinds = Along.new(f.words, fn(_, w) => w.kind);
     // `rsp` is a multiple of 16 at each call.
@@ -117,6 +118,9 @@ export(package) fn compile(f: Function, has_tasks: Bool, locals: Option<Id<Data>
     c.a.trace(f, slot: fn(s) => some(places[s]), word: fn(w) => some(homes[w]));
     Piece { is_hidden: f.is_hidden, ..c.a.finish() }
 }
+
+/// Whether the function uses registers of 32 bytes.
+fn is_wide(f: Function) -> Bool => f.words.ids().any(fn(w) => f.words[w].kind == .Wide);
 
 /// The blocks that a later one or the block itself goes back to.
 fn loops_of(f: Function) -> Set<Id<Block>> => f.blocks
@@ -182,6 +186,9 @@ impl Compiler {
 
     /// Loads a float from its place on the stack.
     fn get_float(mut self, to: FloatRegister, w: Id<Word>) -> () {
+        if self.kinds[w] == .Wide {
+            return self.a.thirty_two(to, .Rbp, self.words[w], is_load: true);
+        }
         if self.kinds[w] == .Vector {
             return self.a.sixteen(to, .Rbp, self.words[w], is_load: true);
         }
@@ -190,6 +197,9 @@ impl Compiler {
 
     /// Puts a float into its place on the stack.
     fn set_float(mut self, w: Id<Word>, from: FloatRegister) -> () {
+        if self.kinds[w] == .Wide {
+            return self.a.thirty_two(from, .Rbp, self.words[w], is_load: false);
+        }
         if self.kinds[w] == .Vector {
             return self.a.sixteen(from, .Rbp, self.words[w], is_load: false);
         }
@@ -238,9 +248,9 @@ impl Compiler {
             .Number(to, value) => {
                 self.a.number(.Rax, value);
                 self.set(to, .Rax);
-                if self.kinds[to] == .Vector {
-                    self.a.number(.Rax, 0);
-                    self.a.store(.Rbp, self.words[to] + 8, .Rax);
+                if self.kinds[to].room() > 8 { self.a.number(.Rax, 0); }
+                for n in 1..self.kinds[to].room() / 8 {
+                    self.a.store(.Rbp, self.words[to] + 8 * n, .Rax);
                 }
             }
             .AddressOf(to, address) => {
@@ -250,6 +260,10 @@ impl Compiler {
             }
             .Load(to, from, width, signed) | .LoadNow(to, from, width, signed) => {
                 val (base, offset) = self.reach(from, .Rcx);
+                if width == .ThirtyTwo {
+                    self.a.thirty_two(X0, base, offset, is_load: true);
+                    return self.set_float(to, X0);
+                }
                 if width == .Sixteen {
                     self.a.sixteen(X0, base, offset, is_load: true);
                     return self.set_float(to, X0);
@@ -259,6 +273,10 @@ impl Compiler {
             }
             .Store(to, from, width) => {
                 val (base, offset) = self.reach(to, .Rcx);
+                if width == .ThirtyTwo {
+                    self.get_float(X0, from);
+                    return self.a.thirty_two(X0, base, offset, is_load: false);
+                }
                 if width == .Sixteen {
                     self.get_float(X0, from);
                     return self.a.sixteen(X0, base, offset, is_load: false);
@@ -308,11 +326,13 @@ impl Compiler {
             .Vector(to, of, how) => {
                 self.get_float(X0, of[0]);
                 if self.kinds[to] == .Whole {
-                    self.a.vector(how, Register.Rax.number(), X0);
+                    val is_wide = self.kinds[of[0]] == .Wide;
+                    self.a.vector(how, Register.Rax.number(), X0, is_wide: is_wide);
                     return self.set(to, .Rax);
                 }
                 if of.len() > 1 { self.get_float(X1, of[1]); }
-                self.a.vector(how, X0.0, if of.len() > 1 { X1 } else { X0 });
+                val (from, left) = if of.len() > 1 { (X1, some(X0)) } else { (X0, none) };
+                self.a.vector(how, X0.0, from, left, is_wide: self.kinds[to] == .Wide);
                 self.set_float(to, X0);
             }
             .Call(to, callee, arguments, site) => {

@@ -95,6 +95,8 @@ struct Assembler {
     is_short: Bool,
     /// Whether only one thread runs. Then each instruction is done at once anyway.
     is_alone: Bool,
+    /// Whether the function uses registers of 32 bytes.
+    is_wide: Bool,
     traced: Traced,
     /// The memory that takes the place of that of a thread, in a program without a system.
     locals: Option<Id<Data>>,
@@ -110,6 +112,7 @@ impl Assembler {
         sites: [],
         is_short: false,
         is_alone: false,
+        is_wide: false,
         traced: Traced {
             declared: none,
             places: [],
@@ -262,7 +265,7 @@ impl Assembler {
             }
             (.Four, true) => self.load_four(to, base, offset),
             (.Eight, _) => self.load(to, base, offset),
-            (.Sixteen, _) => panic("a vector isn't a number"),
+            (.Sixteen | .ThirtyTwo, _) => panic("a vector isn't a number"),
         }
     }
 
@@ -401,7 +404,7 @@ impl Assembler {
                 self.bytes([0x40 | r.number() / 8 * 5, 0x89, 0xC0 | r.number() % 8 * 9]);
             }
             (.Eight, _) => {}
-            (.Sixteen, _) => panic("a vector isn't a number"),
+            (.Sixteen | .ThirtyTwo, _) => panic("a vector isn't a number"),
         }
     }
 
@@ -466,7 +469,7 @@ impl Assembler {
             .One => self.bytes([n & 0xFF]),
             .Two => self.bytes([n & 0xFF, n >> 8 & 0xFF]),
             .Four | .Eight => self.four(n),
-            .Sixteen => panic("a vector isn't a known number"),
+            .Sixteen | .ThirtyTwo => panic("a vector isn't a known number"),
         }
     }
 
@@ -483,7 +486,7 @@ impl Assembler {
                 self.bytes([0xC0 | from.number() % 8 * 8 | to.number() % 8]);
             }
             (.Eight, _) => self.move(to, from),
-            (.Sixteen, _) => panic("a vector isn't a number"),
+            (.Sixteen | .ThirtyTwo, _) => panic("a vector isn't a number"),
         }
     }
 
@@ -535,11 +538,27 @@ impl Assembler {
 
     /// Copies a float register.
     fn move_float(mut self, to: FloatRegister, from: FloatRegister) -> () {
-        self.float_registers(0x28, to.0, from.0);
+        if !self.is_wide { return self.float_registers(0x28, to.0, from.0); }
+        // VMOVAPS, for the whole register
+        self.vex(to.0, left: 0, right: from.0, map: 1, is_wide: true);
+        self.bytes([0x28, 0xC0 | to.0 % 8 * 8 | from.0 % 8]);
     }
 
     /// Puts the bits of a register into a float register.
     fn bits_to_float(mut self, to: FloatRegister, from: Register) -> () {
+        if self.is_wide {
+            // VMOVQ, which makes all of the rest 0
+            self.vex(
+                to.0,
+                left: 0,
+                right: from.number(),
+                map: 1,
+                is_wide: false,
+                prefix: 0x66,
+                is_long: true,
+            );
+            return self.bytes([0x6E, 0xC0 | to.0 % 8 * 8 | from.number() % 8]);
+        }
         self.bytes([0x66]);
         self.registers([0x0F, 0x6E], to.0, from);
     }
@@ -558,8 +577,51 @@ impl Assembler {
         self.place_in(r.0, base, offset);
     }
 
-    /// An operation with vectors. `to` is the number of a register for floats or of another one.
-    fn vector(mut self, how: VectorCode, to: Int, from: FloatRegister) -> () {
+    /// Loads 32 bytes into a float register, or stores them.
+    fn thirty_two(mut self, r: FloatRegister, base: Register, offset: Int, is_load: Bool) -> () {
+        // VMOVUPS
+        self.vex(r.0, left: 0, right: base.number(), map: 1, is_wide: true);
+        self.bytes([if is_load { 0x10 } else { 0x11 }]);
+        self.place_in(r.0, base, offset);
+    }
+
+    /// The beginning of an instruction with three registers: the first one that it names, the one
+    /// that only this form has, and the last one. The prefix is 0x66 or nothing. `map` is 1 for
+    /// codes behind 0x0F, 2 for those behind 0x0F38, and 3 for those behind 0x0F3A.
+    fn vex(
+        mut self,
+        to: Int,
+        left: Int,
+        right: Int,
+        map: Int,
+        is_wide: Bool,
+        prefix: Int = 0,
+        is_long: Bool = false,
+    ) -> () {
+        // The bits of the registers are the other way round.
+        val high = (1 - to / 8) << 7 | 1 << 6 | (1 - right / 8) << 5;
+        val long = if is_long { 0x80 } else { 0 };
+        val wide = if is_wide { 4 } else { 0 };
+        val p = if prefix == 0x66 { 1 } else { 0 };
+        self.bytes([0xC4, high | map, long | (15 - left) << 3 | wide | p]);
+    }
+
+    /// The upper halves of all registers become 0. Without this, instructions for 16 bytes are slow
+    /// afterwards, and a function of C expects it.
+    fn clear_upper(mut self) -> () {
+        if self.is_wide { self.bytes([0xC5, 0xF8, 0x77]); }
+    }
+
+    /// An operation with vectors. `to` is the number of a register for floats or of another one. In
+    /// code for processors with 256 bits, `left` is the first vector of two. Otherwise it is in `to`.
+    fn vector(
+        mut self,
+        how: VectorCode,
+        to: Int,
+        from: FloatRegister,
+        left: Option<FloatRegister> = none,
+        is_wide: Bool = false,
+    ) -> () {
         // A branch that never runs: the type has no such instruction.
         val (code, part) = vector_instruction(how) ?? return;
         mut all: List<Int> = [];
@@ -567,11 +629,22 @@ impl Assembler {
             val b = code >> shift & 0xFF;
             if b != 0 || !all.is_empty() { all.push(b); }
         }
-        // The prefix comes before the byte for the last eight registers.
         val start = if all[0] == 0x0F { 0 } else { 1 };
-        if start == 1 { self.bytes([all[0]]); }
-        if to >= 8 || from.0 >= 8 { self.bytes([0x40 | to / 8 * 4 | from.0 / 8]); }
-        for n in start..all.len() { self.bytes([all[n]]); }
+        if how.level >= 3 {
+            val prefix = if start == 1 { all[0] } else { 0 };
+            val map = match all[start + 1] {
+                0x38 => 2,
+                0x3A => 3,
+                _ => 1,
+            };
+            self.vex(to, left.map_or(0, fn(r) => r.0), from.0, map, is_wide, prefix);
+            self.bytes([all[all.len() - 1]]);
+        } else {
+            // The prefix comes before the byte for the last eight registers.
+            if start == 1 { self.bytes([all[0]]); }
+            if to >= 8 || from.0 >= 8 { self.bytes([0x40 | to / 8 * 4 | from.0 / 8]); }
+            for n in start..all.len() { self.bytes([all[n]]); }
+        }
         self.bytes([0xC0 | to % 8 * 8 | from.0 % 8]);
         if part >= 0 { self.bytes([part]); }
     }
@@ -650,6 +723,7 @@ impl Assembler {
 
     /// A call. `link` fills in the distance.
     fn call(mut self, to: Symbol) -> () {
+        self.clear_upper();
         self.bytes([0xE8]);
         self.link(to);
     }
@@ -662,6 +736,7 @@ impl Assembler {
 
     /// The same for the code at an address.
     fn call_at(mut self, r: Register, site: CallSite, cleanup: Option<Id<Label>>) -> () {
+        self.clear_upper();
         self.bytes([0x40 | r.number() / 8, 0xFF, 0xD0 | r.number() % 8]);
         self.sites.push((self.code.len(), site, cleanup));
     }
@@ -723,6 +798,7 @@ impl Assembler {
 
     /// Gives the frame back, and returns.
     fn leave(mut self) -> () {
+        self.clear_upper();
         self.traced.leaves.push(self.code.len());
         self.bytes([0xC9, 0xC3]);
     }

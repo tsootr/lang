@@ -31,7 +31,7 @@ println(count_byte(Bytes.from("a,b,c\n".repeat(20)), b','));
 
 Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md) for fast, checked library code.
 
-**What is built:** the first of three steps. The other two are *planned*:
+**What is built:** the first step, and of the second one `@multiversion` with 256-bit instructions. The rest is *planned*:
 
 1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
 2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
@@ -144,9 +144,9 @@ Processors of one family gain instructions over the years: an x86-64 processor f
 
 A program runs on every x86-64 processor, and uses newer instructions only where the processor has them. `@multiversion` on a function asks for that:
 
-```tsootr fragment
+```tsootr
 @multiversion(levels: ["x86-64-v3"])
-export fn count_newlines(data: Bytes) -> Int => count_byte(data, b'\n');
+fn count_newlines(data: Bytes) -> Int => count_byte(data, b'\n');
 
 println(count_newlines(b"one\ntwo\nthree\n"));
 // Output: 3
@@ -159,15 +159,15 @@ println(count_newlines(b"one\ntwo\nthree\n"));
 
 | Level | New instructions | Processors |
 |---|---|---|
-| `x86-64-v2` | table lookup, `count_ones` | nearly all since 2009 |
+| `x86-64-v2` | *planned:* table lookup, `count_ones` | nearly all since 2009 |
 | `x86-64-v3` | 256 bits | most since 2013 |
 
 Another level is an error. *Planned:* `x86-64-v4` with 512 bits, the levels of `arm64`, and `[build] cpu` in `tsootr.toml` for programs that need a newer processor.
 
 ## Testing
 
-- `tsootr test --cpu=all` runs the tests once for each level that the processor has, so every version is tested and not only the fastest.
-- `tsootr test --cpu=baseline` runs them as on the oldest processor. For a finished program, the environment variable `TSOOTR_CPU` does the same. It takes `baseline` or a level.
+- *Planned:* `tsootr test --cpu=all` runs the tests once for each level that the processor has, so every version is tested and not only the fastest.
+- *Planned:* `tsootr test --cpu=baseline` runs them as on the oldest processor. For a finished program, the environment variable [`TSOOTR_CPU`](../rules/R3157.md) does the same. It takes `baseline` or a level.
 - A property test that compares the vector code with a simple loop on random input is the usual way to test it ([11](https://github.com/tsootr/book/blob/main/11-testing.md#property-based-tests), [18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#worked-example-crc-32c)).
 
 ## What libraries build on it

@@ -1,0 +1,143 @@
+import ~/base.{Id};
+import ~/traits.{versions_of};
+
+// The versions of functions with `@multiversion` (R3155, R3156).
+//
+// ```text
+// before:  f → g → has_vector        after:  f: asks for the level, and calls f0 or f3
+//          f → h                             f0 → g → has_vector,  f0 → h
+//                                            f3 → g3 → has_vector, f3 → h
+// ```
+//
+// Code is different at a level if it computes with vectors, or calls such code. Only that gets a
+// copy. So `h` is in the program once.
+
+/// The functions of `std/sys` whose code depends on the level.
+fn depends_on_level(name: Str) -> Bool => name == "has_vector" || name.starts_with("vector_");
+
+/// The instances that this code calls itself, or whose function values it makes.
+fn directly(c: Code) -> List<Id<Instance>> {
+    mut all: List<Id<Instance>> = [];
+    for (_, t) in c.targets { if t is .Instance(id) { all.push(id); } }
+    for (_, (first, rest)) in c.lent {
+        all.push(first);
+        all.push(rest);
+    }
+    all
+}
+
+impl Collected {
+    /// The same program with the versions of its functions.
+    fn with_versions(own self) -> Collected {
+        mut all = self;
+        // Without a system, nobody has prepared the processor for wide registers.
+        if all.bare.is_some() { return all; }
+        val roots = all.instances.ids().filter_map(
+            fn(id) => match all.instances[id].of {
+                .Body(.Function(f)) => {
+                    val levels = versions_of(all.program, f);
+                    if levels.is_empty() { none } else { some((id, levels)) }
+                }
+                _ => none,
+            },
+        );
+        if roots.is_empty() { return all; }
+        val different = all.different_at_levels();
+        mut made: Map<(Id<Instance>, Int), Id<Instance>> = [:];
+        for (root, levels) in roots {
+            if !different.contains(root) { continue; }
+            val others = levels.map(fn(l) => (l, all.version(root, l, different, &made)));
+            val usual = all.another(root);
+            all.versions[root] = (usual, others);
+            all.during_compilation[root] = .Call(usual);
+        }
+        all
+    }
+
+    /// The code that isn't the same at each level.
+    fn different_at_levels(self) -> Set<Id<Instance>> {
+        mut callers: Map<Id<Instance>, List<Id<Instance>>> = [:];
+        mut waiting: List<Id<Instance>> = [];
+        for id in self.instances.ids() {
+            for to in directly(self.copies[id]) {
+                mut those = callers.get(to).map_or([], fn(l) => l.copy());
+                those.push(id);
+                callers[to] = those;
+            }
+            val asks = self.copies[id].targets.values().any(
+                fn(t) => match t {
+                    .Builtin(f, _, _) => depends_on_level(self.program.functions[f].name.text),
+                    _ => false,
+                },
+            );
+            if asks { waiting.push(id); }
+        }
+        mut found: Set<Id<Instance>> = Set.new();
+        while waiting.pop() is some(id) {
+            if !found.insert(id) { continue; }
+            waiting.extend(callers.get(id).map_or([], fn(l) => l.copy()));
+        }
+        found
+    }
+
+    /// The version of some code for a level, and of all that it calls.
+    fn version(
+        mut self,
+        root: Id<Instance>,
+        level: Int,
+        different: Set<Id<Instance>>,
+        mut made: Map<(Id<Instance>, Int), Id<Instance>>,
+    ) -> Id<Instance> {
+        mut waiting: List<Id<Instance>> = [];
+        val first = self.at_level(root, level, different, &made, &waiting);
+        while waiting.pop() is some(id) {
+            val targets = self.copies[id].targets.copy();
+            for (v, t) in targets {
+                if t is .Instance(to) {
+                    val new = self.at_level(to, level, different, &made, &waiting);
+                    self.copies[id].targets[v] = .Instance(new);
+                }
+            }
+            val lent = self.copies[id].lent.copy();
+            for (l, (begin, rest)) in lent {
+                val new = self.at_level(begin, level, different, &made, &waiting);
+                val after = self.at_level(rest, level, different, &made, &waiting);
+                self.copies[id].lent[l] = (new, after);
+            }
+            if self.instances[id].of is .Rest(of) {
+                val new = self.at_level(of, level, different, &made, &waiting);
+                val old = self.instances[id].copy();
+                self.instances[id] = Instance { of: .Rest(new), ..old };
+            }
+        }
+        first
+    }
+
+    /// What stands for some code at a level. A new copy waits for its own calls to be changed.
+    fn at_level(
+        mut self,
+        id: Id<Instance>,
+        level: Int,
+        different: Set<Id<Instance>>,
+        mut made: Map<(Id<Instance>, Int), Id<Instance>>,
+        mut waiting: List<Id<Instance>>,
+    ) -> Id<Instance> {
+        if !different.contains(id) { return id; }
+        if made.get((id, level)) is some(there) { return there; }
+        val new = self.another(id);
+        self.levels[new] = level;
+        made[(id, level)] = new;
+        waiting.push(new);
+        new
+    }
+
+    /// The same code once more.
+    fn another(mut self, id: Id<Instance>) -> Id<Instance> {
+        val new = self.instances.add(self.instances[id].copy());
+        self.copies.push(self.copies[id].copy());
+        if self.captures.get(id) is some(c) { self.captures[new] = c.copy(); }
+        if self.asked_by.get(id) is some(by) { self.asked_by[new] = by.copy(); }
+        if self.with_context.contains(id) { _ = self.with_context.insert(new); }
+        new
+    }
+}

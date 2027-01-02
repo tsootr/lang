@@ -343,31 +343,24 @@ impl Translator {
                 }
                 ("vector_at", [.Word(from)]) => {
                     val to = self.new_slot(layout);
-                    for n in 0..layout.size / 16 {
-                        val from_here = Address { base: .Word(from), offset: 16 * n };
-                        val w = self.load(from_here, .Sixteen, signed: false, kind: .Vector);
-                        self.push(.Store(to: to.plus(16 * n), from: w, width: .Sixteen));
-                    }
+                    self.copy_vector(to, Address { base: .Word(from), offset: 0 }, layout.size);
                     return some(.At(to));
                 }
                 ("vector_to", [.Word(at_there), .At(from)]) => {
-                    for n in 0..layout.size / 16 {
-                        val to = Address { base: .Word(at_there), offset: 16 * n };
-                        val w = self.load(
-                            from.plus(16 * n),
-                            .Sixteen,
-                            signed: false,
-                            kind: .Vector,
-                        );
-                        self.push(.Store(to, from: w, width: .Sixteen));
-                    }
+                    self.copy_vector(
+                        Address { base: .Word(at_there), offset: 0 },
+                        from,
+                        layout.size,
+                    );
                     return some(.Nothing);
                 }
                 ("vector_from", [.Word(x)]) => {
                     val to = self.new_slot(layout);
-                    val w = self.pair(x, x);
-                    for n in 0..layout.size / 16 {
-                        self.push(.Store(to: to.plus(16 * n), from: w, width: .Sixteen));
+                    val half = self.pair(x, x);
+                    val piece = self.piece(layout.size);
+                    val w = if piece == 32 { self.both(half, half) } else { half };
+                    for n in 0..layout.size / piece {
+                        self.store_vector(to.plus(piece * n), w, piece);
                     }
                     return some(.At(to));
                 }
@@ -489,7 +482,7 @@ impl Translator {
                 some(.Word(self.address_word(Address { base: .Fixed(.Signal), offset: 0 })))
             }
             ("has_vector", _) => {
-                val can = has_vector_instruction(lengths[0], lengths[1]);
+                val can = has_vector_instruction(lengths[0], lengths[1], self.now.level);
                 some(.Word(self.number(if can { 1 } else { 0 })))
             }
             ("has_c", _) => some(.Word(self.number(if all.calls_c() { 1 } else { 0 }))),
@@ -627,8 +620,41 @@ impl Translator {
         val b = if low == high { a } else { self.convert(high, .Bits, .Vector) };
         val to = self.new_word(.Vector);
         // PUNPCKLQDQ
-        self.push(.Vector(to, of: [a, b], how: VectorCode { what: 27, lane: 8, part: -1 }));
+        val how = VectorCode { what: 27, lane: 8, part: -1, level: self.now.level };
+        self.push(.Vector(to, of: [a, b], how));
         to
+    }
+
+    /// Two vectors of 16 bytes as one of 32, the first one in the lower half.
+    fn both(mut self, low: Id<Word>, high: Id<Word>) -> Id<Word> {
+        val to = self.new_word(.Wide);
+        // VINSERTI128
+        val how = VectorCode { what: 28, lane: 8, part: -1, level: self.now.level };
+        self.push(.Vector(to, of: [low, high], how));
+        to
+    }
+
+    /// With how many bytes at once the code works on a vector of this size.
+    fn piece(self, size: Int) -> Int => if self.now.level >= 3 && size >= 32 { 32 } else { 16 };
+
+    fn load_vector(mut self, from: Address, piece: Int) -> Id<Word> => self.load(
+        from,
+        Width.of(piece),
+        signed: false,
+        kind: vector_kind(piece),
+    );
+
+    fn store_vector(mut self, to: Address, from: Id<Word>, piece: Int) -> () {
+        self.push(.Store(to, from, width: Width.of(piece)));
+    }
+
+    /// Copies a whole vector.
+    fn copy_vector(mut self, to: Address, from: Address, size: Int) -> () {
+        val piece = self.piece(size);
+        for n in 0..size / piece {
+            val w = self.load_vector(from.plus(piece * n), piece);
+            self.store_vector(to.plus(piece * n), w, piece);
+        }
     }
 
     /// `vector_spread`: every 8 bytes have so many lanes.
@@ -646,9 +672,17 @@ impl Translator {
             val times = self.number(ones);
             words.push(self.compute(these, .Multiply, times));
         }
-        for n in 0..layout.size / 16 {
-            val w = self.pair(words[2 * n], words[2 * n + 1]);
-            self.push(.Store(to: to.plus(16 * n), from: w, width: .Sixteen));
+        val piece = self.piece(layout.size);
+        for n in 0..layout.size / piece {
+            val first = n * piece / 8;
+            val low = self.pair(words[first], words[first + 1]);
+            val w = if piece == 32 {
+                val high = self.pair(words[first + 2], words[first + 3]);
+                self.both(low, high)
+            } else {
+                low
+            };
+            self.store_vector(to.plus(piece * n), w, piece);
         }
         to
     }
@@ -667,6 +701,7 @@ impl Translator {
             what: numbers[0],
             lane: numbers[1],
             part: if name == "vector_of_one" { numbers[2] } else { -1 },
+            level: self.now.level,
         };
         val from = held.filter_map(fn(h) => if h is .At(a) { some(a) } else { none });
         val to = if name == "vector_bits" {
@@ -675,25 +710,35 @@ impl Translator {
             some(self.new_slot(self.layouts.of(all, ty)))
         };
         mut bits = self.number(0);
-        for n in 0..layout.size / 16 {
+        val piece = self.piece(layout.size);
+        for n in 0..layout.size / piece {
             mut of: List<Id<Word>> = [];
-            for a in from {
-                of.push(self.load(a.plus(16 * n), .Sixteen, signed: false, kind: .Vector));
-            }
+            for a in from { of.push(self.load_vector(a.plus(piece * n), piece)); }
             match to {
                 some(slot) => {
-                    val w = self.new_word(.Vector);
+                    val w = self.new_word(vector_kind(piece));
                     self.push(.Vector(to: w, of, how));
-                    self.push(.Store(to: slot.plus(16 * n), from: w, width: .Sixteen));
+                    self.store_vector(slot.plus(piece * n), w, piece);
                 }
                 none => {
                     val w = self.new_word(.Whole);
                     self.push(.Vector(to: w, of, how));
-                    val mask = self.number((1 << numbers[2]) - 1);
-                    val these = self.compute(w, .And, mask);
-                    val by = self.number(numbers[2] * n);
-                    val there = self.compute(these, .ShiftLeft, by);
-                    bits = self.compute(bits, .Or, there);
+                    // The instruction gives a bit for each lane of its own, and the lowest `lanes` of
+                    // every 16 bytes count.
+                    val (lanes, given) = (numbers[2], 16 / (how.lane & 15));
+                    if given == lanes && piece == layout.size {
+                        bits = w;
+                        continue;
+                    }
+                    for half in 0..piece / 16 {
+                        val down = self.number(given * half);
+                        val moved = self.compute(w, .ShiftRight(signed: false), down);
+                        val mask = self.number((1 << lanes) - 1);
+                        val these = self.compute(moved, .And, mask);
+                        val by = self.number(lanes * (n * piece / 16 + half));
+                        val there = self.compute(these, .ShiftLeft, by);
+                        bits = self.compute(bits, .Or, there);
+                    }
                 }
             }
         }
@@ -905,3 +950,6 @@ val OPERATORS: Map<Str, Arithmetic> = [
     "wrapping_sub": .WrapSubtract,
     "wrapping_mul": .WrapMultiply,
 ];
+
+/// The kind of word for so many bytes of a vector.
+fn vector_kind(piece: Int) -> Kind => if piece == 32 { .Wide } else { .Vector };

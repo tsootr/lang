@@ -92,3 +92,71 @@ test "R1737: a program has only the checks of its mode" for (contracts, checks) 
     );
     expect(found.len() == checks);
 }
+
+test "R3155, R3156: only a version for a level computes with 256 bits" {
+    val main = """
+        import std/simd.\{I64x4\};
+        @multiversion(levels: ["x86-64-v3"])
+        fn outer(v: I64x4, f: fn(I64x4) -> I64x4) -> I64x4 => f(inner(v, plain(1)));
+        fn inner(v: I64x4, n: Int) -> I64x4 => if n == 0 \{ inner(v, 1) \} else \{ v.bit_xor(v) \};
+        fn plain(n: Int) -> Int => n + 1;
+        fn main() -> () \{ _ = outer(I64x4.zero(), fn(v) => v.bit_or(v)); \}
+        """;
+    // The real library is too large for a test.
+    val vectors = """
+        import std/sys.\{vector_from, vector_of_two\};
+        export struct I64x4 \{ lanes: [Int; 4] \}
+        impl I64x4 \{
+            fn zero() -> I64x4 => I64x4 \{ lanes: @system \{ vector_from(0) \} \};
+            fn bit_or(self, b: I64x4) -> I64x4 => I64x4 \{
+                lanes: @system \{ vector_of_two(9, 8, self.lanes, b.lanes) \},
+            \};
+            fn bit_xor(self, b: I64x4) -> I64x4 => I64x4 \{
+                lanes: @system \{ vector_of_two(10, 8, self.lanes, b.lanes) \},
+            \};
+        \}
+        """;
+    val system = """
+        @builtin @system export(package) fn vector_from<V>(x: UInt) -> V;
+        @builtin @system
+        export(package) fn vector_of_two<A, B>(comptime what: Int, comptime lane: Int, a: A, b: A) -> B;
+        """;
+    // The level, and what destroys a closure.
+    val runtime = """
+        export fn processor_level() -> Int => 0;
+        export fn destroy_from(does: UInt, at: UInt) -> () \{\}
+        export fn push_step(does: UInt, at: UInt) -> () \{\}
+        export fn free(at: UInt) -> () \{\}
+        """;
+    val files = [
+        "src/main.tsr": main,
+        "../std/simd/simd.tsr": vectors,
+        "../std/sys/vectors.tsr": system,
+        "../std/runtime/processor.tsr": runtime,
+    ];
+    val (packages, wrong) = load_texts(files, .Run);
+    expect(wrong == []);
+    val (program, checked, problems, _) = check(packages, [], on_ci: false);
+    expect(problems == []);
+    val (bodies, functions) = checked ?? panic("the program has no error");
+    val start = programs_of(program)[0].1;
+    val (all, _) = collect(Checked { program, bodies, functions }, start, .All);
+    val (lir, _) = translate(all.with_versions());
+    // For each function with this name, its level, and whether it has words of 32 bytes.
+    val found = fn(name: Str) => {
+        mut those: List<(Int, Bool)> = [];
+        for (_, f) in lir.functions {
+            if f.name != name { continue; }
+            those.push((f.level, f.words.ids().any(fn(w) => f.words[w].kind == .Wide)));
+        }
+        those.sorted()
+    };
+    // The one that chooses, and the two versions.
+    expect(found("outer").map(fn(f) => f.0) == [0, 0, 3]);
+    // Its vectors are in the functions of the library.
+    expect(found("inner").map(fn(f) => f.0) == [0, 3]);
+    expect(found("plain") == [(0, false)]);
+    expect(found("simd.I64x4.bit_xor") == [(0, false), (3, true)]);
+    // The closure comes from outside.
+    expect(found("simd.I64x4.bit_or") == [(0, false)]);
+}

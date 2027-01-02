@@ -1,6 +1,6 @@
-import ~/base.{Id};
+import ~/base.{Id, Span};
 import ~/diag.{closest, Diagnostic};
-import ~/names.{Declared, Member};
+import ~/names.{Declared, DeclaredFunction, Member};
 import ~/package.{File};
 import ~/syntax.{Attribute, Name, nanoseconds, Node, Visibility, whole_number};
 import ~/types.{Program};
@@ -67,14 +67,7 @@ val OF_THE_COMPILER: List<OfCompiler> = [
 ];
 
 /// Those that are only planned (R1352).
-val PLANNED: List<Str> = [
-    "extern_callback",
-    "kernel",
-    "multiversion",
-    "secret",
-    "tile_kernel",
-    "tune",
-];
+val PLANNED: List<Str> = ["extern_callback", "kernel", "secret", "tile_kernel", "tune"];
 
 /// An attribute that a derive written in Tsootr reads (R1353).
 @derive(Copy)
@@ -137,6 +130,75 @@ fn shape_of_value(p: Program, file: Id<File>, n: Id<Node>) -> Str => match p[fil
     .Duration(t) if nanoseconds(t) != some(0) => "5s",
     _ => p.text(p[file].at(n)),
 };
+
+/// The levels of processors that `@multiversion` can name (R3155), and their numbers.
+val LEVELS: List<(Str, Int)> = [("x86-64-v2", 2), ("x86-64-v3", 3)];
+
+/// What is written in `levels: [...]`. An item is `none` if it isn't a text.
+fn levels_of(p: Program, file: Id<File>, a: Attribute) -> Option<List<Option<Str>>> {
+    val given = a.given();
+    if given.len() != 1 || given[0].name.copy().map(fn(n) => n.text) != some("levels") {
+        return none;
+    }
+    match p[file].expr(given[0].value) {
+        .List(items) => some(items.map(
+            fn(n) => match p[file].expr(n) {
+                .Text(t) if t.tag.is_none() && t.values.is_empty() => some(t.parts[0].copy()),
+                _ => none,
+            },
+        )),
+        _ => none,
+    }
+}
+
+/// The levels for which a function has a version of its own (R3155), the lowest one first.
+export(package) fn versions_of(p: Program, f: Id<DeclaredFunction>) -> List<Int> {
+    val a = p.names.functions[f].attributes.find(fn(a) => a.name.text == "multiversion")
+        ?? return [];
+    val all = levels_of(p, p.names.functions[f].file, a) ?? return [];
+    LEVELS.filter(fn(l) => all.contains(some(l.0))).map(fn(l) => l.1)
+}
+
+/// What is wrong with `@multiversion` on a function.
+fn wrong_levels(p: Program, site: Site, a: Attribute) -> Option<Diagnostic> {
+    val at = a.name.at;
+    fn wrong(at: Span, message: Str) -> Option<Diagnostic> => some(Diagnostic.error(
+        "E1301",
+        "R3155",
+        at,
+        message,
+    ).with_help("the levels are {LEVELS.map(fn(l) => "`\"{l.0}\"`").join(" and ")}"));
+    for other in ["interrupt", "extern", "builtin"] {
+        if has_attribute(site.attributes, other) {
+            return some(Diagnostic.error(
+                "E1301",
+                "R3155",
+                at,
+                "`@multiversion` can't stand on a function with `@{other}`",
+            ));
+        }
+    }
+    if site.what == "`main`" {
+        return some(Diagnostic.error(
+            "E1301",
+            "R3155",
+            at,
+            "`@multiversion` can't stand on `main`",
+        ));
+    }
+    val all = levels_of(p, site.file, a) ?? [];
+    if all.is_empty() {
+        return wrong(at, "`@multiversion` is written `@multiversion(levels: [\"x86-64-v3\"])`");
+    }
+    for i, l in all.enumerate() {
+        val name = l ?? return wrong(at, "a level is a text");
+        if !LEVELS.any(fn(x) => x.0 == name) {
+            return wrong(at, "there is no level `{name}` of processors");
+        }
+        if all.slice(0..i).contains(l) { return wrong(at, "the level `{name}` is there twice"); }
+    }
+    none
+}
 
 /// What is wrong with the attributes of a declaration and of what is in it.
 fn wrong_attributes(p: Program, all: Implementations, d: Id<Declared>) -> List<Diagnostic> {
@@ -394,6 +456,7 @@ fn wrong_use(p: Program, site: Site, a: Attribute, x: OfCompiler) -> Option<Diag
         };
         return some(Diagnostic.error("E1301", rule, at, message));
     }
+    if x.name == "multiversion" { return wrong_levels(p, site, a); }
     if PLANNED.contains(x.name) {
         return some(Diagnostic.error("E0003", "R1352", at, "`@{x.name}` isn't built yet"));
     }
