@@ -35,7 +35,7 @@ Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-wr
 
 1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
 2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
-3. `dot_pairs` and `dot_quads`. Later: `interleave` and the functions for pixels, `mul_high`, `average`, and the functions only for floats.
+3. `dot_pairs`, `dot_quads`, `mul_high` and `average`. Later: `interleave` and the functions for pixels, and the functions only for floats.
 
 ## The `Simd` type
 
@@ -71,8 +71,8 @@ Operators work lane by lane: `a + b` adds lane 0 to lane 0, lane 1 to lane 1, an
 | `/` | floats | for integers, divide the lanes one by one: integer vector division isn't faster |
 | `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl(n)`, `shr(n)`, `rotate_left(n)`, `rotate_right(n)` | integers | the same shift for every lane. Like for single numbers, `n` of `shl` and `shr` must be smaller than the lane has bits; a rotation takes any `n` |
 | `shl_lanes(b)`, `shr_lanes(b)` | integers | lane `i` shifted by lane `i` of `b` |
-| `mul_high(b)` | integers | the upper half of each double-width product: division by a constant, fixed-point scaling |
-| `average(b)` | unsigned integers | `(a + b + 1) / 2` per lane, without overflow: image scaling |
+| `mul_high(b)` | integers | the upper half of each double-width product, for division by a constant and fixed-point scaling. For 16 bits, it is `a * b / 65536`, rounded down |
+| `average(b)` | unsigned integers | `(a + b + 1) / 2` per lane, without overflow: image scaling. Signed lanes are an error during compilation (E1302) |
 | `count_ones()` | integers | per lane: how many of its bits are 1. The result has the same type, so it is a vector, too |
 | `lanes_min(b)`, `lanes_max(b)`, `abs()`, `saturating_add(b)`, `saturating_sub(b)` | all | lane by lane: the smaller, the larger, the absolute value, addition and subtraction that stop at the type's limits (integers only) |
 | `sqrt()`, `floor()`, `ceil()`, `round()`, `fma(a, b)` | floats | lane by lane, for float vectors, with the same results as the scalar methods ([math](math.md#floats)) |
@@ -87,6 +87,21 @@ println(a.max());
 // [2.0, 4.0, 6.0, 8.0]
 // [5.0, 5.0, 9.0, 16.0]
 // 16.0
+```
+
+`mul_high` divides by a constant, for which a processor has no instruction with vectors:
+
+```tsootr
+import std/simd.{U16x8};
+
+/// A tenth of each lane, rounded down: 52429 / 65536 / 8 is a little more than 1 / 10.
+fn tenths(x: U16x8) -> U16x8 => x.mul_high(U16x8.splat(52429)).shr(3);
+
+println(tenths(U16x8.from_array([0, 9, 10, 99, 100, 12345, 65529, 65535])).to_array());
+println(U8x16.splat(250).average(U8x16.splat(255)).lane(0));
+// Output:
+// [0, 0, 1, 9, 10, 1234, 6552, 6553]
+// 253
 ```
 
 ## Comparisons and masks

@@ -95,6 +95,26 @@ fn high_products<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> [T; N] {
     two_as(SUB, AS_32, more, two(AND, sign_of(b), a))
 }
 
+/// The upper half of the product of two numbers.
+fn high_product<T: Lane>(a: T, b: T) -> T {
+    if T.SIZE < 8 {
+        val bits = T.SIZE * 8;
+        // All products fit 64 bits.
+        if T.SIGNED {
+            return T.of_raw((a.nearest<Int>() * b.nearest<Int>() >> bits).truncate<UInt>());
+        }
+        return T.of_raw(a.raw() * b.raw() >> bits);
+    }
+    val (x, y) = (a.raw(), b.raw());
+    mut high = x.mul_wide(y).0;
+    if T.SIGNED {
+        // Without a sign, a side below 0 is 2 to the power 64 more.
+        if a.is_below(T.default()) { high = high -% y; }
+        if b.is_below(T.default()) { high = high -% x; }
+    }
+    T.of_raw(high)
+}
+
 /// The products, if all of them fit.
 fn products<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> Option<[T; N]> {
     val all = low_products(a, b);
@@ -287,6 +307,30 @@ impl<T: WholeLane, comptime N: Int> Simd<T, N> {
     fn wrapping_mul(self, b: Simd<T, N>) -> Simd<T, N> {
         if is_fast<T, N>() { return Simd { lanes: low_products(self.lanes, b.lanes) }; }
         self.by_bits(b, fn(x, y) => x *% y)
+    }
+
+    /// The upper half of each product, which is twice as wide as a lane.
+    fn mul_high(self, b: Simd<T, N>) -> Simd<T, N> {
+        if !is_fast<T, N>() || T.SIZE == 8 {
+            return Simd { lanes: each(fn(i) => high_product(self.lanes[i], b.lanes[i])) };
+        }
+        if T.SIZE == 2 { return Simd { lanes: two(TIMES_HIGH, self.lanes, b.lanes) }; }
+        if T.SIZE == 4 { return Simd { lanes: high_products(self.lanes, b.lanes) }; }
+        val (even, odd) = products_apart(self.lanes, b.lanes);
+        val high = words(0xFF00_FF00_FF00_FF00);
+        Simd { lanes: two(OR, two_as(DOWN, AS_16, even, words(8)), two(AND, odd, high)) }
+    }
+
+    /// The numbers in the middle of both, without a sign. Halves go up.
+    fn average(self, b: Simd<T, N>) -> Simd<T, N> {
+        comptime assert(!T.SIGNED, "`average` is for integers without a sign");
+        if is_fast<T, N>() {
+            if can<T>(AVERAGE) { return Simd { lanes: two(AVERAGE, self.lanes, b.lanes) }; }
+            // Half of the bits that only one side has are too much.
+            val half = moved_down(two(XOR, self.lanes, b.lanes), 1);
+            return Simd { lanes: two(SUB, two(OR, self.lanes, b.lanes), half) };
+        }
+        self.by_bits(b, fn(x, y) => (x | y) - ((x ^ y) >> 1))
     }
 
     /// The sum of the lanes, which wraps around.

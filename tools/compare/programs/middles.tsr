@@ -1,0 +1,144 @@
+// The upper halves of products, and the numbers in the middle, against numbers that are twice as wide.
+// The program runs itself once for each level of processors, and every level has to give the same.
+import std/os/env;
+import std/process.{Command, Programs};
+import std/simd.{Lane, Simd, U8x16, WholeLane};
+
+/// Numbers that look random, and are the same in each run.
+struct Numbers { state: UInt }
+
+impl Numbers {
+    fn next(mut self) -> UInt {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    /// Lanes with any bits, or with the numbers of `of`.
+    fn lanes<T: Lane, comptime N: Int>(mut self, of: List<T>) -> Simd<T, N> {
+        Simd.load(
+            List.from_fn(N, fn(_) {
+                val n = self.next() >> 8;
+                if of.is_empty() { T.of_raw(n) } else { of[Int(n & 0xFFFF) % of.len()].copy() }
+            }),
+            0,
+        )
+    }
+}
+
+/// The smallest and the largest numbers, and some in the middle.
+fn limits<T: Lane>() -> List<T> {
+    val top = UInt(1) << T.SIZE * 8 - 1;
+    [0, 1, 2, top - 2, top - 1, top, top + 1, 0 -% UInt(2), UInt.MAX].map(fn(x) => T.of_raw(x))
+}
+
+/// A lane as a number that has room for every product.
+fn wide<T: Lane>(x: T) -> Int128 {
+    if T.SIGNED { Int128(x.nearest<Int>()) } else { Int128(x.raw()) }
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn high<T: WholeLane, comptime N: Int>(a: Simd<T, N>, b: Simd<T, N>) -> () {
+    val v = a.mul_high(b);
+    for i in 0..N {
+        // A shift rounds down, also below 0.
+        val wanted = if T.SIZE == 8 && !T.SIGNED {
+            (UInt128(a.lane(i).raw()) * UInt128(b.lane(i).raw()) >> 64).truncate<UInt>()
+        } else {
+            (wide(a.lane(i)) * wide(b.lane(i)) >> T.SIZE * 8).truncate<UInt>()
+        };
+        if v.lane(i).raw() != T.of_raw(wanted).raw() {
+            panic("mul_high of {a:?} and {b:?}: {v:?}");
+        }
+    }
+}
+
+@multiversion(levels: ["x86-64-v2", "x86-64-v3"])
+fn middle<T: WholeLane, comptime N: Int>(a: Simd<T, N>, b: Simd<T, N>) -> () {
+    val v = a.average(b);
+    for i in 0..N {
+        val wanted = (wide(a.lane(i)) + wide(b.lane(i)) + 1) / 2;
+        if wide(v.lane(i)) != wanted { panic("average of {a:?} and {b:?}: {v:?}"); }
+    }
+}
+
+/// Vectors with any bits, and with every pair of limits.
+fn both<T: WholeLane, comptime N: Int>(mut r: Numbers, f: fn(Simd<T, N>, Simd<T, N>) -> ()) -> () {
+    for of in [[], limits<T>()] { for _ in 0..40 { f(r.lanes(of), r.lanes(of)); } }
+    for x in limits<T>() { for y in limits<T>() { f(Simd.splat(x), Simd.splat(y)); } }
+}
+
+fn signed<T: WholeLane, comptime N: Int>(mut r: Numbers) -> () {
+    both<T, N>(&r, fn(a, b) => high(a, b));
+}
+
+fn unsigned<T: WholeLane, comptime N: Int>(mut r: Numbers) -> () {
+    both<T, N>(&r, fn(a, b) => high(a, b));
+    both<T, N>(&r, fn(a, b) => middle(a, b));
+}
+
+fn all() -> () with Stdio {
+    mut r = Numbers { state: 0x9E37_79B9_7F4A_7C15 };
+    signed<Int8, 8>(&r);
+    signed<Int8, 16>(&r);
+    signed<Int8, 32>(&r);
+    signed<Int8, 64>(&r);
+    signed<Int16, 4>(&r);
+    signed<Int16, 8>(&r);
+    signed<Int16, 16>(&r);
+    signed<Int16, 32>(&r);
+    signed<Int32, 2>(&r);
+    signed<Int32, 4>(&r);
+    signed<Int32, 8>(&r);
+    signed<Int32, 16>(&r);
+    signed<Int, 2>(&r);
+    signed<Int, 4>(&r);
+    signed<Int, 8>(&r);
+    println("with a sign: fine, {r.next()}");
+    unsigned<UInt8, 8>(&r);
+    unsigned<UInt8, 16>(&r);
+    unsigned<UInt8, 32>(&r);
+    unsigned<UInt8, 64>(&r);
+    unsigned<UInt16, 4>(&r);
+    unsigned<UInt16, 8>(&r);
+    unsigned<UInt16, 16>(&r);
+    unsigned<UInt16, 32>(&r);
+    unsigned<UInt32, 2>(&r);
+    unsigned<UInt32, 4>(&r);
+    unsigned<UInt32, 8>(&r);
+    unsigned<UInt32, 16>(&r);
+    unsigned<UInt, 2>(&r);
+    unsigned<UInt, 4>(&r);
+    unsigned<UInt, 8>(&r);
+    println("without a sign: fine, {r.next()}");
+    // Every pair of bytes.
+    val steps = U8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    for x in 0..256 {
+        for y in (0..256).step_by(16) {
+            val (a, b) = (U8x16.splat(UInt8(x)), U8x16.splat(UInt8(y)) + steps);
+            high(a, b);
+            middle(a, b);
+            high(a.bitcast<Int8, 16>(), b.bitcast<Int8, 16>());
+        }
+    }
+    println("every pair of bytes: fine");
+}
+
+/// What this program writes with a value of `TSOOTR_CPU`.
+fn with_cpu(name: Str) -> Str with Env, Programs {
+    val out = Command.new("/proc/self/exe").env("TSOOTR_CPU", name).output() catch {
+        .Failed(_, code, _, stderr) => return "{code}: {stderr.lines()[0]}",
+        e => panic("{e}"),
+    };
+    Str.from_utf8_lossy(out.stdout)
+}
+
+fn main() -> () with Stdio, Env, Programs {
+    all();
+    if env.var("TSOOTR_CPU").is_some() { return; }
+    val usual = with_cpu("baseline");
+    for level in ["x86-64-v2", "x86-64-v3"] {
+        println("{level}: {if with_cpu(level) == usual { "the same" } else { "different" }}");
+    }
+}
