@@ -1,0 +1,246 @@
+//! Flows of the package `kernel` that take turns: when they want to, and when
+//! the timer interrupts them.
+
+import std/sys;
+
+import kernel/flow.{Flow};
+import kernel/once.{Held, Once, Single};
+import kernel/table.{Id, Queue, Table};
+
+struct Task { flow: Flow<Tasks>, turns: Int }
+
+/// The tasks, and those that are ready.
+struct Tasks {
+    all: Table<Task, 20>,
+    ready: Queue<Task, 20>,
+    now: Option<Id<Task>>,
+    wrong: Int,
+    done: Int,
+    ticks: Int,
+    /// How many have a number.
+    named: Int,
+}
+
+impl Single for Tasks {}
+
+impl Tasks {
+    /// Who goes on now, when it is another one. The running task waits for its
+    /// next turn.
+    @no_alloc
+    fn next(mut self) -> Option<Flow<Tasks>> {
+        val id = self.ready.take() ?? { return none; };
+        if self.now is some(me) { self.ready.add(me); }
+        self.now = some(id);
+        self.all[id].turns += 1;
+        some(self.all[id].flow)
+    }
+}
+
+struct Idt { all: [UInt; 512] }
+
+fn number(n: UInt) -> () {
+    mut div: UInt = 10_000_000_000_000_000_000;
+    while div > 1 && n / div == 0 { div /= 10; }
+    while div > 0 {
+        send(Byte(48 + n / div % 10));
+        div /= 10;
+    }
+    send(10);
+}
+
+fn set(n: Int, entry: UInt) -> () {
+    // Safety: `n` is below 256, and the table isn't in use yet.
+    @system {
+        val table: sys.PtrMut<UInt> = sys.PtrMut.at(sys.static_of<Idt>(align: 4096));
+        val low = entry % 65536 + (8 << 16) + (0x8E00 << 32) + (((entry >> 16) % 65536) << 48);
+        table.offset(n * 2).write(low);
+        table.offset(n * 2 + 1).write(entry >> 32);
+    }
+}
+
+fn work(rounds: Int) -> Float {
+    mut x = 0.0;
+    mut n: UInt = 7;
+    for i in 0..rounds {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x * 0.5 + Float(Int(n >> 40)) / 3.0 + Float(i);
+    }
+    x + Float(Int(n >> 40))
+}
+
+@interrupt
+fn on_timer(at: sys.Interrupted) -> () {
+    _ = at;
+    // Safety: 0x20 is the interrupt controller.
+    @system { sys.port_write<UInt8>(0x20, 0x20); }
+    Once<Tasks>.lend(fn(mut t) { t.ticks += 1; });
+    give_way();
+    // The interrupted flow turns them on again, not this function.
+    if sys.interrupts_off() { Once<Tasks>.lend(fn(mut t) { t.wrong += 1; }); }
+}
+
+fn start_timer() -> () {
+    set(32, sys.interrupt_entry(on_timer));
+    // Safety: the table is complete, and the ports are those of the interrupt
+    // controller and the timer of a PC.
+    @system {
+        sys.load_idt(sys.Ptr.at(sys.static_of<Idt>(align: 4096)), 4096);
+        val setup: [(Int, Int); 13] = [
+            (0x20, 0x11),
+            (0xA0, 0x11),
+            (0x21, 0x20),
+            (0xA1, 0x28),
+            (0x21, 4),
+            (0xA1, 2),
+            (0x21, 1),
+            (0xA1, 1),
+            (0x21, 0xFE),
+            (0xA1, 0xFF),
+            (0x43, 0x34),
+            (0x40, 0x80),
+            (0x40, 0),
+        ];
+        for (port, x) in setup { sys.port_write<UInt8>(UInt16(port), UInt8(x)); }
+        sys.interrupts_on();
+    }
+}
+
+/// Lets the next task run.
+@no_alloc
+fn give_way() -> () {
+    mut lock = Once<Tasks>.hold();
+    if lock.lend(fn(mut t) => t.next()) is some(f) { lock = f.switch(lock); }
+}
+
+/// As `give_way`, for a flow that runs with interrupts on.
+fn give_way_on() -> () {
+    give_way();
+    if !sys.interrupts_off() { Once<Tasks>.lend(fn(mut t) { t.wrong += 1; }); }
+    // Safety: the table of interrupts is ready.
+    @system { sys.interrupts_on(); }
+}
+
+struct Others {}
+impl Single for Others {}
+
+fn add_other() -> () {
+    Once<Others>.start(Others {});
+    val lock = Once<Others>.hold();
+    _ = Flow<Others>.add(lock, fn(own mine: Held<Others>) => panic("it never runs"));
+}
+
+/// Uses the whole stack.
+fn deeper(n: Int) -> Int => if n < 0 { 0 } else { deeper(n + 1) + n };
+
+fn overflows(own lock: Held<Tasks>) -> Never {
+    { val gone = lock; }
+    give_way();
+    number(UInt(deeper(1)));
+    end(0)
+}
+
+/// Ends the running task.
+fn end_task(own lock: Held<Tasks>) -> Never {
+    mut mine = lock;
+    val next = mine.lend(fn(mut t) {
+        if t.now is some(me) { _ = t.all.remove(me); }
+        t.now = none;
+        t.done += 1;
+        t.next()
+    });
+    (next ?? panic("nobody is ready")).finish(mine)
+}
+
+fn add_task(own f: fn(own Held<Tasks>) -> Never) -> () {
+    mut lock = Once<Tasks>.hold();
+    val flow = Flow<Tasks>.add(lock, f);
+    lock.lend(fn(mut t) { t.ready.add(t.all.add(Task { flow, turns: 0 })); });
+}
+
+/// Says its number three times, and gives way after each.
+fn speaks(own lock: Held<Tasks>) -> Never {
+    mut mine = lock;
+    val me = mine.lend(fn(mut t) {
+        t.named += 1;
+        t.named
+    });
+    { val gone = mine; }
+    // It was added before the table of interrupts was ready.
+    if sys.interrupts_off() { Once<Tasks>.lend(fn(mut t) { t.wrong += 1; }); }
+    for i in 0..3 {
+        number(UInt(me * 10 + i));
+        give_way();
+    }
+    end_task(Once<Tasks>.hold())
+}
+
+/// Computes, and never gives way.
+fn computes(own lock: Held<Tasks>) -> Never {
+    { val gone = lock; }
+    val expected = work(20000);
+    for _ in 0..40 { if work(20000) != expected { Once<Tasks>.lend(fn(mut t) { t.wrong += 1; }); } }
+    give_way_on();
+    end_task(Once<Tasks>.hold())
+}
+
+fn wait_for(n: Int) -> () {
+    while Once<Tasks>.lend(fn(mut t) => t.done) < n { give_way(); }
+}
+
+fn main() -> Never {
+    Once<Tasks>.start(Tasks {
+        all: Table<Task, 20>.new(),
+        ready: Queue<Task, 20>.new(),
+        now: none,
+        wrong: 0,
+        done: 0,
+        ticks: 0,
+        named: 0,
+    });
+    // This flow is a task too.
+    mut lock = Once<Tasks>.hold();
+    val me = Flow<Tasks>.running(lock);
+    lock.lend(fn(mut t) { t.now = some(t.all.add(Task { flow: me, turns: 1 })); });
+    { val gone = lock; }
+
+    line("in turns:");
+    for _ in 0..3 { add_task(speaks); }
+    wait_for(3);
+    line("places are used again:");
+    for round in 1..=20 {
+        for _ in 0..5 { add_task(computes_little); }
+        wait_for(3 + round * 5);
+    }
+    line("interrupted:");
+    start_timer();
+    for _ in 0..6 { add_task(computes); }
+    while Once<Tasks>.lend(fn(mut t) => t.done) < 109 { give_way_on(); }
+    _ = sys.interrupts_off();
+    val (wrong, ticks, left) = Once<Tasks>.lend(fn(mut t) => (t.wrong, t.ticks, t.all.len()));
+    number(UInt(wrong));
+    number(UInt(left));
+    line(if ticks > 50 { "often" } else { "too few interrupts" });
+    if sys.start_value() == 3 {
+        line("flows of another value can't be added:");
+        add_other();
+    }
+    if sys.start_value() == 1 {
+        line("a flow uses its whole stack:");
+        add_task(overflows);
+        loop { give_way(); }
+    }
+    if sys.start_value() == 2 {
+        line("the first one does:");
+        number(UInt(deeper(1)));
+    }
+    line("a flow that runs can't go on:");
+    val held = Once<Tasks>.hold();
+    { val again = me.switch(held); }
+    end(0)
+}
+
+fn computes_little(own lock: Held<Tasks>) -> Never {
+    { val gone = lock; }
+    give_way();
+    end_task(Once<Tasks>.hold())
+}

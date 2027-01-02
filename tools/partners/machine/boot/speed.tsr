@@ -1,0 +1,101 @@
+//! How long it takes to switch to another flow and back, in ticks of the
+//! processor's clock: with the package `kernel`, and with addresses and without
+//! checks. `speed_of_a_switch` in `boot.rs` runs it.
+
+import std/sys;
+
+import kernel/flow.{Flow};
+import kernel/once.{Held, Once, Single};
+
+struct Turns { a: Option<Flow<Turns>>, b: Option<Flow<Turns>> }
+impl Single for Turns {}
+struct Stack { all: [Byte; 65536], paused: [UInt; 2] }
+
+fn stack() -> UInt {
+    // Safety: only the address is computed.
+    @system { sys.static_of<Stack>(align: 4096) }
+}
+
+fn other(own lock: Held<Turns>) -> Never {
+    mut l = lock;
+    loop {
+        val f = l.lend(fn(mut t) => t.a) ?? panic("no");
+        l = f.switch(l);
+    }
+}
+
+fn other_at() -> () {
+    // Safety: a trial.
+    @system {
+        val p = stack() + 65536;
+        loop {
+            sys.write_at<[UInt; 2]>(sys.stack_limit(), [stack() + 8192, 20000]);
+            sys.write_at<[UInt; 2]>(sys.stack_limit(), [0, 0]);
+            sys.switch_stack(p + 8, sys.read_at<UInt>(p));
+        }
+    }
+}
+
+fn switch_at() -> () {
+    // Safety: a trial.
+    @system {
+        val on = sys.interrupts_off();
+        val limit = sys.read_at<[UInt; 2]>(sys.stack_limit());
+        sys.write_at<[UInt; 2]>(sys.stack_limit(), [0, 0]);
+        val p = stack() + 65536;
+        sys.switch_stack(p, sys.read_at<UInt>(p + 8));
+        sys.write_at<[UInt; 2]>(sys.stack_limit(), limit);
+        if on { sys.interrupts_on(); }
+    }
+}
+
+fn time(f: fn() -> ()) -> UInt {
+    mut best: UInt = 1 << 60;
+    for _ in 0..15 {
+        // Safety: the clock of the processor.
+        val start = @system { sys.read_msr(0x10) };
+        for _ in 0..50000 { f(); }
+        // Safety: as above.
+        val end = @system { sys.read_msr(0x10) };
+        best = best.min((end - start) / 50000);
+    }
+    best
+}
+
+fn number(n: UInt) -> () {
+    mut unit: UInt = 1_000_000;
+    while unit > 0 {
+        send(Byte(48 + n / unit % 10));
+        unit /= 10;
+    }
+    send(10);
+}
+
+fn main() -> Never {
+    // Safety: a trial.
+    @system {
+        val top = stack() + 65536;
+        val code: fn() -> () = other_at;
+        sys.write_at<UInt>(top - 24, 0);
+        sys.write_at<UInt>(top - 16, sys.bits_of<fn() -> (), [UInt; 2]>(code)[0]);
+        sys.write_at<UInt>(top - 8, 0);
+        sys.write_at<UInt>(top + 8, top - 24);
+    }
+    Once<Turns>.start(Turns { a: none, b: none });
+    {
+        mut l = Once<Turns>.hold();
+        val me = Flow<Turns>.running(l);
+        val new = Flow<Turns>.add(l, other);
+        l.lend(fn(mut t) {
+            t.a = some(me);
+            t.b = some(new);
+        });
+    }
+    number(time(fn() {
+        mut l = Once<Turns>.hold();
+        val f = l.lend(fn(mut t) => t.b) ?? panic("no");
+        l = f.switch(l);
+    }));
+    number(time(switch_at));
+    end(0)
+}

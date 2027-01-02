@@ -1,0 +1,163 @@
+//! Registers of a real device, and pages of the package `kernel` that a real
+//! processor looks up. The program is in the highest 2 GiB.
+
+import std/sys;
+
+import kernel/device.{Device, Port8, ReadOnly64, Register64};
+import kernel/once.{Once, Processor, Single};
+import kernel/pages.{add_frames, Frame, free_frames, PAGE, Rights, Space, start_frames};
+
+/// Where all physical memory is in the upper half: entry 256 of the first table.
+val WINDOW: UInt = 0xFFFF_8000_0000_0000;
+
+/// A page in the lower half, where nothing else is.
+val AT: UInt = 0x1234_5678_9000;
+
+/// The start values: what a program can't do with a page.
+val READS_NOTHING: UInt = 1;
+val WRITES: UInt = 2;
+val RUNS: UInt = 3;
+
+struct Idt { all: [UInt; 512] }
+struct Gdt { all: [UInt; 3] }
+
+fn number(n: UInt) -> () {
+    mut div: UInt = 10_000_000_000_000_000_000;
+    while div > 1 && n / div == 0 { div /= 10; }
+    while div > 0 {
+        send(Byte(48 + n / div % 10));
+        div /= 10;
+    }
+    send(10);
+}
+
+fn set(n: Int, entry: UInt) -> () {
+    // Safety: `n` is below 256, and the table isn't in use yet.
+    @system {
+        val table: sys.PtrMut<UInt> = sys.PtrMut.at(sys.static_of<Idt>(align: 4096));
+        val low = entry % 65536 + (8 << 16) + (0x8E00 << 32) + (((entry >> 16) % 65536) << 48);
+        table.offset(n * 2).write(low);
+        table.offset(n * 2 + 1).write(entry >> 32);
+    }
+}
+
+/// The clock of a PC with 64 bits, the HPET.
+@repr(C)
+struct Hpet {
+    about: ReadOnly64,
+    gap: UInt,
+    settings: Register64,
+    more: [UInt; 27],
+    count: Register64,
+}
+
+struct Timer { registers: Device<Hpet> }
+impl Single for Timer {}
+
+@interrupt
+fn on_page_fault(at: sys.Interrupted, code: UInt) -> () {
+    _ = at;
+    line("refused, address and code:");
+    // Safety: register 2 has the address.
+    number(@system { sys.read_control(2) });
+    number(code);
+    end(0)
+}
+
+/// Safety: it is called once, and first.
+@system
+fn start() -> () {
+    set(14, sys.interrupt_entry(on_page_fault));
+    // Safety: the loader's tables are at their physical addresses. The program
+    // keeps its own tables in the upper half, because every space has only that.
+    @system {
+        val root = sys.PtrMut<UInt>.at(sys.read_control(3));
+        root.offset(256).write(root.read());
+        sys.load_idt(sys.Ptr.at(sys.static_of<Idt>(align: 4096)), 4096);
+        val gdt = sys.static_of<Gdt>(align: 8);
+        sys.write_at<[UInt; 3]>(gdt, [0, 0x00AF_9A00_0000_FFFF, 0x00CF_9200_0000_FFFF]);
+        sys.load_gdt(sys.Ptr.at(gdt), 24);
+        sys.load_segments(8, 16);
+        // Pages that can't be run, and those that the kernel can't write either.
+        sys.write_msr(0xC000_0080, sys.read_msr(0xC000_0080) | 0x800);
+        sys.write_control(0, sys.read_control(0) | 0x10000);
+        start_frames<Processor>(WINDOW);
+        add_frames<Processor>(0x100_0000, count: 1000);
+        Once<Timer>.start(Timer { registers: Device<Hpet>.at(WINDOW + 0xFED0_0000) });
+    }
+}
+
+fn read(at: UInt) -> UInt {
+    // Safety: the page is mapped, or the program ends.
+    @system { sys.PtrMut<UInt>.at(at).volatile_read() }
+}
+
+fn write(at: UInt, x: UInt) -> () {
+    // Safety: as for `read`. Only this program uses the page.
+    @system { sys.PtrMut<UInt>.at(at).volatile_write(x); }
+}
+
+/// A page that starts with this number.
+fn page(first: UInt) -> Frame<Processor> {
+    mut f = Frame<Processor>.new() ?? panic("no page");
+    f.lend(fn(mut all) { all[0] = first; });
+    f
+}
+
+fn main() -> Never {
+    // Safety: it is the first call.
+    @system { start(); }
+
+    line("the clock, its maker and whether it runs:");
+    Once<Timer>.lend(fn(mut t) {
+        t.registers.lend(fn(mut hpet) {
+            number(hpet.about.get() >> 16 & 0xFFFF);
+            val before = hpet.count.get();
+            line(if hpet.count.get() == before { "stands" } else { "runs" });
+            hpet.settings.set(hpet.settings.get() | 1);
+            val started = hpet.count.get();
+            while hpet.count.get() == started {}
+            line("runs");
+        });
+    });
+    // Safety: it is the state of the serial port, which can always be read.
+    mut state = @system { Port8.at(0x3FD) };
+    line(if state.get() & 0x20 != 0 { "ready to send" } else { "busy" });
+
+    line("pages:");
+    val data = Rights { write: true, run: false };
+    {
+        mut space = Space<Processor>.new() ?? panic("no page");
+        space.start();
+        space.map(AT, page(5), data) catch panic("not mapped");
+        space.map(AT + PAGE, page(6), Rights { write: false, run: false }) catch panic(
+            "not mapped",
+        );
+        number(read(AT));
+        write(AT, 7);
+        mut first = space.unmap(AT) ?? panic("not there");
+        number(first.lend(fn(mut all) => all[0]));
+        // The processor doesn't remember the page that was here.
+        space.map(AT, page(8), data) catch panic("not mapped");
+        number(read(AT));
+        number(read(AT + PAGE));
+        // Another space has other pages at the same addresses.
+        mut other = Space<Processor>.new() ?? panic("no page");
+        other.map(AT, page(9), data) catch panic("not mapped");
+        other.start();
+        number(read(AT));
+        space.start();
+        number(read(AT));
+        if sys.start_value() == READS_NOTHING {
+            _ = space.unmap(AT);
+            number(read(AT));
+        }
+        if sys.start_value() == WRITES { write(AT + PAGE, 1); }
+        // Safety: none; it is a mistake on purpose.
+        if sys.start_value() == RUNS { @system { sys.bits_of<[UInt; 2], fn() -> ()>([AT, 0])(); } }
+    }
+    line("all pages are free again:");
+    number(UInt(free_frames<Processor>()));
+    number(read(AT));
+    end(0)
+}

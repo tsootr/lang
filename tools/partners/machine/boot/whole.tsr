@@ -1,0 +1,266 @@
+//! A small kernel with every part of the package `kernel`. Two tasks take turns,
+//! also when the timer interrupts them. One waits for pages that a pretended
+//! disk fills, the other one maps and unmaps pages.
+
+import std/sys;
+
+import kernel/device.{Port8};
+import kernel/flow.{Flow};
+import kernel/once.{Held, Once, Processor, Single};
+import kernel/pages.{add_frames, Frame, free_frames, PAGE, Rights, Space, start_frames};
+import kernel/table.{Id, Queue, Table};
+import kernel/transfer.{confirm, Dma, Transfer, Transfers, Work};
+
+/// Where all physical memory is in the upper half: entry 256 of the first table.
+val WINDOW: UInt = 0xFFFF_8000_0000_0000;
+val AT: UInt = 0x1234_5678_9000;
+
+// ---- The serial port ----------------------------------------------------------
+
+struct Serial { data: Port8, state: Port8 }
+impl Single for Serial {}
+
+fn say(s: Str) -> () {
+    Once<Serial>.lend(fn(mut port) {
+        for b in s.bytes() {
+            while port.state.get() & 0x20 == 0 {}
+            port.data.set(b);
+        }
+        while port.state.get() & 0x20 == 0 {}
+        port.data.set(10);
+    });
+}
+
+// ---- Tasks --------------------------------------------------------------------
+
+struct Task { flow: Flow<Tasks>, turns: Int }
+
+struct Tasks {
+    all: Table<Task, 8>,
+    ready: Queue<Task, 8>,
+    now: Option<Id<Task>>,
+    done: Int,
+    ticks: Int,
+}
+
+impl Single for Tasks {}
+
+impl Tasks {
+    /// Who goes on now, when it is another one. The running task waits for its
+    /// next turn.
+    @no_alloc
+    fn next(mut self) -> Option<Flow<Tasks>> {
+        val id = self.ready.take() ?? { return none; };
+        if self.now is some(me) { self.ready.add(me); }
+        self.now = some(id);
+        self.all[id].turns += 1;
+        some(self.all[id].flow)
+    }
+}
+
+@no_alloc
+fn give_way() -> () {
+    mut lock = Once<Tasks>.hold();
+    if lock.lend(fn(mut t) => t.next()) is some(f) { lock = f.switch(lock); }
+}
+
+fn add_task(own f: fn(own Held<Tasks>) -> Never) -> () {
+    mut lock = Once<Tasks>.hold();
+    val flow = Flow<Tasks>.add(lock, f);
+    lock.lend(fn(mut t) { t.ready.add(t.all.add(Task { flow, turns: 0 })); });
+}
+
+fn end_task() -> Never {
+    mut lock = Once<Tasks>.hold();
+    val next = lock.lend(fn(mut t) {
+        if t.now is some(me) { _ = t.all.remove(me); }
+        t.now = none;
+        t.done += 1;
+        t.next()
+    });
+    (next ?? panic("nobody is ready")).finish(lock)
+}
+
+// ---- A pretended disk -----------------------------------------------------------
+
+struct Disk {}
+impl Dma for Disk {
+    type Of = Processor;
+}
+
+struct Job { address: UInt, id: Id<Work<Disk>>, sector: UInt }
+
+/// What the disk was told to read, the next one first.
+struct Jobs { waiting: Table<Job, 8>, order: Queue<Job, 8> }
+impl Single for Jobs {}
+
+fn read_sector(sector: UInt) -> Transfer<Disk> {
+    val page = Frame<Processor>.new() ?? panic("no page");
+    // Safety: the disk writes to this page only, and then confirms.
+    @system {
+        Transfer<Disk>.start(page, fn(address, id) {
+            Once<Jobs>.lend(fn(mut j) { j.order.add(j.waiting.add(Job { address, id, sector })); });
+        })
+    }
+}
+
+/// What the disk does by itself: it fills one page.
+fn disk_works() -> () {
+    val job = Once<Jobs>.lend(fn(mut j) {
+        val id = j.order.take() ?? { return none; };
+        j.waiting.remove(id)
+    })
+        ?? { return; };
+    // Safety: the page belongs to the disk until `confirm`.
+    @system {
+        sys.write_at<UInt>(WINDOW + job.address, job.sector * 3);
+        confirm<Disk>(job.id);
+    }
+}
+
+// ---- Interrupts ------------------------------------------------------------------
+
+struct Idt { all: [UInt; 512] }
+struct Gdt { all: [UInt; 3] }
+
+fn set(n: Int, entry: UInt) -> () {
+    // Safety: `n` is below 256, and the table isn't in use yet.
+    @system {
+        val table: sys.PtrMut<UInt> = sys.PtrMut.at(sys.static_of<Idt>(align: 4096));
+        val low = entry % 65536 + (8 << 16) + (0x8E00 << 32) + (((entry >> 16) % 65536) << 48);
+        table.offset(n * 2).write(low);
+        table.offset(n * 2 + 1).write(entry >> 32);
+    }
+}
+
+@interrupt
+fn on_timer(at: sys.Interrupted) -> () {
+    _ = at;
+    // Safety: 0x20 is the interrupt controller.
+    @system { sys.port_write<UInt8>(0x20, 0x20); }
+    Once<Tasks>.lend(fn(mut t) { t.ticks += 1; });
+    disk_works();
+    give_way();
+}
+
+/// Safety: it is called once, and first.
+@system
+fn start() -> () {
+    // Safety: the loader's tables are at their physical addresses. The kernel
+    // keeps its own in the upper half. The ports are those of a PC.
+    @system {
+        val root = sys.PtrMut<UInt>.at(sys.read_control(3));
+        root.offset(256).write(root.read());
+        val gdt = sys.static_of<Gdt>(align: 8);
+        sys.write_at<[UInt; 3]>(gdt, [0, 0x00AF_9A00_0000_FFFF, 0x00CF_9200_0000_FFFF]);
+        sys.load_gdt(sys.Ptr.at(gdt), 24);
+        sys.load_segments(8, 16);
+        set(32, sys.interrupt_entry(on_timer));
+        sys.load_idt(sys.Ptr.at(sys.static_of<Idt>(align: 4096)), 4096);
+        sys.write_msr(0xC000_0080, sys.read_msr(0xC000_0080) | 0x800);
+        start_frames<Processor>(WINDOW);
+        add_frames<Processor>(0x100_0000, count: 200);
+        Once<Serial>.start(Serial { data: Port8.at(0x3F8), state: Port8.at(0x3FD) });
+        Once<Transfers<Disk>>.start(Transfers<Disk>.new());
+        Once<Jobs>.start(Jobs { waiting: Table<Job, 8>.new(), order: Queue<Job, 8>.new() });
+        Once<Tasks>.start(Tasks {
+            all: Table<Task, 8>.new(),
+            ready: Queue<Task, 8>.new(),
+            now: none,
+            done: 0,
+            ticks: 0,
+        });
+        val setup: [(Int, Int); 13] = [
+            (0x20, 0x11),
+            (0xA0, 0x11),
+            (0x21, 0x20),
+            (0xA1, 0x28),
+            (0x21, 4),
+            (0xA1, 2),
+            (0x21, 1),
+            (0xA1, 1),
+            (0x21, 0xFE),
+            (0xA1, 0xFF),
+            (0x43, 0x34),
+            (0x40, 0x80),
+            (0x40, 0),
+        ];
+        for (port, x) in setup { sys.port_write<UInt8>(UInt16(port), UInt8(x)); }
+        sys.interrupts_on();
+    }
+}
+
+// ---- What the tasks do -----------------------------------------------------------
+
+/// Reads 20 pages from the disk, and leaves every fourth one.
+fn reads(own lock: Held<Tasks>) -> Never {
+    { val gone = lock; }
+    mut sum: UInt = 0;
+    for sector in 1..=20 {
+        mut waits = read_sector(UInt(sector));
+        if sector % 4 == 0 { continue; }
+        loop {
+            match waits.finish() {
+                ok(mut page) => {
+                    sum += page.lend(fn(mut all) => all[0]);
+                    break;
+                }
+                err(again) => waits = again,
+            }
+            give_way();
+        }
+    }
+    say(if sum == 3 * (210 - 60) { "the disk: right" } else { "the disk: wrong" });
+    end_task()
+}
+
+/// Maps pages, and takes them away again. The page itself is looked at through
+/// its owner, because the other task has the same addresses.
+fn maps(own lock: Held<Tasks>) -> Never {
+    { val gone = lock; }
+    mut right = true;
+    {
+        mut space = Space<Processor>.new() ?? panic("no page");
+        for round in 1..=300 {
+            for i in 0..4 {
+                mut page = Frame<Processor>.new() ?? panic("no page");
+                page.lend(fn(mut all) { all[511] = UInt(round * 4 + i); });
+                space.map(
+                    AT + UInt(i) * PAGE,
+                    page,
+                    Rights { write: true, run: false },
+                ) catch panic("not mapped");
+            }
+            for i in 0..4 {
+                mut page = space.unmap(AT + UInt(i) * PAGE) ?? panic("not there");
+                if page.lend(fn(mut all) => all[511]) != UInt(round * 4 + i) { right = false; }
+            }
+        }
+    }
+    say(if right { "the pages: right" } else { "the pages: wrong" });
+    end_task()
+}
+
+fn main() -> Never {
+    // Safety: it is the first call.
+    @system { start(); }
+    {
+        mut lock = Once<Tasks>.hold();
+        val me = Flow<Tasks>.running(lock);
+        lock.lend(fn(mut t) { t.now = some(t.all.add(Task { flow: me, turns: 1 })); });
+    }
+    add_task(reads);
+    add_task(maps);
+    while Once<Tasks>.lend(fn(mut t) => t.done) < 2 { give_way(); }
+    // The disk still has the pages that nobody waited for.
+    while Transfers<Disk>.running() > 0 {}
+    say(if free_frames<Processor>() == 200 { "all pages are free" } else { "pages are lost" });
+    say(
+        if Once<Tasks>.lend(fn(mut t) => t.ticks) >= 20 {
+            "interrupted often"
+        } else {
+            "too few interrupts"
+        },
+    );
+    end(0)
+}

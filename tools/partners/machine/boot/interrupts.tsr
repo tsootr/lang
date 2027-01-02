@@ -1,0 +1,135 @@
+import std/sys;
+
+/// The start values: only a few interrupts, a page fault that is reported, and
+/// one whose instruction is skipped.
+val SHORT: UInt = 3;
+val FAULTS: UInt = 1;
+val SKIPS: UInt = 2;
+
+struct Idt { all: [UInt; 512] }
+struct Ticks { n: UInt }
+
+fn number(n: UInt) -> () {
+    mut div: UInt = 10_000_000_000_000_000_000;
+    while div > 1 && n / div == 0 { div /= 10; }
+    while div > 0 {
+        send(Byte(48 + n / div % 10));
+        div /= 10;
+    }
+    send(10);
+}
+
+fn ticks() -> UInt {
+    // Safety: every access is atomic.
+    @system { sys.atomic_load<UInt>(sys.static_of<Ticks>()) }
+}
+
+@interrupt
+fn on_timer(at: sys.Interrupted) -> () {
+    _ = at;
+    // Uses floats and whole numbers, which the interrupted code uses too.
+    mut x = 1.5;
+    for i in 0..5 { x = x * 1.25 + Float(i); }
+    // Safety: every access is atomic; 0x20 is the interrupt controller.
+    @system {
+        if x > 1.0 { _ = sys.atomic_add<UInt>(sys.static_of<Ticks>(), 1); }
+        sys.port_write<UInt8>(0x20, 0x20);
+    }
+}
+
+@interrupt
+fn on_page_fault(at: sys.Interrupted, code: UInt) -> () {
+    _ = at;
+    if sys.start_value() == SKIPS {
+        line("skipping it");
+        // Safety: the read has three bytes, or seven with an offset of 32 bits.
+        @system { at.go_on_with(sys.Interrupted { address: at.address + size(at.address), ..at }); }
+        return;
+    }
+    line("fault at, code:");
+    // Safety: register 2 has the address.
+    number(@system { sys.read_control(2) });
+    number(code);
+    deeper()
+}
+
+fn deeper() -> () {
+    defer line("a defer that doesn't run");
+    panic("page fault");
+}
+
+fn set(n: Int, entry: UInt) -> () {
+    // Safety: `n` is below 256, and the table isn't in use yet.
+    @system {
+        val table: sys.PtrMut<UInt> = sys.PtrMut.at(sys.static_of<Idt>(align: 4096));
+        val low = entry % 65536 + (8 << 16) + (0x8E00 << 32) + (((entry >> 16) % 65536) << 48);
+        table.offset(n * 2).write(low);
+        table.offset(n * 2 + 1).write(entry >> 32);
+    }
+}
+
+fn poke(at: UInt) -> UInt {
+    // Safety: none; it is a mistake on purpose.
+    @system { sys.PtrMut<UInt>.at(at).volatile_read() }
+}
+
+fn work(rounds: Int) -> Float {
+    mut x = 0.0;
+    mut n: UInt = 7;
+    for i in 0..rounds {
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        x = x * 0.5 + Float(Int(n >> 40)) / 3.0 + Float(i);
+    }
+    x + Float(Int(n >> 40))
+}
+
+fn main() -> Never {
+    val start = sys.start_value();
+    val expected = work(20000);
+    set(14, sys.interrupt_entry(on_page_fault));
+    set(32, sys.interrupt_entry(on_timer));
+    // Safety: the table is complete, and the ports are those of the interrupt
+    // controller and the timer of a PC.
+    @system {
+        sys.load_idt(sys.Ptr.at(sys.static_of<Idt>(align: 4096)), 4096);
+        val setup: [(Int, Int); 13] = [
+            (0x20, 0x11),
+            (0xA0, 0x11),
+            (0x21, 0x20),
+            (0xA1, 0x28),
+            (0x21, 4),
+            (0xA1, 2),
+            (0x21, 1),
+            (0xA1, 1),
+            (0x21, 0xFE),
+            (0xA1, 0xFF),
+            (0x43, 0x34),
+            (0x40, 0x80),
+            (0x40, 0),
+        ];
+        for (port, x) in setup { sys.port_write<UInt8>(UInt16(port), UInt8(x)); }
+        sys.interrupts_on();
+    }
+    mut wrong = 0;
+    val enough: UInt = if start == SHORT { 3 } else { 2000 };
+    while ticks() < enough { if work(20000) != expected { wrong += 1; } }
+    line("wrong results:");
+    number(UInt(wrong));
+    val before = ticks();
+    // Safety: the table is ready.
+    @system { sys.wait_for_interrupt(); }
+    line(if ticks() > before { "woke up" } else { "no tick" });
+    line(if sys.interrupts_off() { "were on" } else { "were off" });
+    line(if sys.interrupts_off() { "were on" } else { "were off" });
+    if start == FAULTS { number(poke(0x1_2345_6789_000)); }
+    // What a skipped read leaves behind depends on the compiler.
+    if start == SKIPS { _ = poke(0x1_2345_6789_000); }
+    line("end");
+    end(0)
+}
+
+/// How many bytes the read at this address has. The third one says it.
+fn size(at: UInt) -> UInt {
+    // Safety: this is code of the program.
+    @system { if sys.Ptr<Byte>.at(at + 2).read() < 0x80 { 3 } else { 7 } }
+}
