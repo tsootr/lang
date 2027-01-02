@@ -32,7 +32,7 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 In a web service, a malformed id in an address is a mistake of the client:
 
 ```tsootr
-import std/http.{BadRequest, Request, Router, TestClient};
+import std/net/http.{BadRequest, Request, Router, TestClient};
 
 fn show_order(req: Request) -> Str fails BadRequest {
     val id = Uuid.parse(try req.param("id")) catch {

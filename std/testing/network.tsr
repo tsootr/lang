@@ -1,18 +1,11 @@
 //! A network in memory (`https://github.com/tsootr/lang/blob/main/docs/std/net.md`, testing).
 
-import std/http.{Headers, Method, read_request, rendered, Response, route_of};
 import std/io.{IoError, Write};
-import std/net.{
-    IpAddr,
-    ListenerHandle,
-    NetError,
-    SocketAddr,
-    StreamHandle,
-    TcpListener,
-    TcpStream,
-    UdpHandle,
-    UdpSocket,
-};
+import std/net.{ListenerHandle, NetError, StreamHandle, UdpHandle};
+import std/net/dns.{Record};
+import std/net/http.{Headers, Method, read_request, rendered, Response, route_of};
+import std/net/ip.{IpAddr, SocketAddr};
+import std/net/tcp.{TcpStream};
 import std/sync.{Mutex};
 
 /// A network without any computer at first. A copy is the same network.
@@ -43,8 +36,10 @@ struct Hosts {
     /// The addresses of the names that somebody mentioned.
     names: Map<Str, IpAddr>,
     failing: Map<Str, NetError>,
+    /// The entries of `dns`, each with its kind.
+    entries: Map<Str, List<(UInt16, Bytes)>>,
     /// Who waits for connections. The address `::` stands for every host.
-    listening: Map<SocketAddr, SyncSharedPtr<Sender<TcpStream>>>,
+    listening: Map<SocketAddr, SyncSharedPtr<Sender<StreamHandle>>>,
     serving: Map<SocketAddr, SyncSharedPtr<Handler>>,
     /// Who waits for datagrams.
     sockets: Map<SocketAddr, SyncSharedPtr<Sender<(Bytes, SocketAddr)>>>,
@@ -64,6 +59,7 @@ impl FakeNet {
         val state = Hosts {
             names: ["localhost": IpAddr.v4(127, 0, 0, 1)],
             failing: [:],
+            entries: [:],
             listening: [:],
             serving: [:],
             sockets: [:],
@@ -111,6 +107,13 @@ impl FakeNet {
     /// Connections to `host` fail with `e`, and so does finding its address.
     fn fail(own self, host: Str, e: NetError) -> FakeNet {
         self.state.lock(fn(mut s) => { discard(s.failing.insert(host.to_lower(), e.copy())); });
+        self
+    }
+
+    /// Entries for `name`, which `std/net/dns` finds.
+    fn dns(own self, name: Str, records: List<Record>) -> FakeNet {
+        val all = records.map(fn(r) => r.written());
+        self.state.lock(fn(mut s) => { discard(s.entries.insert(name.to_lower(), all.copy())); });
         self
     }
 
@@ -196,9 +199,9 @@ impl Copy for FakeNet {
 }
 
 impl Net for FakeNet {
-    fn listen(self, addr: Str) -> TcpListener fails NetError {
+    fn listen(self, addr: Str) -> ListenerHandle fails NetError {
         val wanted = try self.place(addr, true);
-        val (to, from) = channel<TcpStream>(capacity: ROOM);
+        val (to, from) = channel<StreamHandle>(capacity: ROOM);
         val sender = SyncSharedPtr.new(to);
         val at = try self.state.lock(fn(mut s) {
             val here = s.with_port(wanted);
@@ -208,19 +211,19 @@ impl Net for FakeNet {
             discard(s.listening.insert(here, sender));
             here
         });
-        TcpListener.over(FakeListener { net: self.copy(), at, from })
+        FakeListener { net: self.copy(), at, from }
     }
 
-    fn connect(self, addr: Str) -> TcpStream fails NetError {
+    fn connect(self, addr: Str) -> StreamHandle fails NetError {
         val to = try self.place(addr, false);
         val from = self.state.lock(fn(mut s) => s.with_port(SocketAddr.new(HERE, 0)));
         if self.state.lock(fn(mut s) => entry(s.serving, to)) is some(handler) {
-            return TcpStream.over(Served {
+            return Served {
                 handler,
                 sent: Mutex.new(Sent { data: b"", ended: false, answer: none }),
                 here: from,
                 there: to,
-            });
+            };
         }
         val listener = self.state.lock(fn(mut s) => entry(s.listening, to))
             ?? fail .Refused(addr: addr.copy());
@@ -235,18 +238,11 @@ impl Net for FakeNet {
             here: to,
             there: from,
         };
-        listener.send(TcpStream.over(theirs)) catch { _ => fail .Refused(addr: addr.copy()) };
-        TcpStream.over(End {
-            ends: ours,
-            to: a_to,
-            from: a_from,
-            rest: Mutex.new(b""),
-            here: from,
-            there: to,
-        })
+        listener.send(theirs) catch { _ => fail .Refused(addr: addr.copy()) };
+        End { ends: ours, to: a_to, from: a_from, rest: Mutex.new(b""), here: from, there: to }
     }
 
-    fn bind_udp(self, addr: Str) -> UdpSocket fails NetError {
+    fn bind_udp(self, addr: Str) -> UdpHandle fails NetError {
         val wanted = try self.place(addr, true);
         val (to, from) = channel<(Bytes, SocketAddr)>(capacity: ROOM);
         val sender = SyncSharedPtr.new(to);
@@ -256,17 +252,26 @@ impl Net for FakeNet {
             discard(s.sockets.insert(here, sender));
             here
         });
-        UdpSocket.over(FakeSocket { net: self.copy(), at, from })
+        FakeSocket { net: self.copy(), at, from }
     }
 
     fn lookup(self, host: Str) -> List<IpAddr> fails NetError => [try self.find(host, false)];
+
+    fn records(self, name: Str, kind: UInt16) -> List<Bytes> fails NetError {
+        val plain = name.to_lower();
+        try self.state.lock(fn(mut s) {
+            if s.failing[plain] is some(e) { fail e.copy(); }
+            val all = s.entries.get(plain) ?? [];
+            all.filter(fn((of, _)) => of == kind).map(fn((_, b)) => b.copy())
+        })
+    }
 }
 
 /// Waits for connections in memory.
-struct FakeListener { net: FakeNet, at: SocketAddr, from: Receiver<TcpStream> }
+struct FakeListener { net: FakeNet, at: SocketAddr, from: Receiver<StreamHandle> }
 
 impl ListenerHandle for FakeListener {
-    fn accept(self) -> TcpStream fails NetError {
+    fn accept(self) -> StreamHandle fails NetError {
         self.from.recv() ?? fail .Other(detail: "the listener is closed")
     }
 

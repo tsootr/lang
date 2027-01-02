@@ -199,7 +199,7 @@ Returns the cached value if present. Otherwise it calls `compute`, stores the re
 `redis.RateLimiter.new(r: Redis) -> RateLimiter` counts requests in a sliding window, with the window and limit given by the middleware. Passed to the HTTP middleware, it makes the limit shared by every instance of the service instead of per process:
 
 ```tsootr
-import std/http.{Router};
+import std/net/http.{Router};
 
 val r = Redis.in_memory();
 val limiter = redis.RateLimiter.new(r);

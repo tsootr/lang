@@ -1,10 +1,10 @@
-# HTTP: `std/http`
+# HTTP: `std/net/http`
 
 An HTTP server with a router and middleware, real-time connections ([Server-Sent Events](#server-sent-events) and [WebSockets](#websockets)), an HTTP client, and a test client. HTTP/1.1 and HTTP/2 are supported (HTTP/3 behind the `http3` feature), with TLS through [tls](tls.md).
 
 ```tsootr
-import std/http;
-import std/http.{Server, Router, Request, Response, Status, Next, Client, TestClient};
+import std/net/http;
+import std/net/http.{Server, Router, Request, Response, Status, Next, Client, TestClient};
 ```
 
 The examples on this page use the types of [fixtures/http.tsr](fixtures/http.tsr): a `Todos` capability with an in-memory implementation `MemTodos`, an `ApiError` type, and the chat and order types of the later sections.
@@ -183,7 +183,7 @@ An error that a handler fails with becomes an `application/problem+json` body (R
 2. `request_id` is in the answer to an error with a status of `500` or above, and to a panic. The server writes the same id to its log, next to the error. It is the header `X-Request-Id` of the request, if that has at most 128 letters, digits, `-`, `_` and `.` of ASCII. Otherwise it is new: 32 random hexadecimal digits from `Rand` in a server. A `TestClient` counts instead, so that a test gets the same ids each time: the first one is `00000000000000000000000000000001`.
 
 ```tsootr
-import std/http.{Problem, Request, Response, Router, TestClient};
+import std/net/http.{Problem, Request, Response, Router, TestClient};
 
 @derive(Error, Problem, Debug)
 variant OrderError {
@@ -394,7 +394,7 @@ The router performs the upgrade handshake. Middleware runs **before** it, so aut
 `WsReceiver` has `recv` and is iterable. `WsSender` has the `send…` methods and `close`, and it is `Copy`: several tasks can send on the same connection, and messages are never interleaved.
 
 ```tsootr fragment
-// declared in std/http
+// declared in std/net/http
 variant Message { Text(Str), Binary(Bytes) }
 ```
 
@@ -573,7 +573,7 @@ for r in net.requests() { println("{r.method} {r.url}"); }
 ## Errors
 
 ```tsootr fragment
-// declared in std/http
+// declared in std/net/http
 @derive(Error, Problem, Debug)
 variant BadRequest {
     @{ status: 400, msg: "missing path parameter {name}" }

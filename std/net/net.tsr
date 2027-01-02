@@ -1,6 +1,7 @@
 //! Networking (`https://github.com/tsootr/lang/blob/main/docs/std/net.md`).
 
-import std/io.{IoError, Read, Reader, Write, Writer};
+import std/io.{IoError};
+import std/net/ip.{IpAddr, SocketAddr};
 
 /// Why something in the network failed.
 @derive(Error, Eq, Debug, Copy)
@@ -30,23 +31,22 @@ export variant NetError {
 /// The network.
 export capability trait Net {
     /// Waits for connections at `addr`.
-    fn listen(self, addr: Str) -> TcpListener fails NetError;
+    fn listen(self, addr: Str) -> ListenerHandle fails NetError;
 
     /// Connects to `addr`.
-    fn connect(self, addr: Str) -> TcpStream fails NetError;
+    fn connect(self, addr: Str) -> StreamHandle fails NetError;
 
     /// A socket for datagrams at `addr`.
-    fn bind_udp(self, addr: Str) -> UdpSocket fails NetError;
+    fn bind_udp(self, addr: Str) -> UdpHandle fails NetError;
 
     /// The addresses of a host, at least one.
     fn lookup(self, host: Str) -> List<IpAddr> fails NetError;
+
+    /// The entries of one kind that DNS has for a name (RFC 1035). Names in them are complete.
+    fn records(self, name: Str, kind: UInt16) -> List<Bytes> fails NetError => [];
 }
 
-/// The addresses of a host, at least one.
-export fn lookup(host: Str) -> List<IpAddr> fails NetError with Net => try Net.lookup(host);
-
-/// One end of a connection. An implementation of `Net` has its own, which it
-/// gives to `TcpStream.over`.
+/// One end of a connection. An implementation of `Net` has its own.
 export trait StreamHandle: Send {
     /// Up to `max` of the next bytes, as soon as there are any; none at the
     /// end.
@@ -73,15 +73,15 @@ export trait StreamHandle: Send {
     fn is_secure(self) -> Bool => false;
 }
 
-/// What waits for connections, for `TcpListener.over`.
+/// What waits for connections.
 export trait ListenerHandle: Send {
     /// The next connection.
-    fn accept(self) -> TcpStream fails NetError;
+    fn accept(self) -> StreamHandle fails NetError;
 
     fn local_addr(self) -> SocketAddr;
 }
 
-/// What sends and receives datagrams, for `UdpSocket.over`.
+/// What sends and receives datagrams.
 export trait UdpHandle: Send {
     fn send_to(self, data: Bytes, to: SocketAddr) -> () fails NetError;
 
@@ -89,162 +89,4 @@ export trait UdpHandle: Send {
     fn recv_from(self) -> (Bytes, SocketAddr) fails NetError;
 
     fn local_addr(self) -> SocketAddr;
-}
-
-/// Waits for connections.
-export opaque struct TcpListener { inner: ListenerHandle }
-
-impl TcpListener {
-    /// Listens on `addr`, such as `":8080"`.
-    fn bind(addr: Str) -> TcpListener fails NetError with Net => try Net.listen(addr);
-
-    /// The listener behind `h`.
-    fn over<H: ListenerHandle>(own h: H) -> TcpListener => TcpListener { inner: h };
-
-    /// The next connection, and the address of its other end.
-    fn accept(self) -> (TcpStream, SocketAddr) fails NetError {
-        val conn = try self.inner.accept();
-        val peer = conn.peer_addr();
-        (conn, peer)
-    }
-
-    /// The address on which it listens.
-    fn local_addr(self) -> SocketAddr => self.inner.local_addr();
-}
-
-/// A connection.
-export opaque struct TcpStream { conn: SyncSharedPtr<StreamHandle> }
-
-impl TcpStream {
-    /// Connects to `addr`, such as `"example.com:80"`.
-    fn connect(addr: Str) -> TcpStream fails NetError with Net => try Net.connect(addr);
-
-    /// Connects to `addr`, but gives up after `d`.
-    fn connect_timeout(addr: Str, d: Duration) -> TcpStream
-        fails NetError, TimedOut
-        with  Net, Clock
-    {
-        try timeout(d) { try Net.connect(addr) }
-    }
-
-    /// The connection behind `h`.
-    fn over<H: StreamHandle>(own h: H) -> TcpStream => TcpStream { conn: SyncSharedPtr.new(h) };
-
-    /// A buffered stream that reads from the connection.
-    fn reader(mut self) -> Reader => Reader.new(TcpReader { conn: self.conn });
-
-    /// A buffered stream that writes to the connection.
-    fn writer(mut self) -> Writer<TcpWriter> {
-        Writer.new(TcpWriter { conn: self.conn, closes: false })
-    }
-
-    /// The next bytes, as soon as there are any; none at the end. Another task
-    /// can send meanwhile.
-    helper fn receive(self, max: Int) -> Bytes fails IoError => try self.conn.read(max);
-
-    helper fn send(self, data: Bytes) -> () fails IoError {
-        try self.conn.write(data);
-    }
-
-    helper fn stop_reading(self) -> () {
-        self.conn.stop_reading();
-    }
-
-    helper fn is_secure(self) -> Bool => self.conn.is_secure();
-
-    /// The same connection.
-    helper fn shared(self) -> TcpStream => TcpStream { conn: self.conn };
-
-    /// The reading and the writing half. The writing side is closed at the
-    /// end of its half.
-    fn split(own self) -> (Reader, Writer<TcpWriter>) {
-        val to = TcpWriter { conn: self.conn, closes: true };
-        (Reader.new(TcpReader { conn: self.conn }), Writer.new(to))
-    }
-
-    /// The address of this end.
-    fn local_addr(self) -> SocketAddr => self.conn.local_addr();
-
-    /// The address of the other end.
-    fn peer_addr(self) -> SocketAddr => self.conn.peer_addr();
-
-    /// Whether small writes are sent at once.
-    fn set_nodelay(mut self, on: Bool) -> () {
-        self.conn.set_nodelay(on);
-    }
-
-    /// Closes the writing side.
-    fn shutdown(mut self) -> () {
-        self.conn.shutdown();
-    }
-}
-
-impl Read for TcpStream {
-    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
-        val data = try self.conn.read(max);
-        buf.write(data);
-        data.len()
-    }
-}
-
-impl Write for TcpStream {
-    fn write(mut self, data: Bytes) -> () fails IoError {
-        try self.conn.write(data);
-    }
-
-    fn flush(mut self) -> () fails IoError {}
-}
-
-/// The reading half of a connection.
-struct TcpReader { conn: SyncSharedPtr<StreamHandle> }
-
-impl Read for TcpReader {
-    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
-        val data = try self.conn.read(max);
-        buf.write(data);
-        data.len()
-    }
-}
-
-/// The writing half of a connection.
-export opaque struct TcpWriter {
-    conn: SyncSharedPtr<StreamHandle>,
-    /// Its end closes the writing side.
-    closes: Bool,
-}
-
-impl Write for TcpWriter {
-    fn write(mut self, data: Bytes) -> () fails IoError {
-        try self.conn.write(data);
-    }
-
-    fn flush(mut self) -> () fails IoError {}
-}
-
-impl Drop for TcpWriter {
-    fn drop(mut self) -> () {
-        if self.closes { self.conn.shutdown(); }
-    }
-}
-
-/// Sends and receives datagrams.
-export opaque struct UdpSocket { inner: UdpHandle }
-
-impl UdpSocket {
-    /// A socket on `addr`, such as `":53"`.
-    fn bind(addr: Str) -> UdpSocket fails NetError with Net => try Net.bind_udp(addr);
-
-    /// The socket behind `h`.
-    fn over<H: UdpHandle>(own h: H) -> UdpSocket => UdpSocket { inner: h };
-
-    /// Sends one datagram. It may get lost.
-    fn send_to(self, data: Bytes, to: SocketAddr) -> () fails NetError {
-        try self.inner.send_to(data, to);
-    }
-
-    /// The next datagram and its sender.
-    fn recv_from(self) -> (Bytes, SocketAddr) fails NetError => try self.inner.recv_from();
-
-    /// The address on which it receives.
-    fn local_addr(self) -> SocketAddr => self.inner.local_addr();
 }

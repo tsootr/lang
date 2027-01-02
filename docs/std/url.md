@@ -120,7 +120,7 @@ Every function here is pure, so tests call them directly. A property test checks
 ## See also
 
 - [http](http.md#http-client) for requests, and [html](html.md#urls-url) for links in pages.
-- [net](net.md#addresses-and-dns) for IP addresses and the lookup of names.
+- [ip](ip.md) for IP addresses, and [dns](dns.md) for the lookup of names.
 - [encoding](encoding.md) for base64 in an address: `base64.url_encode`.
 
 ## Design rationale

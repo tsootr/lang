@@ -339,7 +339,7 @@ impl Processor for HostProcessor {
 A sink that posts errors to a chat room through a webhook URL. It uses `Net`, so its `impl` says `with Net` and creating a `ChatSink` needs `Net`. It is added with `level: .Error`, so it never sees lower levels:
 
 ```tsootr no_run
-import std/http;
+import std/net/http;
 
 struct ChatSink { url: Str }
 
@@ -459,7 +459,7 @@ A `FileSink` under `MemFs` and `FakeClock` writes exact, repeatable files; [exam
 ## Design rationale
 
 - **Three stages with one job each.** Processors decide *what* a record contains, formatters decide *how it looks*, sinks decide *where it goes*. Each can be replaced without touching the others: the same JSON formatter serves a file and a socket, and the same file sink can write JSON or lines. This split comes from Monolog (PHP), whose handlers, formatters and processors match sinks, formatters and processors here.
-- **"Sink" rather than "handler".** `std/http` already has `Handler` for request handlers, and a program that imports both modules would have two unrelated types with the same name.
+- **"Sink" rather than "handler".** `std/net/http` already has `Handler` for request handlers, and a program that imports both modules would have two unrelated types with the same name.
 - **Every sink gets every record.** Monolog lets a handler stop a record from reaching the handlers after it ("bubbling"), which makes the order of handlers part of the configuration and makes it hard to see where a record ends up. Here each sink states what it wants (a minimum level and a filter), and the order of sinks never matters.
 - **Logging can't fail.** If `log.error` could fail, every function that logs would need `fails`, and a full disk would turn into errors in unrelated code. A lost log line is reported and counted, never thrown at the caller.
 - **Formatters are pure.** A formatter that can't do I/O can be tested with one call, can't block, and gives the same output for the same record, which keeps file contents predictable. Anything that needs I/O (looking up a host name, an HTTP call) belongs in a processor or a sink, which do have capabilities.

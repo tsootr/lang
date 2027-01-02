@@ -10,6 +10,17 @@ What changed in the language, the standard library and the compiler, for each [v
 - An implementation of `ChildHandle` also needs `try_wait` and `signal`, and one of `FileHandle` needs `seek` and `set_len`. One of `Env` needs `hostname`, and one of `Process` needs `pid` and `cpus`.
 - `{t:?}` writes a `Time` as `2026-03-01T09:00:00Z`, and not with the fields of the struct. Snapshots that contain one change.
 - `Hasher.fixed()` gives other results than before, because a `Hasher` computes SipHash-1-3 now. From this version on, they stay the same.
+- `std/http` is [std/net/http](docs/std/http.md) now, and [std/net](docs/std/net.md) is divided into modules. Nothing but the imports changes, and the error for an old name says the new one:
+
+  | Before | Now |
+  |---|---|
+  | `import std/http;` | `import std/net/http;` |
+  | `import std/http.{Router, Server};` | `import std/net/http.{Router, Server};` |
+  | `TcpListener`, `TcpStream`, `TcpWriter` of `std/net` | `std/net/tcp` |
+  | `UdpSocket` of `std/net` | `std/net/udp` |
+  | `IpAddr`, `IpNet`, `SocketAddr`, `AddrParseError` of `std/net` | `std/net/ip` |
+  | `net.lookup(host)` | `dns.lookup(host)` of `std/net/dns` |
+- In an implementation of `Net`, `listen`, `connect` and `bind_udp` return a `ListenerHandle`, a `StreamHandle` and a `UdpHandle`, and so does `ListenerHandle.accept`. `TcpListener.over` and the others aren't needed there any more.
 
 ### Security
 
@@ -28,6 +39,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - [std/sync](docs/std/sync.md) has `RwLock`, `Semaphore`, `Once`, `Lazy`, `WorkQueue` and `broadcast`. The documents had `broadcast` in `channel`, and a function `spawn_blocking`: functions of C with `@blocking` do its work ([R2522](docs/rules/R2522.md)).
 - [std/encoding](docs/std/encoding.md) has `base64`, `hex`, `base32`, `base58`, `base85` and `pem`, each in a module of its own. They read only what they would write.
 - <code>url"…"</code> and `Url` of the new module [std/net/url](docs/std/url.md): a value in an address is always encoded, `Url.parse` accepts only the schemes that it is given, and a password is never shown. The documents had them in `std/encoding`.
+- [std/net/dns](docs/std/dns.md) finds more than addresses: mail servers (`mx`), texts (`txt`), services (`srv`), aliases (`cname`) and the names of an address (`reverse`). `FakeNet.dns` gives a test such entries.
 - [std/hash](docs/std/hash.md) has `xxh3`, `xxh3_128`, `siphash`, `fnv1a`, `crc32` and `crc32c`, also for data that comes in parts, and `hash.of` for values.
 - The integers have the rest of the methods of [std/math](docs/std/math.md#integers): `to_be_bytes`, `to_le_bytes` and back, `mul_wide`, `swap_bytes`, `reverse_bits`, `count_zeros`, `isqrt`, `ilog2`, `ilog10`, `next_power_of_two`, `unsigned_abs`, `wrapping_neg` and `wrapping_shl`. Counting bits is much faster.
 - [std/math](docs/std/math.md) has `Decimal` for money and other exact numbers with a fraction, `BigInt` for whole numbers of any size, the rounding modes (`Rounding`, `Float.round_with`) and constants such as `math.PI`. JSON and TOML keep every digit of them.

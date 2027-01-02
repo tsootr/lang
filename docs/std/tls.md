@@ -1,13 +1,13 @@
-# Encrypted connections: `std/tls`
+# Encrypted connections: `std/net/tls`
 
 TLS 1.2 and 1.3 for clients and servers, implemented in Tsootr: no system library is needed. HTTPS in [http](http.md) and encrypted database connections in [sql](sql.md) use it automatically; use this module directly for custom protocols or certificate settings.
 
 ```tsootr
-import std/tls.{ClientConfig, ServerConfig, Certificate, PrivateKey, TlsStream};
+import std/net/tls.{ClientConfig, ServerConfig, Certificate, PrivateKey, TlsStream};
 ```
 
 ```tsootr no_run
-import std/http;
+import std/net/http;
 
 // An HTTPS server with a certificate from files
 val cfg = try ServerConfig.from_pem_files(cert: "tls/cert.pem", key: "tls/key.pem");
@@ -46,12 +46,12 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 
 ## `TlsStream`
 
-Returned by `TcpStream.upgrade_tls` ([net](net.md)) and `TlsListener.accept`. It has the same `reader()` / `writer()` as a `TcpStream`, plus `fn peer_certificates(self) -> List<Certificate>` and `fn alpn(self) -> Option<Str>`.
+`TlsStream.connect(own conn: TcpStream, cfg: ClientConfig, host: Str) -> TlsStream fails TlsError` encrypts an open connection ([tcp](tcp.md)). A server gets one from `TlsListener.accept`. It has the same `reader()` / `writer()` as a `TcpStream`, plus `fn peer_certificates(self) -> List<Certificate>` and `fn alpn(self) -> Option<Str>`.
 
 ## Errors
 
 ```tsootr fragment
-// declared in std/tls
+// declared in std/net/tls
 @derive(Error, Debug)
 variant TlsError {
     @{ msg: "certificate for {host} is not trusted: {reason}" }
@@ -74,7 +74,7 @@ Tests of HTTPS clients use `FakeNet` ([net](net.md#testing)), which answers at t
 
 ## See also
 
-- [net](net.md) for `TcpStream.upgrade_tls`.
+- [tcp](tcp.md) for the connections below it.
 - [http](http.md) and [sql](sql.md), which use TLS automatically.
 - [crypto](crypto.md) for keys and signatures.
 

@@ -1,0 +1,145 @@
+//! Connections over TCP (`https://github.com/tsootr/lang/blob/main/docs/std/tcp.md`).
+
+import std/io.{IoError, Read, Reader, Write, Writer};
+import std/net.{ListenerHandle, NetError, StreamHandle};
+import std/net/ip.{SocketAddr};
+
+/// Waits for connections.
+export opaque struct TcpListener { inner: ListenerHandle }
+
+impl TcpListener {
+    /// Listens on `addr`, such as `":8080"`.
+    fn bind(addr: Str) -> TcpListener fails NetError with Net => TcpListener.over(
+        try Net.listen(addr),
+    );
+
+    /// The listener behind `h`.
+    fn over<H: ListenerHandle>(own h: H) -> TcpListener => TcpListener { inner: h };
+
+    /// The next connection, and the address of its other end.
+    fn accept(self) -> (TcpStream, SocketAddr) fails NetError {
+        val conn = TcpStream.over(try self.inner.accept());
+        val peer = conn.peer_addr();
+        (conn, peer)
+    }
+
+    /// The address on which it listens.
+    fn local_addr(self) -> SocketAddr => self.inner.local_addr();
+}
+
+/// A connection.
+export opaque struct TcpStream { conn: SyncSharedPtr<StreamHandle> }
+
+impl TcpStream {
+    /// Connects to `addr`, such as `"example.com:80"`.
+    fn connect(addr: Str) -> TcpStream fails NetError with Net => TcpStream.over(
+        try Net.connect(addr),
+    );
+
+    /// Connects to `addr`, but gives up after `d`.
+    fn connect_timeout(addr: Str, d: Duration) -> TcpStream
+        fails NetError, TimedOut
+        with  Net, Clock
+    {
+        try timeout(d) { try TcpStream.connect(addr) }
+    }
+
+    /// The connection behind `h`.
+    fn over<H: StreamHandle>(own h: H) -> TcpStream => TcpStream { conn: SyncSharedPtr.new(h) };
+
+    /// A buffered stream that reads from the connection.
+    fn reader(mut self) -> Reader => Reader.new(TcpReader { conn: self.conn });
+
+    /// A buffered stream that writes to the connection.
+    fn writer(mut self) -> Writer<TcpWriter> {
+        Writer.new(TcpWriter { conn: self.conn, closes: false })
+    }
+
+    /// The next bytes, as soon as there are any; none at the end. Another task
+    /// can send meanwhile.
+    helper fn receive(self, max: Int) -> Bytes fails IoError => try self.conn.read(max);
+
+    helper fn send(self, data: Bytes) -> () fails IoError {
+        try self.conn.write(data);
+    }
+
+    helper fn stop_reading(self) -> () {
+        self.conn.stop_reading();
+    }
+
+    helper fn is_secure(self) -> Bool => self.conn.is_secure();
+
+    /// The same connection.
+    helper fn shared(self) -> TcpStream => TcpStream { conn: self.conn };
+
+    /// The reading and the writing half. The writing side is closed at the
+    /// end of its half.
+    fn split(own self) -> (Reader, Writer<TcpWriter>) {
+        val to = TcpWriter { conn: self.conn, closes: true };
+        (Reader.new(TcpReader { conn: self.conn }), Writer.new(to))
+    }
+
+    /// The address of this end.
+    fn local_addr(self) -> SocketAddr => self.conn.local_addr();
+
+    /// The address of the other end.
+    fn peer_addr(self) -> SocketAddr => self.conn.peer_addr();
+
+    /// Whether small writes are sent at once.
+    fn set_nodelay(mut self, on: Bool) -> () {
+        self.conn.set_nodelay(on);
+    }
+
+    /// Closes the writing side.
+    fn shutdown(mut self) -> () {
+        self.conn.shutdown();
+    }
+}
+
+impl Read for TcpStream {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val data = try self.conn.read(max);
+        buf.write(data);
+        data.len()
+    }
+}
+
+impl Write for TcpStream {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        try self.conn.write(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+/// The reading half of a connection.
+struct TcpReader { conn: SyncSharedPtr<StreamHandle> }
+
+impl Read for TcpReader {
+    fn read(mut self, mut buf: BytesBuilder, max: Int) -> Int fails IoError {
+        val data = try self.conn.read(max);
+        buf.write(data);
+        data.len()
+    }
+}
+
+/// The writing half of a connection.
+export opaque struct TcpWriter {
+    conn: SyncSharedPtr<StreamHandle>,
+    /// Its end closes the writing side.
+    closes: Bool,
+}
+
+impl Write for TcpWriter {
+    fn write(mut self, data: Bytes) -> () fails IoError {
+        try self.conn.write(data);
+    }
+
+    fn flush(mut self) -> () fails IoError {}
+}
+
+impl Drop for TcpWriter {
+    fn drop(mut self) -> () {
+        if self.closes { self.conn.shutdown(); }
+    }
+}

@@ -1,7 +1,8 @@
 //! Finding the addresses of a host with the files of the system and with DNS
-//! (`https://github.com/tsootr/lang/blob/main/docs/std/net.md`, how names are resolved).
+//! (`https://github.com/tsootr/lang/blob/main/docs/std/dns.md).
 
-import std/io.{IoError, Read, Write};
+import std/io.{IoError};
+import std/net/ip.{IpAddr, SocketAddr};
 
 /// What `/etc/resolv.conf` says.
 export(package) struct Settings {
@@ -123,14 +124,34 @@ fn encoded(name: Str) -> Option<Bytes> {
     some(out.finish())
 }
 
-/// The addresses of one kind. A server that doesn't answer, or can't, isn't
-/// the last one that is asked.
-fn ask_for(name: Bytes, kind: Int, id: UInt16, s: Settings) -> List<IpAddr> with Net, Clock {
+/// The entries of one kind for a name; none if it has no such entry.
+export(package) fn ask_for_records(name: Str, kind: UInt16, s: Settings, random: Bytes) -> List<
+    Bytes,
+>
+    fails NetError
+    with  Net, Clock
+{
+    val question = encoded(without_dot(name)) ?? fail .BadAddr(addr: name.copy());
+    answers_for(question, kind, random.u16_be(0), s) ?? fail .DnsFailed(host: name.copy())
+}
+
+/// The addresses of one kind, or none if no server has an answer.
+fn ask_for(name: Bytes, kind: UInt16, id: UInt16, s: Settings) -> List<IpAddr> with Net, Clock {
+    val size = if kind == 1 { 4 } else { 16 };
+    val all = answers_for(name, kind, id, s) ?? return [];
+    all.filter(fn(b) => b.len() == size).map(address_of)
+}
+
+/// The entries of one kind. A server that doesn't answer, or can't, isn't
+/// the last one that is asked. `none` if all of them are like that.
+fn answers_for(name: Bytes, kind: UInt16, id: UInt16, s: Settings) -> Option<List<Bytes>>
+    with Net, Clock
+{
     mut q = BytesBuilder.new();
     // One question, and please ask other servers for the answer.
     for n in [id, 256, 1, 0, 0, 0] { q.put_u16_be(n); }
     q.write(name);
-    q.put_u16_be(UInt16(kind));
+    q.put_u16_be(kind);
     q.put_u16_be(1);
     val question = q.finish();
     for _ in 0..s.attempts {
@@ -139,16 +160,16 @@ fn ask_for(name: Bytes, kind: Int, id: UInt16, s: Settings) -> List<IpAddr> with
             // Everything is fine, or there is no such name.
             val code = answer[3] % 16;
             if code == 0 || code == 3 {
-                return addresses_in(answer, question.len(), kind) ?? continue;
+                return some(entries_in(answer, question.len(), kind) ?? continue);
             }
         }
     }
-    []
+    none
 }
 
 /// Sends a question, and waits for its answer.
 fn ask(server: SocketAddr, question: Bytes) -> Bytes fails NetError, IoError with Net {
-    val socket = try UdpSocket.bind(if server.ip().is_v4() { "0.0.0.0:0" } else { "[::]:0" });
+    val socket = try Net.bind_udp(if server.ip().is_v4() { "0.0.0.0:0" } else { "[::]:0" });
     try socket.send_to(question, server);
     loop {
         val (data, from) = try socket.recv_from();
@@ -162,15 +183,26 @@ fn ask(server: SocketAddr, question: Bytes) -> Bytes fails NetError, IoError wit
 
 /// The same over a connection.
 fn ask_again(server: SocketAddr, question: Bytes) -> Bytes fails NetError, IoError with Net {
-    mut conn = try TcpStream.connect(server.show());
+    val conn = try Net.connect(server.show());
     mut q = BytesBuilder.new();
     q.put_u16_be(UInt16(question.len()));
     q.write(question);
     try conn.write(q.finish());
-    val size = try conn.read_exact(2);
-    val data = try conn.read_exact(Int(size.u16_be(0)));
+    val size = try read_all(conn, 2);
+    val data = try read_all(conn, Int(size.u16_be(0)));
     if !is_answer(data, question) { fail NetError.Other(detail: "a wrong answer"); }
     data
+}
+
+/// The next `size` bytes.
+fn read_all(conn: StreamHandle, size: Int) -> Bytes fails IoError {
+    mut out = BytesBuilder.with_capacity(size);
+    while out.len() < size {
+        val more = try conn.read(size - out.len());
+        if more.is_empty() { fail .UnexpectedEof; }
+        out.write(more);
+    }
+    out.finish()
 }
 
 /// Whether `data` has the number and the question of `question`.
@@ -181,24 +213,60 @@ fn is_answer(data: Bytes, question: Bytes) -> Bool {
         && data.slice(12..question.len()) == question.slice(12..question.len())
 }
 
-/// The addresses in an answer, whose entries start at `start`. `none` if it
+/// The entries of one kind in an answer, which start at `start`. `none` if it
 /// ends too early.
-fn addresses_in(data: Bytes, start: Int, kind: Int) -> Option<List<IpAddr>> {
-    mut out: List<IpAddr> = [];
+fn entries_in(data: Bytes, start: Int, kind: UInt16) -> Option<List<Bytes>> {
+    mut out: List<Bytes> = [];
     mut at = start;
     for _ in 0..Int(data.u16_be(6)) {
         at = after_name(data, at) ?? return none;
         // The kind, the class, how long it is true, and the size of the rest.
-        val found = Int(data.try_u16_be(at) ?? return none);
+        val found = data.try_u16_be(at) ?? return none;
         val size = Int(data.try_u16_be(at + 8) ?? return none);
         at += 10;
         if at + size > data.len() { return none; }
-        if found == kind && size == (if kind == 1 { 4 } else { 16 }) {
-            out.push(address_of(data.slice(at..at + size)));
-        }
+        if found == kind && whole_entry(data, at, size, kind) is some(b) { out.push(b); }
         at += size;
     }
     some(out)
+}
+
+/// The content of an entry, where a name at its end is complete.
+fn whole_entry(data: Bytes, at: Int, size: Int, kind: UInt16) -> Option<Bytes> {
+    // What stands before the name: nothing for an alias, the priority of MX, three numbers of SRV.
+    val before = match kind {
+        2 | 5 | 12 => 0,
+        15 => 2,
+        33 => 6,
+        _ => return some(data.slice(at..at + size)),
+    };
+    if size <= before { return none; }
+    mut out = BytesBuilder.new();
+    out.write(data.slice(at..at + before));
+    out.write(whole_name(data, at + before) ?? return none);
+    some(out.finish())
+}
+
+/// The name at `start`, with the parts that stand somewhere else.
+fn whole_name(data: Bytes, start: Int) -> Option<Bytes> {
+    mut out = BytesBuilder.new();
+    mut at = start;
+    // A rest always stands further ahead, so this ends.
+    mut limit = start;
+    loop {
+        val size = Int(data.get(at) ?? return none);
+        if size >= 192 {
+            val rest = (size - 192) * 256 + Int(data.get(at + 1) ?? return none);
+            if rest >= limit { return none; }
+            at = rest;
+            limit = rest;
+            continue;
+        }
+        if size > 63 || at + 1 + size > data.len() || out.len() + 1 + size > 255 { return none; }
+        out.write(data.slice(at..at + 1 + size));
+        if size == 0 { return some(out.finish()); }
+        at += 1 + size;
+    }
 }
 
 /// Where the name at `start` ends.

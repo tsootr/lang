@@ -1,0 +1,156 @@
+//! Names in the network (`https://github.com/tsootr/lang/blob/main/docs/std/dns.md`).
+
+import std/net.{NetError};
+import std/net/ip.{IpAddr};
+
+/// A server that receives mail for a domain.
+@derive(Eq, Debug, Copy)
+export struct Mx { priority: Int, host: Str }
+
+/// Where a service runs.
+@derive(Eq, Debug, Copy)
+export struct Srv { priority: Int, weight: Int, port: Int, host: Str }
+
+/// An entry for `FakeNet.dns`.
+@derive(Eq, Debug, Copy)
+export variant Record { Mx(Mx), Srv(Srv), Txt(Str), Cname(Str), Ptr(Str) }
+
+// The numbers of the kinds (RFC 1035, RFC 2782).
+val CNAME: UInt16 = 5;
+val PTR: UInt16 = 12;
+val MX: UInt16 = 15;
+val TXT: UInt16 = 16;
+val SRV: UInt16 = 33;
+
+/// The addresses of a host, at least one.
+export fn lookup(host: Str) -> List<IpAddr> fails NetError with Net => try Net.lookup(host);
+
+/// The servers that receive mail for a domain, the ones to try first at the front.
+export fn mx(name: Str) -> List<Mx> fails NetError with Net {
+    mut out: List<Mx> = [];
+    for b in try Net.records(name, MX) {
+        val priority = Int(b.try_u16_be(0) ?? continue);
+        out.push(Mx { priority, host: name_in(b, 2) ?? continue });
+    }
+    out.sort_by_key(fn(m) => m.priority);
+    out
+}
+
+/// The texts of a domain.
+export fn txt(name: Str) -> List<Str> fails NetError with Net {
+    (try Net.records(name, TXT)).map(fn(b) {
+        // Parts of at most 255 bytes, each after its length, are one text.
+        mut text = BytesBuilder.with_capacity(b.len());
+        mut at = 0;
+        while at < b.len() {
+            val end = min(at + 1 + Int(b[at]), b.len());
+            text.write(b.slice(at + 1..end));
+            at = end;
+        }
+        Str.from_utf8_lossy(text.finish())
+    })
+}
+
+/// Where a service runs, sorted by priority.
+export fn srv(name: Str) -> List<Srv> fails NetError with Net {
+    mut out: List<Srv> = [];
+    for b in try Net.records(name, SRV) {
+        if b.len() < 7 { continue; }
+        out.push(Srv {
+            priority: Int(b.u16_be(0)),
+            weight: Int(b.u16_be(2)),
+            port: Int(b.u16_be(4)),
+            host: name_in(b, 6) ?? continue,
+        });
+    }
+    out.sort_by_key(fn(s) => s.priority);
+    out
+}
+
+/// The name for which this one is an alias.
+export fn cname(name: Str) -> Option<Str> fails NetError with Net {
+    for b in try Net.records(name, CNAME) { return some(name_in(b, 0) ?? continue); }
+    none
+}
+
+/// The names that the owner of an address gives it. They prove nothing.
+export fn reverse(ip: IpAddr) -> List<Str> fails NetError with Net {
+    mut out: List<Str> = [];
+    for b in try Net.records(reverse_name(ip), PTR) { out.push(name_in(b, 0) ?? continue); }
+    out
+}
+
+/// The name under which DNS has the names of an address.
+export(package) fn reverse_name(ip: IpAddr) -> Str {
+    val (high, low) = ip.words();
+    if ip.is_v4() {
+        return "{low & 255}.{low >> 8 & 255}.{low >> 16 & 255}.{low >> 24 & 255}.in-addr.arpa";
+    }
+    mut parts: List<Str> = [];
+    for word in [low, high] { for i in 0..16 { parts.push("{word >> 4 * i & 15:x}"); } }
+    "{parts.join(".")}.ip6.arpa"
+}
+
+/// The name at `start`, without a dot at the end. `none` if it has anything but visible ASCII: a
+/// name ends up in logs, and everybody can publish one.
+fn name_in(b: Bytes, start: Int) -> Option<Str> {
+    mut parts: List<Str> = [];
+    mut at = start;
+    loop {
+        val size = Int(b.get(at) ?? return none);
+        if size == 0 { return some(parts.join(".")); }
+        if at + 1 + size > b.len() { return none; }
+        val part = b.slice(at + 1..at + 1 + size);
+        if !part.iter().all(fn(c) => c > 32 && c < 127 && c != b'.') { return none; }
+        parts.push(Str.from_utf8_lossy(part));
+        at += 1 + size;
+    }
+}
+
+impl Record {
+    /// The kind, and the content as DNS has it. Panics for a name that DNS can't have.
+    helper fn written(self) -> (UInt16, Bytes) {
+        mut out = BytesBuilder.new();
+        val kind = match self {
+            .Mx(m) => {
+                out.put_u16_be(UInt16(m.priority));
+                put_name(&out, m.host);
+                MX
+            }
+            .Srv(s) => {
+                for n in [s.priority, s.weight, s.port] { out.put_u16_be(UInt16(n)); }
+                put_name(&out, s.host);
+                SRV
+            }
+            .Txt(text) => {
+                val b = text.to_bytes();
+                for at in (0..max(b.len(), 1)).step_by(255) {
+                    val part = b.slice(at..min(at + 255, b.len()));
+                    out.write_byte(Byte(part.len()));
+                    out.write(part);
+                }
+                TXT
+            }
+            .Cname(host) => {
+                put_name(&out, host);
+                CNAME
+            }
+            .Ptr(host) => {
+                put_name(&out, host);
+                PTR
+            }
+        };
+        (kind, out.finish())
+    }
+}
+
+fn put_name(mut out: BytesBuilder, name: Str) -> () {
+    if !name.is_empty() {
+        for part in name.split(".") {
+            assert(!part.is_empty() && part.len() < 64, "{name:?} isn't a name for DNS");
+            out.write_byte(Byte(part.len()));
+            out.write(part.to_bytes());
+        }
+    }
+    out.write_byte(0);
+}

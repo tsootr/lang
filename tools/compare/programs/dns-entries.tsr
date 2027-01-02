@@ -1,0 +1,99 @@
+// The entries of DNS: from `FakeNet`, and from a network that gives damaged ones.
+import std/net.{ListenerHandle, NetError, StreamHandle, UdpHandle};
+import std/net/dns;
+import std/net/dns.{Mx, Srv};
+import std/net/ip.{IpAddr};
+import std/testing.{FakeNet};
+
+/// Gives the same entries for every name.
+struct Same { entries: List<Bytes> }
+
+impl Net for Same with Stdio {
+    fn listen(self, addr: Str) -> ListenerHandle fails NetError => fail .Reset;
+    fn connect(self, addr: Str) -> StreamHandle fails NetError => fail .Reset;
+    fn bind_udp(self, addr: Str) -> UdpHandle fails NetError => fail .Reset;
+    fn lookup(self, host: Str) -> List<IpAddr> fails NetError => fail .Reset;
+    fn records(self, name: Str, kind: UInt16) -> List<Bytes> fails NetError {
+        println("asked for {name} {kind}");
+        self.entries.copy()
+    }
+}
+
+/// A network from before there was `records`.
+struct Old;
+
+impl Net for Old {
+    fn listen(self, addr: Str) -> ListenerHandle fails NetError => fail .Reset;
+    fn connect(self, addr: Str) -> StreamHandle fails NetError => fail .Reset;
+    fn bind_udp(self, addr: Str) -> UdpHandle fails NetError => fail .Reset;
+    fn lookup(self, host: Str) -> List<IpAddr> fails NetError => fail .Reset;
+}
+
+fn all(name: Str) -> () fails NetError with Net, Stdio {
+    println("{try dns.mx(name):?}");
+    println("{try dns.txt(name):?}");
+    println("{try dns.srv(name):?}");
+    println("{try dns.cname(name):?}");
+}
+
+fn main() -> () fails Error {
+    val fake = FakeNet.new()
+        .dns(
+            "Example.com",
+            [
+                .Mx(Mx { priority: 20, host: "b.example.com" }),
+                .Mx(Mx { priority: 10, host: "a.example.com" }),
+                .Mx(Mx { priority: 20, host: "c.example.com" }),
+                .Txt("v=spf1 -all"),
+                .Txt(""),
+                .Txt("é".repeat(300)),
+            ],
+        )
+        .dns(
+            "_ldap._tcp.example.com",
+            [
+                .Srv(Srv { priority: 2, weight: 5, port: 389, host: "two.example.com" }),
+                .Srv(Srv { priority: 1, weight: 0, port: 65535, host: "one.example.com" }),
+            ],
+        )
+        .dns("www.example.com", [.Cname("example.com")])
+        .dns("no-mail.example.com", [.Mx(Mx { priority: 0, host: "" })])
+        .dns("7.0.0.10.in-addr.arpa", [.Ptr("host.example.com"), .Ptr("other.example.com")])
+        .fail("down.example.com", .DnsFailed(host: "down.example.com"));
+    using Net = fake {
+        for name in [
+            "example.COM",
+            "_ldap._tcp.example.com",
+            "www.example.com",
+            "no-mail.example.com",
+            "unknown.example.com",
+        ] {
+            println("== {name}");
+            try all(name);
+        }
+        println("{try dns.reverse(IpAddr.v4(10, 0, 0, 7)):?}");
+        println("{try dns.reverse(IpAddr.v4(10, 0, 0, 8)):?}");
+        all("down.example.com") catch { e => println("{e}") };
+    }
+
+    println("== damaged");
+    val entries = [
+        b"",
+        b"\x00",
+        b"\x00\x01",
+        b"\x00\x01\x05ab",
+        b"\x00\x01\x03a\nb\x00",
+        b"\x00\x01\x03a.b\x00",
+        b"\x00\x01\x02\xC3\xA9\x00",
+        b"\x00\x01\x02ok",
+        b"\x00\x01\x02ok\x00",
+    ];
+    using Net = Same { entries } {
+        try all("x.test");
+        println("{(try dns.reverse(try IpAddr.parse("2001:db8::567:89ab"))).len()}");
+        println("{(try dns.reverse(IpAddr.v4(192, 0, 2, 255))).len()}");
+    }
+
+    println("== without entries");
+    using Net = Old { try all("x.test"); }
+}

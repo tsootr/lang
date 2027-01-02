@@ -80,7 +80,7 @@ Keep label values few and fixed (a plan name, a status code). A user id or a URL
 | `metrics.report_forever(every: Duration = 15s) -> () fails NetError with Metrics, Net, Clock` | pushes to the collector periodically; meant for a long-lived task ([13](https://github.com/tsootr/book/blob/main/13-concurrency.md#long-lived-background-tasks)) |
 
 ```tsootr no_run
-import std/http.{Server, Router};
+import std/net/http.{Server, Router};
 
 fn main() -> () fails Error {
     val prom = PromMetrics.new();

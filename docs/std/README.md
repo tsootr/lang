@@ -34,9 +34,14 @@ The goal of the standard library is that a production web service (HTTP, JSON, a
 | `std/tui` | [tui](tui.md) | `Stdio` | full-screen terminal interfaces: events, layout, widgets |
 | `std/os` | [os](os.md) | `Env`, `Rand`, `Process` | environment, arguments, randomness, signals |
 | `std/process` | [process](process.md) | `Programs` | starting other programs, <code>shell"…"</code> |
-| `std/net` | [net](net.md) | `Net` | TCP, UDP, DNS, addresses |
-| `std/tls` | [tls](tls.md) | `Net` | TLS client and server configuration |
-| `std/http` | [http](http.md) | `Net` | server, router, middleware, sessions, CSRF protection, Server-Sent Events, WebSockets, client, test client |
+| `std/net` | [net](net.md) | `Net` | the network as a capability, its errors, and networks for tests |
+| `std/net/http` | [http](http.md) | `Net` | server, router, middleware, sessions, CSRF protection, Server-Sent Events, WebSockets, client, test client |
+| `std/net/url` | [url](url.md) | | `Url`, and the `url"…"` literal that encodes its values |
+| `std/net/ip` | [ip](ip.md) | | `IpAddr`, `SocketAddr`, `IpNet` |
+| `std/net/tcp` | [tcp](tcp.md) | `Net` | `TcpListener`, `TcpStream` |
+| `std/net/udp` | [udp](udp.md) | `Net` | `UdpSocket` |
+| `std/net/dns` | [dns](dns.md) | `Net` | the addresses of a name, and its other entries |
+| `std/net/tls` | [tls](tls.md) | `Net` | TLS client and server configuration |
 | `std/json` | [json](json.md) | | encode, decode (JSON and JSON5), the `Data` derive, the `Json` value |
 | `std/toml` | [toml](toml.md) | | TOML files, with the `Data` derive |
 | `std/yaml` | [yaml](yaml.md) | | YAML documents, with the `Data` derive, safe by default |
@@ -58,7 +63,6 @@ The goal of the standard library is that a production web service (HTTP, JSON, a
 | `std/archive` | [archive](archive.md) | `Fs` (path functions) | tar and zip: create, list, extract safely |
 | `std/wire` | [wire](wire.md) | | binary messages with safe schema evolution, zero-copy views, Protocol Buffers |
 | `std/encoding` | [encoding](encoding.md) | | bytes as text: `std/encoding/base64`, `hex`, `base32`, `base58`, `base85`, `pem` |
-| `std/net/url` | [url](url.md) | | `Url`, and the `url"…"` literal that encodes its values |
 | `std/data/csv` | [csv](csv.md) | | CSV tables with typed rows (*planned*) |
 | `std/math` | [math](math.md) | | number methods, constants, rounding modes, `Decimal`, `BigInt`; `std/math/stats` |
 | `std/simd` | [simd](simd.md) | | portable vector instructions, `@multiversion` |
