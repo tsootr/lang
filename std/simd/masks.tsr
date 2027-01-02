@@ -4,24 +4,24 @@ import std/sys.{vector_bits, vector_from, vector_of_one, vector_of_two, vector_s
 
 // An operation with lanes that are true or false gives all bits of a lane, or none.
 
-/// The result of an instruction for two vectors.
+/// The result of an operation with two vectors (`operations.tsr`).
 ///
-/// Safety is no question for the caller: each code in this package is an instruction that every
-/// processor has, and lanes can have any bits.
-fn two<T: Lane, comptime N: Int>(comptime code: Int, a: [T; N], b: [T; N]) -> [T; N] {
+/// Safety is no question for the caller: lanes can have any bits, and where the processor lacks the
+/// operation, `can` has said so, and the code never runs.
+fn two<T: Lane, comptime N: Int>(comptime what: Int, a: [T; N], b: [T; N]) -> [T; N] {
     // Safety: as above.
-    @system { vector_of_two(code, part: -1, a, b) }
+    @system { vector_of_two(what, T.LANE, a, b) }
 }
 
-/// The same with a byte that says more.
-fn two_by<T: Lane, comptime N: Int>(
-    comptime code: Int,
-    comptime part: Int,
+/// The same with other lanes than those of `T`.
+fn two_as<T: Lane, comptime N: Int>(
+    comptime what: Int,
+    comptime lane: Int,
     a: [T; N],
     b: [T; N],
 ) -> [T; N] {
     // Safety: as for `two`.
-    @system { vector_of_two(code, part, a, b) }
+    @system { vector_of_two(what, lane, a, b) }
 }
 
 /// A vector whose every 8 bytes are `x`.
@@ -34,16 +34,16 @@ fn words<T: Lane, comptime N: Int>(x: UInt) -> [T; N] {
 fn signs<T: Lane, comptime N: Int>(v: [T; N]) -> UInt64 {
     // Safety: as for `two`.
     @system {
-        // There is no instruction for 16 bits. PACKSSWB makes them 8.
-        if T.SIZE == 2 { return vector_bits(T.SIGNS, T.EACH, two(0x660F63, v, v)); }
-        vector_bits(T.SIGNS, T.EACH, v)
+        // Lanes of 16 bits become 8 first.
+        if !can<T>(SIGNS) { return vector_bits(SIGNS, 1, T.EACH, two(STOP_HALF, v, v)); }
+        vector_bits(SIGNS, T.LANE, T.EACH, v)
     }
 }
 
 /// Whether the two vectors have the same bits.
 fn is_same<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> Bool {
     // Safety: as for `two`. It compares the bytes.
-    val bits = @system { vector_bits(0x660FD7, 16, two(0x660F74, a, b)) };
+    val bits = @system { vector_bits(SIGNS, 1, 16, two_as(EQUAL, 1, a, b)) };
     bits == full(T.SIZE * N)
 }
 
@@ -52,46 +52,40 @@ fn full(n: Int) -> UInt64 => if n == 64 { UInt64.MAX } else { (1 << n) - 1 };
 
 /// Where `a` and `b` are equal.
 fn equal<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> [T; N] {
-    if T.FLOAT { return compared(T.EQUAL, a, b); }
-    if T.SIZE < 8 { return two(T.EQ, a, b); }
-    // Both halves of a lane have to be equal: PCMPEQD, and PSHUFD changes the halves.
-    val half = two(0x660F76, a, b);
-    two(T.AND, half, moved(0xB1, half))
+    if can<T>(EQUAL) { return two(EQUAL, a, b); }
+    // Both halves of a lane have to be equal. 0xB1 changes the halves.
+    val half = two_as(EQUAL, AS_32, a, b);
+    two(AND, half, moved(0xB1, half))
 }
 
-/// PSHUFD: the four parts of every 16 bytes, as `order` says.
+/// The four parts of every 16 bytes, as `order` says.
 fn moved<T: Lane, comptime N: Int>(comptime order: Int, v: [T; N]) -> [T; N] {
     // Safety: as for `two`.
-    @system { vector_of_one(0x660F70, order, v) }
-}
-
-/// CMPPS or CMPPD.
-fn compared<T: Lane, comptime N: Int>(comptime how: Int, a: [T; N], b: [T; N]) -> [T; N] {
-    if T.SIZE == 4 { two_by(0x0FC2, how, a, b) } else { two_by(0x660FC2, how, a, b) }
+    @system { vector_of_one(ORDER, AS_32, order, v) }
 }
 
 /// Where `a` is less than `b`.
 fn below<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> [T; N] {
-    if T.FLOAT { return compared(T.BELOW, a, b); }
+    if T.FLOAT { return two(BELOW, a, b); }
     if T.SIGNED { return below_signed(a, b); }
     // The instructions compare as with a sign, so the highest bits change places.
     val tops = words(T.TOPS);
-    below_signed(two(T.XOR, a, tops), two(T.XOR, b, tops))
+    below_signed(two(XOR, a, tops), two(XOR, b, tops))
 }
 
 /// The same for integers with a sign.
 fn below_signed<T: Lane, comptime N: Int>(a: [T; N], b: [T; N]) -> [T; N] {
-    if T.SIZE < 8 { return two(T.GT, b, a); }
-    // The upper half is less, or it is equal and the difference is below 0: PCMPGTD, PCMPEQD and
-    // PSUBQ. The upper half of each lane knows it, and PSHUFD copies that to the lower one.
-    val is_less = two(0x660F66, b, a);
-    val rest = two(T.AND, two(0x660F76, a, b), two(0x660FFB, a, b));
-    moved(0xF5, two(T.OR, is_less, rest))
+    if can<T>(GREATER) { return two(GREATER, b, a); }
+    // The upper half is less, or it is equal and the difference is below 0.
+    // The upper half of each lane knows it, and 0xF5 copies that to the lower one.
+    val is_less = two_as(GREATER, AS_32, b, a);
+    val rest = two(AND, two_as(EQUAL, AS_32, a, b), two_as(SUB, AS_64, a, b));
+    moved(0xF5, two(OR, is_less, rest))
 }
 
 /// Lanes of `a` where `m` is true, and of `b` elsewhere.
 fn chosen<T: Lane, comptime N: Int>(m: [T; N], a: [T; N], b: [T; N]) -> [T; N] {
-    two(T.OR, two(T.AND, m, a), two(T.AND_NOT, m, b))
+    two(OR, two(AND, m, a), two(AND_NOT, m, b))
 }
 
 /// The mask of what `f` says for each lane.
@@ -121,7 +115,7 @@ impl<T: Lane, comptime N: Int> Simd<T, N> {
     fn lanes_le(self, b: Simd<T, N>) -> Mask<N> {
         if !is_fast<T, N>() { return mask_of(fn(i) => self.lanes[i].is_at_most(b.lanes[i])); }
         // For a `NAN`, neither side is less.
-        if T.FLOAT { return Mask { bits: signs(compared(T.AT_MOST, self.lanes, b.lanes)) }; }
+        if T.FLOAT { return Mask { bits: signs(two(AT_MOST, self.lanes, b.lanes)) }; }
         b.lanes_lt(self).not()
     }
 
@@ -177,18 +171,11 @@ impl<comptime N: Int> Mask<N> {
 
 /// All bits of a lane, if its own bit of the 8 bytes is set. Each lane has all those bits.
 fn wide_mask<T: Lane, comptime N: Int>(bits: [T; N]) -> [T; N] {
-    // With one lane, 0 - 1 has all bits. PSUBQ.
-    if T.SIZE == 8 { return two(0x660FFB, words(0), bits); }
+    // With one lane, 0 - 1 has all bits.
+    if T.SIZE == 8 { return two_as(SUB, AS_64, words(0), bits); }
     val own_bit = words(T.WEIGHTS);
-    val found = two(T.AND, bits, own_bit);
-    // PCMPEQB, PCMPEQW and PCMPEQD
-    if T.SIZE == 1 {
-        two(0x660F74, found, own_bit)
-    } else if T.SIZE == 2 {
-        two(0x660F75, found, own_bit)
-    } else {
-        two(0x660F76, found, own_bit)
-    }
+    val found = two(AND, bits, own_bit);
+    two_as(EQUAL, T.SIZE, found, own_bit)
 }
 
 impl<comptime N: Int> Debug for Mask<N> {
