@@ -1,0 +1,342 @@
+// Every operation with vectors against the same one with single numbers.
+import std/simd.{
+    F32x4,
+    F64x2,
+    FloatLane,
+    I16x8,
+    I32x4,
+    I8x16,
+    Lane,
+    Mask,
+    Simd,
+    U16x8,
+    U32x8,
+    U64x2,
+    U8x16,
+    U8x32,
+    WholeLane,
+};
+
+/// Numbers that look random, and are the same in each run.
+struct Numbers { state: UInt }
+
+impl Numbers {
+    fn next(mut self) -> UInt {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    /// Lanes with any bits, or with those of `all`.
+    fn lanes<T: Lane, comptime N: Int>(mut self, all: List<T>, small: Bool) -> Simd<T, N> {
+        val from = List.from_fn(N, fn(_) {
+            val n = self.next();
+            if small || n & 1 == 0 {
+                all[Int(n >> 8 & 0xFFFF) % all.len()].copy()
+            } else {
+                T.of_raw(n >> 3)
+            }
+        });
+        Simd.load(from, 0)
+    }
+}
+
+/// Checks a vector against what `f` gives for each lane.
+fn check<T: Lane, comptime N: Int>(name: Str, v: Simd<T, N>, f: fn(Int) -> T) -> () {
+    for i in 0..N {
+        val (found, wanted) = (v.lane(i), f(i));
+        if found.raw() != wanted.raw() { panic("{name}, lane {i}: {found:?}, not {wanted:?}"); }
+    }
+}
+
+fn check_mask<comptime N: Int>(name: Str, m: Mask<N>, f: fn(Int) -> Bool) -> () {
+    mut (count, first): (Int, Option<Int>) = (0, none);
+    for i in 0..N {
+        if (m.to_bits() >> i & 1 == 1) != f(i) { panic("{name}, lane {i} of {m:?}"); }
+        if f(i) {
+            count += 1;
+            first = first ?? i;
+        }
+    }
+    assert(m.count() == count && m.first_set() == first, name);
+    assert(m.any() == (count > 0) && m.all() == (count == N), name);
+    assert(m.not().count() == N - count, name);
+}
+
+/// What the vector gives, or the panic, has to be what single numbers give.
+fn check_panic<T: Lane, comptime N: Int>(
+    name: Str,
+    v: fn() -> Simd<T, N>,
+    f: fn(Int) -> T,
+) -> Bool {
+    val wanted = isolate(fn() => List.from_fn(N, fn(i) => f(i)));
+    match (isolate(fn() => v()), wanted) {
+        (ok(a), ok(b)) => {
+            check(name, a, fn(i) => b[i].copy());
+            false
+        }
+        (err(a), err(b)) => {
+            assert("{a}" == "{b}", "{name}: {a}, not {b}");
+            true
+        }
+        (ok(a), err(b)) => panic("{name}: {a:?}, and not the panic: {b}"),
+        (err(a), ok(_)) => panic("{name}: a panic that is wrong: {a}"),
+    }
+}
+
+/// What every type has.
+fn common<T: Lane, comptime N: Int>(mut r: Numbers, all: List<T>, small: List<T>) -> Int {
+    mut panics = 0;
+    for round in 0..6 {
+        val (a, b): (Simd<T, N>, Simd<T, N>) = (r.lanes(all, false), r.lanes(all, false));
+        check("splat", Simd<T, N>.splat(a.lane(0)), fn(_) => a.lane(0));
+        check("from_array", Simd.from_array(a.to_array()), fn(i) => a.lane(i));
+        val m = a.lanes_lt(b);
+        check_mask("lt", m.copy(), fn(i) => a.lane(i).is_below(b.lane(i)));
+        check_mask("le", a.lanes_le(b), fn(i) => a.lane(i).is_at_most(b.lane(i)));
+        check_mask("gt", a.lanes_gt(b), fn(i) => b.lane(i).is_below(a.lane(i)));
+        check_mask("ge", a.lanes_ge(b), fn(i) => b.lane(i).is_at_most(a.lane(i)));
+        check_mask("eq", a.lanes_eq(b), fn(i) => a.lane(i).is_same(b.lane(i)));
+        check_mask("ne", a.lanes_ne(b), fn(i) => !a.lane(i).is_same(b.lane(i)));
+        check(
+            "select",
+            m.select(a, b),
+            fn(i) => if a.lane(i).is_below(b.lane(i)) { a.lane(i) } else { b.lane(i) },
+        );
+        val any: Mask<N> = Mask.from_bits(r.next());
+        check(
+            "select",
+            any.select(a, b),
+            fn(i) => if any.to_bits() >> i & 1 == 1 { a.lane(i) } else { b.lane(i) },
+        );
+        check("min", a.lanes_min(b), fn(i) => a.lane(i).smaller(b.lane(i)));
+        check("max", a.lanes_max(b), fn(i) => a.lane(i).larger(b.lane(i)));
+        // With small numbers, most results fit.
+        for of in [all.copy(), small.copy()] {
+            val (x, y): (Simd<T, N>, Simd<T, N>) = (r.lanes(of, true), r.lanes(of, true));
+            val n = [
+                check_panic("+", fn() => x + y, fn(i) => x.lane(i).plus(y.lane(i))),
+                check_panic("-", fn() => x - y, fn(i) => x.lane(i).minus(y.lane(i))),
+                check_panic("*", fn() => x * y, fn(i) => x.lane(i).times(y.lane(i))),
+                check_panic("neg", fn() => -x, fn(i) => x.lane(i).opposite()),
+                check_panic("abs", fn() => x.abs(), fn(i) => x.lane(i).size()),
+            ];
+            for is_panic in n { if is_panic { panics += 1; } }
+        }
+        // Loads and stores anywhere.
+        mut list = List.from_fn(
+            N * 2,
+            fn(i) => if i % 2 == 0 { a.lane(i / 2) } else { b.lane(i / 2) },
+        );
+        val at = round % (N + 1);
+        val part: Simd<T, N> = Simd.load(list, at);
+        check("load", part.copy(), fn(i) => list[at + i].copy());
+        val before = list.copy();
+        a.store(&list, at);
+        for i in 0..N * 2 {
+            val wanted = if i >= at && i < at + N { a.lane(i - at) } else { before[i].copy() };
+            assert(list[i].raw() == wanted.raw(), "store");
+        }
+        assert(
+            Simd<T, N>.try_load(list, N + 1).is_none() && Simd<T, N>.try_load(list, -1).is_none(),
+        );
+        assert(Simd<T, N>.try_load(list, N).is_some());
+        check(
+            "with_lane",
+            a.with_lane(1, b.lane(0)),
+            fn(i) => if i == 1 { b.lane(0) } else { a.lane(i) },
+        );
+    }
+    panics
+}
+
+/// What the integers have.
+fn whole<T: WholeLane, comptime N: Int>(mut r: Numbers, all: List<T>, small: List<T>) -> Str {
+    mut panics = common<T, N>(&r, all, small);
+    val bits = T.SIZE * 8;
+    for _ in 0..6 {
+        val (a, b): (Simd<T, N>, Simd<T, N>) = (r.lanes(all, false), r.lanes(all, false));
+        check(
+            "wrapping_add",
+            a.wrapping_add(b),
+            fn(i) => T.of_raw(a.lane(i).raw() +% b.lane(i).raw()),
+        );
+        check(
+            "wrapping_sub",
+            a.wrapping_sub(b),
+            fn(i) => T.of_raw(a.lane(i).raw() -% b.lane(i).raw()),
+        );
+        check(
+            "wrapping_mul",
+            a.wrapping_mul(b),
+            fn(i) => T.of_raw(a.lane(i).raw() *% b.lane(i).raw()),
+        );
+        check("saturating_add", a.saturating_add(b), fn(i) => a.lane(i).stop_add(b.lane(i)));
+        check("saturating_sub", a.saturating_sub(b), fn(i) => a.lane(i).stop_sub(b.lane(i)));
+        check("and", a.bit_and(b), fn(i) => T.of_raw(a.lane(i).raw() & b.lane(i).raw()));
+        check("or", a.bit_or(b), fn(i) => T.of_raw(a.lane(i).raw() | b.lane(i).raw()));
+        check("xor", a.bit_xor(b), fn(i) => T.of_raw(a.lane(i).raw() ^ b.lane(i).raw()));
+        check("not", a.bit_not(), fn(i) => T.of_raw(~a.lane(i).raw()));
+        check("count_ones", a.count_ones(), fn(i) => T.of_raw(UInt(a.lane(i).raw().count_ones())));
+        for n in [0, 1, bits / 2, bits - 1] {
+            check("shl", a.shl(n), fn(i) => a.lane(i).up(n));
+            check("shr", a.shr(n), fn(i) => a.lane(i).down(n));
+            check("rotate_left", a.rotate_left(n), fn(i) => a.lane(i).turned(n));
+            check("rotate_right", a.rotate_right(n), fn(i) => a.lane(i).turned(-n));
+        }
+        val amounts = b.bit_and(Simd.splat(T.of_raw(UInt(bits - 1))));
+        check("shl_lanes", a.shl_lanes(amounts), fn(i) => a.lane(i).up(Int(amounts.lane(i).raw())));
+        check(
+            "shr_lanes",
+            a.shr_lanes(amounts),
+            fn(i) => a.lane(i).down(Int(amounts.lane(i).raw())),
+        );
+        mut sum: UInt = 0;
+        for i in 0..N { sum = sum +% a.lane(i).raw(); }
+        assert(a.wrapping_sum() == T.of_raw(sum), "wrapping_sum");
+    }
+    val a: Simd<T, N> = r.lanes(all, false);
+    for n in [-1, bits] {
+        if check_panic("shl", fn() => a.shl(n), fn(i) => a.lane(i).up(n)) { panics += 1; }
+        if check_panic("shr", fn() => a.shr(n), fn(i) => a.lane(i).down(n)) { panics += 1; }
+    }
+    "{N} x {bits} bits{if T.SIGNED { " with a sign" } else { "" }}: fine, {panics} panics"
+}
+
+/// What the floats have.
+fn floats<T: FloatLane, comptime N: Int>(mut r: Numbers, all: List<T>) -> Str {
+    val panics = common<T, N>(&r, all, all);
+    for _ in 0..6 {
+        val (a, b): (Simd<T, N>, Simd<T, N>) = (r.lanes(all, false), r.lanes(all, false));
+        check("/", a / b, fn(i) => a.lane(i).over(b.lane(i)));
+        check("sqrt", a.sqrt(), fn(i) => a.lane(i).root());
+    }
+    "{N} x {T.SIZE * 8} bits, floats: fine, {panics} panics"
+}
+
+fn panic_of(f: fn() -> ()) -> Str => match isolate(f) {
+    ok(_) => "no panic",
+    err(e) => "{e}",
+};
+
+fn main() -> () with Stdio {
+    mut r = Numbers { state: 0x9E37_79B9_7F4A_7C15 };
+    val i8s: List<Int8> = [Int8.MIN, -127, -1, 0, 1, 2, 64, Int8.MAX];
+    val u8s: List<UInt8> = [0, 1, 2, 127, 128, 129, 254, 255];
+    val i16s: List<Int16> = [Int16.MIN, Int16.MIN + 1, -256, -1, 0, 1, 255, Int16.MAX];
+    val u16s: List<UInt16> = [0, 1, 255, 256, 32767, 32768, 65534, 65535];
+    val i32s: List<Int32> = [Int32.MIN, Int32.MIN + 1, -65536, -1, 0, 1, 65535, Int32.MAX];
+    val u32s: List<UInt32> = [0, 1, 65535, 65536, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF];
+    val i64s: List<Int> = [
+        Int.MIN,
+        Int.MIN + 1,
+        -4294967296,
+        -1,
+        0,
+        1,
+        4294967295,
+        4294967296,
+        Int.MAX,
+    ];
+    val u64s: List<UInt> = [
+        0,
+        1,
+        0xFFFF_FFFF,
+        0x1_0000_0000,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0000,
+        UInt.MAX,
+    ];
+    println(whole<Int8, 16>(&r, i8s, [-11, -3, -1, 0, 1, 7, 11]));
+    println(whole<Int8, 64>(&r, i8s, [-11, -3, -1, 0, 1, 7, 11]));
+    println(whole<Int8, 4>(&r, i8s, [-11, -3, -1, 0, 1, 7, 11]));
+    println(whole<UInt8, 16>(&r, u8s, [0, 1, 3, 15]));
+    println(whole<UInt8, 32>(&r, u8s, [0, 1, 3, 15]));
+    println(whole<Int16, 8>(&r, i16s, [-181, -3, 0, 1, 181]));
+    println(whole<Int16, 32>(&r, i16s, [-181, -3, 0, 1, 181]));
+    println(whole<UInt16, 8>(&r, u16s, [0, 1, 200, 255]));
+    println(whole<UInt16, 16>(&r, u16s, [0, 1, 200, 255]));
+    println(whole<Int32, 4>(&r, i32s, [-46340, -3, 0, 1, 46340]));
+    println(whole<Int32, 8>(&r, i32s, [-46340, -3, 0, 1, 46340]));
+    println(whole<Int32, 2>(&r, i32s, [-46340, -3, 0, 1, 46340]));
+    println(whole<UInt32, 4>(&r, u32s, [0, 1, 65535]));
+    println(whole<UInt32, 16>(&r, u32s, [0, 1, 65535]));
+    println(whole<Int, 2>(&r, i64s, [-3037000499, -3, 0, 1, 3037000499]));
+    println(whole<Int, 8>(&r, i64s, [-3037000499, -3, 0, 1, 3037000499]));
+    println(whole<UInt, 2>(&r, u64s, [0, 1, 4294967295]));
+    println(whole<UInt, 4>(&r, u64s, [0, 1, 4294967295]));
+    val f32s: List<Float32> = [
+        0.0,
+        -0.0,
+        1.5,
+        -2.25,
+        1.0e30,
+        -1.0e30,
+        1.0e-40,
+        Float32.INFINITY,
+        -Float32.INFINITY,
+        Float32.NAN,
+    ];
+    val f64s: List<Float> = [
+        0.0,
+        -0.0,
+        1.5,
+        -2.25,
+        1.0e300,
+        -1.0e300,
+        1.0e-310,
+        Float.INFINITY,
+        -Float.INFINITY,
+        Float.NAN,
+    ];
+    println(floats<Float32, 4>(&r, f32s));
+    println(floats<Float32, 16>(&r, f32s));
+    println(floats<Float32, 2>(&r, f32s));
+    println(floats<Float, 2>(&r, f64s));
+    println(floats<Float, 4>(&r, f64s));
+
+    // All lanes together.
+    val bytes = U8x32.load(b"The quick brown fox jumps over the lazy dog", 4);
+    println("{bytes.min()} {bytes.max()} {bytes.wrapping_sum()}");
+    println(I32x4.from_array([1, -2, 3, 40]).sum());
+    println(I32x4.from_array([1, -2, 3, 40]).product());
+    println(I32x4.from_array([Int32.MAX, 1, -1, 0]).sum());
+    println(F32x4.from_array([1.0, 1.0e8, 2.0, -1.0e8]).sum());
+    println(F64x2.from_array([0.5, 4.0]).product());
+    println(F32x4.from_array([1.0, Float32.NAN, 2.0, -1.0]).max());
+    println(panic_of(fn() => { _ = U8x16.splat(20).sum(); }));
+    println(panic_of(fn() => { _ = I8x16.splat(2).product(); }));
+
+    // Other types.
+    println(I16x8.from_array([0, 1, -2, 3, 4, 5, 6, 300]).cast<Int32>().to_array());
+    println(F32x4.from_array([1.5, -2.5, 1.0e10, Float32.NAN]).cast_saturating<Int32>().to_array());
+    println(I16x8.from_array([0, 1, -2, 3, 4, 5, 6, 300]).cast_saturating<UInt8>().to_array());
+    println(panic_of(fn() => { _ = I16x8.splat(300).cast<UInt8>(); }));
+    println(U32x8.splat(0x0102_0304).bitcast<UInt8, 32>().to_array());
+    println(F32x4.splat(1.0).bitcast<UInt64, 2>().to_array());
+    val eight: Simd<UInt8, 8> = Simd.splat(7);
+    println(eight.bitcast<UInt16, 4>().to_array());
+
+    // Where values come from, and where they go.
+    mut out = BytesBuilder.new();
+    U8x16.load(b"0123456789abcdef", 0).append_to(&out);
+    eight.append_to(&out);
+    println("{out.take():?}");
+    mut array: [UInt16; 10] = [1; 10];
+    U16x8.splat(9).store(&array, 2);
+    println(array);
+    mut constant = [1, 2, 3, 4, 5, 6, 7, 8];
+    Simd<Int, 4>.splat(0).store(&constant, 3);
+    println(constant);
+    println(panic_of(fn() => { _ = U8x16.load(b"short", 0); }));
+    println(panic_of(fn() => { _ = U8x16.load(b"0123456789abcdef", 1); }));
+    println(panic_of(fn() => { _ = U8x16.load(b"0123456789abcdef", -1); }));
+    println(panic_of(fn() => {
+        mut three: List<UInt64> = [1, 2, 3];
+        U64x2.splat(1).store(&three, 2);
+    }));
+    println(panic_of(fn() => { _ = U64x2.splat(1).lane(2); }));
+    println("{U64x2.splat(1) == U64x2.splat(1)} {U64x2.splat(1) == U64x2.from_array([1, 2])}");
+    println("{U64x2.splat(1):?} {U64x2.from_array([1, 2]).lanes_eq(U64x2.splat(1)):?}");
+}

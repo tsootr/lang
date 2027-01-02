@@ -60,7 +60,11 @@ fn passed(kinds: List<Kind>) -> (List<Passed>, Int) {
 /// task that has to give way finds one that no stack reaches. `locals` is the memory that takes the
 /// place of that of a thread, in a program without a system.
 export(package) fn compile(f: Function, has_tasks: Bool, locals: Option<Id<Data>> = none) -> Piece {
-    mut below = f.words.len() * 8;
+    mut below = 0;
+    val words = Along.new(f.words, fn(_, w) {
+        below += if w.kind == .Vector { 16 } else { 8 };
+        -below
+    });
     val slots = Along.new(f.slots, fn(_, s) {
         below = round_up(below + s.size, s.align);
         -below
@@ -72,7 +76,7 @@ export(package) fn compile(f: Function, has_tasks: Bool, locals: Option<Id<Data>
     // `rsp` is a multiple of 16 at each call.
     val size = round_up(below + most_on_stack(f) * 8, 16);
     val params = Along.new(f.blocks, fn(_, b) => b.params.copy());
-    mut c = Compiler { a, slots, blocks, params, kinds };
+    mut c = Compiler { a, words, slots, blocks, params, kinds };
     c.a.push(.Rbp);
     c.a.move(to: .Rbp, from: .Rsp);
     val asks = f.is_checked && !f.is_small && (size > UNASKED || calls(f));
@@ -112,8 +116,8 @@ export(package) fn compile(f: Function, has_tasks: Bool, locals: Option<Id<Data>
         c.a.call(.Limit);
         c.a.jump(again);
     }
-    val places = c.slots.copy();
-    c.a.trace(f, slot: fn(s) => some(places[s]), word: fn(w) => some(place_of(w)));
+    val (places, homes) = (c.slots.copy(), c.words.copy());
+    c.a.trace(f, slot: fn(s) => some(places[s]), word: fn(w) => some(homes[w]));
     Piece { is_hidden: f.is_hidden, ..c.a.finish() }
 }
 
@@ -145,15 +149,14 @@ fn most_on_stack(f: Function) -> Int {
 /// Writes one function.
 struct Compiler {
     a: Assembler,
+    /// Where each word lies, counted from `rbp`.
+    words: Along<Word, Int>,
     /// Where each slot begins, counted from `rbp`.
     slots: Along<Slot, Int>,
     blocks: Along<Block, Id<Label>>,
     params: Along<Block, List<Id<Word>>>,
     kinds: Along<Word, Kind>,
 }
-
-/// Where a word lies, counted from `rbp`.
-fn place_of(w: Id<Word>) -> Int => -8 * (w.index() + 1);
 
 impl Compiler {
     /// The stack check for a frame with so many bytes. It gives the label for a stack that is used
@@ -172,22 +175,28 @@ impl Compiler {
     /// Loads a word from its place on the stack. Of a float, these are the bits.
     fn get(mut self, to: Register, w: Id<Word>) -> () {
         val width: Width = if self.kinds[w] == .Float32 { .Four } else { .Eight };
-        self.a.load_number(to, .Rbp, place_of(w), width, signed: false);
+        self.a.load_number(to, .Rbp, self.words[w], width, signed: false);
     }
 
     /// Puts a word into its place on the stack.
     fn set(mut self, w: Id<Word>, from: Register) -> () {
-        self.a.store(.Rbp, place_of(w), from);
+        self.a.store(.Rbp, self.words[w], from);
     }
 
     /// Loads a float from its place on the stack.
     fn get_float(mut self, to: FloatRegister, w: Id<Word>) -> () {
-        self.a.load_float(to, .Rbp, place_of(w), self.is_wide(w));
+        if self.kinds[w] == .Vector {
+            return self.a.sixteen(to, .Rbp, self.words[w], is_load: true);
+        }
+        self.a.load_float(to, .Rbp, self.words[w], self.is_wide(w));
     }
 
     /// Puts a float into its place on the stack.
     fn set_float(mut self, w: Id<Word>, from: FloatRegister) -> () {
-        self.a.store_float(.Rbp, place_of(w), from, self.is_wide(w));
+        if self.kinds[w] == .Vector {
+            return self.a.sixteen(from, .Rbp, self.words[w], is_load: false);
+        }
+        self.a.store_float(.Rbp, self.words[w], from, self.is_wide(w));
     }
 
     /// Whether a word is a float of 64 bits.
@@ -232,6 +241,10 @@ impl Compiler {
             .Number(to, value) => {
                 self.a.number(.Rax, value);
                 self.set(to, .Rax);
+                if self.kinds[to] == .Vector {
+                    self.a.number(.Rax, 0);
+                    self.a.store(.Rbp, self.words[to] + 8, .Rax);
+                }
             }
             .AddressOf(to, address) => {
                 val (base, offset) = self.reach(address, .Rcx);
@@ -240,11 +253,19 @@ impl Compiler {
             }
             .Load(to, from, width, signed) | .LoadNow(to, from, width, signed) => {
                 val (base, offset) = self.reach(from, .Rcx);
+                if width == .Sixteen {
+                    self.a.sixteen(X0, base, offset, is_load: true);
+                    return self.set_float(to, X0);
+                }
                 self.a.load_number(.Rax, base, offset, width, signed);
                 self.set(to, .Rax);
             }
             .Store(to, from, width) => {
                 val (base, offset) = self.reach(to, .Rcx);
+                if width == .Sixteen {
+                    self.get_float(X0, from);
+                    return self.a.sixteen(X0, base, offset, is_load: false);
+                }
                 self.get(.Rax, from);
                 self.a.store_number(base, offset, .Rax, width);
             }
@@ -287,6 +308,16 @@ impl Compiler {
                 self.set(to, .Rax);
             }
             .Convert(to, of, how) => self.convert(to, of, how),
+            .Vector(to, of, how) => {
+                self.get_float(X0, of[0]);
+                if self.kinds[to] == .Whole {
+                    self.a.vector(how, Register.Rax.number(), X0);
+                    return self.set(to, .Rax);
+                }
+                if of.len() > 1 { self.get_float(X1, of[1]); }
+                self.a.vector(how, X0.0, if of.len() > 1 { X1 } else { X0 });
+                self.set_float(to, X0);
+            }
             .Call(to, callee, arguments, site) => {
                 self.pass(arguments);
                 val cleanup = site.after.map(fn(b) => self.blocks[b]);
@@ -563,6 +594,10 @@ impl Compiler {
         match how {
             .Bits => {
                 self.get(.Rax, of);
+                if self.kinds[to] == .Vector {
+                    self.a.bits_to_float(X0, .Rax);
+                    return self.set_float(to, X0);
+                }
                 self.set(to, .Rax);
             }
             .Root => {

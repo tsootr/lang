@@ -4,10 +4,10 @@
 
 Modern processors have instructions that work on several numbers at once: one addition instruction can add 8 pairs of 32-bit floats, or compare 32 bytes with 32 others. This is called SIMD ("single instruction, multiple data"). Code that processes large amounts of bytes or numbers (searching a buffer, checksums, image filters, statistics) can run several times faster with it.
 
-`std/simd` gives a portable vector type, `Simd`: the same code compiles to the vector instructions of each target processor, or to ordinary loops on a processor without them. Like everything else in Tsootr, it is checked: loads and stores are bounds-checked and integer lanes follow the overflow rules.
+`std/simd` gives a portable vector type, `Simd`: the same code compiles to the vector instructions of the processor, or to several narrower ones where it has none that wide. Like everything else in Tsootr, it is checked: loads and stores are bounds-checked and integer lanes follow the overflow rules.
 
 ```tsootr
-import std/simd.{Simd, Mask, U8x32, F32x8};
+import std/simd.{F32x4, Mask, Simd, U8x32};
 ```
 
 ```tsootr
@@ -31,11 +31,19 @@ println(count_byte(Bytes.from("a,b,c\n".repeat(20)), b','));
 
 Guide: [18 — Writing libraries](https://github.com/tsootr/book/blob/main/18-writing-libraries.md) for fast, checked library code.
 
+**What is built:** the first of three steps. The other two are *planned*:
+
+1. Vectors with the instructions that every x86-64 processor has: loading and storing, arithmetic, comparisons and masks, `sum`, `min` and `max`.
+2. `@multiversion`, 256-bit instructions, table lookup, `permute`, `shuffle`, widening and narrowing.
+3. Later: `interleave` and the functions for pixels, `dot_pairs`, `mul_high`, `average`, and the functions only for floats.
+
 ## The `Simd` type
 
-A `Simd<T, N>` holds `N` values of the number type `T`, called *lanes*. `T` is any integer or float type, `N` is 2, 4, 8, 16, 32 or 64, and the whole vector is at most 512 bits. It is a plain value, like a `[T; N]` array. `N` is a length parameter ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)), so a function can be generic over the width: `fn count_eq<comptime N: Int>(a: Simd<UInt8, N>, b: Simd<UInt8, N>) -> Int`.
+A `Simd<T, N>` holds `N` values of the number type `T`, called *lanes*. `T` is an integer type with 8 to 64 bits, `Float32` or `Float` (the trait `Lane`), `N` is 2, 4, 8, 16, 32 or 64, and the whole vector is at most 512 bits. It is a plain value, like a `[T; N]` array. `N` is a length parameter ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)), so a function can be generic over the width: `fn count_eq<comptime N: Int>(a: Simd<UInt8, N>, b: Simd<UInt8, N>) -> Int`.
 
-`Simd` and `Mask` are implemented by the compiler, because each operation is one instruction of the target ([built-in types](https://github.com/tsootr/reference/blob/main/builtin-types.md#types-the-compiler-implements)). Everything else in this module, and every library that uses it, is ordinary Tsootr.
+Every operation has an ordinary version, written in Tsootr as a loop over the lanes. A compiled program uses instructions instead, and the vector lives in a register of the processor. Some operations stay loops: `shl_lanes`, `shr_lanes`, `count_ones`, `cast`, `cast_saturating`, and those that combine all lanes, such as `sum`. So do products of integers with 64 bits, except `wrapping_mul`. Vectors with less than 16 bytes are always loops. The interpreter runs the loops, so vectors are slow there, but give the same results.
+
+A program uses the instructions for 128 bits now, and a wider vector is several of them. *Planned:* those for 256 bits, where the processor has them.
 
 Aliases name the common shapes: `U8x16`, `U8x32`, `U8x64`, `I8x16`, `I8x32`, `U16x8`, `U16x16`, `I16x8`, `I16x16`, `I32x4`, `I32x8`, `U32x4`, `U32x8`, `U64x2`, `U64x4`, `F32x4`, `F32x8`, `F32x16`, `F64x2`, `F64x4`, `F64x8`.
 
@@ -49,7 +57,7 @@ Aliases name the common shapes: `U8x16`, `U8x32`, `U8x64`, `I8x16`, `I8x32`, `U1
 | `fn append_to(self, mut out: BytesBuilder) -> ()` | for `T = Byte`: appends the lanes; encoders write their output this way |
 | `fn lane(self, i: Int) -> T`, `fn with_lane(self, i: Int, x: T) -> Simd<T, N>` | one lane |
 | `fn cast<U>(self) -> Simd<U, N>` | converts each lane, with the rules of the scalar conversion `U(x)` (range-checked) |
-| `fn cast_saturating<U>(self) -> Simd<U, N>` | converts each lane, clamping to the range of `U`; floats to integers round to nearest |
+| `fn cast_saturating<U>(self) -> Simd<U, N>` | converts each lane, clamping to the range of `U`. Floats to integers round to the nearest one, halves away from zero, and `NAN` becomes 0 |
 | `fn bitcast<U, comptime M: Int>(self) -> Simd<U, M>` | the same bits seen as other lanes (`U8x32` as `U32x8`); `M` must make the same total size |
 
 ## Arithmetic
@@ -59,14 +67,14 @@ Operators work lane by lane: `a + b` adds lane 0 to lane 0, lane 1 to lane 1, an
 | Operation | Lanes | Notes |
 |---|---|---|
 | `+ - *`, unary `-` | all | integer lanes panic on overflow, like scalars |
-| `+% -% *%` | integers | wrap around |
+| `wrapping_add(b)`, `wrapping_sub(b)`, `wrapping_mul(b)` | integers | wrap around. The operators `+%`, `-%` and `*%` are only for single numbers ([R2124](../rules/R2124.md)) |
 | `/` | floats | for integers, divide the lanes one by one: integer vector division isn't faster |
-| `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl(n)`, `shr(n)`, `rotate_left(n)`, `rotate_right(n)` | integers | the same shift for every lane |
+| `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl(n)`, `shr(n)`, `rotate_left(n)`, `rotate_right(n)` | integers | the same shift for every lane. Like for single numbers, `n` of `shl` and `shr` must be smaller than the lane has bits; a rotation takes any `n` |
 | `shl_lanes(b)`, `shr_lanes(b)` | integers | lane `i` shifted by lane `i` of `b` |
 | `mul_high(b)` | integers | the upper half of each double-width product: division by a constant, fixed-point scaling |
 | `average(b)` | unsigned integers | `(a + b + 1) / 2` per lane, without overflow: image scaling |
 | `count_ones()` | integers | per lane |
-| `lanes_min(b)`, `lanes_max(b)`, `abs()`, `saturating_add(b)`, `saturating_sub(b)` | all | lane by lane: the smaller, the larger, the absolute value, addition and subtraction that stop at the type's limits |
+| `lanes_min(b)`, `lanes_max(b)`, `abs()`, `saturating_add(b)`, `saturating_sub(b)` | all | lane by lane: the smaller, the larger, the absolute value, addition and subtraction that stop at the type's limits (integers only) |
 | `sqrt()`, `floor()`, `ceil()`, `round()`, `fma(a, b)` | floats | lane by lane, for float vectors, with the same results as the scalar methods ([math](math.md#floats)) |
 
 ```tsootr
@@ -123,7 +131,7 @@ Parsers and encoders classify bytes by looking each one up in a small table: "is
 | Signature | Description |
 |---|---|
 | `fn sum(self) -> T`, `fn product(self) -> T` | all lanes combined; integers panic on overflow, `wrapping_sum()` wraps. Float sums are added in a fixed tree order, so the result is the same on every target |
-| `fn min(self) -> T`, `fn max(self) -> T` | the smallest or largest lane |
+| `fn min(self) -> T`, `fn max(self) -> T` | the smallest or largest lane. As for single numbers, a `NAN` loses |
 | `fn shuffle(self, comptime idx: [Int; N]) -> Simd<T, N>` | lane `i` of the result is lane `idx[i]` of `self`; `idx` is a compile-time parameter ([04](https://github.com/tsootr/book/blob/main/04-functions.md#compile-time-parameters)), which lets the compiler pick the cheapest instruction. For indices computed at run time, use `permute` |
 | `fn reverse(self) -> Simd<T, N>` | the lanes in reverse order |
 | `fn interleave(self, b: Simd<T, N>) -> (Simd<T, N>, Simd<T, N>)` | `(a0, b0, a1, b1, …)` split into two vectors; `deinterleave` does the reverse |
@@ -134,27 +142,32 @@ Parsers and encoders classify bytes by looking each one up in a small table: "is
 
 Processors of one family gain instructions over the years: an x86-64 processor from 2015 has 256-bit vector instructions that the oldest x86-64 processors lack. A program built for the oldest level runs everywhere but can't use the newer instructions; a program built for a newer level crashes on older machines.
 
-- `[build] cpu = "x86-64-v2"` in `tsootr.toml` sets the lowest level the program requires ([10](https://github.com/tsootr/book/blob/main/10-modules-and-packages.md#packages)). The default is the baseline of each target (`x86-64`, `arm64`). Vector types wider than the level supports still work, as several narrower instructions.
-- `@multiversion(levels: ["x86-64-v3", "x86-64-v4"])` on a function compiles it once per listed level, plus once for the build's level. When the program starts, each such function is bound to the best version the machine supports. Calls cost the same as an ordinary call afterwards.
+A program runs on every x86-64 processor, and uses newer instructions only where the processor has them. `@multiversion` on a function asks for that:
 
-```tsootr
-@multiversion(levels: ["x86-64-v3", "x86-64-v4"])
+```tsootr fragment
+@multiversion(levels: ["x86-64-v3"])
 export fn count_newlines(data: Bytes) -> Int => count_byte(data, b'\n');
 
 println(count_newlines(b"one\ntwo\nthree\n"));
 // Output: 3
 ```
 
-Levels for another target family are ignored, so the same source builds for `arm64` (where `"arm64-sve"` can be listed).
+1. The function is compiled once for every processor, and once more for each level in the list.
+2. So are the functions that it calls, if they compute with vectors. In the example, `count_byte` also gets a version with 256-bit instructions. Calls through a closure or a trait value lead to the ordinary version.
+3. The first call finds out which version is the best one for this processor. After that, a call costs one more jump than an ordinary one. So put `@multiversion` on the function with the loop, and not on one that the loop calls.
+4. All versions give the same results.
 
-On processors whose vector length isn't fixed (`arm64-sve`), `Simd<T, N>` still has exactly `N` lanes: the compiler uses as much of each hardware vector as `N` needs. Code doesn't depend on the hardware length, so results are the same on every processor.
+| Level | New instructions | Processors |
+|---|---|---|
+| `x86-64-v2` | table lookup, `count_ones` | nearly all since 2009 |
+| `x86-64-v3` | 256 bits | most since 2013 |
 
-At startup, the runtime asks the processor which instructions it has ([system layer](https://github.com/tsootr/reference/blob/main/system-layer.md#processor-and-kernel-built-ins)) and binds each `@multiversion` function.
+Another level is an error. *Planned:* `x86-64-v4` with 512 bits, the levels of `arm64`, and `[build] cpu` in `tsootr.toml` for programs that need a newer processor.
 
 ## Testing
 
-- `tsootr test --cpu=all` runs the tests once for each version of every `@multiversion` function that the machine can execute, so every version is tested, not only the fastest.
-- `tsootr test --cpu=baseline` runs them on the plain fallback, as on a processor without vector instructions.
+- `tsootr test --cpu=all` runs the tests once for each level that the processor has, so every version is tested and not only the fastest.
+- `tsootr test --cpu=baseline` runs them as on the oldest processor. For a finished program, the environment variable `TSOOTR_CPU` does the same. It takes `baseline` or a level.
 - A property test that compares the vector code with a simple loop on random input is the usual way to test it ([11](https://github.com/tsootr/book/blob/main/11-testing.md#property-based-tests), [18](https://github.com/tsootr/book/blob/main/18-writing-libraries.md#worked-example-crc-32c)).
 
 ## What libraries build on it
@@ -165,7 +178,7 @@ The operations above are chosen so that the fast paths of the standard library c
 |---|---|
 | [str](str.md) (UTF-8 validation), [json](json.md) (finding quotes, backslashes and structural characters) | `lookup`, `lanes_eq`, `Mask.to_bits`, `trailing_zeros` |
 | [encoding](encoding.md) (base64, hex) | `lookup`, `shl_lanes`, `shuffle`, `permute`, `append_to` |
-| [compress](compress.md) (match finding, Huffman decoding, checksums) | `load`, `lanes_eq`, `first_set`, `Mask.to_bits`, wrapping arithmetic |
+| [compress](compress.md) (comparing and copying data, checksums) | `load`, `lanes_eq`, `first_set`, `Mask.to_bits`, wrapping arithmetic |
 | [image](image.md) (resizing, colour conversion, filters) | `load_deinterleave3`/`4`, `widen_low`, `dot_pairs`, `mul_high`, `narrow_saturating`, `store_interleave4` |
 | [crypto](crypto.md) | ChaCha20, Poly1305 and SHA-2 with ordinary lanes and rotations; AES, carry-less multiplication (GCM, CRC) and SHA instructions from [crypto/raw](crypto-raw.md) |
 
@@ -180,5 +193,6 @@ There is no way to issue a specific processor instruction from Tsootr code, and 
 - **One portable type instead of per-processor instructions.** Code written with `Simd` stays readable, compiles for every target, and can't execute an instruction the processor lacks. Libraries that need a specific instruction (carry-less multiply for some checksums, AES rounds) get it through dedicated std functions, those of [crypto/raw](crypto-raw.md), not through raw processor instructions.
 - **`N` is a length parameter**, the one kind of value a generic can take ([09](https://github.com/tsootr/book/blob/main/09-traits-and-generics.md#length-parameters)). It lets libraries be generic over the vector width without making values general type parameters. The aliases keep everyday code short.
 - **Run-time table lookup is an operation, not a shuffle.** `shuffle` with a compile-time pattern compiles to the cheapest instruction; `lookup` and `permute` take indices from the data, which byte-classification code needs. Keeping them apart makes the cost visible.
-- **Lanes keep the scalar rules.** Integer lanes panic on overflow and loads are bounds-checked, so vector code is as safe as the loop it replaces; the explicit wrapping operators are there when wrapping is the intent.
+- **Wrapping has methods, not operators.** `+%` works on single numbers only, and no type can give it a meaning of its own. So vectors have `wrapping_add`, a name that numbers have too.
+- **Lanes keep the scalar rules.** Integer lanes panic on overflow and loads are bounds-checked, so vector code is as safe as the loop it replaces; the wrapping methods are there when wrapping is the intent.
 - Prior art: portable vector types of several languages and compilers, and function multiversioning in C compilers ([design and research](https://github.com/tsootr/bootstrap/blob/main/docs/internals/research/design-and-research.md#prior-art-behind-each-decision)).

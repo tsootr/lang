@@ -54,7 +54,9 @@ What changed in the language, the standard library and the compiler, for each [v
 - `oidc` of [std/crypto](docs/std/crypto.md#signing-in-with-an-identity-provider-openid-connect) lets people sign in with an account from elsewhere, such as Google or their company. `FakeProvider` of `std/testing` stands in for the provider in tests.
 - `mul_wide` and the products of `UInt128` and `Int128` are faster, because the product of two words is one instruction now ([Z0018](docs/optimizations/Z0018.md)).
 - The hashes of `std/crypto` are faster, because `rotate_left` and `rotate_right` are one instruction now ([Z0017](docs/optimizations/Z0017.md)). `crc32c` uses the instruction of the processor for it.
+- `lang` puts a constant that is a number, such as `T.SIZE` of a trait, into the code instead of reading it from memory. Branches that depend on it go away during compilation.
 - No optimisation turns a calculation with bits into a branch ([R3154](docs/rules/R3154.md)).
+- The new module [std/simd](docs/std/simd.md) computes with several numbers at once, with the instructions of the processor for vectors: `Simd`, `Mask`, and names such as `U8x16` and `F32x4`. Integers that overflow still panic.
 - `Uuid` of the new module [std/uuid](docs/std/uuid.md): versions 4, 5 and 7, also as `rand.uuid()` and in JSON and TOML.
 - A number literal is a `Decimal` or a `BigInt` where one is wanted, with exactly the digits that are written ([R2104](docs/rules/R2104.md)).
 - The lint `unnamed-literal-arg` leaves out all numbers at the start of a call, as in `Date.new(2026, 3, 1)` ([R0420](docs/rules/R0420.md)).

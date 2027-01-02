@@ -321,6 +321,42 @@ impl Translator {
                     val there = self.in_memory(all, value, t);
                     return some(.Word(self.address_word(there)));
                 }
+                ("vector_at", [.Word(from)]) => {
+                    val to = self.new_slot(layout);
+                    for n in 0..layout.size / 16 {
+                        val from_here = Address { base: .Word(from), offset: 16 * n };
+                        val w = self.load(from_here, .Sixteen, signed: false, kind: .Vector);
+                        self.push(.Store(to: to.plus(16 * n), from: w, width: .Sixteen));
+                    }
+                    return some(.At(to));
+                }
+                ("vector_to", [.Word(at_there), .At(from)]) => {
+                    for n in 0..layout.size / 16 {
+                        val to = Address { base: .Word(at_there), offset: 16 * n };
+                        val w = self.load(
+                            from.plus(16 * n),
+                            .Sixteen,
+                            signed: false,
+                            kind: .Vector,
+                        );
+                        self.push(.Store(to, from: w, width: .Sixteen));
+                    }
+                    return some(.Nothing);
+                }
+                ("vector_from", [.Word(x)]) => {
+                    val to = self.new_slot(layout);
+                    val w = self.pair(x, x);
+                    for n in 0..layout.size / 16 {
+                        self.push(.Store(to: to.plus(16 * n), from: w, width: .Sixteen));
+                    }
+                    return some(.At(to));
+                }
+                ("vector_spread", [_, .Word(bits)]) => {
+                    return some(.At(self.spread(bits, lengths[0], layout)));
+                }
+                ("vector_of_one" | "vector_of_two" | "vector_bits", _) => {
+                    return some(self.vector(all, name, lengths, layout, held, ty));
+                }
                 ("bits_of", [value]) => {
                     val from = self.in_memory(all, value, t);
                     return some(self.read_at(all, from, ty));
@@ -522,8 +558,8 @@ impl Translator {
     > {
         if !self.now.is_checked { return some(()); }
         val how = match name {
-            "read_at" => READS,
-            "write_at" => WRITES,
+            "read_at" | "vector_at" => READS,
+            "write_at" | "vector_to" => WRITES,
             "volatile_read_at" | "atomic_load" => READS + ALIGNED,
             "volatile_write_at" | "atomic_store" => WRITES + ALIGNED,
             _ if name.starts_with("atomic_") => CHANGES + ALIGNED,
@@ -559,6 +595,84 @@ impl Translator {
             ),
         );
         to
+    }
+
+    /// A vector of two numbers, the first one in the lower half.
+    fn pair(mut self, low: Id<Word>, high: Id<Word>) -> Id<Word> {
+        val a = self.convert(low, .Bits, .Vector);
+        val b = if low == high { a } else { self.convert(high, .Bits, .Vector) };
+        val to = self.new_word(.Vector);
+        // PUNPCKLQDQ
+        self.push(.Vector(to, of: [a, b], how: VectorCode { code: 0x660F6C, part: -1 }));
+        to
+    }
+
+    /// `vector_spread`: every 8 bytes have so many lanes.
+    fn spread(mut self, bits: Id<Word>, lanes: Int, layout: Layout) -> Address {
+        val to = self.new_slot(layout);
+        // A 1 in each lane.
+        mut ones = 0;
+        for i in 0..lanes { ones |= 1 << i * 64 / lanes; }
+        mut words: List<Id<Word>> = [];
+        for n in 0..layout.size / 8 {
+            val by = self.number(n * lanes);
+            val there = self.compute(bits, .ShiftRight(signed: false), by);
+            val mask = self.number((1 << lanes) - 1);
+            val these = self.compute(there, .And, mask);
+            val times = self.number(ones);
+            words.push(self.compute(these, .Multiply, times));
+        }
+        for n in 0..layout.size / 16 {
+            val w = self.pair(words[2 * n], words[2 * n + 1]);
+            self.push(.Store(to: to.plus(16 * n), from: w, width: .Sixteen));
+        }
+        to
+    }
+
+    /// An operation with vectors, for 16 bytes after the other.
+    fn vector(
+        mut self,
+        all: Collected,
+        name: Str,
+        numbers: List<Int>,
+        layout: Layout,
+        held: List<Held>,
+        ty: Id<Type>,
+    ) -> Held {
+        val how = VectorCode {
+            code: numbers[0],
+            part: if name == "vector_bits" { -1 } else { numbers[1] },
+        };
+        val from = held.filter_map(fn(h) => if h is .At(a) { some(a) } else { none });
+        val to = if name == "vector_bits" {
+            none
+        } else {
+            some(self.new_slot(self.layouts.of(all, ty)))
+        };
+        mut bits = self.number(0);
+        for n in 0..layout.size / 16 {
+            mut of: List<Id<Word>> = [];
+            for a in from {
+                of.push(self.load(a.plus(16 * n), .Sixteen, signed: false, kind: .Vector));
+            }
+            match to {
+                some(slot) => {
+                    val w = self.new_word(.Vector);
+                    self.push(.Vector(to: w, of, how));
+                    self.push(.Store(to: slot.plus(16 * n), from: w, width: .Sixteen));
+                }
+                none => {
+                    val w = self.new_word(.Whole);
+                    self.push(.Vector(to: w, of, how));
+                    val mask = self.number((1 << numbers[1]) - 1);
+                    val these = self.compute(w, .And, mask);
+                    val by = self.number(numbers[1] * n);
+                    val there = self.compute(these, .ShiftLeft, by);
+                    bits = self.compute(bits, .Or, there);
+                }
+            }
+        }
+        to.map_or(.Word(bits), fn(slot) => .At(slot))
     }
 
     /// Calls the function value at `f`. If it panics, the result, whose type is `ty`, is `none`.

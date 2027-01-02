@@ -1,0 +1,254 @@
+//! Vector instructions (`docs/std/simd.md`).
+
+import std/runtime.{text_of};
+import std/sys.{bits_of, has_vectors, place_of, vector_at, vector_from, vector_to};
+
+/// `N` numbers of one type, called lanes, on which one instruction works at once.
+@derive(Copy)
+export opaque struct Simd<T, comptime N: Int> { lanes: [T; N] }
+
+/// A true or false for each of `N` lanes.
+@derive(Copy, Eq)
+export opaque struct Mask<comptime N: Int> { bits: UInt64 }
+
+export type U8x16 = Simd<UInt8, 16>;
+export type U8x32 = Simd<UInt8, 32>;
+export type U8x64 = Simd<UInt8, 64>;
+export type I8x16 = Simd<Int8, 16>;
+export type I8x32 = Simd<Int8, 32>;
+export type U16x8 = Simd<UInt16, 8>;
+export type U16x16 = Simd<UInt16, 16>;
+export type I16x8 = Simd<Int16, 8>;
+export type I16x16 = Simd<Int16, 16>;
+export type I32x4 = Simd<Int32, 4>;
+export type I32x8 = Simd<Int32, 8>;
+export type U32x4 = Simd<UInt32, 4>;
+export type U32x8 = Simd<UInt32, 8>;
+export type U64x2 = Simd<UInt64, 2>;
+export type U64x4 = Simd<UInt64, 4>;
+export type F32x4 = Simd<Float32, 4>;
+export type F32x8 = Simd<Float32, 8>;
+export type F32x16 = Simd<Float32, 16>;
+export type F64x2 = Simd<Float, 2>;
+export type F64x4 = Simd<Float, 4>;
+export type F64x8 = Simd<Float, 8>;
+
+/// Whether a vector can have so many lanes of this size.
+fn is_shape(lanes: Int, size: Int) -> Bool {
+    lanes is 2 | 4 | 8 | 16 | 32 | 64 && lanes * size <= 64
+}
+
+/// Whether instructions work on such vectors here. Those with less than 16 bytes use the loops.
+fn is_fast<T: Lane, comptime N: Int>() -> Bool {
+    has_vectors() && T.SIZE * N >= 16
+}
+
+/// What lanes can be read from: numbers that lie one after the other. The library implements it, and
+/// its members are only for the library.
+export trait Lanes<T> {
+    fn lane_count(self) -> Int;
+    fn lane_at(self, i: Int) -> T;
+    /// The address of the first one.
+    ///
+    /// Safety: `self` has to stay as it is for as long as the address is used.
+    @system
+    fn first_lane(self) -> UInt;
+}
+
+/// What lanes can be written to.
+export trait LanesMut<T>: Lanes<T> {
+    fn set_lane(mut self, i: Int, x: T) -> ();
+    /// Safety: as for `first_lane`. There is at least one number.
+    @system
+    fn first_to_fill(mut self) -> UInt;
+}
+
+impl<T: Lane> Lanes<T> for List<T> {
+    fn lane_count(self) -> Int => self.len();
+    fn lane_at(self, i: Int) -> T => self[i].copy();
+    /// Safety: as in the trait.
+    @system
+    fn first_lane(self) -> UInt {
+        // Safety: the caller answers for the list.
+        @system { self.first_place() }
+    }
+}
+
+impl<T: Lane> LanesMut<T> for List<T> {
+    fn set_lane(mut self, i: Int, x: T) -> () {
+        self[i] = x.copy();
+    }
+    /// Safety: as in the trait.
+    @system
+    fn first_to_fill(mut self) -> UInt {
+        // Safety: the caller answers for the list.
+        @system { self.first_to_change() }
+    }
+}
+
+impl<T: Lane, comptime M: Int> Lanes<T> for [T; M] {
+    fn lane_count(self) -> Int => M;
+    fn lane_at(self, i: Int) -> T => self[i].copy();
+    /// Safety: as in the trait.
+    @system
+    fn first_lane(self) -> UInt => place_of(self);
+}
+
+impl<T: Lane, comptime M: Int> LanesMut<T> for [T; M] {
+    fn set_lane(mut self, i: Int, x: T) -> () {
+        self[i] = x.copy();
+    }
+    /// Safety: as in the trait.
+    @system
+    fn first_to_fill(mut self) -> UInt => place_of(self);
+}
+
+impl Lanes<Byte> for Bytes {
+    fn lane_count(self) -> Int => self.len();
+    fn lane_at(self, i: Int) -> Byte => self[i];
+    /// Safety: as in the trait.
+    @system
+    fn first_lane(self) -> UInt {
+        // Safety: the caller answers for the bytes.
+        @system { text_of(self).data }
+    }
+}
+
+/// An array with what `f` gives for each place.
+fn each<T: Copy, comptime N: Int>(f: fn(Int) -> T) -> [T; N] {
+    mut all = [f(0); N];
+    for i in 1..N { all[i] = f(i); }
+    all
+}
+
+impl<T: Lane, comptime N: Int> Simd<T, N> {
+    /// Every lane is `x`.
+    fn splat(x: T) -> Simd<T, N> {
+        check_shape<T, N>();
+        if !is_fast<T, N>() { return Simd { lanes: each(fn(_) => x.copy()) }; }
+        // Safety: the lanes can have any bits.
+        Simd { lanes: @system { vector_from(x.raw() *% T.ONES) } }
+    }
+
+    /// The values of an array.
+    fn from_array(a: [T; N]) -> Simd<T, N> => Simd.load(a, 0);
+
+    /// The lanes.
+    fn to_array(self) -> [T; N] => each(fn(i) => self.lanes[i].copy());
+
+    /// The `N` values of `src` from `at` on; panics if they are out of bounds.
+    fn load<S: Lanes<T>>(src: S, at: Int) -> Simd<T, N> {
+        check_part<N>(at, src.lane_count());
+        Simd.read_from(src, at)
+    }
+
+    /// The same, or `none` if they are out of bounds.
+    fn try_load<S: Lanes<T>>(src: S, at: Int) -> Option<Simd<T, N>> {
+        if at < 0 || at > src.lane_count() - N { return none; }
+        some(Simd.read_from(src, at))
+    }
+
+    /// The values from `at` on, which are in bounds.
+    helper fn read_from<S: Lanes<T>>(src: S, at: Int) -> Simd<T, N> {
+        check_shape<T, N>();
+        if !is_fast<T, N>() { return Simd { lanes: each(fn(i) => src.lane_at(at + i)) }; }
+        // Safety: the values are there, and `src` keeps them.
+        Simd { lanes: @system { vector_at(src.first_lane() + UInt(at * T.SIZE)) } }
+    }
+
+    /// Writes the lanes to `dst` from `at` on; panics if they don't fit there.
+    fn store<D: LanesMut<T>>(self, mut dst: D, at: Int) -> () {
+        check_part<N>(at, dst.lane_count());
+        if !is_fast<T, N>() {
+            for i in 0..N { dst.set_lane(at + i, self.lanes[i].copy()); }
+            return;
+        }
+        // Safety: the places are there, and belong to `dst` only.
+        @system { vector_to(dst.first_to_fill() + UInt(at * T.SIZE), self.lanes); }
+    }
+
+    /// The lane `i`; panics if there is none.
+    fn lane(self, i: Int) -> T => self.lanes[i].copy();
+
+    /// The same vector with another lane `i`.
+    fn with_lane(self, i: Int, x: T) -> Simd<T, N> {
+        mut new = self.copy();
+        new.lanes[i] = x.copy();
+        new
+    }
+
+    /// Converts each lane as `U(x)` does; panics if one doesn't fit.
+    fn cast<U: Lane>(self) -> Simd<U, N> {
+        check_shape<U, N>();
+        Simd {
+            lanes: each(
+                fn(i) => self.lanes[i].cast_to()
+                    ?? panic("{self.lanes[i]:?} doesn't fit `{U.NAME}`"),
+            ),
+        }
+    }
+
+    /// Converts each lane. What doesn't fit becomes the smallest or the largest value of `U`, and
+    /// `NAN` becomes 0. A float is rounded for an integer, and halves go away from zero.
+    fn cast_saturating<U: Lane>(self) -> Simd<U, N> {
+        check_shape<U, N>();
+        Simd { lanes: each(fn(i) => self.lanes[i].nearest()) }
+    }
+
+    /// The same bits as other lanes.
+    fn bitcast<U: Lane, comptime M: Int>(self) -> Simd<U, M> {
+        check_shape<U, M>();
+        comptime assert(M * U.SIZE == N * T.SIZE, "both vectors have the same size");
+        // Safety: both have the same size, and any bits are right.
+        if has_vectors() { return Simd { lanes: @system { bits_of<[T; N], [U; M]>(self.lanes) } }; }
+        Simd {
+            lanes: each(fn(i) {
+                mut bits: UInt = 0;
+                for n in 0..U.SIZE {
+                    val at = i * U.SIZE + n;
+                    val part = self.lanes[at / T.SIZE].raw() >> at % T.SIZE * 8 & 0xFF;
+                    bits |= part << n * 8;
+                }
+                U.of_raw(bits)
+            }),
+        }
+    }
+}
+
+impl<comptime N: Int> Simd<UInt8, N> {
+    /// Adds the lanes at the end of `out`.
+    fn append_to(self, mut out: BytesBuilder) -> () {
+        if has_vectors() {
+            // Safety: the lanes are there.
+            @system { out.write_from(place_of(self.lanes), N); }
+        } else {
+            for x in self.lanes.iter() { out.write_byte(x); }
+        }
+    }
+}
+
+/// Every new vector asks for this; the others have the shape of one that exists.
+fn check_shape<T: Lane, comptime N: Int>() -> () {
+    comptime assert(
+        is_shape(N, T.SIZE),
+        "a vector has 2, 4, 8, 16, 32 or 64 lanes and at most 512 bits",
+    );
+}
+
+/// Panics unless there are `N` values from `at` on.
+fn check_part<comptime N: Int>(at: Int, len: Int) -> () {
+    if at < 0 || at > len - N { no_part(at, N, len); }
+}
+
+/// The panic for that.
+fn no_part(at: Int, lanes: Int, len: Int) -> Never {
+    panic("{lanes} lanes at {at} are out of bounds for length {len}")
+}
+
+impl<T: Lane, comptime N: Int> Eq for Simd<T, N> {
+    fn eq(self, b: Simd<T, N>) -> Bool => self.lanes_eq(b).all();
+}
+
+impl<T: Lane, comptime N: Int> Debug for Simd<T, N> {
+    fn debug(self) -> Str => "Simd{self.lanes:?}";
+}

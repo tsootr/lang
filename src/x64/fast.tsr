@@ -12,6 +12,7 @@ import ~/lir.{
     Slot,
     Step,
     UNASKED,
+    VectorCode,
     Width,
     Word,
 };
@@ -34,6 +35,8 @@ variant Spot {
     InFloat(FloatRegister),
     /// So far from `rbp`.
     Frame(Int),
+    /// The same for a vector.
+    WideFrame(Int),
     /// It is this number.
     Known(Int),
 }
@@ -84,7 +87,7 @@ export(package) fn compile_fast(
             || p.known.contains_key(w)
             || p.flags.contains(w);
         if !p.is_used[w] || is_elsewhere { continue; }
-        below += 8;
+        below += if f.words[w].kind == .Vector { 16 } else { 8 };
         homes[w] = -below;
     }
     val slots = Along.new(f.slots, fn(_, s) {
@@ -206,8 +209,15 @@ impl Fast {
             };
         }
         if self.plan.known.get(w) is some(n) { return .Known(n); }
-        .Frame(self.homes[w])
+        self.home(w)
     }
+
+    /// The place of a word in the frame.
+    fn home(self, w: Id<Word>) -> Spot => if self.kind(w) == .Vector {
+        .WideFrame(self.homes[w])
+    } else {
+        .Frame(self.homes[w])
+    };
 
     /// The number that a word is, if an instruction can have it.
     fn part(self, w: Id<Word>) -> Option<Int> => match self.spot(w) {
@@ -228,6 +238,17 @@ impl Fast {
                 self.a.load_float(r, base: .Rbp, offset: at, wide: true);
             }
             (.InFloat(r), .In(x)) => self.a.bits_to_float(r, x),
+            (.InFloat(r), .WideFrame(at)) => self.a.sixteen(r, .Rbp, at, is_load: true),
+            (.WideFrame(at), .InFloat(x)) => self.a.sixteen(x, .Rbp, at, is_load: false),
+            (.WideFrame(there), .WideFrame(here)) => {
+                for n in [0, 8] { self.bring(.Frame(there + n), .Frame(here + n)); }
+            }
+            // A number is the lower half of a vector, and the upper one is 0, as in a register.
+            (.WideFrame(at), .In(_) | .Known(_)) => {
+                self.bring(.Frame(at), from);
+                self.bring(.Frame(at + 8), .Known(0));
+            }
+            (.WideFrame(_), _) | (_, .WideFrame(_)) => panic("a vector among numbers"),
             (.Frame(at), .In(x)) => self.a.store(base: .Rbp, offset: at, from: x),
             (.Frame(at), .InFloat(x)) => {
                 self.a.store_float(base: .Rbp, offset: at, from: x, wide: true);
@@ -303,12 +324,12 @@ impl Fast {
 
     /// Stores a word with a register in its place.
     fn store(mut self, w: Id<Word>) -> () {
-        self.bring(.Frame(self.homes[w]), self.spot(w));
+        self.bring(self.home(w), self.spot(w));
     }
 
     /// Loads words into their registers.
     fn load_again(mut self, those: List<Id<Word>>) -> () {
-        for w in those { self.bring(self.spot(w), .Frame(self.homes[w])); }
+        for w in those { self.bring(self.spot(w), self.home(w)); }
     }
 
     /// The register and the offset with which an address is reached. It uses `through` if the
@@ -361,7 +382,11 @@ impl Fast {
                     self.made(to, .In(r));
                 } else {
                     val r = self.float_target(to);
-                    self.a.load_float(r, base, offset, wide: width == .Eight);
+                    if width == .Sixteen {
+                        self.a.sixteen(r, base, offset, is_load: true);
+                    } else {
+                        self.a.load_float(r, base, offset, wide: width == .Eight);
+                    }
                     self.made(to, .InFloat(r));
                 }
             }
@@ -369,7 +394,11 @@ impl Fast {
                 val (base, offset) = self.reach(to, .Rcx);
                 if self.kind(from) != .Whole {
                     val x = self.float(from, X0);
-                    self.a.store_float(base, offset, x, wide: width == .Eight);
+                    if width == .Sixteen {
+                        self.a.sixteen(x, base, offset, is_load: false);
+                    } else {
+                        self.a.store_float(base, offset, x, wide: width == .Eight);
+                    }
                 } else if self.part(from) is some(n) {
                     self.a.store_known(base, offset, n, width);
                 } else {
@@ -450,6 +479,7 @@ impl Fast {
                 self.made(to, .In(r));
             }
             .Convert(to, of, how) => self.turn(to, of, how),
+            .Vector(to, of, how) => self.vector(to, of, how),
             .Call(to, callee, arguments, site) => {
                 mut moves = self.for_call(arguments);
                 if callee is .At(w) { moves.push((.In(CALLEE), self.spot(w))); }
@@ -790,12 +820,38 @@ impl Fast {
         self.made(to, .In(.Rax));
     }
 
+    /// An operation with vectors.
+    fn vector(mut self, to: Id<Word>, of: List<Id<Word>>, how: VectorCode) -> () {
+        val x = self.float(of[0], X0);
+        if self.kind(to) == .Whole {
+            val r = self.target(to, .Rax);
+            self.a.vector(how, r.number(), x);
+            return self.made(to, .In(r));
+        }
+        val target = self.float_target(to);
+        if of.len() == 1 {
+            self.a.vector(how, target.0, x);
+            return self.made(to, .InFloat(target));
+        }
+        val y = self.float(of[1], X1);
+        // In its own register, unless that still holds the other side.
+        val r = if target != y { target } else { X0 };
+        if r != x { self.a.move_float(r, x); }
+        self.a.vector(how, r.0, y);
+        self.made(to, .InFloat(r));
+    }
+
     /// Makes a word of another kind.
     fn turn(mut self, to: Id<Word>, of: Id<Word>, how: Conversion) -> () {
         match how {
             .Bits => {
                 if self.kind(of) == .Whole {
                     val r = self.whole(of, .Rax);
+                    if self.kind(to) == .Vector {
+                        val x = self.float_target(to);
+                        self.a.bits_to_float(x, r);
+                        return self.made(to, .InFloat(x));
+                    }
                     return self.made(to, .In(r));
                 }
                 val x = self.float(of, X0);
