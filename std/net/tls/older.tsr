@@ -1,0 +1,311 @@
+//! How both sides agree with TLS 1.2 (RFC 5246, RFC 8422), only with keys for each connection.
+
+import std/crypto.{equal};
+import std/os.{SystemRand};
+
+/// A kind of encryption in TLS 1.2, and the kind of key that signs for it.
+@derive(Plain)
+struct OldSuite { number: UInt16, suite: Suite, is_rsa: Bool }
+
+/// The best first.
+val OLD_SUITES: List<OldSuite> = [
+    OldSuite { number: 0xc02b, suite: .Aes128, is_rsa: false },
+    OldSuite { number: 0xc02f, suite: .Aes128, is_rsa: true },
+    OldSuite { number: 0xcca9, suite: .Chacha, is_rsa: false },
+    OldSuite { number: 0xcca8, suite: .Chacha, is_rsa: true },
+    OldSuite { number: 0xc02c, suite: .Aes256, is_rsa: false },
+    OldSuite { number: 0xc030, suite: .Aes256, is_rsa: true },
+];
+
+/// The end of the random bytes of a server that could do better (RFC 8446, section 4.1.3).
+val COULD_BETTER: Bytes = b"DOWNGRD";
+
+/// Agrees as a client, after the server chose TLS 1.2.
+fn old_client(
+    mut link: Link,
+    cfg: ClientConfig,
+    host: Str,
+    hello: Hello,
+    first: Bytes,
+    answer: Answer,
+) -> Agreed
+    fails Fault
+    with  Net, Clock
+{
+    link.reading.is_old = true;
+    if answer.random.slice(24..31) == COULD_BETTER {
+        try wrong(47, "somebody in the network tries to force an older version");
+    }
+    if answer.session == hello.session {
+        try wrong(47, "the server goes on with a connection that never was");
+    }
+    val chosen = OLD_SUITES.iter().find(fn(s) => s.number == answer.number)
+        ?? try wrong(47, "the server chose an unknown encryption");
+    for n in answer.more.keys() {
+        val is_known = n == SERVER_NAME
+            || n == POINTS
+            || n == BETTER_SECRET
+            || n == ONLY_ONCE
+            || n == PROTOCOLS && !cfg.alpn.is_empty();
+        if !is_known { try wrong(110, "the server sent an extension that nobody asked for"); }
+    }
+    if answer.more[ONLY_ONCE] is some(b) && b != b"\x00" {
+        try wrong(40, "the server mixes this connection with another one");
+    }
+    val protocol = try chosen_protocol(answer.more[PROTOCOLS], cfg.alpn);
+    link.sums.add(first);
+
+    val shown = try link.expect(CERTIFICATE, "certificate of the server");
+    val certs = try old_certificates_in(shown);
+    if certs.is_empty() { try wrong(50, "the server has no certificate"); }
+    cfg.check(certs, host) catch { e => fail .Certificate(e.copy(), number: alert_for(e)) };
+    if (certs[0].key is .Rsa(_)) != chosen.is_rsa {
+        try wrong(47, "the certificate doesn't fit the encryption");
+    }
+    link.sums.add(shown);
+
+    val offer = try link.expect(SERVER_KEY, "key of the server");
+    mut parts = Parts.of_message(offer);
+    val kind = parts.byte() ?? try damaged("key of the server");
+    val group = parts.number() ?? try damaged("key of the server");
+    val public = parts.sized(1) ?? try damaged("key of the server");
+    if kind != 3 || group != X25519 && group != P256 {
+        try wrong(47, "the server wants an unknown key exchange");
+    }
+    try old_check(&parts, certs[0], hello.random + answer.random + offer.slice(4..parts.at));
+    link.sums.add(offer);
+
+    val (kind_of_next, whole) = try link.reading.message();
+    val signatures: Option<List<UInt16>> = if kind_of_next == CERTIFICATE_REQUEST {
+        link.sums.add(whole);
+        mut asked = Parts.of_message(whole);
+        _ = asked.sized(1) ?? try damaged("question for a certificate");
+        val kinds = asked.numbers(2) ?? try damaged("question for a certificate");
+        link.sums.add(try link.expect(SERVER_DONE, "end of the server's messages"));
+        some(kinds)
+    } else if kind_of_next == SERVER_DONE {
+        link.sums.add(whole);
+        none
+    } else {
+        try wrong(10, "message {kind_of_next} came instead of the end of the server's messages")
+    };
+
+    val pair = KeyPair.new(group);
+    val shared = pair.shared(public) ?? try wrong(47, "the key of the server can't be used");
+    mut flight = BytesBuilder.new();
+    mut identity: Option<Identity> = none;
+    if signatures is some(kinds) {
+        identity = cfg.identity_for(kinds);
+        link.collect(
+            old_certificate_message(identity.copy().map_or([], fn(i) => i.certs)),
+            &flight,
+        );
+    }
+    link.collect(message(CLIENT_KEY, with_size(1, pair.public)), &flight);
+    val secret = OldSecret.new(
+        chosen.suite,
+        shared,
+        link.sums,
+        answer.more.contains_key(BETTER_SECRET),
+        hello.random,
+        answer.random,
+    );
+    if identity is some(i) { link.collect(signed_message(i.key, link.sums.all), &flight); }
+    val (of_client, of_server) = secret.keys();
+    flight.write(CHANGE_RECORD);
+    link.writing.keys = some(of_client);
+    link.collect(message(FINISHED, secret.finished("client finished", link.sums)), &flight);
+    try link.writing.send(flight.finish());
+    try link.reading.expect_change();
+    try link.reading.change(of_server);
+    try old_finish(&link, secret, "server finished");
+    Agreed { version: .Tls12, is_client: true, protocol, certs }
+}
+
+/// Agrees as a server with a client that speaks nothing better than TLS 1.2.
+fn old_server(
+    mut link: Link,
+    cfg: ServerConfig,
+    own_identity: Identity,
+    first: Bytes,
+    asked: Asked,
+) -> Agreed
+    fails Fault
+    with  Clock
+{
+    link.reading.is_old = true;
+    if asked.suites.contains(0x5600) {
+        try wrong(86, "the client speaks a better version, and somebody in the network hides it");
+    }
+    val offered: List<Suite> = asked.suites
+        .iter()
+        .filter_map(fn(n) {
+            val s = OLD_SUITES.iter().find(fn(s) => s.number == n && !s.is_rsa) ?? return none;
+            some(s.suite)
+        })
+        .collect();
+    val suite = best_of(offered)
+        ?? try wrong(40, "the client offers no encryption that is supported");
+    val number = OLD_SUITES.iter().find(fn(s) => s.suite == suite && !s.is_rsa).map(
+        fn(s) => s.number,
+    )
+        ?? panic("each kind of encryption has a number");
+    if !asked.signatures.contains(own_identity.key.scheme()) {
+        try wrong(40, "the client doesn't accept the kind of key of this server");
+    }
+    val group = [X25519, P256].iter().find(fn(g) => asked.groups.contains(g))
+        ?? try wrong(40, "the client offers no key exchange that is supported");
+    val protocol = try protocol_for(asked.protocols, cfg.alpn);
+    link.sums.add(first);
+
+    val random = SystemRand.bytes(24) + COULD_BETTER + b"\x01";
+    val is_better = asked.mentions.contains(BETTER_SECRET);
+    mut more = BytesBuilder.new();
+    if asked.mentions.contains(ONLY_ONCE) || asked.suites.contains(0x00ff) {
+        more.write(extension_of(ONLY_ONCE, b"\x00"));
+    }
+    if is_better { more.write(extension_of(BETTER_SECRET, b"")); }
+    if asked.mentions.contains(POINTS) { more.write(extension_of(POINTS, b"\x01\x00")); }
+    if protocol is some(p) { more.write(extension_of(PROTOCOLS, protocol_list([p]))); }
+    mut hello = BytesBuilder.new();
+    hello.put_u16_be(0x0303);
+    hello.write(random);
+    // Without a name for the session, nobody can go on with it later.
+    hello.write_byte(0);
+    hello.put_u16_be(number);
+    hello.write_byte(0);
+    hello.write(with_size(2, more.finish()));
+
+    val pair = KeyPair.new(group);
+    val params = b"\x03" + two_bytes(group) + with_size(1, pair.public);
+    val signature = own_identity.key.sign(asked.random + random + params);
+    mut flight = BytesBuilder.new();
+    flight.write(message(SERVER_HELLO, hello.finish()));
+    flight.write(old_certificate_message(own_identity.certs));
+    flight.write(message(
+        SERVER_KEY,
+        params + two_bytes(own_identity.key.scheme()) + with_size(2, signature),
+    ));
+    if cfg.client_roots.is_some() {
+        // Keys for ECDSA, which Ed25519 counts as, and for RSA; the last list is that of authorities.
+        val kinds = with_size(1, b"\x40\x01") + with_size(2, accepted()) + b"\x00\x00";
+        flight.write(message(CERTIFICATE_REQUEST, kinds));
+    }
+    flight.write(message(SERVER_DONE, b""));
+    try link.send(flight.finish());
+
+    val certs = if cfg.client_roots is some(roots) {
+        val shown = try link.expect(CERTIFICATE, "certificate of the client");
+        link.sums.add(shown);
+        val certs = try old_certificates_in(shown);
+        try check_client(certs, roots, .Tls12);
+        certs
+    } else {
+        []
+    };
+    val answer = try link.expect(CLIENT_KEY, "key of the client");
+    link.sums.add(answer);
+    mut parts = Parts.of_message(answer);
+    val public = parts.sized(1) ?? try damaged("key of the client");
+    if !parts.is_done() { try damaged("key of the client"); }
+    val shared = pair.shared(public) ?? try wrong(47, "the key of the client can't be used");
+    val secret = OldSecret.new(suite, shared, link.sums, is_better, asked.random, random);
+    if !certs.is_empty() {
+        val proof = try link.expect(CERTIFICATE_VERIFY, "signature of the client");
+        mut inside = Parts.of_message(proof);
+        try old_check(&inside, certs[0], link.sums.all);
+        link.sums.add(proof);
+    }
+    val (of_client, of_server) = secret.keys();
+    try link.reading.expect_change();
+    try link.reading.change(of_client);
+    try old_finish(&link, secret, "client finished");
+    try link.writing.send(CHANGE_RECORD);
+    link.writing.keys = some(of_server);
+    try link.send(message(FINISHED, secret.finished("server finished", link.sums)));
+    Agreed { version: .Tls12, is_client: false, protocol, certs }
+}
+
+/// Reads the last message of the other side.
+fn old_finish(mut link: Link, secret: OldSecret, label: Str) -> () fails Fault {
+    val wanted = secret.finished(label, link.sums);
+    val finish = try link.expect(FINISHED, "end of the handshake");
+    if !equal(finish.slice(4..finish.len()), wanted) {
+        try wrong(51, "the two sides don't have the same messages");
+    }
+    link.sums.add(finish);
+    link.reading.is_open = true;
+}
+
+/// Checks the signature that comes next in a message, and that it is the end.
+fn old_check(mut parts: Parts, cert: Certificate, data: Bytes) -> () fails Fault {
+    val number = parts.number() ?? try damaged("signature");
+    val signature = parts.sized(2) ?? try damaged("signature");
+    if !parts.is_done() { try damaged("signature"); }
+    val kind = old_signature_kind(number, cert.key)
+        ?? try wrong(47, "the signature of the other side is of a kind that wasn't offered");
+    if !signature_fits(cert.key, kind, data, signature) {
+        try wrong(51, "the other side doesn't have the key of its certificate");
+    }
+}
+
+fn old_certificate_message(certs: List<Certificate>) -> Bytes {
+    mut all = BytesBuilder.new();
+    for c in certs { all.write(with_size(3, c.to_der())); }
+    message(CERTIFICATE, with_size(3, all.finish()))
+}
+
+fn old_certificates_in(whole: Bytes) -> List<Certificate> fails Fault {
+    mut parts = Parts.of_message(whole);
+    mut inside = Parts.new(parts.sized(3) ?? try damaged("list of certificates"));
+    if !parts.is_done() { try damaged("list of certificates"); }
+    mut out: List<Certificate> = [];
+    while !inside.is_done() {
+        val data = inside.sized(3) ?? try damaged("list of certificates");
+        try add_certificate(&out, data);
+    }
+    out
+}
+
+/// What both sides computed together, and the random bytes of both.
+struct OldSecret { suite: Suite, master: Bytes, of_client: Bytes, of_server: Bytes }
+
+impl OldSecret {
+    fn new(
+        suite: Suite,
+        shared: Bytes,
+        sums: Transcript,
+        is_better: Bool,
+        of_client: Bytes,
+        of_server: Bytes,
+    ) -> OldSecret {
+        val hash = suite.hash();
+        val master = if is_better {
+            old_keys(hash, shared, "extended master secret", sums.sum(hash), size: 48)
+        } else {
+            old_keys(hash, shared, "master secret", of_client + of_server, size: 48)
+        };
+        OldSecret { suite, master, of_client: of_client.copy(), of_server: of_server.copy() }
+    }
+
+    /// For what the client sends, and for what the server sends.
+    fn keys(self) -> (Keys, Keys) {
+        val (k, v) = (self.suite.key_size(), if self.suite == .Chacha { 12 } else { 4 });
+        val seed = self.of_server + self.of_client;
+        val all = old_keys(self.suite.hash(), self.master, "key expansion", seed, 2 * k + 2 * v);
+        val iv = 2 * k;
+        (
+            Keys.old(self.suite, all.slice(0..k), all.slice(iv..iv + v)),
+            Keys.old(self.suite, all.slice(k..iv), all.slice(iv + v..iv + 2 * v)),
+        )
+    }
+
+    fn finished(self, label: Str, sums: Transcript) -> Bytes {
+        val hash = self.suite.hash();
+        old_keys(hash, self.master, label, sums.sum(hash), size: 12)
+    }
+}
+
+impl Debug for OldSecret {
+    fn debug(self) -> Str => "***";
+}

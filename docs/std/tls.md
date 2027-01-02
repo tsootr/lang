@@ -4,8 +4,6 @@ TLS 1.3 and 1.2 for clients and servers, written in Tsootr: no system library is
 
 **No outside expert has reviewed this code yet.** The same holds for the [cryptography](crypto.md) below it.
 
-*Planned:* TLS 1.2, and with it `min_version`, and certificates for clients (`client_cert` and `client_auth`). Until then, both sides need TLS 1.3.
-
 ```tsootr
 import std/io.{Write};
 import std/net/tcp.{TcpListener, TcpStream};
@@ -64,8 +62,8 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | `fn add_root(own self, cert: Certificate) -> ClientConfig` | also trusts this one: a private authority, or a single server that signed its certificate itself |
 | `fn only_roots(own self, certs: List<Certificate>) -> ClientConfig` | trusts only these, and not those of the computer |
 | `fn check(self, certs: List<Certificate>, host: Str) -> () fails TlsError with Net, Clock` | checks the certificates of a server, its own first, as `connect` does ([below](#what-is-checked)) |
-| `fn client_cert(own self, certs: List<Certificate>, key: PrivateKey) -> ClientConfig` | *planned:* what the client shows if the server asks for a certificate |
-| `fn min_version(own self, v: TlsVersion) -> ClientConfig` | *planned:* `.Tls13` refuses TLS 1.2 |
+| `fn client_cert(own self, certs: List<Certificate>, key: PrivateKey) -> ClientConfig fails TlsError` | what the client shows if the server asks for a certificate, its own first. Fails if the key belongs to another certificate |
+| `fn min_version(own self, v: TlsVersion) -> ClientConfig` | `.Tls13` refuses TLS 1.2 |
 | `fn alpn(own self, protocols: List<Str>) -> ClientConfig` | the protocols that the program speaks, the best one first. Panics if a name is empty or longer than 255 bytes |
 
 **The authorities of the computer** come from the capability `Net`. `SystemNet` reads the file that `SSL_CERT_FILE` names, or else the usual one of the system, such as `/etc/ssl/certs/ca-certificates.crt`, once for each `ClientConfig` and its copies. So make one, and pass it on. A container image without such a file trusts nobody, and the error says so: install the package `ca-certificates`, or copy the file.
@@ -80,8 +78,8 @@ Guide: [14 — Building a web service](https://github.com/tsootr/book/blob/main/
 | `ServerConfig.from_pem_files(certs: Path, key: Path) -> ServerConfig fails TlsError with Fs` | the same from files, such as `fullchain.pem` and `privkey.pem` of Let's Encrypt |
 | `fn certificates(self) -> List<Certificate>` | what it shows now |
 | `fn reload(self) -> () fails TlsError with Fs` | reads the files again. Panics if the certificates aren't from files. Connections from then on get the new certificate. If it fails, the old one stays |
-| `fn client_auth(own self, roots: List<Certificate>) -> ServerConfig` | *planned:* accepts only clients with a certificate from one of these authorities |
-| `fn min_version(own self, v: TlsVersion) -> ServerConfig` | *planned:* `.Tls13` refuses TLS 1.2 |
+| `fn client_auth(own self, roots: List<Certificate>) -> ServerConfig` | accepts only clients with a certificate from one of these authorities. `peer_certificates` says who it is |
+| `fn min_version(own self, v: TlsVersion) -> ServerConfig` | `.Tls13` refuses TLS 1.2 |
 | `fn alpn(own self, protocols: List<Str>) -> ServerConfig` | the same for a server. If a client has names too, but none in common, they don't agree |
 
 A copy of a `ServerConfig` is the same one, so `reload` reaches a server that runs already. Certificates are renewed every few weeks; call it when the system sends `SIGHUP`, or from time to time:
@@ -126,7 +124,7 @@ Signatures with SHA-1 and MD5, and RSA keys below 2048 bits, are refused. So are
 
 ## What the two sides agree on
 
-| | TLS 1.3 | TLS 1.2 (*planned*) |
+| | TLS 1.3 | TLS 1.2 |
 |---|---|---|
 | Key exchange | X25519, P-256 | the same |
 | Encryption | AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 | the same |
@@ -135,6 +133,9 @@ Signatures with SHA-1 and MD5, and RSA keys below 2048 bits, are refused. So are
 
 There is no setting for these. Older kinds without forward secrecy, or with known weaknesses, don't exist here: no key exchange with RSA, no CBC, no compression, no renegotiation.
 
+- **Both sides choose the newest version that both know.** If somebody in the network hides TLS 1.3 from them, they notice it and refuse.
+- **A server whose certificate has a P-384 key needs TLS 1.3.** Over TLS 1.2, such a server shows its certificate only to clients that can also exchange keys with P-384.
+- **With TLS 1.3, a client learns only when it reads that the server refused its certificate.** The standard lets the client send first.
 - **Each connection begins anew.** Resuming an earlier one is *planned*. Sending data before the two sides agreed (0-RTT) isn't offered, because others could send it a second time.
 - **Not safe against future quantum computers.** Somebody who records a connection today could read it if such a computer ever exists. The hybrid key exchange that prevents it (X25519MLKEM768) is *planned*.
 - **The random numbers for keys come from the system**, and not from the capability `Rand`. A generator with a fixed seed, left over from a test, would otherwise make every connection readable.

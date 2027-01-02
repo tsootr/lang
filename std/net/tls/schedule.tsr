@@ -28,14 +28,20 @@ impl Suite {
 }
 
 /// Every message of the handshake so far, as a hash.
-struct Transcript { short: Sha256, long: Sha384 }
+struct Transcript {
+    short: Sha256,
+    long: Sha384,
+    /// The messages themselves, which TLS 1.2 signs.
+    all: Bytes,
+}
 
 impl Transcript {
-    fn new() -> Transcript => Transcript { short: Sha256.new(), long: Sha384.new() };
+    fn new() -> Transcript => Transcript { short: Sha256.new(), long: Sha384.new(), all: b"" };
 
     fn add(mut self, message: Bytes) -> () {
         self.short.update(message);
         self.long.update(message);
+        self.all = joined_bytes(self.all, message);
     }
 
     fn sum(self, hash: RsaHash) -> Bytes => match hash {
@@ -108,7 +114,15 @@ fn finished(hash: RsaHash, secret: Bytes, sum: Bytes) -> Bytes {
 }
 
 /// The key for one direction. It is shown as `***`.
-struct Keys { suite: Suite, secret: Bytes, key: Sealer, iv: Bytes, count: UInt64 }
+struct Keys {
+    suite: Suite,
+    secret: Bytes,
+    key: Sealer,
+    iv: Bytes,
+    count: UInt64,
+    /// For TLS 1.2, which has other records.
+    is_old: Bool,
+}
 
 variant Sealer { Gcm(GcmKey), Chacha(Bytes) }
 
@@ -122,8 +136,19 @@ impl Keys {
             key: if suite == .Chacha { .Chacha(key) } else { .Gcm(GcmKey.new(key)) },
             iv: expand(hash, secret, "iv", b"", size: 12),
             count: 0,
+            is_old: false,
         }
     }
+
+    /// For TLS 1.2, where both parts are known.
+    fn old(suite: Suite, key: Bytes, iv: Bytes) -> Keys => Keys {
+        suite,
+        secret: b"",
+        key: if suite == .Chacha { .Chacha(key.copy()) } else { .Gcm(GcmKey.new(key)) },
+        iv: iv.copy(),
+        count: 0,
+        is_old: true,
+    };
 
     /// The key that comes after this one.
     fn next(self) -> Keys {
@@ -142,6 +167,10 @@ impl Keys {
 
     /// A whole record with at most 16 KB.
     fn seal(mut self, kind: Byte, data: Bytes, mut out: BytesBuilder) -> () {
+        if self.is_old {
+            self.seal_old(kind, data, &out);
+            return;
+        }
         val context = header(23, data.len() + 17);
         mut inside = BytesBuilder.with_capacity(data.len() + 1);
         inside.write(data);
@@ -159,12 +188,76 @@ impl Keys {
 
     /// The opposite, without the header. `none` if anything was changed.
     fn open(mut self, head: Bytes, sealed: Bytes) -> Option<Bytes> {
+        if self.is_old { return self.open_old(head, sealed); }
         val nonce = self.nonce();
         match &self.key {
             .Gcm(k) => k.open(nonce, sealed, head),
             .Chacha(k) => chacha_open(k, nonce, sealed, head),
         }
     }
+}
+
+/// The records of TLS 1.2 (RFC 5288, RFC 7905).
+impl Keys {
+    /// With AES, a part of the nonce stands in the record.
+    fn has_shown_part(self) -> Bool => self.suite != .Chacha;
+
+    fn old_context(self, kind: Byte, size: Int) -> Bytes {
+        mut out = BytesBuilder.with_capacity(13);
+        out.put_u64_be(self.count);
+        out.write(header(kind, size));
+        out.finish()
+    }
+
+    fn seal_old(mut self, kind: Byte, data: Bytes, mut out: BytesBuilder) -> () {
+        val context = self.old_context(kind, data.len());
+        mut shown = BytesBuilder.with_capacity(8);
+        if self.has_shown_part() { shown.put_u64_be(self.count); }
+        val part = shown.finish();
+        val nonce = if self.has_shown_part() {
+            self.count += 1;
+            self.iv + part
+        } else {
+            self.nonce()
+        };
+        out.write(header(kind, part.len() + data.len() + 16));
+        out.write(part);
+        out.write(
+            match &self.key {
+                .Gcm(k) => k.seal(nonce, data, context),
+                .Chacha(k) => chacha_seal(k, nonce, data, context),
+            },
+        );
+    }
+
+    fn open_old(mut self, head: Bytes, sealed: Bytes) -> Option<Bytes> {
+        val shown = if self.has_shown_part() { 8 } else { 0 };
+        val size = sealed.len() - shown - 16;
+        if size < 0 { return none; }
+        val context = self.old_context(head[0], size);
+        val body = sealed.slice(shown..sealed.len());
+        val nonce = if shown > 0 {
+            self.count += 1;
+            self.iv + sealed.slice(0..shown)
+        } else {
+            self.nonce()
+        };
+        match &self.key {
+            .Gcm(k) => k.open(nonce, body, context),
+            .Chacha(k) => chacha_open(k, nonce, body, context),
+        }
+    }
+}
+
+/// The function of TLS 1.2 that computes keys (RFC 5246, section 5).
+fn old_keys(hash: RsaHash, secret: Bytes, label: Str, seed: Bytes, size: Int) -> Bytes {
+    val start = label.to_bytes() + seed;
+    mut (part, out) = (hmac(hash, secret, start), BytesBuilder.new());
+    while out.len() < size {
+        out.write(hmac(hash, secret, part + start));
+        part = hmac(hash, secret, part);
+    }
+    out.finish().slice(0..size)
 }
 
 impl Debug for Keys {

@@ -16,9 +16,9 @@ fn meet(name: Str, client: ClientConfig, server: ServerConfig, host: Str) -> ()
             // Everything goes back, in large letters.
             val line = try tls.reader().read_line() ?? "";
             try tls.write("{line.to_upper()}\n".to_bytes());
-            val protocol = tls.alpn();
+            val (protocol, tls_certs) = (tls.alpn(), tls.peer_certificates());
             tls.close();
-            "{protocol}"
+            "{protocol}, {tls_certs}"
         };
         val here = try talk(client, host);
         (here, try accepted.join())
@@ -29,8 +29,9 @@ fn meet(name: Str, client: ClientConfig, server: ServerConfig, host: Str) -> ()
 fn talk(cfg: ClientConfig, host: Str) -> Str fails Error with Net, Clock {
     val conn = try TcpStream.connect("here.test:4433");
     mut tls = TlsStream.connect(conn, cfg, host) catch { e => { return "{e}"; } };
-    try tls.write(b"good morning\n");
-    val answer = try tls.reader().read_to_str();
+    // If the server is gone already, its last words say why.
+    tls.write(b"good morning\n") catch { _ => {} };
+    val answer = tls.reader().read_to_str() catch { e => { return "{e}"; } };
     "{tls.version():?}, {tls.alpn()}, {tls.peer_certificates()}, {answer:?}"
 }
 
@@ -84,18 +85,25 @@ fn strange(name: Str, server: ServerConfig, data: Bytes) -> () fails Error with 
     }
 }
 
-/// Passes on what the client says.
-fn pass_on(mut from: Reader, mut to: Writer<TcpWriter>) -> () {
+/// Passes on what the client says. Perhaps without the newest version in it.
+fn pass_on(mut from: Reader, mut to: Writer<TcpWriter>, hides: Bool) -> () {
     loop {
         mut data = BytesBuilder.new();
         val n = from.read(&data, 1000) catch { _ => 0 };
         if n == 0 { return; }
-        to.write(data.finish()) catch { _ => return };
+        mut said = data.finish();
+        val versions = b"\x04\x03\x04\x03\x03";
+        if hides && said.find(versions) is some(at) {
+            val rest = said.slice(at + 5..said.len());
+            said = said.slice(0..at) + b"\x04\x03\x03\x03\x03" + rest;
+        }
+        to.write(said) catch { _ => return };
         to.flush() catch { _ => return };
     }
 }
 
-/// Somebody between the two sides, who sends `data` to the client after both agreed.
+/// Somebody between the two sides, who sends `data` to the client after both agreed, or hides TLS 1.3
+/// if it is empty.
 fn between(name: Str, client: ClientConfig, server: ServerConfig, data: Bytes) -> ()
     fails Error
     with  Net, Clock, Stdio
@@ -106,7 +114,7 @@ fn between(name: Str, client: ClientConfig, server: ServerConfig, data: Bytes) -
     scope {
         spawn {
             val (conn, _) = try listener.accept();
-            mut tls = try TlsStream.accept(conn, server);
+            mut tls = TlsStream.accept(conn, server) catch { _ => return };
             // Until the client gives up.
             _ = tls.reader().read_line() catch { _ => none };
         };
@@ -116,7 +124,7 @@ fn between(name: Str, client: ClientConfig, server: ServerConfig, data: Bytes) -
             val far = try TcpStream.connect("here.test:4433");
             val (mut from_server, mut to_server) = far.split();
             scope {
-                spawn { pass_on(&from_client, &to_server); };
+                spawn { pass_on(&from_client, &to_server, hides: data.is_empty()); };
                 spawn {
                     loop {
                         mut part = BytesBuilder.new();
@@ -136,7 +144,12 @@ fn between(name: Str, client: ClientConfig, server: ServerConfig, data: Bytes) -
             _ = to_server.finish() catch { _ => return };
         };
         val conn = try TcpStream.connect("middle.test:4433");
-        mut tls = try TlsStream.connect(conn, client, host: "here.test");
+        mut tls = TlsStream.connect(conn, client, host: "here.test") catch {
+            e => {
+                println("{name}: {e}");
+                return;
+            }
+        };
         give.send(data) catch { _ => {} };
         val said = tls.reader().read_to_str() catch { e => "{e}" };
         println("{name}: {said}");
@@ -173,6 +186,28 @@ fn main() -> () fails Error {
         try much(client, server);
         try between("an end from somebody else", client, server, b"\x15\x03\x03\x00\x02\x01\x00");
         try between("another record", client, server, b"\x14\x03\x03\x00\x01\x01");
+        try between("TLS 1.3 is hidden", client, server, b"");
+        val (certs, key) = ca.client("device 7");
+        val known = try client.copy().client_cert(certs, key);
+        val strict = server.copy().client_auth([ca.root()]);
+        try meet("client with a certificate", known, strict, "here.test");
+        try meet("client without one", client, strict, "here.test");
+        val (others, other_key) = TestAuthority.new().client("device 8");
+        val stranger = try client.copy().client_cert(others, other_key);
+        try meet("client of another authority", stranger, strict, "here.test");
+        try meet("nobody asks", known, server, "here.test");
+        _ = client.copy().client_cert(certs, other_key) catch {
+            e => {
+                println("{e}");
+                client.copy()
+            }
+        };
+        try meet(
+            "only TLS 1.3",
+            client.copy().min_version(.Tls13),
+            server.copy().min_version(.Tls13),
+            "here.test",
+        );
         try strange("http", server, b"GET / HTTP/1.1\r\n\r\n");
         try strange("nothing", server, b"");
         try strange("half a record", server, b"\x16\x03\x01\x00\x50\x01");

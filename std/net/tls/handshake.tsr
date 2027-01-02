@@ -10,7 +10,13 @@ import std/os.{SystemRand};
 struct Link { reading: Reading, writing: Writing, sums: Transcript }
 
 /// What they agreed on.
-struct Agreed { protocol: Option<Str>, certs: List<Certificate> }
+struct Agreed {
+    version: TlsVersion,
+    is_client: Bool,
+    protocol: Option<Str>,
+    /// Those of the other side.
+    certs: List<Certificate>,
+}
 
 fn wrong<T>(number: Byte, reason: Str) -> T fails Fault {
     fail .Wrong(number, reason: reason.copy());
@@ -37,6 +43,18 @@ impl Link {
     fn send(mut self, messages: Bytes) -> () fails Fault {
         self.sums.add(messages);
         try self.writing.put(HANDSHAKE, messages);
+    }
+
+    /// The same, but they are only collected: if the other side refuses the first one, sending the
+    /// next one would fail, and nobody would read the reason.
+    fn collect(mut self, messages: Bytes, mut out: BytesBuilder) -> () {
+        self.sums.add(messages);
+        mut at = 0;
+        while at < messages.len() {
+            val end = min(at + MOST, messages.len());
+            self.writing.record(HANDSHAKE, messages.slice(at..end), &out);
+            at = end;
+        }
     }
 
     /// The error for the program. The other side hears of it, too.
@@ -87,7 +105,14 @@ impl KeyPair {
 // ---- Client ------------------------------------------------------------------
 
 /// The first message of a client.
-struct Hello { random: Bytes, session: Bytes, host: Str, protocols: List<Str> }
+struct Hello {
+    random: Bytes,
+    session: Bytes,
+    host: Str,
+    protocols: List<Str>,
+    /// Also offers TLS 1.2.
+    has_old: Bool,
+}
 
 impl Hello {
     fn message(self, pair: KeyPair, cookie: Option<Bytes>) -> Bytes {
@@ -96,11 +121,16 @@ impl Hello {
             val name = b"\x00" + with_size(2, plain_name(self.host).to_bytes());
             more.write(extension_of(SERVER_NAME, with_size(2, name)));
         }
-        more.write(extension_of(VERSIONS, b"\x02\x03\x04"));
+        if self.has_old {
+            more.write(extension_of(VERSIONS, b"\x04\x03\x04\x03\x03"));
+            more.write(extension_of(BETTER_SECRET, b""));
+            more.write(extension_of(POINTS, b"\x01\x00"));
+            more.write(extension_of(ONLY_ONCE, b"\x00"));
+        } else {
+            more.write(extension_of(VERSIONS, b"\x02\x03\x04"));
+        }
         more.write(extension_of(GROUPS, with_size(2, two_bytes(X25519) + two_bytes(P256))));
-        mut kinds = BytesBuilder.new();
-        for n in ACCEPTED { kinds.put_u16_be(n); }
-        more.write(extension_of(SIGNATURES, with_size(2, kinds.finish())));
+        more.write(extension_of(SIGNATURES, with_size(2, accepted())));
         more.write(extension_of(KEY_SHARE, with_size(2, pair.entry())));
         if !self.protocols.is_empty() {
             more.write(extension_of(PROTOCOLS, protocol_list(self.protocols)));
@@ -110,7 +140,10 @@ impl Hello {
         out.put_u16_be(0x0303);
         out.write(self.random);
         out.write(with_size(1, self.session));
-        out.write(with_size(2, b"\x13\x01\x13\x03\x13\x02"));
+        mut suites = BytesBuilder.new();
+        suites.write(b"\x13\x01\x13\x03\x13\x02");
+        if self.has_old { for s in OLD_SUITES { suites.put_u16_be(s.number); } }
+        out.write(with_size(2, suites.finish()));
         // No compression.
         out.write(b"\x01\x00");
         out.write(with_size(2, more.finish()));
@@ -119,7 +152,16 @@ impl Hello {
 }
 
 /// What a server answers to a hello.
-struct Answer { is_retry: Bool, suite: Suite, more: Map<UInt16, Bytes> }
+struct Answer {
+    version: TlsVersion,
+    is_retry: Bool,
+    /// Only for TLS 1.3.
+    suite: Suite,
+    random: Bytes,
+    session: Bytes,
+    number: UInt16,
+    more: Map<UInt16, Bytes>,
+}
 
 /// The version, the random bytes, the session, the encryption, the compression and the extensions.
 fn answer_parts(whole: Bytes) -> Option<(UInt16, Bytes, Bytes, UInt16, Byte, Map<UInt16, Bytes>)> {
@@ -137,14 +179,27 @@ fn answer_parts(whole: Bytes) -> Option<(UInt16, Bytes, Bytes, UInt16, Byte, Map
 fn read_answer(whole: Bytes, hello: Hello) -> Answer fails Fault {
     val (version, random, session, number, compression, more) = answer_parts(whole)
         ?? try damaged("answer of the server");
-    if more[VERSIONS] != some(b"\x03\x04") || version != 0x0303 {
-        try wrong(70, "the server doesn't speak TLS 1.3");
+    if version != 0x0303 || more[VERSIONS] != some(b"\x03\x04") {
+        if version != 0x0303 || more.contains_key(VERSIONS) || !hello.has_old {
+            val wanted = if hello.has_old { "TLS 1.2 or 1.3" } else { "TLS 1.3" };
+            try wrong(70, "the server doesn't speak {wanted}");
+        }
+        if compression != 0 { try wrong(47, "the answer of the server doesn't fit the question"); }
+        return Answer {
+            version: .Tls12,
+            is_retry: false,
+            suite: .Aes128,
+            random,
+            session,
+            number,
+            more,
+        };
     }
     if session != hello.session || compression != 0 {
         try wrong(47, "the answer of the server doesn't fit the question");
     }
     val suite = Suite.of(number) ?? try wrong(47, "the server chose an unknown encryption");
-    Answer { is_retry: random == RETRY, suite, more }
+    Answer { version: .Tls13, is_retry: random == RETRY, suite, random, session, number, more }
 }
 
 /// Agrees as a client.
@@ -157,11 +212,13 @@ fn client_agrees(mut link: Link, cfg: ClientConfig, host: Str) -> Agreed
         session: SystemRand.bytes(32),
         host: host.copy(),
         protocols: cfg.alpn.copy(),
+        has_old: cfg.min_version == .Tls12,
     };
     mut pair = KeyPair.new(X25519);
     try link.send(hello.message(pair, none));
     mut whole = try link.expect(SERVER_HELLO, "answer of the server");
     mut answer = try read_answer(whole, hello);
+    if answer.version == .Tls12 { return try old_client(&link, cfg, host, hello, whole, answer); }
     if answer.is_retry {
         val suite = answer.suite;
         // The server wants the other kind of key exchange, or its cookie back.
@@ -183,6 +240,7 @@ fn client_agrees(mut link: Link, cfg: ClientConfig, host: Str) -> Agreed
         try link.send(hello.message(pair, answer.more[COOKIE]));
         whole = try link.expect(SERVER_HELLO, "answer of the server");
         answer = try read_answer(whole, hello);
+        if answer.version != .Tls13 { try wrong(47, "the server changed the version"); }
         if answer.is_retry { try wrong(10, "the server asks for a third hello"); }
         if answer.suite != suite { try wrong(47, "the server changed the encryption"); }
     } else {
@@ -212,9 +270,17 @@ fn client_agrees(mut link: Link, cfg: ClientConfig, host: Str) -> Agreed
 
     val extensions = try link.expect(EXTENSIONS, "extensions of the server");
     link.sums.add(extensions);
-    val protocol = try chosen_protocol(extensions, cfg.alpn);
+    mut parts = Parts.of_message(extensions);
+    val more = parts.extensions() ?? try damaged("list of extensions");
+    for n in more.keys() {
+        if n != SERVER_NAME && n != GROUPS && (n != PROTOCOLS || cfg.alpn.is_empty()) {
+            try wrong(110, "the server sent an extension that nobody asked for");
+        }
+    }
+    val protocol = try chosen_protocol(more[PROTOCOLS], cfg.alpn);
     val (asked, next) = try certificate_of(&link);
     val certs = try certificates_in(next);
+    if certs.is_empty() { try wrong(50, "the server has no certificate"); }
     cfg.check(certs, host) catch { e => fail .Certificate(e.copy(), number: alert_for(e)) };
     link.sums.add(next);
 
@@ -230,19 +296,30 @@ fn client_agrees(mut link: Link, cfg: ClientConfig, host: Str) -> Agreed
     val all = link.sums.sum(hash);
 
     link.writing.keys = some(Keys.new(suite, of_client));
-    if asked is some(context) {
-        // No certificate for it.
-        try link.send(message(CERTIFICATE, with_size(1, context) + b"\x00\x00\x00"));
+    mut flight = BytesBuilder.new();
+    if asked is some(question) {
+        val shown = cfg.identity_for(question.signatures);
+        link.collect(
+            certificate_message(shown.copy().map_or([], fn(i) => i.certs), question.context),
+            &flight,
+        );
+        if shown is some(i) {
+            link.collect(signed_message(i.key, to_sign("client", link.sums.sum(hash))), &flight);
+        }
     }
-    try link.send(message(FINISHED, finished(hash, of_client, link.sums.sum(hash))));
+    link.collect(message(FINISHED, finished(hash, of_client, link.sums.sum(hash))), &flight);
+    try link.writing.send(flight.finish());
     try link.reading.change(Keys.new(suite, schedule.derived("s ap traffic", all)));
     link.reading.is_open = true;
     link.writing.keys = some(Keys.new(suite, schedule.derived("c ap traffic", all)));
-    Agreed { protocol, certs }
+    Agreed { version: .Tls13, is_client: true, protocol, certs }
 }
 
+/// What a server wants to know about its client.
+struct Question { context: Bytes, signatures: List<UInt16> }
+
 /// The message with the certificate. Before it, the server can ask for ours.
-fn certificate_of(mut link: Link) -> (Option<Bytes>, Bytes) fails Fault {
+fn certificate_of(mut link: Link) -> (Option<Question>, Bytes) fails Fault {
     val (kind, whole) = try link.reading.message();
     if kind == CERTIFICATE { return (none, whole); }
     if kind != CERTIFICATE_REQUEST {
@@ -251,19 +328,16 @@ fn certificate_of(mut link: Link) -> (Option<Bytes>, Bytes) fails Fault {
     link.sums.add(whole);
     mut parts = Parts.of_message(whole);
     val context = parts.sized(1) ?? try damaged("question for a certificate");
-    (some(context), try link.expect(CERTIFICATE, "certificate"))
+    val more = parts.extensions() ?? try damaged("question for a certificate");
+    val kinds = more[SIGNATURES]
+        ?? try wrong(109, "the question for a certificate has no signatures");
+    val signatures = Parts.new(kinds).numbers(2) ?? try damaged("question for a certificate");
+    (some(Question { context, signatures }), try link.expect(CERTIFICATE, "certificate"))
 }
 
 /// The protocol that the server chose from ours.
-fn chosen_protocol(whole: Bytes, ours: List<Str>) -> Option<Str> fails Fault {
-    mut parts = Parts.of_message(whole);
-    val more = parts.extensions() ?? try damaged("list of extensions");
-    for n in more.keys() {
-        if n != SERVER_NAME && n != GROUPS && (n != PROTOCOLS || ours.is_empty()) {
-            try wrong(110, "the server sent an extension that nobody asked for");
-        }
-    }
-    val content = more[PROTOCOLS] ?? return none;
+fn chosen_protocol(said: Option<Bytes>, ours: List<Str>) -> Option<Str> fails Fault {
+    val content = said ?? return none;
     val names = protocols_in(content) ?? try damaged("protocol of the server");
     val found = ours.iter().find(fn(p) => p.to_bytes() == names[0]);
     if names.len() != 1 || found.is_none() {
@@ -282,18 +356,20 @@ fn certificates_in(whole: Bytes) -> List<Certificate> fails Fault {
     while !inside.is_done() {
         val data = inside.sized(3) ?? try damaged("list of certificates");
         _ = inside.sized(2) ?? try damaged("list of certificates");
-        out.push(
-            Certificate.from_der(data) catch {
-                // One that isn't needed can be of a kind that isn't known here.
-                e => {
-                    if out.is_empty() { fail .Certificate(e, number: 42); }
-                    continue;
-                }
-            },
-        );
+        try add_certificate(&out, data);
     }
-    if out.is_empty() { try wrong(50, "the server has no certificate"); }
     out
+}
+
+/// Reads one more certificate. One that isn't needed can be of a kind that isn't known here.
+fn add_certificate(mut out: List<Certificate>, data: Bytes) -> () fails Fault {
+    val c = Certificate.from_der(data) catch {
+        e => {
+            if out.is_empty() { fail .Certificate(e, number: 42); }
+            return;
+        }
+    };
+    out.push(c);
 }
 
 fn check_signature(whole: Bytes, cert: Certificate, data: Bytes) -> () fails Fault {
@@ -319,40 +395,67 @@ fn alert_for(e: TlsError) -> Byte => match e {
 
 /// What a client says first.
 struct Asked {
+    version: TlsVersion,
+    random: Bytes,
     session: Bytes,
     suites: List<UInt16>,
     groups: List<UInt16>,
     signatures: List<UInt16>,
     shares: Map<UInt16, Bytes>,
     protocols: List<Bytes>,
+    /// The numbers of everything that it mentions.
+    mentions: List<UInt16>,
 }
 
-/// The session, the kinds of encryption, the kinds of compression and the extensions.
-fn hello_parts(whole: Bytes) -> Option<(Bytes, List<UInt16>, Bytes, Map<UInt16, Bytes>)> {
+/// The version, the random bytes, the session, the kinds of encryption, the kinds of compression and
+/// the extensions.
+fn hello_parts(whole: Bytes) -> Option<
+    (UInt16, Bytes, Bytes, List<UInt16>, Bytes, Map<UInt16, Bytes>),
+> {
     mut parts = Parts.of_message(whole);
-    _ = parts.take(34) ?? return none;
+    val version = parts.number() ?? return none;
+    val random = parts.take(32) ?? return none;
     val session = parts.sized(1) ?? return none;
     val suites = parts.numbers(2) ?? return none;
     val compressions = parts.sized(1) ?? return none;
     val more = if parts.is_done() { [:] } else { parts.extensions() ?? return none };
-    some((session, suites, compressions, more))
+    some((version, random, session, suites, compressions, more))
 }
 
-fn read_hello(whole: Bytes) -> Asked fails Fault {
-    val (session, suites, compressions, more) = hello_parts(whole)
+fn read_hello(whole: Bytes, cfg: ServerConfig) -> Asked fails Fault {
+    val (legacy, random, session, suites, compressions, more) = hello_parts(whole)
         ?? try damaged("hello of the client");
     val versions = match more[VERSIONS] {
         some(b) => Parts.new(b).numbers(1) ?? try damaged("list of versions"),
-        none => [],
+        none => if legacy >= 0x0303 { [0x0303] } else { [] }
     };
-    if !versions.contains(0x0304) { try wrong(70, "the client doesn't speak TLS 1.3"); }
-    if compressions != b"\x00" || session.len() > 32 { try wrong(47, "the hello isn't allowed"); }
+    val has_old = versions.contains(0x0303) && cfg.min_version == .Tls12;
+    val version: TlsVersion = if versions.contains(0x0304) { .Tls13 } else { .Tls12 };
+    if version == .Tls12 && !has_old {
+        val wanted = if cfg.min_version == .Tls12 { "TLS 1.2 or 1.3" } else { "TLS 1.3" };
+        try wrong(70, "the client doesn't speak {wanted}");
+    }
+    val is_plain = if version == .Tls13 {
+        compressions == b"\x00"
+    } else {
+        compressions.iter().any(fn(b) => b == 0)
+    };
+    if !is_plain || session.len() > 32 { try wrong(47, "the hello isn't allowed"); }
     val missing = "the hello has no list of keys, of kinds of keys or of signatures";
-    val groups = more[GROUPS] ?? try wrong(109, missing);
+    // A client of TLS 1.2 that names no curve can use P-256.
+    val groups = more[GROUPS]
+        ?? if version == .Tls12 { b"\x00\x02\x00\x17" } else { try wrong(109, missing) };
     val signatures = more[SIGNATURES] ?? try wrong(109, missing);
-    val shares = more[KEY_SHARE] ?? try wrong(109, missing);
+    val shares = more[KEY_SHARE]
+        ?? if version == .Tls12 { b"\x00\x00" } else { try wrong(109, missing) };
+    if more[ONLY_ONCE] is some(b) && b != b"\x00" {
+        try wrong(40, "the client mixes this connection with another one");
+    }
     Asked {
+        version,
+        random,
         session,
+        mentions: more.keys().collect(),
         suites,
         groups: Parts.new(groups).numbers(2) ?? try damaged("list of kinds of keys"),
         signatures: Parts.new(signatures).numbers(2) ?? try damaged("list of signatures"),
@@ -365,10 +468,11 @@ fn read_hello(whole: Bytes) -> Asked fails Fault {
 }
 
 /// Agrees as a server.
-fn server_agrees(mut link: Link, cfg: ServerConfig) -> Agreed fails Fault {
+fn server_agrees(mut link: Link, cfg: ServerConfig) -> Agreed fails Fault with Clock {
     val own_identity = cfg.now();
     mut whole = try link.expect(CLIENT_HELLO, "hello of the client");
-    mut asked = try read_hello(whole);
+    mut asked = try read_hello(whole, cfg);
+    if asked.version == .Tls12 { return try old_server(&link, cfg, own_identity, whole, asked); }
     val suite = suite_for(asked.suites)
         ?? try wrong(40, "the client offers no encryption that is supported");
     val hash = suite.hash();
@@ -385,8 +489,10 @@ fn server_agrees(mut link: Link, cfg: ServerConfig) -> Agreed fails Fault {
         try link.send(server_hello(RETRY, asked.session, suite, two_bytes(group)));
         try link.writing.send(CHANGE_RECORD);
         whole = try link.expect(CLIENT_HELLO, "second hello of the client");
-        asked = try read_hello(whole);
-        if suite_for(asked.suites) != some(suite) || asked.shares.len() != 1 {
+        asked = try read_hello(whole, cfg);
+        if asked.version != .Tls13
+            || suite_for(asked.suites) != some(suite)
+            || asked.shares.len() != 1 {
             try wrong(47, "the second hello doesn't fit the first one");
         }
     }
@@ -410,7 +516,15 @@ fn server_agrees(mut link: Link, cfg: ServerConfig) -> Agreed fails Fault {
         none => b"",
     };
     mut flight = BytesBuilder.new();
-    val first = message(EXTENSIONS, with_size(2, extra)) + certificate_message(own_identity.certs);
+    val question = if cfg.client_roots.is_some() {
+        val content = extension_of(SIGNATURES, with_size(2, accepted()));
+        message(CERTIFICATE_REQUEST, b"\x00" + with_size(2, content))
+    } else {
+        b""
+    };
+    val first = message(EXTENSIONS, with_size(2, extra))
+        + question
+        + certificate_message(own_identity.certs, b"");
     link.sums.add(first);
     flight.write(first);
     val signature = own_identity.key.sign(to_sign("server", link.sums.sum(hash)));
@@ -426,20 +540,55 @@ fn server_agrees(mut link: Link, cfg: ServerConfig) -> Agreed fails Fault {
     try link.writing.put(HANDSHAKE, flight.finish());
     schedule.go_on();
     val all = link.sums.sum(hash);
+    // From here on also for a refusal: the client reads with the new key already.
+    link.writing.keys = some(Keys.new(suite, schedule.derived("s ap traffic", all)));
 
+    val certs = if cfg.client_roots is some(roots) {
+        val shown = try link.expect(CERTIFICATE, "certificate of the client");
+        val certs = try certificates_in(shown);
+        try check_client(certs, roots, .Tls13);
+        link.sums.add(shown);
+        val proof = try link.expect(CERTIFICATE_VERIFY, "signature of the client");
+        try check_signature(proof, certs[0], to_sign("client", link.sums.sum(hash)));
+        link.sums.add(proof);
+        certs
+    } else {
+        []
+    };
     val answer = try link.expect(FINISHED, "end of the handshake");
-    if !equal(answer.slice(4..answer.len()), finished(hash, of_client, all)) {
+    if !equal(answer.slice(4..answer.len()), finished(hash, of_client, link.sums.sum(hash))) {
         try wrong(51, "the two sides don't have the same messages");
     }
     try link.reading.change(Keys.new(suite, schedule.derived("c ap traffic", all)));
     link.reading.is_open = true;
-    link.writing.keys = some(Keys.new(suite, schedule.derived("s ap traffic", all)));
-    Agreed { protocol, certs: [] }
+    Agreed { version: .Tls13, is_client: false, protocol, certs }
+}
+
+/// Whether a client may talk to a server that wants to know it.
+fn check_client(certs: List<Certificate>, roots: List<Certificate>, version: TlsVersion) -> ()
+    fails Fault
+    with  Clock
+{
+    if certs.is_empty() {
+        val number: Byte = if version == .Tls13 { 116 } else { 40 };
+        try wrong(number, "the client has no certificate");
+    }
+    check_chain(certs, roots, FOR_CLIENTS, "the client", Time.now()) catch {
+        e => fail .Certificate(e.copy(), number: alert_for(e)),
+    };
+}
+
+/// Shows that this side has the key of its certificate.
+fn signed_message(key: PrivateKey, data: Bytes) -> Bytes {
+    message(CERTIFICATE_VERIFY, two_bytes(key.scheme()) + with_size(2, key.sign(data)))
 }
 
 /// A client that prefers ChaCha20 has no instructions for AES.
 fn suite_for(offered: List<UInt16>) -> Option<Suite> {
-    val known: List<Suite> = offered.iter().filter_map(fn(n) => Suite.of(n)).collect();
+    best_of(offered.iter().filter_map(fn(n) => Suite.of(n)).collect())
+}
+
+fn best_of(known: List<Suite>) -> Option<Suite> {
     if known.first() == some(Suite.Chacha) { return some(.Chacha); }
     val order: List<Suite> = [.Aes128, .Aes256, .Chacha];
     order.iter().find(fn(s) => known.contains(s))
