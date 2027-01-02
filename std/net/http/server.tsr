@@ -5,21 +5,38 @@ import std/net;
 import std/net.{NetError};
 import std/net/ip.{SocketAddr};
 import std/net/tcp.{TcpListener, TcpStream};
+import std/net/tls.{ServerConfig, TlsStream};
 import std/os;
 import std/os.{Signal};
 import std/sync.{Atomic, Mutex};
 
 /// Answers requests that come over the network.
-export opaque struct Server { listener: TcpListener, limits: Limits }
+export opaque struct Server {
+    listener: TcpListener,
+    limits: Limits,
+    tls: Option<ServerConfig>,
+    /// Where clients without TLS hear the right address.
+    plain: Option<TcpListener>,
+}
 
 @derive(Plain)
 struct Limits { body: Int, request: Duration, idle: Duration, grace: Duration }
 
 impl Server {
-    /// Listens on `addr`, such as `":8080"`.
-    fn bind(addr: Str) -> Server fails NetError with Net {
+    /// Listens on `addr`, such as `":8080"`. With `tls`, it speaks HTTPS.
+    fn bind(addr: Str, tls: Option<ServerConfig> = none) -> Server fails NetError with Net {
         val limits = Limits { body: MOST_BODY, request: 30s, idle: 60s, grace: 30s };
-        Server { listener: try TcpListener.bind(addr), limits }
+        val cfg = tls.copy().map(fn(own c) => c.alpn(PROTOCOLS));
+        Server { listener: try TcpListener.bind(addr), limits, tls: cfg, plain: none }
+    }
+
+    /// Also listens on `addr`, without TLS, and sends everybody from there to
+    /// the HTTPS address. Panics without `tls`.
+    fn redirect_from(own self, addr: Str) -> Server fails NetError with Net {
+        assert(self.tls.is_some(), "`redirect_from` needs a server with `tls`");
+        mut out = self;
+        out.plain = some(try TcpListener.bind(addr));
+        out
     }
 
     /// The address on which it listens.
@@ -27,22 +44,22 @@ impl Server {
 
     /// The largest body of a request, instead of 1 MB.
     fn max_body(own self, bytes: Int) -> Server {
-        Server { limits: Limits { body: bytes, ..self.limits }, listener: self.listener }
+        Server { limits: Limits { body: bytes, ..self.limits }, ..self }
     }
 
     /// How long a request can take, instead of 30 seconds.
     fn request_timeout(own self, d: Duration) -> Server {
-        Server { limits: Limits { request: d, ..self.limits }, listener: self.listener }
+        Server { limits: Limits { request: d, ..self.limits }, ..self }
     }
 
     /// How long a connection stays open without a request, instead of a minute.
     fn idle_timeout(own self, d: Duration) -> Server {
-        Server { limits: Limits { idle: d, ..self.limits }, listener: self.listener }
+        Server { limits: Limits { idle: d, ..self.limits }, ..self }
     }
 
     /// How long the requests that run at the end have, instead of 30 seconds.
     fn shutdown_grace(own self, d: Duration) -> Server {
-        Server { limits: Limits { grace: d, ..self.limits }, listener: self.listener }
+        Server { limits: Limits { grace: d, ..self.limits }, ..self }
     }
 
     /// Answers requests until the program is asked to end, by `SIGTERM` or
@@ -51,14 +68,19 @@ impl Server {
     /// them. Fails when the system gives no more connections; then too, the
     /// requests that run can finish.
     fn serve(own self, own r: Router) -> () fails NetError with Clock, Process, Rand, Stdio {
+        val port = self.listener.local_addr().port();
         val shared = SyncSharedPtr.new(Shared {
             service: Service.new(r),
+            guide: Service.new(Router.new().fallback(
+                fn[port](req: Request) => to_https(req, port),
+            )),
+            tls: self.tls.copy(),
             limits: self.limits,
             stopping: Atomic.new(false),
             peers: Mutex.new([:]),
         });
         // Leaving the scope with an error cancels what still runs.
-        val why = run_all(self.listener, shared) catch { e => e.why };
+        val why = run_all(self.listener, self.plain, shared) catch { e => e.why };
         if why is some(e) { fail e; }
     }
 }
@@ -66,6 +88,9 @@ impl Server {
 /// What all connections share.
 struct Shared {
     service: Service,
+    /// For clients without TLS, when the server has it.
+    guide: Service,
+    tls: Option<ServerConfig>,
     limits: Limits,
     stopping: Atomic<Bool>,
     peers: Mutex<Map<Int, SyncSharedPtr<Peer>>>,
@@ -84,48 +109,72 @@ val ENDING: Int = 2;
 @{ msg: "the time is over" }
 struct Over { why: Option<NetError> }
 
+/// The answer to a request without TLS: the same address with `https`.
+fn to_https(req: Request, port: Int) -> Response {
+    val target = Target.parse("http://{req.header("Host") ?? ""}/")
+        ?? return Response.problem(.BadRequest, "use `https`");
+    val (name, _) = target.addr.rsplit_once(":") ?? (target.addr, "");
+    val shown = if port == 443 { "" } else { ":{port}" };
+    val query = req.message.query;
+    val rest = if query.is_empty() { "" } else { "?{query}" };
+    Response.redirect("https://{name}{shown}{req.path()}{rest}", status: .PermanentRedirect)
+}
+
+/// What comes from a door of the server.
+variant Arrival {
+    /// A connection, and whether it came through the door without TLS.
+    Open(TcpStream, Bool),
+    /// The door gives no more connections.
+    Ended(NetError),
+}
+
 /// Gives the error that ended it, if it wasn't a signal.
-fn run_all(own listener: TcpListener, shared: SyncSharedPtr<Shared>) -> Option<NetError>
+fn run_all(
+    own listener: TcpListener,
+    own plain: Option<TcpListener>,
+    shared: SyncSharedPtr<Shared>,
+) -> Option<NetError>
     fails Over
     with  Clock, Process, Rand, Stdio
 {
-    val (to, arrived) = channel<TcpStream>(capacity: 0);
+    val (to, arrived) = channel<Arrival>(capacity: 0);
     val (tell, asked) = channel<Signal>(capacity: 1);
     // Nobody sends anything here: the last connection closes it.
     val (alive, all_gone) = channel<Bool>(capacity: 0);
     val limits = shared.limits;
     scope {
-        val door = spawn { accept_all(listener, to) };
+        val also = to.copy();
+        val door = spawn { accept_all(listener, to, is_plain: false) };
+        val side_door = spawn { if plain is some(l) { accept_all(l, also, is_plain: true); } };
         val ears = spawn {
             loop { tell.send(os.next_signal([.Terminate, .Interrupt])) catch { _ => return } }
         };
         mut n = 0;
-        mut has_door = true;
+        mut why: Option<NetError> = none;
         loop {
             select {
                 next = arrived.recv() => {
-                    val conn = next
-                        ?? {
-                            has_door = false;
+                    val (conn, guides) = match next {
+                        some(.Open(c, is_plain)) => (c, is_plain),
+                        some(.Ended(e)) => {
+                            why = some(e);
                             break
-                        };
+                        }
+                        none => break,
+                    };
                     n += 1;
                     val id = n;
                     val mine = alive.copy();
                     spawn {
-                        converse(conn, id, shared);
+                        welcome(conn, id, shared, guides);
                         discard(mine);
                     };
                 }
                 _ = asked.recv() => break,
             }
         }
-        val why = if has_door {
-            door.cancel();
-            none
-        } else {
-            some(door.join())
-        };
+        door.cancel();
+        side_door.cancel();
         stop(shared);
         discard(alive);
         select {
@@ -139,7 +188,7 @@ fn run_all(own listener: TcpListener, shared: SyncSharedPtr<Shared>) -> Option<N
 }
 
 /// Accepts connections until that isn't possible any more, and says why.
-fn accept_all(own listener: TcpListener, own to: Sender<TcpStream>) -> NetError with Clock {
+fn accept_all(own listener: TcpListener, own to: Sender<Arrival>, is_plain: Bool) -> () with Clock {
     loop {
         val (conn, _) = listener.accept() catch {
             // That can pass when a connection ends.
@@ -147,9 +196,12 @@ fn accept_all(own listener: TcpListener, own to: Sender<TcpStream>) -> NetError 
                 sleep(50ms);
                 continue
             }
-            e => return e,
+            e => {
+                to.send(.Ended(e)) catch { _ => {} };
+                return
+            }
         };
-        to.send(conn) catch { e => return .Other(detail: "{e}") };
+        to.send(.Open(conn, is_plain)) catch { _ => return };
     }
 }
 
@@ -164,13 +216,37 @@ fn stop(shared: Shared) -> () {
     });
 }
 
-/// Answers the requests of a connection, one after the other.
-fn converse(own conn: TcpStream, id: Int, shared: SyncSharedPtr<Shared>) -> ()
+/// Answers the requests of a new connection, after agreeing on the encryption.
+fn welcome(own conn: TcpStream, id: Int, shared: SyncSharedPtr<Shared>, guides: Bool) -> ()
     with Clock, Rand, Stdio
 {
+    defer shared.peers.lock(fn(mut all) => { discard(all.remove(id)); });
+    if guides {
+        converse(conn, id, shared, shared.guide);
+    } else if shared.tls is some(cfg) {
+        // A server that stops ends this, too.
+        discard(known(conn, id, shared));
+        if shared.stopping.load() { return; }
+        // On the internet, many don't get this far. Nobody wants to read that.
+        val tls = TlsStream.accept(conn, cfg) catch { _ => return };
+        converse(tls.into_tcp(), id, shared, shared.service);
+    } else {
+        converse(conn, id, shared, shared.service);
+    }
+}
+
+/// Enters a connection in the list of those that a server ends when it stops.
+fn known(conn: TcpStream, id: Int, shared: Shared) -> SyncSharedPtr<Peer> {
     val peer = SyncSharedPtr.new(Peer { conn: conn.shared(), state: Atomic.new(IDLE) });
     shared.peers.lock(fn(mut all) => { discard(all.insert(id, peer)); });
-    defer shared.peers.lock(fn(mut all) => { discard(all.remove(id)); });
+    peer
+}
+
+/// Answers the requests of a connection, one after the other.
+fn converse(own conn: TcpStream, id: Int, shared: SyncSharedPtr<Shared>, service: Service) -> ()
+    with Clock, Rand, Stdio
+{
+    val peer = known(conn, id, shared);
     val source = SyncSharedPtr.new(Source.new(some(conn.shared()), b""));
     val limits = shared.limits;
     val there = conn.peer_addr();
@@ -187,13 +263,13 @@ fn converse(own conn: TcpStream, id: Int, shared: SyncSharedPtr<Shared>) -> ()
             _ => return,
         };
         val whole = head ?? return;
-        val (req, old) = request_of(whole, source, there, limits.body) catch {
+        val (req, old) = request_of(whole, source, there, limits.body, conn.is_secure()) catch {
             e => {
                 refuse(conn, source, e);
                 return
             }
         };
-        val out = attend(shared.service, req, source, limits) ?? return;
+        val out = attend(service, req, source, limits) ?? return;
         // What the client wants, and what is possible.
         val wants = (req.header("Connection") ?? "").to_lower().split(",").map(fn(w) => w.trim());
         val stays = !("close" in wants)

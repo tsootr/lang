@@ -21,6 +21,7 @@ What changed in the language, the standard library and the compiler, for each [v
   | `IpAddr`, `IpNet`, `SocketAddr`, `AddrParseError` of `std/net` | `std/net/ip` |
   | `net.lookup(host)` | `dns.lookup(host)` of `std/net/dns` |
 - In an implementation of `Net`, `listen`, `connect` and `bind_udp` return a `ListenerHandle`, a `StreamHandle` and a `UdpHandle`, and so does `ListenerHandle.accept`. `TcpListener.over` and the others aren't needed there any more.
+- `http.Error` has one more case, `Tls`, for servers whose certificate isn't good. A `match` that lists every case needs it, too.
 
 ### Security
 
@@ -40,6 +41,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - [std/encoding](docs/std/encoding.md) has `base64`, `hex`, `base32`, `base58`, `base85` and `pem`, each in a module of its own. They read only what they would write.
 - <code>url"…"</code> and `Url` of the new module [std/net/url](docs/std/url.md): a value in an address is always encoded, `Url.parse` accepts only the schemes that it is given, and a password is never shown. The documents had them in `std/encoding`.
 - [std/net/dns](docs/std/dns.md) finds more than addresses: mail servers (`mx`), texts (`txt`), services (`srv`), aliases (`cname`) and the names of an address (`reverse`). `FakeNet.dns` gives a test such entries.
+- [std/net/http](docs/std/http.md#https) speaks HTTPS. The client checks the certificate of every server, and `ClientBuilder.tls` changes how. `Server.bind` takes a `ServerConfig`, `redirect_from` sends clients without TLS to the right address, and `Request.is_secure` tells how a client is connected. A redirect from `https` to `http` isn't followed.
 - The new module [std/net/tls](docs/std/tls.md) encrypts connections with TLS 1.3 and 1.2, as a client and as a server, also with certificates for clients: `TlsStream`. It also reads certificates and keys, and checks whether a certificate is good for a host: `Certificate`, `PrivateKey`, `ClientConfig` and `ServerConfig`. `TestAuthority` of `std/testing` signs certificates for tests.
 - [std/hash](docs/std/hash.md) has `xxh3`, `xxh3_128`, `siphash`, `fnv1a`, `crc32` and `crc32c`, also for data that comes in parts, and `hash.of` for values.
 - The integers have the rest of the methods of [std/math](docs/std/math.md#integers): `to_be_bytes`, `to_le_bytes` and back, `mul_wide`, `swap_bytes`, `reverse_bits`, `count_zeros`, `isqrt`, `ilog2`, `ilog10`, `next_power_of_two`, `unsigned_abs`, `wrapping_neg` and `wrapping_shl`. Counting bits is much faster.

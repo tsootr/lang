@@ -1,0 +1,69 @@
+// HTTPS in memory: a server with TLS, and clients of it.
+import std/net/http;
+import std/net/http.{Request, Response, Router, Server};
+import std/net/tcp.{TcpStream};
+import std/net/tls.{ClientConfig};
+import std/testing.{FakeNet, FakeProcess, TestAuthority};
+
+fn routes() -> Router {
+    Router.new()
+        .get("/", fn(req: Request) => "secure: {req.is_secure()}")
+        .post("/echo", fn(req: Request) => {
+            val data = req.body() catch { e => { return Response.problem(.BadRequest, "{e}"); } };
+            Response.bytes(data, "application/octet-stream")
+        })
+        .get("/down", fn(_) => Response.redirect("http://shop.test/"))
+}
+
+fn show(name: Str, client: http.Client, url: Str) -> () with Net, Clock, Stdio {
+    val r = client.get(url).send() catch {
+        e => {
+            println("{name}: {e}");
+            return;
+        }
+    };
+    val (status, at, to) = (r.status(), r.url(), r.header("Location"));
+    val text = r.text() catch { e => "{e}" };
+    println("{name}: {status} from {at}, {to}, {text:?}");
+}
+
+fn main() -> () fails Error {
+    val (net, process) = (FakeNet.new(), FakeProcess.new());
+    val ca = TestAuthority.new();
+    using Net = net, Process = process {
+        val server = try (
+            try Server.bind("shop.test:443", tls: some(ca.server(["shop.test"])))
+        ).redirect_from("shop.test:80");
+        val (tell, server_ended) = channel<Bool>(capacity: 1);
+        scope {
+            spawn {
+                server.serve(routes()) catch { e => println("{e}") };
+                tell.send(true) catch { _ => {} };
+            };
+            val cfg = ClientConfig.new().only_roots([ca.root()]);
+            val client = http.Client.builder().tls(cfg).build();
+            show("home", client, "https://shop.test");
+            show("redirected", client, "http://shop.test/?a=1&b=2");
+            val first = http.Client.builder().tls(cfg).max_redirects(0).build();
+            show("the redirect", first, "http://shop.test:80/x/y?a=1");
+            show("down", client, "https://shop.test/down");
+            show("another name", client, "https://10.0.0.1/");
+            show("trusts nobody", http.Client.default(), "https://shop.test/");
+            show("without TLS", client, "http://shop.test:443/");
+            for n in [0, 1, 100_000, 900_000] {
+                val data = "x".repeat(n).to_bytes();
+                val r = try client.post("https://shop.test/echo").body(data).send();
+                val back = try r.bytes();
+                println("{n}: {back == data}");
+            }
+            // A client that never says anything doesn't hold up the end.
+            val silent = try TcpStream.connect("shop.test:443");
+            sleep(50ms);
+            val start = Instant.now();
+            process.send(.Terminate);
+            server_ended.recv();
+            println("at once: {Instant.now() - start < 5s}");
+            discard(silent);
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # HTTP: `std/net/http`
 
-An HTTP server with a router and middleware, real-time connections ([Server-Sent Events](#server-sent-events) and [WebSockets](#websockets)), an HTTP client, and a test client. HTTP/1.1 and HTTP/2 are supported (HTTP/3 behind the `http3` feature), with TLS through [tls](tls.md).
+An HTTP server with a router and middleware, real-time connections ([Server-Sent Events](#server-sent-events) and [WebSockets](#websockets)), an HTTP client, and a test client. HTTP/1.1 is supported, and HTTPS through [tls](tls.md). HTTP/2 and HTTP/3 are *planned*.
 
 ```tsootr
 import std/net/http;
@@ -68,14 +68,36 @@ Guide, with the full error-to-response pattern: [14 — Standard library for web
 
 | Signature | Description |
 |---|---|
-| `Server.bind(addr: Str) -> Server fails NetError with Net` | `":8080"` |
-| `Server.bind(addr: Str, tls: tls.ServerConfig) -> Server fails NetError with Net` | HTTPS |
+| `Server.bind(addr: Str, tls: Option<ServerConfig> = none) -> Server fails NetError with Net` | listens on an address such as `":8080"`. With a [`ServerConfig`](tls.md#serverconfig), it speaks [HTTPS](#https) |
+| `fn redirect_from(own self, addr: Str) -> Server fails NetError with Net` | also listens on `addr`, without TLS, and sends everybody from there to the HTTPS address. Panics without `tls` |
 | `fn serve(own self, own r: Router) -> () fails NetError with Clock, Process, Rand, Stdio` | runs until shutdown, and fails when the system gives no more connections; writes the errors of the server to the standard error stream |
 | `fn local_addr(self) -> SocketAddr` | the address the server listens on; the actual port when bound to `:0` |
 | `fn max_body(own self, bytes: Int) -> Server` | default 1 MB; larger bodies get `413` |
 | `fn request_timeout(own self, d: Duration) -> Server` | default 30s; the deadline of each request scope. A request that takes longer is cancelled and gets `503` |
 | `fn idle_timeout(own self, d: Duration) -> Server` | default 60s; how long a connection stays open without a request |
 | `fn shutdown_grace(own self, d: Duration) -> Server` | default 30s, overridable with `TSOOTR_SHUTDOWN_GRACE` |
+
+### HTTPS
+
+```tsootr no_run
+import std/net/tls.{ServerConfig};
+
+fn main() -> () fails Error {
+    val cfg = try ServerConfig.from_pem_files(
+        "/etc/letsencrypt/live/shop.example/fullchain.pem",
+        "/etc/letsencrypt/live/shop.example/privkey.pem",
+    );
+    val server = try (try Server.bind(":443", tls: cfg)).redirect_from(":80");
+    try server.serve(Router.new().get("/", fn(_) => "hello"));
+}
+```
+
+- **A server on the internet needs this, or a proxy in front of it that does it.** Without TLS, everybody on the way can read and change what is sent, also passwords and session cookies.
+- **New certificates** are loaded with `cfg.reload()`, while the server runs ([tls](tls.md#serverconfig)).
+- **Each client agrees on the encryption in the task of its connection,** for at most 10 seconds. One that doesn't is disconnected, without an entry in a log: on the internet, this happens all the time.
+- **`redirect_from`** answers every request with `308` and the same address with `https`. It never calls the router. Let's Encrypt follows such a redirect when it checks that the name is yours.
+- **`req.is_secure()`** says whether the client is connected with TLS. Behind a proxy, it is about the connection of the proxy.
+- **Use one `Server` in a program.** A signal to stop reaches only one of several ([os](os.md#signals)), and the others would go on.
 
 ### Connections and invalid requests
 
@@ -134,6 +156,7 @@ For HTTP/1.1, the server follows these rules:
 | `fn multipart(self) -> Multipart fails BadRequest` | file uploads, streamed: `for part in try req.multipart() { … }` gives each `Part` in order |
 | **`Part`** | `name: Str` (the form field), `file_name: Option<Str>`, `content_type: Option<Str>` (sent by the client, not to be trusted), `fn bytes(mut self, max: Int) -> Bytes fails BadRequest` (a part larger than `max` is a `413`), `fn reader(mut self) -> Reader` |
 | `fn body_reader(self) -> Reader` | streams large bodies ([io](io.md)) |
+| `fn is_secure(self) -> Bool` | whether the client is connected with TLS ([above](#https)). `false` with a `TestClient` |
 | `fn remote_addr(self) -> SocketAddr` | the direct peer; behind a proxy use `http.middleware.real_ip()` |
 | `fn ext<T>(self) -> Option<T>` | a value stored by middleware (the authenticated user, the request id) |
 
@@ -516,9 +539,9 @@ Doc examples have no network, so this one answers with `FakeNet` ([net](net.md#t
 
 | Signature | Description |
 |---|---|
-| `Client.default() -> Client` | a new client with a connection pool: 30s timeout, follows up to 10 redirects, uses HTTP/2 when the server can. A copy is the same client |
+| `Client.default() -> Client` | a new client with a connection pool: 30s timeout, follows up to 10 redirects. A copy is the same client |
 | `fn websocket(self, url: Str, headers: Map<Str, Str> = [:], protocols: List<Str> = []) -> WebSocket fails http.Error with Net, Clock` | opens a WebSocket (`ws://` or `wss://`) |
-| `Client.builder() -> ClientBuilder` | `.timeout(d)`, `.tls(cfg)`, `.max_redirects(n)`, `.max_body(bytes)` (100 MB), `.user_agent(s)`, `.base_url(u)` (goes before each address without `://`), `.build()` |
+| `Client.builder() -> ClientBuilder` | `.timeout(d)`, `.tls(cfg)` (a [`ClientConfig`](tls.md#clientconfig), for example to trust a private authority), `.max_redirects(n)`, `.max_body(bytes)` (100 MB), `.user_agent(s)`, `.base_url(u)` (goes before each address without `://`), `.build()` |
 | `fn get(self, url: Str) -> RequestBuilder` | also `post`, `put`, `patch`, `delete`, `head`; `request(method, url)` for any method |
 | **`RequestBuilder`** | an outgoing request being built |
 | `fn header(own self, name: Str, value: Str) -> RequestBuilder` | adds a header |
@@ -543,10 +566,10 @@ Doc examples have no network, so this one answers with `FakeNet` ([net](net.md#t
 
 1. **Connections.** Each client keeps its own connections. One that has carried a whole response waits up to 30 seconds for the next request, and up to 8 of them wait for each server. So keep one client for many requests. A `POST` or `PATCH` always gets a new connection: the server may close an old one at any moment, and then nobody knows whether it has read the request.
 2. **Time.** The timeout counts from `send`, and covers the redirects, the retries and the reading of the body with `bytes`, `text`, `json` or `error_for_status`. After it, the request fails with `.Timeout`. A `reader` has no limit, neither for the time nor for the size.
-3. **Redirects.** `301`, `302`, `303`, `307` and `308` with a `Location` are followed. After a `303`, and after a `301` or `302` for a `POST`, the next request is a `GET` without a body. `Authorization` and `Cookie` aren't sent to another scheme, host or port. More redirects than allowed are a `.Decode`; with `max_redirects(0)`, the redirect is the response.
+3. **Redirects.** `301`, `302`, `303`, `307` and `308` with a `Location` are followed. After a `303`, and after a `301` or `302` for a `POST`, the next request is a `GET` without a body. `Authorization` and `Cookie` aren't sent to another scheme, host or port. A redirect from `https` to `http` is a `.Decode`: the rest would go over the network for everybody to read. More redirects than allowed are a `.Decode`; with `max_redirects(0)`, the redirect is the response.
 4. **Retries.** `retry(n)` sends the request up to `n` times more, after 100 ms, 200 ms, 400 ms and so on, up to 10 s. It repeats a `POST` too, so use it only when the server can receive the same request twice. The last response is returned as it is, also a `503`.
 5. **Addresses** start with `http://` or `https://`. Characters that can't be in an address are encoded, and the part after `#` isn't sent. An address with a user name, a password or a control character fails with `.Connect`.
-6. **`https://`** is never sent without TLS. When the connection isn't secure, the request fails with `.Connect` before anything is written.
+6. **`https://`** is never sent without TLS, and the certificate of the server is always checked. If something is wrong with it, the request fails with `.Tls` before anything of it is sent, and `retry` doesn't try again. A client reads the authorities of the computer with its first such request, which is one more reason to keep it.
 7. A body larger than `max_body` is a `.Decode`.
 
 ```tsootr
@@ -614,6 +637,9 @@ variant WsError {
 variant Error {                                   // http.Error, for the client
     @{ msg: "request to {url} failed: {cause}", source: cause }
     Connect(url: Str, cause: NetError),
+
+    @{ msg: "request to {url} failed: {cause}", source: cause }
+    Tls(url: Str, cause: TlsError),
 
     @{ msg: "{url} answered {status}" }
     Status(url: Str, status: Status, body: Str),

@@ -466,39 +466,92 @@ Six digits, 30 seconds and SHA-1 are fixed, because many apps ignore other setti
 
 *Planned.*
 
-`oidc.Client` implements the browser sign-in flow of OpenID Connect, which identity providers (company directories, social accounts) offer: the user is sent to the provider, signs in there, and comes back with a code that the server exchanges for a verified identity. The client uses PKCE and checks `state` and `nonce`, so a stolen or replayed code can't be used.
+`std/crypto/oidc` lets people sign in to your website with an account they have elsewhere: with their company, or with a service such as Google. Your server never sees their password. The browser goes to the provider, and comes back with a code. The server exchanges the code for a signed statement about who it is.
 
 ```tsootr fragment
-// in a web service: `cfg` and the `Auth` session type belong to the application
-val google = try oidc.Client.discover("https://accounts.google.com",
-    client_id: cfg.oidc_id, client_secret: cfg.oidc_secret,
-    redirect: url"https://shop.example/auth/callback");
+import std/crypto/oidc;
+import std/net/url.{url};
+import std/secret.{Secret};
+import std/testing.{FakeClock, FakeNet, FakeProvider, SeededRand};
 
-fn start(mut session: Session<Auth>) -> Response with Rand {
-    val (url, pending) = google.authorize(scopes: ["openid", "email"]);
-    session.data.pending = some(pending);           // state, nonce and PKCE verifier
-    Response.redirect(url.to_str())
+test "somebody signs in" {
+    val provider = FakeProvider.new("https://id.test");
+    val clock = FakeClock.at("2027-03-01T12:00:00Z");
+    using Net = provider.on(FakeNet.new()), Clock = clock, Rand = SeededRand.new(1) {
+        val client = try oidc.Client.discover(
+            "https://id.test",
+            client_id: "shop",
+            client_secret: some(Secret.new("s3cret")),
+            redirect: url"https://shop.test/auth/callback",
+        );
+        // 1. Send the browser to `to`, and keep `pending` in its session.
+        val (to, pending) = client.authorize(["email"]);
+        // 2. It comes back to the address of `redirect`, with a query.
+        val back = provider.sign_in(to, subject: "user-7", email: "ana@shop.test");
+        val who = try client.finish(back.pairs(), pending);
+        expect_eq(who.subject, "user-7");
+        expect_eq(who.email, some("ana@shop.test"));
+    }
+}
+```
+
+In a web service, the two steps are two handlers. They use a [session](http.md#sessions) of the application, and `client` is made once, at the start:
+
+```tsootr fragment
+fn start(mut session: Session<Auth>) -> Response with Rand, Clock {
+    val (to, pending) = client.authorize(["email"]);
+    session.data.pending = some(pending);
+    Response.redirect("{to}")
 }
 
 fn callback(req: Request, mut session: Session<Auth>) -> Response fails oidc.Error with Net, Clock {
     val pending = session.data.pending.take() ?? fail oidc.Error.NoPendingLogin;
-    val id = try google.finish(req.uri(), pending);
+    val who = try client.finish(req.query_all(), pending);
     session.renew();
-    session.data.subject = some(id.subject);
+    session.data.user = some(who.subject);
     Response.redirect("/")
 }
 ```
 
 | Signature | Description |
 |---|---|
-| `oidc.Client.discover(issuer: Str, client_id: Str, client_secret: Option<Str>, redirect: Url) -> Client fails oidc.Error with Net` | reads the provider's configuration and signing keys from `{issuer}/.well-known/openid-configuration`; keys are refreshed when they rotate |
-| `fn authorize(self, scopes: List<Str>, extra: Map<Str, Str> = [:]) -> (Url, Pending) with Rand` | the URL to send the browser to, and the values to keep in the session until it comes back |
-| `fn finish(self, callback: Uri, pending: Pending) -> Identity fails oidc.Error with Net, Clock` | checks `state`, exchanges the code, verifies the ID token's signature, issuer, audience, expiry and nonce |
-| `fn refresh(self, refresh_token: Str) -> Tokens fails oidc.Error with Net` | new access token |
+| `oidc.Client.discover(issuer: Str, client_id: Str, client_secret: Option<Secret>, redirect: Url, http: http.Client = http.Client.default()) -> Client fails oidc.Error with Net, Clock` | reads how the provider works from `{issuer}/.well-known/openid-configuration` |
+| `fn authorize(self, scopes: List<Str>, extra: Map<Str, Str> = [:]) -> (Url, Pending) with Rand, Clock` | where to send the browser, and what to keep until it comes back. `openid` is always asked for; `extra` adds to the query, such as `"prompt": "select_account"` |
+| `fn finish(self, query: Map<Str, List<Str>>, pending: Pending) -> Identity fails oidc.Error with Net, Clock` | checks the answer, exchanges the code, and checks the statement |
+| `fn refresh(self, token: Secret) -> Tokens fails oidc.Error with Net, Clock` | a new access token, for calling services of the provider |
+| `oidc.client_credentials(token_url: Url, client_id: Str, client_secret: Secret, scopes: List<Str>, http: http.Client = http.Client.default()) -> Tokens fails oidc.Error with Net, Clock` | an access token for a program that calls a service without any user |
 
-`Identity` has `subject: Str` (the provider's stable user id: use it, not the email, to find the user), `email: Option<Str>`, `email_verified: Bool`, `name: Option<Str>`, `claims: Json` (everything else) and `tokens: Tokens`. `Tokens` has `access: Str`, `refresh: Option<Str>` and `expires_at: Time`; tokens are redacted in `Show`/`Debug`. `Pending` is `Data`, so it can be stored in any session store.
+| Type | Fields |
+|---|---|
+| `Identity` | `subject: Str`, `email: Option<Str>`, `email_verified: Bool`, `name: Option<Str>`, `claims: Json` (everything in the statement), `tokens: Tokens` |
+| `Tokens` | `access: Secret`, `refresh: Option<Secret>`, `expires_at: Option<Time>` |
+| `Pending` | nothing to read. It is `Data`, so every session store can keep it, and it is shown as `***` |
 
-For server-to-server calls with no user present, `oidc.client_credentials(token_url: Url, client_id: Str, client_secret: Str, scopes: List<Str>) -> Tokens fails oidc.Error with Net` gets an access token directly.
+**Find the user by `subject`,** together with the issuer if you offer several providers. It never changes. An email address can get another owner, and with `email_verified: false` the provider doesn't even know whether it belongs to this person.
+
+**What `finish` checks:**
+
+1. The browser that comes back is the one that was sent (`state`), within 10 minutes, and the answer is from this provider if it names one (`iss`).
+2. The code is used by the program that asked for it (PKCE with SHA-256).
+3. The statement is signed with a key of the provider: RS256, ES256 or Ed25519. If its key is unknown, the client reads the keys of the provider again, at most once a minute.
+4. It is from this issuer, for this `client_id`, still valid with one minute for clocks that differ, and made for this sign-in (`nonce`).
+
+- **Take `pending` out of the session,** as above, so that it is used once.
+- **Every address must be `https`.** Only `localhost`, `127.0.0.1` and `[::1]` may be `http`, for development.
+- **The issuer must be exactly the one in the statements.** With Microsoft, use the address of your own organisation: the shared `common` address names another issuer for each organisation, and is refused.
+- **Signing out** ends the session with your website, not the one with the provider.
+- **Providers without OpenID Connect** aren't supported. GitHub, for example, offers only OAuth for people who sign in.
+
+### Testing sign-ins
+
+`FakeProvider` of [testing](testing.md) is a provider in memory:
+
+| Signature | Description |
+|---|---|
+| `FakeProvider.new(issuer: Str) -> FakeProvider` | a provider with a key of its own. It accepts every `client_id` and secret |
+| `fn on(self, own net: FakeNet) -> FakeNet` | makes it reachable in this network |
+| `fn sign_in(self, to: Url, subject: Str, email: Option<Str> = none) -> Url` | what the person does in the browser: the address with which they come back |
+| `fn refuse(self, to: Url, error: Str = "access_denied") -> Url` | the same for somebody who says no |
 
 ## Building blocks
 
@@ -523,21 +576,24 @@ variant CryptoError {
 }
 
 @derive(Error, Problem, Debug)
-variant Error {                                   // oidc.Error
+variant Error {                                   // std/crypto/oidc
     @{ status: 400, msg: "no sign-in in progress for this session" }
     NoPendingLogin,
 
-    @{ status: 400, msg: "the sign-in response does not match the request (state)" }
+    @{ status: 400, msg: "this sign-in was begun by another browser, or too long ago" }
     StateMismatch,
 
     @{ status: 401, msg: "the identity provider refused the sign-in: {error}" }
     Denied(error: Str, description: Option<Str>),
 
-    @{ status: 401, msg: "invalid ID token: {reason}" }
+    @{ status: 401, msg: "can't trust the statement of the identity provider: {reason}" }
     InvalidToken(reason: Str),
 
     @{ status: 502, msg: "could not reach the identity provider: {cause}", source: cause }
-    Provider(cause: http.Error),
+    Unreachable(cause: http.Error),
+
+    @{ status: 502, msg: "can't use this identity provider: {reason}" }
+    Unusable(reason: Str),
 }
 
 @derive(Error, Problem, Debug)

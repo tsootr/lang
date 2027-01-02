@@ -5,6 +5,7 @@ import std/io.{IoError, Reader};
 import std/json;
 import std/net.{NetError};
 import std/net/tcp.{TcpStream};
+import std/net/tls.{ClientConfig, TlsError, TlsStream};
 import std/sync.{Mutex};
 
 /// Why a request got no answer, or not the one that was wanted.
@@ -12,6 +13,9 @@ import std/sync.{Mutex};
 export variant Error {
     @{ msg: "request to {url} failed: {cause}", source: cause }
     Connect(url: Str, cause: NetError),
+
+    @{ msg: "request to {url} failed: {cause}", source: cause }
+    Tls(url: Str, cause: TlsError),
 
     @{ msg: "{url} answered {status}" }
     Status(url: Str, status: Status, body: Str),
@@ -48,7 +52,11 @@ struct Options {
     max_body: Int,
     user_agent: Str,
     base_url: Option<Str>,
+    tls: ClientConfig,
 }
+
+/// What is spoken inside an encrypted connection.
+val PROTOCOLS: List<Str> = ["http/1.1"];
 
 /// A connection without a request.
 struct Idle { conn: TcpStream, source: SyncSharedPtr<Source>, since: Instant }
@@ -70,6 +78,7 @@ impl Client {
                 max_body: 100_000_000,
                 user_agent: "tsootr",
                 base_url: none,
+                tls: ClientConfig.new().alpn(PROTOCOLS),
             },
         }
     }
@@ -119,6 +128,12 @@ impl ClientBuilder {
     /// How long a request can take, instead of 30 seconds.
     fn timeout(own self, d: Duration) -> ClientBuilder {
         ClientBuilder { options: Options { timeout: d, ..self.options } }
+    }
+
+    /// How encrypted connections are made, for example with a private authority
+    /// that is trusted. The client chooses the protocols itself.
+    fn tls(own self, cfg: ClientConfig) -> ClientBuilder {
+        ClientBuilder { options: Options { tls: cfg.copy().alpn(PROTOCOLS), ..self.options } }
     }
 
     /// How many redirects are followed, instead of 10. With 0, the redirect is
@@ -287,6 +302,12 @@ impl RequestBuilder {
                 body = none;
                 headers.all.retain(fn(h) => !h.0.to_lower().starts_with("content-"));
             }
+            if to.secure && !next.secure {
+                fail .Decode(
+                    url: to.to_url(),
+                    reason: "a redirect to {link:?}, without encryption",
+                );
+            }
             // They were meant for the first server only.
             if !next.is_same_site(to) {
                 headers.all.retain(fn(h) => !(h.0.to_lower() in ["authorization", "cookie"]));
@@ -326,8 +347,15 @@ impl Common {
             url: url.copy(),
             cause: NetError.Other(detail: detail.copy()),
         );
-        val conn = TcpStream.connect(to.addr) catch { e => fail .Connect(url, cause: e) };
-        if to.secure && !conn.is_secure() { fail lost("`https` isn't supported yet"); }
+        mut conn = TcpStream.connect(to.addr) catch { e => fail .Connect(url, cause: e) };
+        // The servers of `FakeNet.respond` need no encryption.
+        if to.secure && !conn.is_secure() {
+            val tls = TlsStream.connect(conn, self.options.tls, host: to.name()) catch {
+                .Io(e) => fail lost("{e}"),
+                e => fail .Tls(url, cause: e),
+            };
+            conn = tls.into_tcp();
+        }
         val source = SyncSharedPtr.new(Source.new(some(conn.shared()), b""));
         val head = ask(conn, source, message) catch {
             e @ Broken => fail .Decode(url, reason: e.why),
