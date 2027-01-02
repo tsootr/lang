@@ -55,6 +55,7 @@ What changed in the language, the standard library and the compiler, for each [v
 - `mul_wide` and the products of `UInt128` and `Int128` are faster, because the product of two words is one instruction now ([Z0018](docs/optimizations/Z0018.md)).
 - The hashes of `std/crypto` are faster, because `rotate_left` and `rotate_right` are one instruction now ([Z0017](docs/optimizations/Z0017.md)). `crc32c` uses the instruction of the processor for it.
 - `lang` puts a constant that is a number, such as `T.SIZE` of a trait, into the code instead of reading it from memory. Branches that depend on it go away during compilation.
+- In release builds, more small functions become part of their callers, because variables that are in registers no longer count as memory ([Z0001](docs/optimizations/Z0001.md)). Chains of operations with vectors are several times as fast.
 - No optimisation turns a calculation with bits into a branch ([R3154](docs/rules/R3154.md)).
 - The new module [std/simd](docs/std/simd.md) computes with several numbers at once, with the instructions of the processor for vectors: `Simd`, `Mask`, and names such as `U8x16` and `F32x4`. Integers that overflow still panic.
 - [`@multiversion(levels: ["x86-64-v3"])`](docs/rules/R3155.md) on a function gives it a second version for newer processors, with instructions for 256 bits. The program looks once which one the processor can run. All versions give the same results.
