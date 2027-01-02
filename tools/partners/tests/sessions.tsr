@@ -1,0 +1,136 @@
+//! What the commands of the compiler print. The files in `sessions` hold folders, commands, and
+//! the output of each.
+//!
+//! - `== name` starts a folder.
+//! - `-- path` starts a file in it, and one between two commands changes the folder.
+//! - `$ command` is a line for `sh`, where `tsootr` is the compiler and `$HERE` this package.
+//! - Below it stands what it writes to its output (`| `) and to its error output (`! `), and its
+//!   exit code, if that isn't 0. Times are left out, and the path of the folder is `…`.
+//!
+//! With `STORE=1` the output is written into the files. Read every line that changes.
+import std/fs;
+import std/fs.{Fs, Path};
+import std/os.{Env};
+import std/os/env;
+import std/process.{Command, Programs};
+
+import ~/partner.{compiler, ended, without_times};
+
+/// A part of a session.
+@derive(Copy)
+variant Step { File(path: Str, text: Str), Run(command: Str) }
+
+/// One folder, and what happens in it.
+@derive(Copy)
+struct Session { name: Str, steps: List<Step> }
+
+/// The text above the first session, and the sessions.
+fn parsed(text: Str) -> (Str, List<Session>) {
+    mut about = "";
+    mut all: List<Session> = [];
+    for line in text.lines() {
+        if line.strip_prefix("== ") is some(name) {
+            all.push(Session { name: name.copy(), steps: [] });
+            continue;
+        }
+        if all.is_empty() {
+            about += "{line}\n";
+            continue;
+        }
+        val last = all.len() - 1;
+        if line.strip_prefix("-- ") is some(path) {
+            all[last].steps.push(.File(path.copy(), ""));
+        } else if line.strip_prefix("$ ") is some(command) {
+            all[last].steps.push(.Run(command.copy()));
+        } else {
+            val at = all[last].steps.len() - 1;
+            if at >= 0 && &all[last].steps[at] is .File(_, mut so_far) {
+                so_far.push_str("{line}\n");
+            }
+        }
+    }
+    (about, all)
+}
+
+/// The output with a mark before each line.
+fn marked(mark: Str, output: Str, folder: Str) -> Str {
+    if output.is_empty() { return ""; }
+    val text = without_times(output.replace(folder, "…"));
+    text.trim_end().lines().map(fn(l) => "{mark} {l}".trim_end() + "\n").join("")
+}
+
+/// The session with what its commands write now.
+fn played(s: Session) -> Str fails Error with Env, Fs, Programs {
+    val dir = try fs.temp_dir();
+    val folder = dir.path().to_str();
+    val program = compiler().program;
+    val here = env.cwd().to_str();
+    mut out = "== {s.name}\n";
+    for step in s.steps {
+        match step {
+            .File(path, text) => {
+                val to = dir.path() / path;
+                if to.parent() is some(above) { try fs.create_dir_all(above); }
+                try fs.write_str(to, text);
+                out.push_str("-- {path}\n{text}");
+            }
+            .Run(command) => {
+                val line = "unset CI; export TSOOTR_STD=\"$HERE/../../std\"; tsootr() \{ \"$COMPILER\" \"$@\"; \}; {command}";
+                val o = try ended(Command.new("timeout")
+                    .args(["--kill-after=5", "120", "sh", "-c", line])
+                    .env("COMPILER", program)
+                    .env("HERE", here)
+                    .dir(dir.path()));
+                out.push_str("$ {command}\n");
+                out.push_str(marked("|", o.stdout_str(), folder));
+                out.push_str(marked("!", o.stderr_str(), folder));
+                if o.status != 0 { out.push_str("exit code {o.status}\n"); }
+            }
+        }
+    }
+    out
+}
+
+/// Every fourth session, from the one with the number `first` on.
+fn some_played(all: List<Session>, first: Int) -> List<(Int, Str)>
+    fails Error
+    with  Env, Fs, Programs
+{
+    mut found: List<(Int, Str)> = [];
+    for i, s in all.enumerate() { if i % 4 == first { found.push((i, try played(s))); } }
+    found
+}
+
+@integration
+@timeout(900s)
+test "sessions" for file in [
+    "commands",
+    "contracts",
+    "derives",
+    "lints",
+    "modules",
+    "packages",
+    "rights",
+    "system-code",
+    "tests",
+] with Env, Fs, Programs {
+    val path = Path.new("sessions/{file}.txt");
+    val text = try fs.read_to_str(path);
+    val (about, all) = parsed(text);
+    mut parts: List<List<(Int, Str)>> = [[], [], [], []];
+    parallel for i in 0..4 { parts[i] = try some_played(all, first: i); }
+    val now = parts
+        .flat_map(fn(p) => p.copy())
+        .sorted_by_key(fn(x) => x.0)
+        .map(fn(x) => x.1.copy());
+    if env.var("STORE").is_some() {
+        try fs.write_str(path, about + now.join(""));
+        return;
+    }
+    val stored = text[about.len()..].split("\n== ");
+    expect_eq(stored.len(), now.len());
+    for i, s in now.enumerate() {
+        val before = if i == 0 { stored[0].copy() } else { "== {stored[i]}" };
+        expect_eq(s.trim_end(), before.trim_end());
+    }
+}

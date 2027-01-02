@@ -1,0 +1,126 @@
+//! `std/term`: styles, tables, and what a stream shows.
+
+import std/term;
+import std/term.{Border, Color, ColorSupport, Style, Table, TermSize};
+import std/testing.{CaptureStdio};
+
+/// What a stream that shows `colors` gets for `s`.
+fn written<S: Style>(colors: ColorSupport, s: S) -> Str {
+    val io = CaptureStdio.new(colors: colors);
+    using Stdio = io { term.print(s); }
+    io.stdout()
+}
+
+/// What a stream that shows `colors` gets for `t`.
+fn drawn(colors: ColorSupport, terminal: Option<TermSize>, t: Table) -> Str {
+    val io = CaptureStdio.new(terminal: terminal, colors: colors);
+    using Stdio = io { term.print_table(t); }
+    io.stdout()
+}
+
+test "a value keeps its style, and other text gets the outer one" {
+    val s = term"a {"b".red()} c {1.25:.1}".green().bold();
+    expect_eq(s.plain(), "a b c 1.2");
+    expect_eq(
+        written(.Basic, s),
+        "[bold][green]a [/green][/bold][bold][red]b[/red][/bold][bold][green] c [/green][/bold][bold][green]1.2[/green][/bold]",
+    );
+    expect_eq(written(.None, s), "a b c 1.2");
+}
+
+test "escape sequences" {
+    expect_eq(term.render("x".red().on_blue(), .Basic), "\u{1B}[31;44mx\u{1B}[0m");
+    expect_eq(term.render("x".gray().on_gray(), .Basic), "\u{1B}[90;100mx\u{1B}[0m");
+    expect_eq(term.render("x".color(Color.ansi(208)), .Ansi256), "\u{1B}[38;5;208mx\u{1B}[0m");
+    expect_eq(term.render("x".on(Color.rgb(1, 2, 3)), .TrueColor), "\u{1B}[48;2;1;2;3mx\u{1B}[0m");
+    expect_eq(term.render("x".styled(), .TrueColor), "x");
+    expect_eq(term.render("".red(), .Basic), "");
+}
+
+test "a colour becomes the nearest one that the stream shows" {
+    val cases = [
+        (Color.rgb(250, 5, 5), "[bright_red]", "[color 196]"),
+        (Color.rgb(9, 9, 9), "[black]", "[color 232]"),
+        (Color.ansi(21), "[bright_blue]", "[color 21]"),
+        (Color.ansi(3), "[yellow]", "[yellow]"),
+    ];
+    for (c, basic, more) in cases {
+        expect(written(.Basic, "x".color(c)).starts_with(basic));
+        expect(written(.Ansi256, "x".color(c)).starts_with(more));
+    }
+}
+
+test "text from outside can't control the terminal" {
+    val bad = "a\u{1B}[2J\r\u{9B}\nb\tc\\";
+    expect_eq(term"{bad}".plain(), "a\\u{{1b}}[2J\\r\\u{{9b}}\\nb\\tc\\");
+    expect_eq(bad.red().plain(), "a\\u{{1b}}[2J\\r\\u{{9b}}\nb\tc\\");
+    expect_eq(written(.None, bad), bad.red().plain());
+}
+
+test "a table in a terminal, and piped" {
+    mut t = Table.new(["Path", "Requests"]).align(1, .Right);
+    t.row(["/docs", "90"]);
+    t.row(["a\tb\nc".red(), "".styled()]);
+    expect_eq(drawn(.None, none, t), "Path\tRequests\n/docs\t90\na\\tb\\nc\t\n");
+    expect_eq(drawn(.Basic, some(TermSize(80, 24)), t), """
+        Path     Requests
+        /docs          90
+        [red]a\\tb\\nc[/red]
+        """);
+    expect_eq(t.copy().border(.Ascii).to_str(some(20)), """
+        +--------+---------+
+        | Path   | Reques… |
+        +--------+---------+
+        | /docs  |      90 |
+        | a\\tb\\… |         |
+        +--------+---------+""");
+    expect_eq(t.max_width(0, 2).align(1, .Center).border(.Rounded).to_str(), """
+        ╭────┬──────────╮
+        │ P… │ Requests │
+        ├────┼──────────┤
+        │ /… │    90    │
+        │ a… │          │
+        ╰────┴──────────╯""");
+}
+
+test "a row has a cell for each column" {
+    mut t = Table.new(["a", "b"]);
+    expect_panics(fn() => t.row(["1"]));
+}
+
+test "a terminal is described by its stream" {
+    val io = CaptureStdio.new(terminal: some(TermSize(100, 30)), colors: .Ansi256);
+    using Stdio = io {
+        expect(term.is_terminal(.Stdout));
+        expect_eq(term.size()?.columns(), some(100));
+        expect_eq(term.size()?.rows(), some(30));
+        expect_eq(term.colors(.Stderr), .Ansi256);
+    }
+    using Stdio = CaptureStdio.new() {
+        expect(!term.is_terminal(.Stdin));
+        expect_eq(term.size(), none);
+        expect_eq(term.colors(), .None);
+    }
+}
+
+test "a styled text has no control characters, and its width is that of its plain text" for (
+    s: Str
+) in any {
+    val made = term"{s}{s.bold()}";
+    expect(!made.plain().contains('\u{1B}'));
+    expect_eq(made.width(), made.plain().chars().count());
+    expect_eq(term.render(made, .None), made.plain());
+}
+
+test "a table fits the width it gets" for (cells: List<Str>, w: UInt8) in any {
+    val width = 20 + Int(w) % 40;
+    mut t = Table.new(["a", "b", "c"]);
+    for i in 0..cells.len() / 3 {
+        t.row([cells[3 * i].copy(), cells[3 * i + 1].copy(), cells[3 * i + 2].copy()]);
+    }
+    for b in [Border.None, Border.Ascii] {
+        for l in t.copy().border(b).to_str(some(width)).split("\n") {
+            expect(l.chars().count() <= width);
+        }
+    }
+}

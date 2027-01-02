@@ -58,7 +58,7 @@ target/release/compare expected/release.txt $new programs /tmp/compare --release
 
 A program with the comment `// compare: with 1, 2 and 8 workers` runs in six ways, over `epoll` and `io_uring`, and has to say the same each time.
 
-Programs that need somebody else are in `tools/partners`. Run `tsootr test --integration` there, with the compiler in `TSOOTR` or on the `PATH`. It needs `gcc`, `openssl`, `curl` and the repository `examples` beside this one. The tests of calls of C, of the options of `tsootr test` and of the checks of system code are there as well.
+Programs that need somebody else are in `tools/partners`. Run `tsootr test --integration` there, with the compiler in `TSOOTR` or on the `PATH`. It needs `gcc`, `openssl`, `curl` and the repository `examples` beside this one. The tests of calls of C, of the options of `tsootr test` and of the checks of system code are there as well. What the commands of `tsootr` print stands in `tools/partners/sessions`, as folders and commands with their output: after a change, `STORE=1 tsootr test --integration sessions` writes it again. Read every line that changes.
 
 ## The code
 

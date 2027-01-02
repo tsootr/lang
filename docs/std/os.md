@@ -32,7 +32,7 @@ Guide: [12 — The standard capabilities](https://github.com/tsootr/book/blob/ma
 | `env.var(name: Str) -> Option<Str> with Env` | `none` if unset |
 | `env.vars() -> Map<Str, Str> with Env` | every variable, in the order the process received them |
 | `env.args() -> List<Str> with Env` | command-line arguments, without the program name (`main(args: List<Str>)` receives the same list) |
-| `env.program() -> Str with Env` | the program name as invoked; under `tsootr run`, the name of the package |
+| `env.program() -> Str with Env` | the program name as invoked; under `tsootr run`, the path of the program that it built |
 | `env.cwd() -> Path with Env` | the directory the process was started in |
 | `env.home() -> Option<Path> with Env` | the user's home directory, if there is one |
 | `os.hostname() -> Str with Env` | the name of the computer in its network |

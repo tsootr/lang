@@ -1,0 +1,212 @@
+//! `std/toml`: what a text means, its mistakes with their lines, and
+//! `decode(encode(x)) == x`.
+
+import std/data.{Data};
+import std/testing/gen;
+import std/toml;
+import std/toml.{TomlError, Value};
+
+@derive(Data, Arbitrary, Eq, Debug)
+variant TomlLevel { Low, High }
+
+@derive(Data, Arbitrary, Eq, Debug)
+variant TomlPayment { Cash, Card(last4: Str, level: TomlLevel), Pair(Int, Str) }
+
+@derive(Data, Arbitrary, Eq, Debug)
+struct TomlWorker { queue: Str, concurrency: Int, note: Option<Str>, share: Float }
+
+@derive(Data, Arbitrary, Eq, Debug)
+struct TomlExtra { a: Bool, b: List<Int8> }
+
+@derive(Data, Arbitrary, Eq, Debug)
+@data(deny_unknown)
+struct TomlSettings {
+    name: Str,
+    level: TomlLevel,
+    first: TomlWorker,
+    @data(rename: "worker") workers: List<TomlWorker>,
+    payments: List<TomlPayment>,
+    lists: List<List<TomlWorker>>,
+    by_name: Map<Str, TomlWorker>,
+    numbers: Map<Str, Int>,
+}
+
+@derive(Data, Arbitrary, Eq, Debug)
+struct TomlFlat {
+    id: Int,
+    @data(flatten) extra: TomlExtra,
+}
+
+@derive(Data, Eq, Debug)
+struct TomlDatabase {
+    url: Str,
+    @data(default) pool: Int = 10,
+}
+
+fn toml_survives<T: Data + Eq + Debug>(x: T) -> () fails TomlError {
+    val text = toml.encode(x);
+    val read = try toml.decode<T>(text);
+    assert(read == x, "{text}\nis read as {read:?}, and not as {x:?}");
+    assert(try Value.of(x).decode<T>() == x);
+}
+
+@cases(100)
+test "nested structs in TOML" for (x: TomlSettings) in any {
+    try toml_survives(x);
+}
+
+test "a struct inside another one" for (x: TomlFlat) in any {
+    try toml_survives(x);
+}
+
+test "strings and keys of TOML" for (s: Str) in any {
+    val v = Value.Table(["a": .Str(s.copy()), s: .Array([.Str(s)])]);
+    expect_eq(try toml.parse(v.to_str()), v);
+}
+
+/// Whatever the text is, reading it gives a value or an error.
+@cases(500)
+test "no TOML text makes it panic" for (s: Str) in gen.str(
+    0..14,
+    "ab.=[]\{\}\"'\\\n\r #,-+_:01eExuT",
+) {
+    match Result.of(fn() => try toml.parse(s)) {
+        ok(v) => expect_eq(try toml.parse(v.to_str()), v),
+        err(e) => expect(e is .Syntax(..)),
+    }
+}
+
+test "values" for (written, value) in [
+    ("7", Value.Int(7)),
+    ("-1_000", .Int(-1000)),
+    ("-9223372036854775808", .Int(Int.MIN)),
+    ("0xfF", .Int(255)),
+    ("0o17", .Int(15)),
+    ("0b101", .Int(5)),
+    ("1_0.5", .Float(10.5)),
+    ("-2e-1", .Float(-0.2)),
+    ("+inf", .Float(Float.INFINITY)),
+    ("false", .Bool(false)),
+    ("\"a\\tb\\u00e9\\U0001F600\\\"\"", .Str("a\tbé😀\"")),
+    (r"'a\t'", .Str(r"a\t")),
+    ("\"\"\"\na\\\n   b\"\"\"\"", .Str("ab\"")),
+    ("'''\r\na\n'''", .Str("a\n")),
+    ("2026-03-01T09:00:00.25-05:30", .Time("2026-03-01T09:00:00.25-05:30")),
+    ("2026-03-01 09:00:00Z", .Time("2026-03-01 09:00:00Z")),
+    ("2024-02-29", .Date("2024-02-29")),
+    ("2026-03-01t09:00:00", .LocalDateTime("2026-03-01t09:00:00")),
+    ("23:59:60", .LocalTime("23:59:60")),
+    ("[1, [\n2 # two\n,], 'a',]", .Array([.Int(1), .Array([.Int(2)]), .Str("a")])),
+    ("\{ b.c = 1, d = \{\} \}", .Table(["b": .Table(["c": .Int(1)]), "d": .Table([:])])),
+] {
+    val whole = try toml.parse("a = {written} # end");
+    expect_eq(whole.get("a"), some(value.copy()));
+    expect_eq(try toml.parse(whole.to_str()), whole);
+}
+
+test "tables" {
+    val v = try toml.parse("""
+        top.x = 1
+        "a b" = 2
+        [one.two]
+        x = 3
+        [one]
+        y = 4
+        [[many]]
+        x = 5
+        [many.inner]
+        z = 6
+        [[many]]
+        """);
+    expect_eq(v.get("top.x").and_then(fn(n) => n.as_int()), some(1));
+    expect_eq(v.get("one.two.x"), some(Value.Int(3)));
+    expect_eq(v.get("one.y"), some(Value.Int(4)));
+    val many = v.get("many").and_then(fn(m) => m.as_array()) ?? [];
+    expect_eq(many.map(fn(m) => m.get("inner.z").is_some()), [true, false]);
+    expect_eq(v.get("top.x.y"), none);
+}
+
+test "text that isn't TOML" for (text, line, column) in [
+    ("a", 1, 2),
+    ("a =", 1, 4),
+    ("\na = \"b", 2, 5),
+    ("a = 1\na = 2", 2, 1),
+    ("a = 1 b = 2", 1, 7),
+    ("a.b = 1\na.b.c = 2", 2, 3),
+    ("a = \{ b = 1 \}\na.c = 2", 2, 1),
+    ("a = [1]\n[[a]]", 2, 3),
+    ("[a]\n[a]", 2, 2),
+    ("[a.b]\n[a]\nb.c = 1", 3, 1),
+    ("[[a]]\n[a]", 2, 2),
+    ("a = \{ b = 1,\n c = 2 \}", 1, 13),
+    ("a = 1__0", 1, 5),
+    ("a = 01", 1, 5),
+    ("a = 1.", 1, 5),
+    ("a = 9223372036854775808", 1, 5),
+    ("a = 2026-02-29", 1, 5),
+    ("a = 24:00:00", 1, 5),
+    ("a = \"\\q\"", 1, 6),
+    ("a = \"\\ud800\"", 1, 6),
+    ("a = \"é\u{1}\"", 1, 7),
+    ("a = 1 # \u{0}", 1, 9),
+    ("a = 1 # \rb", 1, 9),
+] {
+    match Result.of(fn() => try toml.parse(text)) {
+        err(.Syntax(l, c, _)) => expect_eq((l, c), (line, column)),
+        other => panic("{other:?}"),
+    }
+}
+
+test "deep values" for text in [
+    "a = {"[".repeat(100_000)}",
+    "a = {"\{a=".repeat(100_000)}",
+    "[{"a.".repeat(100_000)}a]",
+    "{"a.".repeat(100_000)}a = 1",
+] {
+    expect(Result.of(fn() => try toml.parse(text)) is err(.Syntax(..)));
+}
+
+test "a mistake names its key and its line" for (text, message) in [
+    ("url = 5", "line 1: expected string for `url`, found integer"),
+    ("url = 'a'\n\npool = 'b'", "line 3: expected integer for `pool`, found string"),
+    ("url = 'a'\npool = 1.5", "line 2: expected integer for `pool`, found 1.5"),
+    ("pool = 1", "missing key `url`"),
+] {
+    match Result.of(fn() => try toml.decode<TomlDatabase>(text)) {
+        err(e) => expect_eq("{e}", message),
+        ok(d) => panic("{d:?}"),
+    }
+}
+
+test "a default stands for a missing key" {
+    expect_eq(try toml.decode<TomlDatabase>("url = 'a'"), TomlDatabase { url: "a" });
+}
+
+test "how a value is written" {
+    val v = try toml.parse(
+        "a.b.c = 1\na.x = [\{ y = 2 \}, \{\}]\n'k k' = \"\\u0001\"\nz = [\{\}, 1]\n",
+    );
+    expect_eq(v.to_str(), """
+        "k k" = "\\u0001"
+        z = [\{\}, 1]
+
+        [a.b]
+        c = 1
+
+        [[a.x]]
+        y = 2
+
+        [[a.x]]
+        """);
+}
+
+test "the places of keys and values" {
+    val text = "a = 1\n[b]\nc = [true]";
+    val all = toml.parse_with_places(text) catch e { panic("{e}") };
+    val part = fn(p: toml.Place) => text.slice(p.start..p.end);
+    expect_eq(all.map(fn(e) => (part(e.key_at), part(e.value.at))), [("a", "1"), ("b", "b")]);
+    match all[1].value.content {
+        .Table(inner) => expect_eq(part(inner[0].value.at), "[true]"),
+        _ => panic("`b` is a table"),
+    }
+}

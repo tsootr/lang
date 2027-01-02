@@ -75,6 +75,11 @@ What changed in the language, the standard library and the compiler, for each [v
 - `b += more` for two `Bytes` appends to `b`. It copied all of `b` each time.
 - An error inside a `yield` names its exact place.
 - The compiler no longer crashes at a program or a test that is only `loop {}`.
+- The result of a method becomes a value in an `Option` also if a type implements the trait several times ([R0702](docs/rules/R0702.md)): `val o: Option<Int> = many.join(3)` was an error.
+- A program is the same in whatever directory `tsootr` runs ([R2911](docs/rules/R2911.md)). Stack traces name the files as seen from the package or the workspace.
+- `tsootr audit --system --std` works again. It ended with a panic.
+- A derive can give system code if its own package may have it ([R1901](docs/rules/R1901.md)), and its `@system` blocks need their `Safety:` text too ([R1912](docs/rules/R1912.md)).
+- A constant without a written type can't show a type that fewer places can see ([R1227](docs/rules/R1227.md)).
 
 ## 0.0.2
 
