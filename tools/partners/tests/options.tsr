@@ -1,0 +1,203 @@
+//! The options of `tsootr test`, and the checks of system code. The packages are in `packages`.
+import std/fs;
+import std/fs.{Fs, Path, TempDir};
+import std/os.{Env};
+import std/os/env;
+import std/process.{Command, Output, Programs};
+
+import ~/partner.{compiler, ended, expected, text_of, without_times};
+
+/// A copy of the packages.
+fn packages() -> TempDir fails Error with Fs, Programs {
+    val dir = try fs.temp_dir();
+    _ = try Command.new("cp").args(["-r", "packages/.", dir.path().to_str()]).output();
+    dir
+}
+
+/// Runs the tests in a directory, without the variable that says that it is a CI machine.
+fn tests_in(dir: Path, options: List<Str>) -> Output fails Error with Env, Programs {
+    val c = compiler();
+    try ended(Command.new("env").args(["-u", "CI", c.program, "test"]).args(options).dir(dir))
+}
+
+/// What the tests report, without times.
+fn report(o: Output) -> Str => without_times(o.stdout_str()).trim_end().copy();
+
+@integration
+test "filters" with Env, Fs, Programs {
+    val dir = try packages();
+    val at = dir.path() / "reports";
+    mut all = "";
+    for f in ["port", "port /", "port [input=\"2", "[input=\"1", "nothing"] {
+        all += "filter: {f}\n{report(try tests_in(at, [f]))}\n\n";
+    }
+    expect_eq(all, try expected("filters"));
+}
+
+/// What the test `inputs` of the package wrote last.
+fn last_input(at: Path, options: List<Str>) -> Str fails Error with Env, Programs {
+    mut all = ["inputs", "--integration", "--json"].map(fn(x) => x.copy());
+    for x in options { all.push(x.copy()); }
+    val said = (try tests_in(at, all)).stdout_str();
+    val (_, output) = said.split_once("\"output\":") ?? panic(said);
+    output.trim().copy()
+}
+
+/// The same seed gives the same inputs on every computer.
+@integration
+test "seeds" for (options, last) in [
+    ([], "60 true"),
+    (["--seed", "0"], "60 true"),
+    (["--seed", "9"], "-128 false"),
+    (["--seed", "9", "--cases", "6"], "127 false"),
+    (["--cases", "20"], "0 true"),
+] with Env, Fs, Programs {
+    val dir = try packages();
+    expect_contains(try last_input(dir.path() / "reports", options), "\"{last}\\n\"");
+}
+
+/// The text of each stored snapshot of the package.
+fn stored(at: Path) -> Str fails Error with Fs {
+    mut all = (try fs.walk(at / "src/shop/__snapshots__")).map(fn(e) => e.path.to_str());
+    all.sort();
+    mut out = "";
+    for p in all {
+        out += "--- {Path.from(p).file_name() ?? ""}\n{try fs.read_to_str(Path.from(p))}";
+    }
+    out
+}
+
+/// On a CI machine nothing is stored. Without `--update-snapshots`, a stored one never changes.
+@integration
+test "snapshots" with Env, Fs, Programs {
+    val dir = try packages();
+    val at = dir.path() / "reports";
+    val source = at / "src/shop/shop.tsr";
+    val on_ci = try ended(compiler().args(["test", "invoice"]).env("CI", "true").dir(at));
+    expect(!fs.exists(at / "src/shop/__snapshots__"));
+    mut all = "on CI:\n{report(on_ci)}\n\nfirst:\n{report(try tests_in(at, ["invoice"]))}\n";
+    all += try stored(at);
+    try fs.write_str(source, (try fs.read_to_str(source)).replace("total: 3", "total: 4"));
+    all += "\nchanged:\n{report(try tests_in(at, ["invoice"]))}\n";
+    all += "\nupdated:\n{report(try tests_in(at, ["invoice", "--update-snapshots"]))}\n";
+    all += try stored(at);
+    expect_eq(all.replace(at.to_str(), "…"), try expected("snapshots"));
+}
+
+/// Only the rows that failed run again: the first one holds only before a time in the near
+/// future, and the second one after it.
+@integration
+test "flaky" with Clock, Env, Fs, Programs {
+    val dir = try packages();
+    val at = dir.path() / "reports";
+    val source = try fs.read_to_str("programs/flaky.tsr");
+    mut said = "";
+    for wait in [1000, 4000, 16000] {
+        val until = Time.now().unix_millis() + wait;
+        val changed = source.replace("retries: 100", "retries: {wait / 10}").replace(
+            "Int = 0",
+            "Int = {until}",
+        );
+        try fs.write_str(at / "src/main.tsr", changed);
+        said = report(try tests_in(at, ["time", "--integration"]));
+        // On a slow machine, the time had come before the first run.
+        if said.contains("flaky") { break; }
+    }
+    expect_contains(said, "✓ time [early=true]");
+    expect_contains(said, "~ time [early=false]");
+    expect_contains(said, "passed when it ran again\n  expect(");
+}
+
+/// Tests check each access of the system code of their own package, and that of others if asked.
+@integration
+test "system code in tests" with Env, Fs, Programs {
+    val dir = try packages();
+    val (checked, user) = (dir.path() / "checked", dir.path() / "user");
+    val on = try tests_in(checked, []);
+    val asked = try tests_in(user, ["--sys-check"]);
+    expect_eq((on.status, asked.status), (1, 1));
+    expect_eq("{report(on)}\n\n{report(asked)}\n", try expected("system-code"));
+    expect_eq((try tests_in(checked, ["--no-sys-check"])).status, 0);
+    expect_eq((try tests_in(user, [])).status, 0);
+}
+
+/// The checks only help to find mistakes, so a finished program never has them.
+@integration
+test "no checks in a finished program" with Env, Fs, Programs {
+    val dir = try packages();
+    val o = try ended(compiler().args(["build", "--sys-check"]).dir(dir.path() / "reports"));
+    expect_eq(o.status, 2);
+    expect_contains(o.stderr_str(), "--sys-check");
+}
+
+/// Right system code behaves the same with the checks: they report nothing, and change nothing.
+@integration
+test "checks change nothing" with Env, Fs, Programs {
+    for name in ["accesses", "lent", "right"] {
+        val dir = try packages();
+        val at = dir.path() / "checked";
+        try fs.write_str(at / "src/main.tsr", try fs.read_to_str("programs/system-{name}.tsr"));
+        try fs.remove(at / "src/lib.tsr");
+        val plain = try compiler().arg("run").dir(at).output();
+        val checked = try compiler().args(["run", "--sys-check"]).dir(at).output();
+        expect(plain.stdout.len() > 0);
+        expect_eq(text_of(checked), text_of(plain));
+    }
+}
+
+/// The watch of the runtime looks at the tasks of other threads while they change. With the
+/// checks, a mistake there is an error.
+@integration
+test "the watch of the runtime" with Env, Fs, Programs {
+    val dir = try fs.temp_dir();
+    val std = env.var("TSOOTR_STD") ?? return;
+    _ = try Command.new("cp").args(["-r", std, (dir.path() / "std").to_str()]).output();
+    val workers = dir.path() / "std/runtime/workers.tsr";
+    val before = try fs.read_to_str(workers);
+    // It looks every microsecond instead of every 10 ms.
+    val often = before.replace("SHORT + 1, 10000000)", "SHORT + 1, 1000)");
+    require(before != often);
+    try fs.write_str(workers, often);
+    try fs.write_str(dir.path() / "watch.tsr", try fs.read_to_str("programs/watch.tsr"));
+    val c = compiler().args(["run", "watch.tsr", "--sys-check"]).dir(dir.path());
+    val o = try c.env("TSOOTR_STD", (dir.path() / "std").to_str()).env(
+        "TSOOTR_WORKERS",
+        "12",
+    ).output();
+    expect_eq(text_of(o), "done\n");
+}
+
+/// The optimiser removes none of 6 reads and 5 writes that look useless.
+@integration
+test "volatile accesses in a release build" with Env, Fs, Programs {
+    val dir = try packages();
+    val at = dir.path() / "checked";
+    try fs.write_str(at / "src/main.tsr", try fs.read_to_str("programs/volatile.tsr"));
+    try fs.remove(at / "src/lib.tsr");
+    val o = try compiler().args(["dump", "lir", "--release"]).dir(at).output();
+    val main = o.stdout_str().split("\nfn ")[0].lines();
+    expect_eq(main.count(fn(l) => l.contains(" = 32 bits [w") && l.ends_with("] now")), 6);
+    expect_eq(main.count(fn(l) => l.starts_with("    32 bits [w")), 5);
+}
+
+/// Each volatile and each atomic access stays one of its own.
+@integration
+test "one access each" with Env, Fs, Programs {
+    val dir = try packages();
+    val at = dir.path() / "checked";
+    try fs.write_str(at / "src/main.tsr", try fs.read_to_str("programs/one-access.tsr"));
+    try fs.remove(at / "src/lib.tsr");
+    val lir = (try compiler().args(["dump", "lir"]).dir(at).output()).stdout_str();
+    mut all = "";
+    for part in lir.split("\nfn ") {
+        if !["use_it", "sys.PtrMut<T>.volatile_"].any(fn(x) => part.starts_with(x)) { continue; }
+        all += "{part.lines()[0]}\n";
+        for l in part.lines() {
+            val is_access = [" now", "swap", "fence", ".volatile_", "] = "].any(
+                fn(x) => l.contains(x),
+            );
+            if is_access && l.starts_with(" ") && !l.contains("[slot") { all += "{l}\n"; }
+        }
+    }
+    expect_eq(all, try expected("one-access"));
+}

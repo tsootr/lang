@@ -1,13 +1,22 @@
 import ~/base.{Id, Span};
 import ~/collect.{Collected, Instance};
 import ~/diag.{Diagnostic};
-import ~/names.{Declared};
+import ~/names.{Declared, Known};
+import ~/sir;
 import ~/types.{Type, Value};
 
 // The values that are known before the program runs: those of constants, and of `comptime`
 // expressions. The machine runs their code, and what is in its memory then becomes data of the
 // program. Such data has no owner, because it is never destroyed: a list or a text in it has no
 // room, which is what the runtime looks at.
+//
+// A `comptime` expression gives another value each time, which the program can change and destroy.
+// So its lists and what is behind a `SinglePtr` are copied to the heap where it is used:
+//
+//     mut xs = comptime [1, 2];        xs gets memory of its own
+//     println(comptime [1, 2]);        nothing changes this one, so it stays where it is
+//
+// The text in it stays where it is: whoever changes a text makes another one if it has no room.
 
 /// How many steps a value may take, unless `tsootr.toml` says something else (R1305).
 val MOST_STEPS: Int = 100_000_000;
@@ -195,6 +204,9 @@ impl Translator {
                             levels,
                         );
                 }
+                some(.OwnItems) => {
+                    return self.take_rest(all, memory, &taken, arguments[0], from, to, levels);
+                }
                 some(.SinglePtr) => {
                     return self.take_items(
                         all,
@@ -237,6 +249,25 @@ impl Translator {
         taken.put(to + 8, memory, from + 8, size: 8);
     }
 
+    /// Reads the items that an iterator hasn't given yet. In the program they are its first ones.
+    fn take_rest(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        mut taken: Taken,
+        item: Id<Type>,
+        from: Int,
+        to: Int,
+        levels: Int,
+    ) -> Bool {
+        val (count, next) = (memory.word(from + 8), memory.word(from + 24));
+        if count == next { return true; }
+        val size = self.layouts.of(all, item).size;
+        put(&taken.bytes, to + 8, size: 8, n: Int128(count - next));
+        val start = memory.word(from) + next * size;
+        self.take_from(all, memory, &taken, item, count - next, start, to, levels)
+    }
+
     /// Reads so many values that stand one behind the other, where the address at `from` leads to.
     fn take_items(
         mut self,
@@ -249,8 +280,22 @@ impl Translator {
         to: Int,
         levels: Int,
     ) -> Bool {
+        self.take_from(all, memory, &taken, item, count, memory.word(from), to, levels)
+    }
+
+    /// The same for values that begin at `first`.
+    fn take_from(
+        mut self,
+        all: Collected,
+        memory: Memory,
+        mut taken: Taken,
+        item: Id<Type>,
+        count: Int,
+        first: Int,
+        to: Int,
+        levels: Int,
+    ) -> Bool {
         val one = self.layouts.of(all, item);
-        val first = memory.word(from);
         mut items = Taken { bytes: List.filled(0, count * one.size), links: [] };
         for i in 0..count {
             val (x, y) = (first + i * one.size, i * one.size);
@@ -266,6 +311,130 @@ impl Translator {
         // The fields of a type can be in another order in memory.
         links.sort_by_key(fn(l) => l.0);
         self.data.add(Data { align, content: .Bytes(Bytes.from(taken.bytes), links) })
+    }
+
+    /// The value of a `comptime` expression or of a constant of a type, where the value `v` of the
+    /// function gets it.
+    fn computed_value(
+        mut self,
+        all: Collected,
+        f: sir.Function,
+        v: Id<sir.Value>,
+        id: Id<Instance>,
+        t: Id<Type>,
+        at: Span,
+    ) -> Option<Held> {
+        val start = Address { base: .Data(self.value_of(all, id)), offset: 0 };
+        val lists = !is_only_read(f, v);
+        if !(try self.own_parts(all, start, none, t, lists, at)) {
+            return some(self.read_at(all, start, t));
+        }
+        val to = self.new_slot(self.layouts.of(all, t));
+        self.write(all, to, .At(start), t);
+        _ = try self.own_parts(all, start, some(to), t, lists, at);
+        some(.At(to))
+    }
+
+    /// Gives the copy `to` of the value at `from` memory of its own for what is behind a
+    /// `SinglePtr`, and with `lists` also for the items of its lists. It says whether there is
+    /// something like that. Without a copy, it only says that.
+    fn own_parts(
+        mut self,
+        all: Collected,
+        from: Address,
+        to: Option<Address>,
+        t: Id<Type>,
+        lists: Bool,
+        at: Span,
+    ) -> Option<Bool> {
+        val layout = self.layouts.of(all, t);
+        if layout.scalar.is_some() || layout.size == 0 { return some(false); }
+        if layout.same_as is some(inside) {
+            return self.own_parts(all, from, to, inside, lists, at);
+        }
+        mut parts: List<(Int, Id<Type>)> = [];
+        val facts = all.facts_of(t);
+        match all.program.types[t] {
+            .Simple(_) => {}
+            .Array(item, n) => {
+                val size = self.layouts.of(all, item).size;
+                for i in 0..length_of(all, n) { parts.push((i * size, item)); }
+            }
+            .Declared(d, arguments) if all.program.names.known_as(d) is some(k)
+                && [Known.Str, .Bytes, .List, .OwnItems, .SinglePtr].contains(k) => {
+                if k is .Str | .Bytes { return some(false); }
+                return self.own_items(all, from, to, k == .SinglePtr, arguments[0], lists, at);
+            }
+            _ if facts.cases.is_empty() => {
+                for i, part in facts.fields.enumerate() { parts.push((layout.fields[i], part)); }
+            }
+            _ => {
+                val n = self.known_at(from, layout.tag.size(), is_signed: false) ?? 0;
+                for i, part in facts.cases[n].enumerate() {
+                    parts.push((layout.cases[n][i], part));
+                }
+            }
+        }
+        mut has_some = false;
+        for (offset, part) in parts {
+            val there = to.copy().map(fn(a) => a.plus(offset));
+            if try self.own_parts(all, from.plus(offset), there, part, lists, at) {
+                has_some = true;
+            }
+        }
+        some(has_some)
+    }
+
+    /// The same for a list, the items of an iterator, or a `SinglePtr`.
+    fn own_items(
+        mut self,
+        all: Collected,
+        from: Address,
+        to: Option<Address>,
+        is_single: Bool,
+        item: Id<Type>,
+        lists: Bool,
+        at: Span,
+    ) -> Option<Bool> {
+        val size = self.layouts.of(all, item).size;
+        val count = if is_single {
+            1
+        } else {
+            self.known_at(from.plus(8), size: 8, is_signed: false) ?? 0
+        };
+        if count == 0 || size == 0 && !is_single { return some(false); }
+        val first = self.linked_from(from);
+        mut is_needed = is_single || lists;
+        for i in 0..count {
+            if is_needed { break; }
+            is_needed = try self.own_parts(all, first.plus(i * size), none, item, lists, at);
+        }
+        val target = to ?? return some(is_needed);
+        if !is_needed { return some(false); }
+        val bytes = self.number(count * size);
+        val memory = try self.help(all, .Allocate, [bytes], .Whole, at);
+        val there = Address { base: .Word(memory), offset: 0 };
+        if size > 0 { self.push(.Copy(there, from: first, size: count * size)); }
+        self.push(.Store(target, from: memory, width: .Eight));
+        if !is_single {
+            val room = self.number(count);
+            self.push(.Store(target.plus(16), from: room, width: .Eight));
+        }
+        for i in 0..count {
+            val x = there.plus(i * size);
+            _ = try self.own_parts(all, first.plus(i * size), some(x), item, lists, at);
+        }
+        some(true)
+    }
+
+    /// Where the address at a place in known data leads to.
+    fn linked_from(self, from: Address) -> Address {
+        if from.base is .Data(d)
+            && self.data[d].content is .Bytes(_, links)
+            && links.find(fn(l) => l.0 == from.offset) is some((_, .Data(other))) {
+            return Address { base: .Data(other), offset: 0 };
+        }
+        panic("known data leads only to known data")
     }
 
     /// Empties the data that no function of the program needs: only code that ran here has used it.
@@ -300,6 +469,35 @@ impl Translator {
         self.now = around;
         f
     }
+}
+
+/// Whether a value only comes into a variable that nothing changes or takes, so that its lists can
+/// stay in memory that can't be written.
+fn is_only_read(f: sir.Function, v: Id<sir.Value>) -> Bool {
+    mut home: Option<Id<sir.Local>> = none;
+    for b in f.blocks.ids() {
+        for s in f.blocks[b].steps {
+            if !s.kind.uses().contains(v) { continue; }
+            match s.kind {
+                .Store(place, _) if place.parts.is_empty() && home.is_none() => {
+                    home = some(place.local);
+                }
+                _ => return false,
+            }
+        }
+    }
+    val l = home ?? return true;
+    f.blocks.ids().all(
+        fn(b) => f.blocks[b].steps.all(fn(s) {
+            val place = s.kind.place() ?? return true;
+            if f.whole(place).local != l { return true; }
+            match s.kind {
+                .Store(_, x) => x == v,
+                .Let(_, .Move(_)) | .Let(_, .Use(_)) | .Yield(_) => false,
+                _ => !s.kind.is_change(),
+            }
+        }),
+    )
 }
 
 /// Where a run writes the value: the end of its stack, which it doesn't use.

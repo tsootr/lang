@@ -1,0 +1,222 @@
+//! Programs that call a C library, which `gcc` makes for the tests. Its source is in `packages/c`.
+import std/fs;
+import std/fs.{Fs, Path, TempDir};
+import std/os.{Env};
+import std/process.{Command, Programs};
+
+import ~/partner.{compiler, ended, expected, Program, text_of, without_times};
+
+/// A copy of the package, with these files in place of its own.
+fn a_copy(files: List<(Str, Str)> = []) -> TempDir fails Error with Fs, Programs {
+    val dir = try fs.temp_dir();
+    _ = try Command.new("cp").args(["-r", "packages/c/.", dir.path().to_str()]).output();
+    for (path, text) in files { try fs.write_str(dir.path() / path, text); }
+    dir
+}
+
+/// Runs a program in a directory. It has to succeed.
+fn run(line: Str, dir: Path) -> () fails Error with Programs {
+    val words = line.split(" ");
+    _ = try Command.new(words[0]).args(words.slice(1..words.len())).dir(dir).output();
+}
+
+/// Makes the library in the directory `lib`.
+fn make_library(dir: Path) -> () fails Error with Fs, Programs {
+    try fs.create_dir(dir / "lib");
+    try run(
+        "gcc -O2 -Wall -Werror -shared -fPIC lib.c -Wl,-soname,libtsootrtest.so.1 -lm -o lib/libtsootrtest.so.1",
+        dir,
+    );
+}
+
+/// The package without its library and without the tasks.
+fn without_library(files: List<(Str, Str)>) -> TempDir fails Error with Fs, Programs {
+    val dir = try a_copy(files);
+    try fs.remove_all(dir.path() / "src/tasks");
+    val at = dir.path() / "tsootr.toml";
+    val lines = (try fs.read_to_str(at)).lines().filter(fn(l) => !l.starts_with("libs"));
+    try fs.write_str(at, lines.map(fn(l) => "{l}\n").join(""));
+    dir
+}
+
+/// A command that finds the library.
+fn finds(own c: Command, dir: Path) -> Command => c.env(
+    "LD_LIBRARY_PATH",
+    (dir / "lib").to_str(),
+).dir(dir);
+
+@integration
+test "every type of C" with Env, Fs, Programs {
+    val dir = try a_copy();
+    val at = dir.path().copy();
+    try make_library(at);
+    val p = try Program.package("interop", dir);
+    val o = try finds(p.command("1"), at).output();
+    expect_eq(text_of(o), try expected("types-of-c"));
+}
+
+/// Tasks on several threads call C at the same time. These calls never go to a ring.
+@integration
+test "tasks that call C" with Env, Fs, Programs {
+    val dir = try a_copy();
+    val at = dir.path().copy();
+    try make_library(at);
+    val p = try Program.package("interop", dir);
+    for (workers, io) in [
+        ("1", "epoll"),
+        ("1", "uring"),
+        ("3", "epoll"),
+        ("8", "epoll"),
+        ("8", "uring"),
+    ] {
+        val o = try finds(p.command(workers, ["tasks"]).env("TSOOTR_IO", io), at).output();
+        expect_eq(o.stdout_str(), try expected("tasks-with-c"));
+    }
+}
+
+/// `tsootr run` gives the program its arguments, and ends with its exit code.
+@integration
+test "run a program with C" with Env, Fs, Programs {
+    val dir = try a_copy();
+    val at = dir.path().copy();
+    try make_library(at);
+    val o = try finds(compiler().args(["run", ".", "--", "tasks"]), at).output();
+    expect_eq(o.stdout_str(), try expected("tasks-with-c"));
+    val stops = "import ~/c;\nfn main() -> () \{ println(c.work(1) > 0); panic(\"stop\") \}\n";
+    try fs.write_str(at / "src/main.tsr", stops);
+    val end = try ended(finds(compiler().arg("run"), at));
+    expect_eq((end.status, end.stdout_str()), (101, "true\n"));
+    expect(end.stderr_str().starts_with("panic: stop\n  at src/main.tsr:2:"));
+}
+
+/// How many calls run at once, in a program and in tests, and where a test runs.
+@integration
+test "limits of calls" with Env, Fs, Programs {
+    val main = try fs.read_to_str("programs/limits-of-c.tsr");
+    val dir = try a_copy([("src/main.tsr", main)]);
+    val at = dir.path().copy();
+    try make_library(at);
+    val p = try Program.package("interop", dir);
+    val o = try finds(p.command("1"), at).output();
+    expect_eq(o.stdout_str(), try expected("limits-of-c"));
+    // Tests find the directory of the package from any other one in it. With virtual time, the
+    // order is fixed, so that has one worker all the same.
+    for (workers, real_time) in [("1", "(false, false)"), ("4", "(true, true)")] {
+        val command = finds(compiler().args(["test", "--integration", "--json"]), at).dir(
+            at / "src/c",
+        ).env("TSOOTR_WORKERS", workers);
+        val lines = (try command.output()).stdout_str().lines();
+        expect_contains(lines[0], "{at.to_str()}\\\\0");
+        expect_contains(lines[1], "\"output\":\"(false, false)\\nthe library ends\\n\"");
+        expect_contains(lines[2], "\"output\":\"{real_time}\\nthe library ends\\n\"");
+    }
+}
+
+/// A function of C has the capabilities of its `with` clause, and doesn't run during compilation.
+@integration
+test "wrong calls of C" with Env, Fs, Programs {
+    val quiet = "import std/interop.\{CStr\};\nimport ~/c;\nfn quiet(s: CStr) -> () \{ c.say(s); \}\nfn main() -> () \{\}\n";
+    val early = "import ~/c;\nfn main() -> () \{ println(comptime c.neg32(1)); \}\n";
+    for (main, says) in [
+        (quiet, ["error[E1001]: `quiet` requires capability `Stdio`"]),
+        (early, ["error[E1302]: ", "the C function `neg32`"]),
+    ] {
+        val dir = try without_library([("src/main.tsr", main)]);
+        val o = try ended(compiler().arg("check").dir(dir.path()));
+        for part in says { expect_contains(text_of(o), part); }
+    }
+}
+
+/// Tests that end in every way, in a package that calls C.
+@integration
+test "reports of tests with C" with Env, Fs, Programs {
+    val c = "@extern(c, \"abs\")\nexport fn abs(n: Int32) -> Int32;\n";
+    val main = try fs.read_to_str("programs/tests-with-c.tsr");
+    val dir = try without_library([("src/main.tsr", main), ("src/c/c.tsr", c)]);
+    val command = compiler().args(["test", "--integration", "--update-snapshots"]);
+    val o = try ended(without_ci(command).dir(dir.path()));
+    expect_eq(o.status, 1);
+    expect_eq(without_times(o.stdout_str()).trim(), (try expected("tests-with-c")).trim());
+}
+
+/// A function of C that stops the process fails only its own test.
+@integration
+test "crashes with C" with Env, Fs, Programs {
+    val c = "@extern(c, \"abort\")\nexport fn abort() -> ();\n@extern(c, \"strlen\")\nexport fn strlen(at: UInt) -> UInt;\n@extern(c, \"exit\")\nexport fn exit(code: Int32) -> ();\n";
+    val main = "import ~/c;\nfn main() -> () \{\}\ntest \"a\" \{ c.abort(); \}\ntest \"b\" \{ _ = c.strlen(8); \}\ntest \"c\" \{ c.exit(0); \}\ntest \"d\" \{ expect(true); \}\n";
+    val dir = try without_library([("src/main.tsr", main), ("src/c/c.tsr", c)]);
+    val o = try ended(compiler().arg("test").dir(dir.path()));
+    expect_eq(without_times(o.stdout_str()).trim(), (try expected("crashes-with-c")).trim());
+}
+
+/// The example that wraps zlib, with files that the program `gzip` reads too.
+@integration
+test "the example with zlib" with Env, Fs, Programs {
+    val dir = try fs.temp_dir();
+    val from = "../../../examples/projects/gzip/.";
+    _ = try Command.new("cp").args(["-r", from, dir.path().to_str()]).output();
+    val tested = try compiler().args(["test", "--integration"]).dir(dir.path()).output();
+    expect_contains(tested.stdout_str(), "5 passed");
+    try fs.write_str(dir.path() / "a.txt", "one\ntwo\n");
+    _ = try compiler().args(["run", ".", "--", "--pack", "a.txt"]).dir(dir.path()).output();
+    val theirs = try Command.new("gzip").args(["-cd", "a.txt.gz"]).dir(dir.path()).output();
+    val ours = try compiler().args(["run", ".", "--", "a.txt.gz"]).dir(dir.path()).output();
+    expect_eq(theirs.stdout_str(), "one\ntwo\n");
+    expect_eq(ours.stdout_str(), "one\ntwo\n");
+}
+
+/// Another linker finds the functions, in a shared and in a static library.
+@integration
+test "an object file" with Env, Fs, Programs {
+    val dir = try a_copy();
+    val at = dir.path().copy();
+    try make_library(at);
+    _ = try compiler().args(["build", "--emit=obj"]).dir(at).output();
+    val object = "gcc -nostartfiles -no-pie target/debug/interop.o";
+    try run("{object} lib/libtsootrtest.so.1 -o linked", at);
+    val shared = try finds(Command.new((at / "linked").to_str()), at).output();
+    expect_eq(shared.stdout_str(), try expected("types-of-c"));
+    for step in [
+        "gcc -O2 -c lib.c -o lib.o",
+        "ar rcs lib.a lib.o",
+        "{object} lib.a -lm -o alone",
+        "rm -r lib",
+    ] { try run(step, at); }
+    val alone = try Command.new((at / "alone").to_str()).dir(at).output();
+    expect_eq(alone.stdout_str(), try expected("types-of-c"));
+}
+
+/// A build doesn't need the library, but the program doesn't start without it, or without one of
+/// its functions.
+@integration
+test "a library that is missing" with Env, Fs, Programs {
+    val dir = try a_copy();
+    val at = dir.path().copy();
+    val p = try Program.package("interop", dir);
+    val o = try ended(finds(p.command("1"), at));
+    expect_eq((o.status, o.stdout_str()), (127, ""));
+    expect_contains(o.stderr_str(), "libtsootrtest.so.1");
+    val source = (try fs.read_to_str(at / "lib.c")).replace("deep(", "other(");
+    try fs.write_str(at / "lib.c", source);
+    try make_library(at);
+    val other = try ended(finds(p.command("1"), at));
+    expect_eq(other.status, 127);
+    expect_contains(other.stderr_str(), "undefined symbol: deep");
+}
+
+/// Only a program that calls C depends on anything.
+@integration
+test "a program without C" with Env, Fs, Programs {
+    val dir = try a_copy([("src/main.tsr", "fn main() -> () \{ println(1); \}\n")]);
+    val p = try Program.package("interop", dir);
+    val o = try Command.new("grep")
+        .args(["-c", "ld-linux-", "target/debug/interop"])
+        .dir(p.dir.path())
+        .status();
+    expect_eq(o, 1);
+}
+
+/// On a CI machine, `tsootr test` doesn't store snapshots.
+fn without_ci(c: Command) -> Command => Command.new("env").args(["-u", "CI", c.program]).args(
+    c.arguments,
+);

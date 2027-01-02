@@ -1,0 +1,84 @@
+import std/interop.{Handle};
+import std/sync.{Atomic};
+
+import ~/c;
+
+/// Calls C from many tasks at once, on every worker and helper.
+fn many() -> () with Stdio {
+    mut expected: List<Int> = [];
+    for n in 0..8 { expected.push(c.work(Int32(n))); }
+    val wrong = Atomic.new(0);
+    scope {
+        for n in 0..400 {
+            spawn {
+                val seed = Int32(n % 8);
+                val x = if n % 2 == 0 { c.work(seed) } else { c.slow_work(seed) };
+                if x != expected[n % 8] { wrong.add(1); }
+            }
+        }
+    }
+    println("{wrong.load()} wrong");
+}
+
+/// Other tasks go on while C is slow, also with one worker.
+fn slow() -> () with Stdio, Clock {
+    val start = Instant.now();
+    scope {
+        for _ in 0..20 { spawn { _ = c.wait_ms(300); } }
+        spawn {
+            for _ in 0..20 { sleep(1ms); }
+            println("ticks end before the calls: {start.elapsed() < 250ms}");
+        }
+    }
+    val all = start.elapsed();
+    println("the calls ran together: {all >= 300ms && all < 3s}");
+}
+
+/// Why `cancelled` ends.
+@derive(Error, Debug)
+@{ msg: "stop" }
+struct Stopped {}
+
+/// The error of one task cancels the other, which waits for C first.
+fn cancelled() -> () fails Stopped with Stdio, Clock {
+    scope {
+        spawn {
+            defer println("cancelled");
+            _ = c.wait_ms(100);
+            println("C has returned");
+            sleep(10s);
+            println("never");
+        }
+        spawn {
+            sleep(10ms);
+            fail Stopped;
+        }
+    }
+}
+
+struct Counter { raw: Handle<c.Raw> }
+
+impl Drop for Counter {
+    fn drop(mut self) -> () {
+        c.counter_free(self.raw);
+    }
+}
+
+/// An object can move to another task.
+fn moved() -> () with Stdio {
+    guard c.counter_new(1) is some(raw) else { return; }
+    val counter = Counter { raw };
+    scope {
+        val t = spawn { c.counter_add(counter.raw, 41) };
+        println(t.join());
+    }
+}
+
+/// `interop tasks`.
+export(package) fn run() -> () with Stdio, Clock {
+    many();
+    slow();
+    cancelled() catch e { println(e) };
+    moved();
+    println(c.counters_alive());
+}

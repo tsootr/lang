@@ -66,6 +66,15 @@ What changed in the language, the standard library and the compiler, for each [v
 
 - The compiler no longer ends with a stack overflow at a chain with more than about 800 parts, such as `1 + 1 + …`, at about 190 loops inside each other, or at a constant with about 400 values inside each other. All of this is allowed.
 - A function needs less of the stack in a release build ([Z0001](docs/optimizations/Z0001.md)).
+- Attributes in a block mean the same as others: `@{ timeout: 50ms }`, `@{ skip: "why" }` and `@{ derive: Debug }` did nothing.
+- Each `volatile_read` of a struct happens, also in a release build ([R1950](docs/rules/R1950.md)). The optimiser could leave it out.
+- A value that is given away is copied first if a closure in the same call, or an implementation of a `using` around it, still uses it.
+- A method that returns an `Option` or a `Result` with a value of a trait type inside, at any depth, converts that value.
+- A `comptime` value that contains lists, texts or other values with memory can be changed or given away where it is used.
+- `return;` and `break;` are allowed where an `Option<()>` is expected ([R0265](docs/rules/R0265.md), [R0255](docs/rules/R0255.md)).
+- `b += more` for two `Bytes` appends to `b`. It copied all of `b` each time.
+- An error inside a `yield` names its exact place.
+- The compiler no longer crashes at a program or a test that is only `loop {}`.
 
 ## 0.0.2
 

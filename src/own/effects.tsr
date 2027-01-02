@@ -1,5 +1,5 @@
-import ~/base.{Along, Run};
-import ~/sir.{Block, Function, Place, Step};
+import ~/base.{Along, Id, Run};
+import ~/sir.{Block, Function, Local, Place, Step, Value};
 
 /// What a step does with some paths.
 @derive(Plain, Eq, Debug)
@@ -16,7 +16,8 @@ variant Effect {
     Clear(Run),
     /// The variant around them has another case here, so there is nothing.
     Without(Run),
-    /// Up to here, a task could read them. So nothing before it takes them away.
+    /// Up to here, something that borrows them could read them: a task, a call or a `using`. So
+    /// nothing before it takes them away.
     Keep(Run),
 }
 
@@ -27,11 +28,15 @@ type Effects = Along<Block, List<(Int, Effect)>>;
 /// it, as long as `last_use.tsr` hasn't decided about it.
 fn effects_of(f: Function, paths: Paths) -> Effects {
     val lent = lent_to_tasks(f);
+    val shared = Borrowed.of(f);
     Along.new(f.blocks, fn(_, b) {
         mut found: List<(Int, Effect)> = [];
         for i in 0..b.steps.len() {
             for e in effects_of_step(f, paths, b.steps[i]) { found.push((i, e)); }
             for e in kept_until(f, paths, lent, b.steps[i]) { found.push((i, e)); }
+            for place in shared.needed_by(b.steps[i]) {
+                if paths.seen(f, place) is some(run) { found.push((i, .Keep(run))); }
+            }
         }
         found
     })
@@ -48,6 +53,77 @@ fn kept_until(f: Function, paths: Paths, lent: List<LentToTask>, s: Step) -> Lis
     lent.filter(
         fn(l) => some(l.spawner) == left && f.kind_of(f.type_of(l.place)) == .Shared,
     ).filter_map(fn(l) => some(.Keep(try paths.seen(f, l.place))))
+}
+
+/// The shared values that are lent to a call or a `using`. Another argument of the same call can take
+/// the value, or a step inside of the `using`. Then it is copied (R0320).
+struct Borrowed {
+    /// For each value that is lent, or that is a closure with such values, their places.
+    places: Along<Value, List<Place>>,
+    /// For each local, the places that the closures in it use.
+    held: Along<Local, List<Place>>,
+    /// The locals that a `using` provides.
+    provided: Set<Id<Local>>,
+}
+
+impl Borrowed {
+    fn of(f: Function) -> Borrowed {
+        mut b = Borrowed {
+            places: Along.new(f.values, fn(_, _) => []),
+            held: Along.new(f.locals, fn(_, _) => []),
+            provided: Set.new(),
+        };
+        // A closure can go through several variables before it is called.
+        while b.follow(f) {}
+        b
+    }
+
+    /// Goes through all steps once. Says whether a variable has got a closure that wasn't known.
+    fn follow(mut self, f: Function) -> Bool {
+        mut is_new = false;
+        for b in f.blocks.ids() {
+            for s in f.blocks[b].steps {
+                match s.kind {
+                    .Let(v, .Use(place)) => self.places[v] = self.held[place.local].copy(),
+                    .Let(v, .Borrow(place)) => {
+                        mut all = self.held[place.local].copy();
+                        if f.kind_of(f.type_of(place)) == .Shared { all.push(place.copy()); }
+                        self.places[v] = all;
+                    }
+                    .Let(v, .Closure(_, values)) => {
+                        val all = values.flat_map(fn(x) => self.places[x].copy());
+                        self.places[v] = all;
+                    }
+                    .Let(v, .AsFunction(x)) => {
+                        val same = self.places[x].copy();
+                        self.places[v] = same;
+                    }
+                    .Let(v, op) if op.lent_as_other() is some(x) => {
+                        val same = self.places[x].copy();
+                        self.places[v] = same;
+                    }
+                    .Store(place, v) => {
+                        for lent in self.places[v].copy() {
+                            if self.held[place.local].contains(lent) { continue; }
+                            self.held[place.local].push(lent.copy());
+                            is_new = true;
+                        }
+                    }
+                    .Open(l, .Using(_)) if f.kind_of(f.locals[l].ty) == .Shared => {
+                        _ = self.provided.insert(l);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        is_new
+    }
+
+    /// The places that have to be whole when this step begins.
+    fn needed_by(self, s: Step) -> List<Place> => match s.kind {
+        .Close(l) if self.provided.contains(l) => [Place.whole(l)],
+        _ => s.kind.uses().flat_map(fn(v) => self.places[v].copy()),
+    };
 }
 
 /// What one step does, one after the other.

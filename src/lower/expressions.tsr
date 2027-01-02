@@ -219,7 +219,7 @@ impl Builder {
                 }
                 .Yield(of) => {
                     val place = try self.place(p, body, of);
-                    self.step(.Yield(place), at, of);
+                    self.step(.Yield(place), body.exprs[of].at, of);
                     self.unit(p, at, e)
                 }
                 .Block(statements, value) => {
@@ -419,15 +419,34 @@ impl Builder {
     /// Whether something is added to a text without a copy of what is there already. Not if the part
     /// can lie in the same variable: `s += s` can't read `s` while it changes.
     fn adds_in_place(self, p: Program, ty: Id<Type>, to: Place, part: Waiting) -> Bool {
-        val is_text = match self.learned.solver.types[ty] {
-            .Declared(d, _) => [some(Known.Str), some(.Bytes)].contains(p.names.known_as(d)),
-            _ => false,
-        };
         val from = match part {
             .Read(place) | .Changed(place) | .Converted(place, _) => some(place.local),
             .Value(_) | .In(_) => none,
         };
-        is_text && from.map_or(true, fn(l) => self.root(l) != self.root(to.local))
+        self.is_text(p, ty) && from.map_or(true, fn(l) => self.root(l) != self.root(to.local))
+    }
+
+    /// Whether it is a `Str` or `Bytes`.
+    fn is_text(self, p: Program, ty: Id<Type>) -> Bool => match self.learned.solver.types[ty] {
+        .Declared(d, _) => [some(Known.Str), some(.Bytes)].contains(p.names.known_as(d)),
+        _ => false,
+    };
+
+    /// Adds the text or the bytes `e` to what is in `to`, which is at `place`.
+    fn add_in_place(
+        mut self,
+        p: Program,
+        body: Body,
+        to: Id<Expr>,
+        place: Place,
+        e: Id<Expr>,
+        own part: Waiting,
+    ) -> () {
+        val whole = self.make(.Lend(place.copy()), body.exprs[to].ty, body.exprs[to].at, to);
+        val more = self.now(p, body, e, part);
+        val unit = p.types.known.unit;
+        self.learn(p, unit);
+        _ = self.make(.Append(whole, more), unit, body.exprs[e].at, e);
     }
 
     /// The local that a name in a pattern or a loop stands for a part of.
@@ -463,11 +482,7 @@ impl Builder {
                     val ty = body.exprs[to].ty;
                     self.learn(p, ty);
                     if self.adds_in_place(p, ty, place, waiting) {
-                        val whole = self.make(.Lend(place), ty, body.exprs[to].at, to);
-                        val part = self.now(p, body, e, waiting);
-                        val unit = p.types.known.unit;
-                        self.learn(p, unit);
-                        _ = self.make(.Append(whole, part), unit, body.exprs[e].at, e);
+                        self.add_in_place(p, body, to, place, e, waiting);
                         self.end_since(p, body, outside, body.exprs[to].at, to);
                         continue;
                     }
@@ -489,6 +504,22 @@ impl Builder {
                 }
                 .ChangeBy(to, f, types, e) => {
                     val place = try self.place_for(p, body, to, changes: true);
+                    // `b += more` calls `Add` of `Bytes`, which would copy `b`.
+                    if body.exprs[e].ty == body.exprs[to].ty && self.is_text(p, body.exprs[to].ty) {
+                        val waiting = try self.lent(p, body, e, .Borrow);
+                        if self.adds_in_place(p, body.exprs[to].ty, place, waiting) {
+                            self.add_in_place(p, body, to, place, e, waiting);
+                        } else {
+                            val ty = body.exprs[to].ty;
+                            val left = self.make(.Borrow(place.copy()), ty, body.exprs[to].at, to);
+                            val right = self.now(p, body, e, waiting);
+                            val at = body.exprs[e].at;
+                            val new = self.make(.Call(f, types, [left, right]), ty, at, e);
+                            self.step(.Store(place, new), body.exprs[to].at, to);
+                        }
+                        self.end_since(p, body, outside, body.exprs[to].at, to);
+                        continue;
+                    }
                     val values = try self.arguments(p, body, f, types, some(to), [(0, e)], e);
                     val ty = body.exprs[to].ty;
                     val new = self.make(.Call(f, types, values), ty, body.exprs[e].at, e);

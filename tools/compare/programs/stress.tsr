@@ -1,0 +1,207 @@
+//! Tasks on several workers. What the program prints doesn't depend on who is
+//! faster: every value is counted when it is made, sent, received and
+//! destroyed.
+
+import std/sync.{Atomic, Mutex};
+
+struct Counts { alive: Atomic<Int>, sent: Atomic<Int>, received: Atomic<Int> }
+
+/// A value that is counted as long as it exists.
+struct Coin { n: Int, counts: SyncSharedPtr<Counts>, name: Str }
+
+impl Drop for Coin {
+    fn drop(mut self) -> () {
+        self.counts.alive.sub(1);
+    }
+}
+
+fn coin(n: Int, counts: SyncSharedPtr<Counts>) -> Coin {
+    counts.alive.add(1);
+    Coin { n, counts: counts.copy(), name: "coin {n}" }
+}
+
+fn take(c: Coin) -> () {
+    assert(c.name == "coin {c.n}", "a damaged coin: {c.name}");
+    c.counts.received.add(c.n);
+}
+
+/// Sends one of two coins, to the channel that has room first.
+fn give(a: Sender<Coin>, b: Sender<Coin>, n: Int, counts: SyncSharedPtr<Counts>) -> ()
+    fails Closed
+{
+    select {
+        _ = try a.send(coin(n, counts)) => {}
+        _ = try b.send(coin(n, counts)) => {}
+    }
+}
+
+/// Several senders and receivers on two channels, in all ways.
+fn trade(capacity: Int, count: Int, counts: SyncSharedPtr<Counts>) -> () with Clock {
+    val (ta, ra) = channel<Coin>(capacity);
+    val (tb, rb) = channel<Coin>(capacity);
+    scope {
+        spawn {
+            parallel for p in 0..4 {
+                for i in 0..count {
+                    val n = p * count + i;
+                    counts.sent.add(n);
+                    match i % 4 {
+                        0 => ta.send(coin(n, counts)) catch { _ => panic("closed a") },
+                        1 => tb.send(coin(n, counts)) catch { _ => panic("closed b") },
+                        2 => give(ta, tb, n, counts) catch { _ => panic("closed") },
+                        _ => {
+                            // Until there is room.
+                            while !goes(ta, coin(n, counts)) { sleep(1us); }
+                        }
+                    }
+                }
+            }
+            ta.close();
+            tb.close();
+        };
+        for r in 0..3 {
+            spawn {
+                mut open = true;
+                while open {
+                    select {
+                        x = ra.recv() => { if x is some(c) { take(c); } else { open = false; } }
+                        x = rb.recv() => { if x is some(c) { take(c); } else { open = false; } }
+                    }
+                    if ra.try_recv() is some(c) { take(c); }
+                }
+                for c in ra { take(c); }
+                for c in rb { take(c); }
+            };
+        }
+    }
+}
+
+fn goes(to: Sender<Coin>, own c: Coin) -> Bool {
+    to.try_send(c) catch { _ => return false };
+    true
+}
+
+/// Tasks that are stopped in the middle of all kinds of waiting.
+fn storm(n: Int, counts: SyncSharedPtr<Counts>) -> () with Clock, Stdio {
+    val (tx, rx) = channel<Coin>(capacity: n % 3);
+    val lock = Mutex.new(0);
+    _ = timeout(1us * (n % 7 * 40)) {
+        scope {
+            for i in 0..3 {
+                spawn { loop { tx.send(coin(i, counts)) catch { _ => break }; } };
+                spawn { loop { if rx.recv() is none { break; } } };
+            }
+            spawn {
+                loop {
+                    lock.lock(fn(mut x) => { x += 1; });
+                    sleep(3us);
+                }
+            };
+            spawn {
+                loop {
+                    lock.lock(fn(mut x) => {
+                        sleep(2us);
+                        x += 1;
+                    });
+                }
+            };
+            spawn {
+                loop {
+                    select {
+                        _ = tx.send(coin(9, counts)) catch {} => {}
+                        x = rx.recv() => {}
+                        after(20us) => {}
+                    }
+                }
+            };
+            spawn {
+                val c = coin(1, counts);
+                sleep(1h);
+                println("never {c.n}");
+            };
+            spawn {
+                scope {
+                    spawn { sleep(1h); };
+                    spawn { loop { if n % 50 == 0 { check_cancel(); } else { sleep(4us); } } };
+                }
+            };
+        }
+        0
+    } catch { _ => 1 };
+}
+
+fn odd_only(n: Int) -> Int fails Closed {
+    if n % 2 == 0 { fail Closed {} }
+    n
+}
+
+/// Races, failures and panics.
+fn ends(n: Int, counts: SyncSharedPtr<Counts>) -> Int with Clock, Stdio {
+    val c = coin(n, counts);
+    val won = race {
+        spawn {
+            val d = coin(n, counts);
+            sleep(1us * (n % 5 * 10));
+            d.n
+        };
+        spawn {
+            val d = coin(n, counts);
+            if n % 3 == 0 { sleep(30us); }
+            d.n
+        };
+    };
+    val failed = isolate(fn() => {
+        scope {
+            spawn {
+                val d = coin(n, counts);
+                sleep(1h);
+                println("never {d.n}");
+            };
+            spawn {
+                val d = coin(n, counts);
+                if n % 2 == 1 { panic("odd"); }
+            };
+            spawn { if n % 2 == 0 { panic("even"); } };
+        }
+    });
+    if failed is ok(_) { println("no panic in {n}"); }
+    val sum = (
+        fn() => {
+            scope {
+                val a = spawn {
+                    val d = coin(n, counts);
+                    try odd_only(n)
+                };
+                val b = spawn {
+                    val d = coin(n, counts);
+                    d.n
+                };
+                try a.join() + b.join()
+            }
+        }
+    )() catch { _ => 2 * n };
+    won + sum - c.n
+}
+
+fn main() -> () with Clock, Stdio {
+    val counts = SyncSharedPtr.new(Counts {
+        alive: Atomic.new(0),
+        sent: Atomic.new(0),
+        received: Atomic.new(0),
+    });
+    for capacity in [0, 1, 3, 50] {
+        trade(capacity, 400, counts);
+        println("{capacity}: {counts.sent.load()} {counts.received.load()} {counts.alive.load()}");
+    }
+    for n in 0..300 { storm(n, counts); }
+    println("storms: {counts.alive.load()}");
+    parallel for n in 0..300 { storm(n, counts); }
+    println("storms at once: {counts.alive.load()}");
+    val sum = SyncSharedPtr.new(Atomic<Int>.new(0));
+    parallel for n in 0..600 { sum.add(ends(n, counts)); }
+    println("ends: {sum.load()} {counts.alive.load()}");
+    val lock = SyncSharedPtr.new(Mutex.new(0));
+    parallel for n in 0..8 { for i in 0..2000 { lock.lock(fn(mut x) => { x += 1; }); } }
+    println("lock: {lock.lock(fn(mut x) => x)}");
+}
+// compare: with 1, 2 and 8 workers

@@ -1,0 +1,302 @@
+//! Programs that `crates/testrun/tests/fuzz.rs` found: each one was accepted
+//! and then stopped the interpreter or the compiler.
+
+import std/os.{exit};
+import std/sync.{Mutex};
+
+capability trait Size {
+    fn size(self) -> Int;
+}
+struct Items { all: List<Int> }
+impl Size for Items {
+    fn size(self) -> Int => self.all.len();
+}
+
+/// No value of `Never` exists, so it converts to every type.
+fn from_never(x: Never) -> Int => x;
+fn in_a_block(x: Never) -> Str {
+    val y: Str = x;
+    y
+}
+
+fn deeper(n: Int) -> Int {
+    if n == 0 { panic("at the end"); }
+    deeper(n - 1) + 1
+}
+
+/// Is implemented twice for `Many`, with a different `Out`.
+trait Join<R = Self> {
+    type Out = Self;
+    fn join(self, other: R) -> Self.Out;
+}
+struct Many { n: Int }
+impl Join for Many {
+    fn join(self, other: Many) -> Many => Many { n: self.n + other.n };
+}
+impl Join<Int> for Many {
+    type Out = Int;
+    fn join(self, other: Int) -> Self.Out {
+        val x: Self.Out = self.n * other;
+        x
+    }
+}
+fn with_int<T: Join<Int>>(t: T) -> List<T.Out> {
+    val x = t.join(4);
+    [x]
+}
+fn pair<T: Join<Int>, U: Join>(t: T, u: U) -> (T.Out, U.Out) => (t.join(3), u.join(u));
+struct Kept<T: Join<Int>> { t: T, last: T.Out, all: List<T.Out> }
+fn kept<T: Join<Int>>(own t: T) -> Kept<T> {
+    val last = t.join(5);
+    val first = t.join(6);
+    Kept { t: t, last: last, all: [first] }
+}
+
+/// Borrows `key` until the access ends.
+struct Key { name: Str }
+impl Drop for Key with Stdio {
+    fn drop(mut self) -> () {
+        println("drop {self.name}");
+    }
+}
+struct Shelf { items: List<Str>, seen: CheckedPtr<List<Str>> }
+impl Shelf {
+    subscript (self, key: Key) -> Str {
+        if key.name == "none" { panic("no key"); }
+        yield self.items[key.name.len()];
+        self.seen.update(fn(mut all) { all.push(key.name.copy()); });
+    }
+}
+
+/// Always panics, so no `yield` is left.
+struct Shut { n: Int }
+impl Shut {
+    subscript (self, i: Int) -> Int {
+        if i > 5 { panic("large"); }
+        panic("small");
+        yield self.n;
+    }
+}
+
+/// Its last block, which panics, opens a scope that a cleanup block ends.
+fn ends() -> () with Stdio {
+    defer println("deferred");
+    scope { check_cancel }
+    panic("ends");
+}
+
+/// The head of a loop can be a block.
+fn passes() -> Int {
+    val sum = Mutex.new(0);
+    parallel for (i, x) in { [5, 6].enumerate() } { sum.lock(fn(mut s) => { s += (i + 1) * x; }); }
+    sum.into_inner()
+}
+
+/// A panic with a text, while the loop has access to the list.
+fn ones(l: List<Int>) -> Int {
+    mut n = 0;
+    for x in l {
+        n += match some(x) {
+            some(7) => panic("seven"),
+            some(9) => panic("nine"),
+            _ => 1,
+        };
+    }
+    n
+}
+
+/// `return;` and `break;` where an `Option<()>` is expected.
+fn early(n: Int) -> Bool {
+    val f = fn(m: Int) -> Option<()> {
+        if m == 0 { return none; }
+        return;
+    };
+    val l: Option<()> = loop {
+        if n == 1 { break some(()); }
+        break;
+    };
+    f(n) is some(_) && l is some(_)
+}
+
+/// The first `break` never gives a value.
+fn one_break(n: Int) -> Int {
+    loop {
+        if n < 0 { break panic("negative"); }
+        break n;
+    }
+}
+
+/// `Self` is a value where the name of the struct is one.
+struct Alone;
+impl Alone {
+    fn own_one(own self) -> Int => 1;
+    fn one() -> Int => (Self).own_one();
+    fn pair() -> List<Self> => [Self, Self];
+}
+
+/// Never called: a `defer` and a loop without an end.
+fn endless() -> () with Stdio {
+    loop {
+        defer { loop {} };
+        scope { break; }
+    }
+    val d = loop {};
+    (fn() => println("{d}"))();
+}
+
+/// Two traits that both declare `Kind`.
+trait Named {
+    type Kind;
+    fn named(self) -> Self.Kind;
+}
+trait Sized {
+    type Kind;
+    fn sized(self) -> Self.Kind;
+}
+struct Thing { n: Int }
+impl Named for Thing {
+    type Kind = Str;
+    fn named(self) -> Self.Kind {
+        val k: Self.Kind = "thing";
+        k
+    }
+}
+impl Sized for Thing {
+    type Kind = Int;
+    fn sized(self) -> Self.Kind {
+        val k: Self.Kind = self.n;
+        k
+    }
+}
+fn name_of<T: Named>(t: T) -> T.Kind => t.named();
+fn size_of_it<T: Sized>(t: T) -> T.Kind => t.sized();
+struct Held<T: Sized> { size: T.Kind }
+
+struct Node { next: Option<SinglePtr<Node>> }
+
+fn main() -> () with Stdio, Process {
+    // Blocks before the body of a loop, a `guard` and a `match`.
+    for x in { [1, 2] } { println(x); }
+    mut n = 0;
+    while { n < 2 } { n += 1; }
+    guard { n == 2 } else { return; }
+    match { n } {
+        2 => println("two"),
+        _ => {}
+    }
+
+    // An element of a list as an implementation.
+    val both = [Items { all: [1] }, Items { all: [1, 2, 3] }];
+    for i in 0..2 { using Size = both[i] { println("{Size.size()}"); } }
+    using Size = [Items { all: [] }][0] { println("{Size.size()}"); }
+
+    // `Out` is the one of the implementation that is used.
+    val i: Int = Many { n: 2 }.join(3);
+    val o: Option<Int> = some(Many { n: 2 }.join(3));
+    println("{i} {o:?} {Many { n: 2 }.join(Many { n: 3 }).n} {with_int(Many { n: 2 })[0]}");
+    val (x, y) = pair(Many { n: 2 }, Many { n: 5 });
+    val k = kept(Many { n: 2 });
+    println("{x} {y.n} {k.last + k.all[0]}");
+
+    // A value lent to a `subscript` exists until the access ends.
+    val s = Shelf { items: ["zero", "one", "two"], seen: CheckedPtr.new([]) };
+    println(s[Key { name: "ab" }]);
+    match isolate(fn() => s[Key { name: "none" }].len()) {
+        ok(_) => {}
+        err(p) => println(p.message),
+    }
+    match isolate(fn() { if s[Key { name: "c" }] == "one" { panic("inside"); } }) {
+        ok(_) => {}
+        err(p) => println(p.message),
+    }
+    s.seen.read(fn(all) => println("{all}"));
+
+    match isolate(fn() => Shut { n: 1 } [0]) {
+        ok(_) => {}
+        err(p) => println(p.message),
+    }
+
+    match isolate(ends) {
+        ok(_) => {}
+        err(p) => println(p.message),
+    }
+
+    println(passes());
+
+    val thing = Thing { n: 4 };
+    val held: Held<Thing> = Held { size: thing.sized() + 1 };
+    println("{thing.named()} {name_of(thing)} {size_of_it(thing) + held.size}");
+
+    println("{ones([1, 2])} {early(1)} {early(0)} {one_break(2)}");
+    match isolate(fn() => ones([1, 7])) {
+        ok(_) => {}
+        err(p) => println(p.message),
+    }
+    println("{Alone.pair().len()} {Alone.one()}");
+    // The panic belongs to the inner `isolate`.
+    println(isolate(fn() => isolate(fn() => 5)));
+    println(isolate(fn() => isolate(fn() => ones([9]))) is ok(err(_)));
+
+    // The backtrace of a panic has a limit.
+    match isolate(fn() => deeper(97)) {
+        ok(_) => {}
+        err(p) => println(lines("{p.backtrace}")),
+    }
+    match isolate(fn() => deeper(5000)) {
+        ok(_) => {}
+        err(p) => println(lines("{p.backtrace}")),
+    }
+
+    no_start();
+    no_end(true);
+    println(or_leave());
+
+    // The time of a lookup doesn't depend on how many `using` are around it.
+    using Mark = Marker(0) { println(nested(10000)); }
+
+    // The end of the program leaves a long chain.
+    mut a = Node { next: none };
+    for _ in 0..100000 { a = Node { next: some(SinglePtr.new(a)) }; }
+    exit(3);
+}
+
+capability trait Mark {
+    fn mark(self) -> Int;
+}
+
+/// Keeps `Stdio`, which is looked up each time a value is made.
+struct Marker(Int);
+
+impl Mark for Marker with Stdio {
+    fn mark(self) -> Int => self.0;
+}
+
+/// A `using` inside a `using`, `n` times.
+fn nested(n: Int) -> Int with Stdio, Mark {
+    if n == 0 { return Mark.mark(); }
+    using Mark = Marker(n) { nested(n - 1) }
+}
+
+/// The loop is never reached, so its number has no value.
+fn no_start() -> () {
+    parallel for i in return..4 { if i == 2 { return; } }
+}
+
+/// The end has blocks of its own.
+fn no_end(b: Bool) -> () {
+    parallel for i in return..if b { 4 } else { 5 } { if i == 2 { return; } }
+}
+
+/// The type of `x` is found after `??`, and the default never gives a value.
+fn or_leave() -> Int {
+    val f = fn(x) -> Int { x ?? return 3 };
+    val g = fn(x) => x ?? 3;
+    f(some(4)) * 100 + f(none) * 10 + g(5)
+}
+
+/// How many lines there are, and the last one without its place.
+fn lines(s: Str) -> Str {
+    val all = s.lines();
+    val last = all[all.len() - 1];
+    "{all.len()} {last.contains("more")}"
+}

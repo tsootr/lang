@@ -131,8 +131,10 @@ impl Collector {
             val outside = Instance { of_trait: some((on, trait_type)), ..i.copy() };
             w.f.result = self.whole_result(p, f, outside);
         }
-        for x, facts in self.facts_about(p, [held, w.f.result]) { w.f.facts[x] = facts.copy(); }
-        val now = w.block(.Missing);
+        mut types = [held];
+        self.types_given(p, inside, w.f.result, &types);
+        for x, facts in self.facts_about(p, types) { w.f.facts[x] = facts.copy(); }
+        val (now, want) = (w.block(.Missing), w.f.result);
         mut d = Draft { w, f, now, owned: [], after: .Nothing };
         // What the function owns is destroyed if taking the value out panics, which it can't.
         mut values: List<Id<Value>> = [];
@@ -146,26 +148,54 @@ impl Collector {
         }
         val target = self.method(p, f, t, trait_type, i.types);
         val v = d.call(&self, p, target, values, inside);
-        if gives is some(on) { d.gives_any(&self, p, v, on); } else { d.gives(v); }
+        val given = if gives is some(on) { d.as_any(&self, p, v, want, on) } else { v };
+        d.gives(given);
         d.w.code()
+    }
+
+    /// The types that `as_any` needs to know when it makes a value of one type from one of another.
+    fn types_given(
+        mut self,
+        p: Program,
+        have: Id<Type>,
+        want: Id<Type>,
+        mut all: List<Id<Type>>,
+    ) -> () {
+        all.extend([have, want]);
+        if have == want { return; }
+        self.learn(p, have);
+        self.learn(p, want);
+        val (from, to) = (self.learned.of(p, have), self.learned.of(p, want));
+        for (a, b) in from.cases.zip(to.cases) {
+            for (x, y) in a.zip(b) { self.types_given(p, x, y, &all); }
+        }
     }
 }
 
 impl Draft {
-    /// Gives a value, or what is in an `Option` or a `Result`, as one of the trait type `on`.
-    fn gives_any(mut self, mut c: Collector, p: Program, v: Id<Value>, on: Id<Type>) -> () {
-        val (have, want) = (self.w.f.values[v].ty, self.w.f.result);
-        if have == want { return self.gives(v); }
+    /// A value as one of the trait type `on`. In an `Option` or a `Result`, this happens to what is
+    /// inside, as often as they are inside each other.
+    fn as_any(
+        mut self,
+        mut c: Collector,
+        p: Program,
+        v: Id<Value>,
+        want: Id<Type>,
+        on: Id<Type>,
+    ) -> Id<Value> {
+        val have = self.w.f.values[v].ty;
+        if have == want { return v; }
         if want == on {
             c.made_any(p, have);
-            val made = self.make(.AsTrait(v), want);
-            return self.gives(made);
+            return self.make(.AsTrait(v), want);
         }
         // A variant with the value in one of its cases.
         val l = self.w.f.locals.add(local(have, .Function));
+        val out = self.w.f.locals.add(local(want, .Function));
         self.w.step(self.now, .Store(Place.whole(l), v), .Nothing);
         val which = self.which(p, Place.whole(l));
         val start = self.now;
+        val behind = self.w.block(.Missing);
         val (from, to) = (self.w.f.facts_of(have).cases.copy(), c.learned.of(p, want));
         mut cases: List<(Literal, Id<sir.Block>)> = [];
         for n, fields in from.enumerate() {
@@ -173,19 +203,22 @@ impl Draft {
             cases.push((.Number(whole_number(n)), self.now));
             mut parts: List<Id<Value>> = [];
             for k, t in fields.enumerate() {
-                val place = Place.whole(l).part(.Case(n)).part(.Field(k));
-                val is_plain = self.w.f.facts_of(t).kind == .Plain;
-                mut x = self.make(if is_plain { Op.Copy(place) } else { .Move(place) }, t);
-                if to.cases[n][k] != t {
-                    c.made_any(p, t);
-                    x = self.make(.AsTrait(x), to.cases[n][k]);
-                }
-                parts.push(x);
+                val x = self.taken(Place.whole(l).part(.Case(n)).part(.Field(k)), t);
+                parts.push(self.as_any(&c, p, x, to.cases[n][k], on));
             }
             val whole = self.make(.Case(n, parts), want);
-            self.gives(whole);
+            self.w.step(self.now, .Store(Place.whole(out), whole), .Nothing);
+            self.ends(.Goto(behind));
         }
         self.now = start;
         self.ends(.Switch(which, cases, other: none));
+        self.now = behind;
+        self.taken(Place.whole(out), want)
+    }
+
+    /// The value in a place, which is empty afterwards.
+    fn taken(mut self, place: Place, t: Id<Type>) -> Id<Value> {
+        val is_plain = self.w.f.facts_of(t).kind == .Plain;
+        self.make(if is_plain { Op.Copy(place.copy()) } else { .Move(place.copy()) }, t)
     }
 }

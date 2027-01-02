@@ -1,0 +1,232 @@
+//! `using`: other implementations of capabilities, also in closures and in
+//! values that keep them.
+
+import std/sync.{Atomic, Mutex};
+
+capability trait Voice {
+    fn say(self, s: Str) -> ();
+    fn count(self) -> Int;
+    fn name(self) -> Str;
+}
+
+struct Loud { name: Str, said: Atomic<Int> }
+
+fn loud(name: Str) -> Loud with Stdio => Loud { name: name.copy(), said: Atomic.new(0) };
+
+impl Voice for Loud with Stdio {
+    fn say(self, s: Str) -> () {
+        self.said.store(self.said.load() + 1);
+        println("{self.name}: {s}");
+    }
+    fn count(self) -> Int => self.said.load();
+    fn name(self) -> Str => self.name.copy();
+}
+
+impl Drop for Loud with Stdio {
+    fn drop(mut self) -> () {
+        println("end of {self.name}");
+    }
+}
+
+/// Nothing to destroy, and no bytes.
+struct Quiet {}
+
+impl Voice for Quiet {
+    fn say(self, s: Str) -> () => ();
+    fn count(self) -> Int => -1;
+    fn name(self) -> Str => "quiet";
+}
+
+/// Only what it keeps has to be destroyed.
+struct Fixed { n: Int }
+
+impl Voice for Fixed with Stdio2 {
+    fn say(self, s: Str) -> () {
+        Stdio2.line("{self.n} {s}");
+    }
+    fn count(self) -> Int => self.n;
+    fn name(self) -> Str => "fixed";
+}
+
+capability trait Stdio2 {
+    fn line(self, s: Str) -> ();
+}
+
+struct Lines { all: Mutex<List<Str>> }
+
+impl Stdio2 for Lines {
+    fn line(self, s: Str) -> () {
+        self.all.lock(fn(mut xs) => xs.push(s.copy()));
+    }
+}
+
+/// Calls the implementation that was current before.
+struct Twice { inner: fn(Str) -> () }
+
+impl Voice for Twice {
+    fn say(self, s: Str) -> () {
+        (self.inner)(s);
+        (self.inner)("{s} again");
+    }
+    fn count(self) -> Int => 0;
+    fn name(self) -> Str => "twice";
+}
+
+fn talk(s: Str) -> () with Voice {
+    Voice.say(s);
+}
+
+fn deep(n: Int) -> Int with Voice {
+    if n == 0 { return Voice.count(); }
+    deep(n - 1) + 1
+}
+
+trait Job {
+    fn go(self) -> ();
+    fn finish(own self) -> ();
+    fn swap(mut self, own o: Self) -> ();
+}
+
+@derive(Copy)
+struct Work { n: Int, s: Str }
+
+impl Job for Work with Voice {
+    fn go(self) -> () {
+        Voice.say("work {self.n} {self.s}");
+    }
+    fn finish(own self) -> () {
+        discard(self);
+        Voice.say("finished");
+        if Voice.count() > 3 { panic("too much"); }
+    }
+    fn swap(mut self, own o: Self) -> () {
+        self = o;
+        Voice.say("swapped");
+    }
+}
+
+variant Way { Plain(Str), Pair(Int, Str), Empty }
+
+impl Drop for Way with Voice {
+    fn drop(mut self) -> () {
+        Voice.say("drop a way");
+    }
+}
+
+variant Step { One(Str), Two }
+
+impl Show for Step with Voice {
+    fn show(self) -> Str {
+        match self {
+            .One(s) => "one {s} by {Voice.name()}",
+            .Two => "two by {Voice.name()}",
+        }
+    }
+}
+
+fn text(own x: Step) -> Str {
+    match x {
+        .One(s) => s,
+        .Two => "none",
+    }
+}
+
+fn work(n: Int) -> Work with Voice => Work { n, s: "s{n}" };
+
+fn borrowed(v: Loud) -> () with Stdio {
+    using Voice = v { talk("borrowed"); }
+}
+
+fn inside(x: (Int, Loud)) -> () with Stdio {
+    using Voice = x.1 { talk("a field"); }
+}
+
+fn moving() -> () with Stdio {
+    val v = loud("moved");
+    using Voice = v { talk("before the move"); }
+    val w = v;
+    println("fine: {w.name}");
+    val f = using Voice = w { fn() => Voice.say("never") };
+    val gone = w;
+    f();
+}
+
+fn main() -> () {
+    println("== blocks");
+    using Voice = loud("a") {
+        talk("x");
+        using Voice = loud("b") { talk("y"); }
+        talk("z");
+        println("{deep(10)}");
+    }
+    val c = loud("c");
+    for i in 0..3 { using Voice = c { talk("{i}"); } }
+    using Voice = c { using Voice = c { talk("twice"); } }
+    println("{c.said.load()}");
+    borrowed(c);
+    inside((1, loud("in a tuple")));
+    using Voice = Quiet {} {
+        talk("silent");
+        println("{deep(3)} {Voice.name()}");
+    }
+
+    println("== more than one");
+    val lines = Lines { all: Mutex.new([]) };
+    using Stdio2 = lines {
+        using Voice = Fixed { n: 7 } {
+            talk("seven");
+            println("{Voice.count()}");
+        }
+        using Voice = (Fixed { n: 8 }), Stdio2 = lines { talk("eight"); }
+    }
+    println("{lines.all.lock(fn(mut xs) => xs.copy())}");
+
+    println("== closures");
+    val later = using Voice = loud("d") { fn(s: Str) => Voice.say(s) };
+    later("kept");
+    val many = using Voice = loud("e") {
+        [1, 2, 3].map(fn(n) => { fn() => Voice.say("number {n}") })
+    };
+    for f in many { f(); }
+    using Voice = loud("f") {
+        val say = fn(s: Str) => Voice.say(s);
+        using Voice = Twice { inner: say } { talk("wrapped"); }
+    }
+    println("{using Voice = loud("g") { [3, 4].map(fn(n) => n + Voice.count()) }}");
+
+    println("== values");
+    val w = using Voice = loud("h") { work(1) };
+    w.go();
+    val copy = w.copy();
+    using Voice = loud("i") { copy.go(); }
+    w.finish();
+    copy.go();
+    mut m = using Voice = loud("j") { work(2) };
+    m.swap(using Voice = loud("k") { work(3) });
+    m.go();
+    val job: SinglePtr<Job> = SinglePtr.new(using Voice = loud("l") { work(4) });
+    job.go();
+    using Voice = loud("m") {
+        for x in [Way.Plain("p"), Way.Pair(1, "q"), Way.Empty] { talk("a way"); }
+    }
+    val steps = using Voice = loud("n") { [Step.One("1"), Step.Two] };
+    println("{steps[0]} {steps[1]}");
+    for s in own steps { println(text(s)); }
+
+    println("== panics");
+    val r = isolate(
+        fn() => using Voice = loud("o") {
+            talk("before");
+            if Voice.count() > 0 { panic("inside"); }
+        },
+    );
+    println("{r.is_err()}");
+    val tired = using Voice = loud("p") { work(5) };
+    for i in 0..3 { tired.go(); }
+    println("{isolate(fn() => tired.copy().finish()).is_err()}");
+    match isolate(moving) {
+        ok(_) => println("moved"),
+        err(e) => println(e.message),
+    }
+    println("== end");
+}

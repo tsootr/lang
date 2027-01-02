@@ -1,0 +1,124 @@
+//! Tasks that wait for input or output, and programs that end in another way with several workers.
+import std/fs.{Fs};
+import std/io.{Read, Write};
+import std/os.{Env};
+import std/process.{Command, Programs};
+
+import ~/partner.{ended, Program, text_of};
+
+/// The input has one line that comes late, and another one that comes later.
+@integration
+test "waits for input" with Clock, Env, Fs, Programs {
+    val p = try Program.new("input");
+    for workers in ["1", "4"] {
+        mut child = try p.command(workers).spawn();
+        for i in 0..3 { expect(try child.stdout.read_line() == some("tick {i}")); }
+        // Nothing came for 100 ms, so the reading task was stopped.
+        expect(try child.stdout.read_line() == some("drop reader"));
+        expect(try child.stdout.read_line() == some("0"));
+        for i in 3..6 { expect(try child.stdout.read_line() == some("tick {i}")); }
+        try child.stdin.write(b"late");
+        expect(try child.stdout.read_line() == some("b\"late\""));
+        expect(try child.stdout.read_line() == some("b\"\""));
+        expect(child.wait() == 0);
+    }
+}
+
+/// Nobody reads the output until the other task has ended.
+@integration
+test "waits for output" with Env, Fs, Programs {
+    val p = try Program.new("output");
+    for workers in ["1", "4"] {
+        mut child = try p.command(workers).spawn();
+        for i in 0..4 { expect(try child.stderr.read_line() == some("tick {i}")); }
+        val all = try child.stdout.read_all();
+        expect(all == Bytes.from((0..20000).map(fn(i) => "line {i}\n").join("")));
+        expect(try child.stderr.read_line() == some("all written"));
+        expect(child.wait() == 0);
+    }
+}
+
+/// Calls of the system that are given up at every moment leave nothing behind.
+@integration
+test "cancelled calls" for workers in ["1", "3", "12"] with Env, Fs, Programs {
+    val p = try Program.new("calls-with-input");
+    for io in ["epoll", "uring"] {
+        val dir = p.dir.path().to_str();
+        mut child = try p.command(workers, [dir]).env("TSOOTR_IO", io).spawn();
+        val out = Str.from_utf8_lossy(try child.stdout.read_all());
+        expect_eq(out, "blocked: 0 true\ngiven up: 0\nfiles: 0\nall files: 0\n");
+        expect(child.wait() == 0);
+    }
+}
+
+/// The end of a program doesn't depend on how many threads it has.
+@integration
+test "ends" with Env, Fs, Programs {
+    val p = try Program.new("ends");
+    for (how, code, error) in [
+        ("deadlock", 1, "error: deadlock: every task waits for another one\n"),
+        ("panic", 101, "panic: five\n"),
+        ("overflow", 134, "error: stack overflow\n"),
+        ("wide", 134, "error: stack overflow\n  at "),
+        ("exit", 7, ""),
+    ] {
+        for workers in ["1", "2", "4", "12"] {
+            // With one worker, the other tasks never let the first one go on.
+            val o = try ended(p.command(workers, [how]));
+            expect_eq((how, o.status), (how, code));
+            expect(o.stderr_str().starts_with(error));
+        }
+    }
+}
+
+/// 60,000 tasks, one after the other, in 200 MB of memory.
+@integration
+test "memory of tasks" with Env, Fs, Programs {
+    val p = try Program.new("ends");
+    val line = "ulimit -d 200000; exec target/debug/ends many";
+    val o = try Command.new("sh").args(["-c", line]).dir(p.dir.path()).output();
+    expect_eq(text_of(o), "{(0..20000).map(fn(i) => "{i}".len() * 100 + i).sum()}\n");
+}
+
+@integration
+test "sleeping and giving way" with Env, Fs, Programs {
+    val asleep = try Program.new("sleeping");
+    val busy = try Program.new("giving-way");
+    val order = ["1", "2", "3", "4", "5"].map(fn(d) => d.repeat(10)).join("");
+    for workers in ["1", "4"] {
+        val says = text_of(try asleep.command(workers).output());
+        expect_eq(says, "{order}\ndeadline of 20ms exceeded\n2 true true\n");
+        expect_eq(text_of(try busy.command(workers).output()), "80611 5\n");
+    }
+}
+
+/// Made at random: the lines are the same with any number of workers, in another order.
+@integration
+test "the same lines" with Env, Fs, Programs {
+    val p = try Program.new("steady-tasks");
+    val one = sorted((try p.command("1").output()).stdout_str());
+    expect(one.len() > 200);
+    for workers in ["2", "4", "12", "12"] {
+        expect(sorted((try p.command(workers).output()).stdout_str()) == one);
+    }
+}
+
+/// Made at random: each of 40 blocks ends, whatever its tasks do.
+@integration
+test "every block ends" with Env, Fs, Programs {
+    val p = try Program.new("random-tasks");
+    for workers in ["1", "2", "4", "12"] {
+        val o = try p.command(workers).output();
+        expect_eq(o.stderr_str(), "");
+        val ends = o.stdout_str().lines().filter(
+            fn(l) => l == "ended" || l.starts_with("the task panicked"),
+        );
+        expect_eq(ends.len(), 40);
+    }
+}
+
+fn sorted(text: Str) -> List<Str> {
+    mut lines = text.lines().map(fn(l) => l.copy());
+    lines.sort();
+    lines
+}

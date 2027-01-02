@@ -1,0 +1,957 @@
+System code: volatile accesses, orders of atomics, and mistakes with memory, which the checks find.
+== accesses
+-- src/main.tsr
+import std/sys;
+
+@repr(C)
+@derive(Plain, Debug)
+struct Pair { a: UInt16, b: UInt16 }
+
+@repr(C, overlay)
+@derive(Plain)
+struct Register { whole: UInt32, bytes: [Byte; 4] }
+
+fn main() -> () with Stdio {
+    val p = sys.allocate(64);
+    // Safety: the memory has 64 bytes, and is given back once.
+    @system {
+        val n = p.cast<UInt32>();
+        n.volatile_write(258);
+        println("{n.volatile_read()} {p.volatile_read()}");
+        n.cast<Pair>().volatile_write(Pair { a: 7, b: 9 });
+        println("{n.cast<Pair>().volatile_read():?}");
+        val r = n.cast<Register>().volatile_read();
+        println("{r.bytes}");
+        val at = p.addr() + 8;
+        sys.atomic_store<UInt64>(at, 5, .Release);
+        sys.atomic_store<UInt64>(at, sys.atomic_load<UInt64>(at, .Acquire) + 1, .Relaxed);
+        sys.fence(.Sequential);
+        sys.fence(.Release);
+        sys.compiler_fence(.Acquire);
+        println(
+            "{sys.atomic_add<UInt64>(at, 4, .Relaxed)} {sys.atomic_swap<UInt64>(at, 1, .AcquireRelease)}",
+        );
+        println(
+            "{sys.atomic_compare_swap<UInt64>(at, 1, 2, .Acquire)} {sys.atomic_load<UInt64>(at)}",
+        );
+        sys.free(p, 64);
+    }
+    mut x = 4;
+    val y = sys.with_ptr(&x, fn(at) {
+        // Safety: the address is valid in the closure.
+        @system {
+            at.write(at.read() * 2);
+            at.read() + 1
+        }
+    });
+    println("{x} {y}");
+    mut t = "abc";
+    sys.with_ptr(&t, fn(at) {
+        // Safety: the old text goes to `old`, and the new one takes its place.
+        @system {
+            val old = at.read();
+            at.write("{old}d");
+        }
+    });
+    println(t);
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== lent in place
+-- src/main.tsr
+import std/sys;
+
+struct Queue { name: Str, tasks: List<Str>, turns: Int }
+impl Drop for Queue with Stdio {
+    fn drop(mut self) -> () {
+        println("the queue is destroyed");
+    }
+}
+
+@derive(Error, Debug)
+@msg("full after {count}")
+struct Full { count: Int }
+
+/// Lends the queue to a function that also knows its address.
+fn lent<R, E: Error>(at: sys.PtrMut<Queue>, f: fn(mut Queue) -> R fails E) -> R fails E {
+    // Safety: `main` put a queue there, and has no other use of it meanwhile.
+    @system { try sys.lend_at(at, f) }
+}
+
+fn in_place(at: sys.PtrMut<Queue>, mut q: Queue) -> Bool {
+    at.addr() == sys.address_of(&q)
+}
+
+fn main() -> () {
+    val at = sys.allocate(sys.size_of<Queue>()).cast<Queue>();
+    // Safety: the memory is new, and large enough.
+    @system { at.write(Queue { name: "first", tasks: ["a"], turns: 0 }); }
+    println("{lent(at, fn(mut q) => in_place(at, &q))}");
+    // An owned value moves into the lent one, and an old one is destroyed.
+    lent(at, fn(mut q) {
+        q.tasks.push("b");
+        q.name = "second {q.tasks.len()}";
+        q.turns += 1;
+    });
+    lent(at, fn(mut q) {
+        q.turns += 10;
+        if q.turns > 5 { fail Full { count: q.turns }; }
+    }) catch e { println("{e}"); };
+    val ended = isolate(fn() {
+        lent(at, fn(mut q) {
+            q.tasks.push("c");
+            _ = q.tasks[9];
+        });
+    });
+    println("{ended is err(_)}");
+    println(lent(at, fn(q) => "{q.name}, {q.tasks}, {q.turns}"));
+    // A value without a size, and one inside another.
+    // Safety: every address is good enough for `()`.
+    @system { sys.lend_at(at.cast<()>(), fn(mut nothing) { nothing = (); }); }
+    lent(at, fn(mut q) {
+        val inner = sys.PtrMut<Int>.at(sys.address_of(&q.turns));
+        // Safety: the number is there, and `q` isn't used meanwhile.
+        @system { sys.lend_at(inner, fn(mut n) { n *= 2; }); }
+    });
+    // Safety: the queue moves out, and its memory isn't used afterwards.
+    @system {
+        val q = at.read();
+        sys.free(at.cast<Byte>(), sys.size_of<Queue>());
+        println("the end: {q.turns}");
+    }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== nothing to allocate
+-- src/main.tsr
+import std/sys;
+
+@repr(C)
+@derive(Plain)
+struct Pair { a: UInt16, b: UInt16 }
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_it(p: sys.PtrMut<Byte>) -> () with Stdio {
+    // Safety: this is a test.
+    @system { _ = sys.allocate(0); }
+}
+
+fn main() -> () with Stdio {
+    defer println("the end");
+    // Safety: it has 16 bytes.
+    @system { use_it(sys.allocate(16)); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== mistakes
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+
+@repr(C)
+@derive(Plain)
+struct Pair { a: UInt16, b: UInt16 }
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_0(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = p.offset(16).read(); }
+}
+
+test "wrong 0" {
+    // Safety: it has 16 bytes.
+    @system { use_0(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_1(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { p.offset(-1).write(1); }
+}
+
+test "wrong 1" {
+    // Safety: it has 16 bytes.
+    @system { use_1(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_2(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { p.offset(20).write(1); }
+}
+
+test "wrong 2" {
+    // Safety: it has 16 bytes.
+    @system { use_2(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_3(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { p.offset(14).cast<UInt32>().write(1); }
+}
+
+test "wrong 3" {
+    // Safety: it has 16 bytes.
+    @system { use_3(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_4(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.free(p, 16); _ = p.read(); }
+}
+
+test "wrong 4" {
+    // Safety: it has 16 bytes.
+    @system { use_4(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_5(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.free(p, 16); sys.free(p, 16); }
+}
+
+test "wrong 5" {
+    // Safety: it has 16 bytes.
+    @system { use_5(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_6(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.free(p, 8); }
+}
+
+test "wrong 6" {
+    // Safety: it has 16 bytes.
+    @system { use_6(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_7(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.free(p.offset(8), 8); }
+}
+
+test "wrong 7" {
+    // Safety: it has 16 bytes.
+    @system { use_7(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_8(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = sys.Ptr<Int>.null().read(); }
+}
+
+test "wrong 8" {
+    // Safety: it has 16 bytes.
+    @system { use_8(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_9(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = sys.Ptr<Int>.at(1 << 60).read(); }
+}
+
+test "wrong 9" {
+    // Safety: it has 16 bytes.
+    @system { use_9(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_10(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = sys.atomic_load<Int>(p.addr() + 1); }
+}
+
+test "wrong 10" {
+    // Safety: it has 16 bytes.
+    @system { use_10(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_11(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { p.offset(2).cast<Int>().volatile_write(1); }
+}
+
+test "wrong 11" {
+    // Safety: it has 16 bytes.
+    @system { use_11(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_12(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = p.offset(16).volatile_read(); }
+}
+
+test "wrong 12" {
+    // Safety: it has 16 bytes.
+    @system { use_12(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_13(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = sys.atomic_add<Int>(p.addr() + 16, 1); }
+}
+
+test "wrong 13" {
+    // Safety: it has 16 bytes.
+    @system { use_13(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_14(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.copy_bytes(p.addr(), p.addr() + 8, 9); }
+}
+
+test "wrong 14" {
+    // Safety: it has 16 bytes.
+    @system { use_14(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_15(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.copy_bytes(p.addr() + 8, p.addr(), 9); }
+}
+
+test "wrong 15" {
+    // Safety: it has 16 bytes.
+    @system { use_15(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_16(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { mut x = 4; val q = sys.with_ptr(&x, fn(a) => a); _ = q.read(); }
+}
+
+test "wrong 16" {
+    // Safety: it has 16 bytes.
+    @system { use_16(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_17(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.mark_free(p.offset(8), 8); p.write(1); _ = p.offset(8).read(); }
+}
+
+test "wrong 17" {
+    // Safety: it has 16 bytes.
+    @system { use_17(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_18(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.lend_at(p.offset(8).cast<[Int; 2]>(), fn(mut a) { a[0] = 1; }); }
+}
+
+test "wrong 18" {
+    // Safety: it has 16 bytes.
+    @system { use_18(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_19(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.free(p, 16); sys.lend_at(p, fn(mut a) { a = 1; }); }
+}
+
+test "wrong 19" {
+    // Safety: it has 16 bytes.
+    @system { use_19(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_20(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { val s = sys.static_of<[Byte; 12]>(); _ = sys.read_at<Byte>(s + 12); }
+}
+
+test "wrong 20" {
+    // Safety: it has 16 bytes.
+    @system { use_20(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_21(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { val l = [1, 2]; val b = sys.bits_of<List<Int>, UInt>(l); sys.free(sys.PtrMut<Byte>.at(b + 8), 8); }
+}
+
+test "wrong 21" {
+    // Safety: it has 16 bytes.
+    @system { use_21(sys.allocate(16)); }
+}
+== uses beside a mistake
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+-- src/main.tsr
+import std/sys;
+
+@repr(C)
+@derive(Plain)
+struct Pair { a: UInt16, b: UInt16 }
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_0(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = p.offset(15).read(); _ = p.read(); }
+}
+
+test "right 0" {
+    // Safety: it has 16 bytes.
+    @system { use_0(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_1(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = p.offset(1).cast<Int>().read(); }
+}
+
+test "right 1" {
+    // Safety: it has 16 bytes.
+    @system { use_1(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_2(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.lend_at(p.cast<[Int; 2]>(), fn(mut a) { a = [1, 2]; }); assert(p.offset(8).cast<Int>().read() == 2); }
+}
+
+test "right 2" {
+    // Safety: it has 16 bytes.
+    @system { use_2(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_3(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { _ = p.offset(12).cast<UInt32>().volatile_read(); }
+}
+
+test "right 3" {
+    // Safety: it has 16 bytes.
+    @system { use_3(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_4(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.copy_bytes(p.addr(), p.addr() + 8, 8); }
+}
+
+test "right 4" {
+    // Safety: it has 16 bytes.
+    @system { use_4(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_5(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.mark_free(p, 16); sys.mark_used(p, 16); _ = p.read(); }
+}
+
+test "right 5" {
+    // Safety: it has 16 bytes.
+    @system { use_5(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_6(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.mark_used(p, 4); _ = p.offset(4).read(); }
+}
+
+test "right 6" {
+    // Safety: it has 16 bytes.
+    @system { use_6(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_7(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { sys.mark_free(p, 16); sys.mark_used(p.offset(8), 3); _ = p.offset(10).read(); }
+}
+
+test "right 7" {
+    // Safety: it has 16 bytes.
+    @system { use_7(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_8(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { val s = sys.static_of<[Byte; 12]>(); _ = sys.read_at<Byte>(s + 11); }
+}
+
+test "right 8" {
+    // Safety: it has 16 bytes.
+    @system { use_8(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_9(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { val m = sys.syscall(9, [0, 4096, 3, 34, 18446744073709551615, 0]); _ = sys.read_at<Int>(UInt(m) + 4088); }
+}
+
+test "right 9" {
+    // Safety: it has 16 bytes.
+    @system { use_9(sys.allocate(16)); }
+}
+
+/// Safety: `p` has 16 bytes.
+@system
+fn use_10(p: sys.PtrMut<Byte>) -> () {
+    // Safety: this is a test.
+    @system { for i in 0..40 { val b = sys.allocate(2000000); b.offset(1999999).write(1); sys.free(b, 2000000); }; }
+}
+
+test "right 10" {
+    // Safety: it has 16 bytes.
+    @system { use_10(sys.allocate(16)); }
+}
+== refused 0
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.fence(); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 1
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { read<Three>(); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 2
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { read<Loose>(); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 3
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { read<Int128>(); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 4
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<Str>.at(8).volatile_read(); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 5
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.atomic_load<Int>(8, .Release); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 6
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.atomic_load<Int>(8, .AcquireRelease); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 7
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { sys.atomic_store<Int>(8, 1, .Acquire); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 8
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { sys.atomic_store<Int>(8, 1, .AcquireRelease); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 9
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { sys.fence(.Relaxed); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 10
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { sys.compiler_fence(.Relaxed); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
+== refused 11
+-- src/main.tsr
+//! Accesses and orders that the compiler refuses.
+
+import std/sys;
+
+@derive(Plain)
+struct Loose { a: UInt16, b: UInt16 }
+
+@repr(C)
+@derive(Plain)
+struct Three { a: Byte, b: Byte, c: Byte }
+
+/// Safety: none.
+@system
+fn read<T: Plain>() -> () {
+    // Safety: it never runs.
+    @system { _ = sys.Ptr<T>.at(8).volatile_read(); }
+}
+
+fn main() -> () {
+    // Safety: it never runs.
+    @system { mut o: sys.Order = .Acquire; _ = sys.atomic_load<Int>(8, o); }
+}
+-- tsootr.toml
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2026"
+[system]
+code = true
